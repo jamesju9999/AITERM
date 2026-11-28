@@ -327,6 +327,52 @@ export const intakeServerTelegramStatus = () => invoke<IntakeServerTelegram>("in
 export const intakeServerTelegramApply = (ownerChatId: string, botToken: string) =>
   invoke<void>("intake_server_telegram_apply", { ownerChatId, botToken });
 
+/** server 管理（只有管理員）：專案。 */
+export interface IntakeServerProjectRow {
+  id: string;
+  name: string;
+  work_dir: string;
+}
+export const intakeServerProjectCreate = (name: string, workDir: string) =>
+  invoke<IntakeServerProjectRow>("intake_server_project_create", { name, workDir });
+export const intakeServerProjectRename = (projectId: string, name: string) =>
+  invoke<void>("intake_server_project_rename", { projectId, name });
+/** 該專案的題目會一併消失：呼叫前要先讓使用者確認。 */
+export const intakeServerProjectDelete = (projectId: string) => invoke<void>("intake_server_project_delete", { projectId });
+
+/** server 管理：成員。 */
+export interface IntakeServerMember {
+  id: string;
+  name: string;
+  role: "admin" | "member";
+  created_at: number;
+  revoked_at: number | null;
+}
+export interface IntakeServerInvite {
+  code: string;
+  expires_at: number;
+  /** 目前連線的位址：新成員在「連線」輸入位址與邀請碼。 */
+  address: string;
+}
+export const intakeServerMembers = () => invoke<IntakeServerMember[]>("intake_server_members");
+export const intakeServerMemberInvite = (name: string, role: "admin" | "member") =>
+  invoke<IntakeServerInvite>("intake_server_member_invite", { name, role });
+export const intakeServerMemberRevoke = (id: string) => invoke<void>("intake_server_member_revoke", { id });
+
+/** server 的 Telegram 聊天室偵測：先開偵測窗，再請人對機器人傳訊息，出現的聊天室會列在 `chats`。 */
+export interface IntakeServerSeenChat {
+  id: number;
+  name: string;
+  kind: string;
+  last_at: number;
+}
+export interface IntakeServerTelegramChats {
+  remaining_secs: number;
+  chats: IntakeServerSeenChat[];
+}
+export const intakeServerTelegramDetect = () => invoke<IntakeServerTelegramChats>("intake_server_telegram_detect");
+export const intakeServerTelegramChats = () => invoke<IntakeServerTelegramChats>("intake_server_telegram_chats");
+
 /** 這台電腦上、某個 server 專案的參考資料夾（領取處理時帶給 Claude Code；只存在本機）。 */
 export const intakeRemoteRefsGet = (projectId: string) => invoke<IntakeRefFolders>("intake_remote_refs_get", { projectId });
 /** 存下並回傳整理過的內容；路徑不是絕對路徑或在這台電腦上找不到會丟錯。 */

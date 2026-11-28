@@ -674,6 +674,66 @@ pub async fn intake_server_telegram_apply(rs: State<'_, Arc<RemoteState>>, owner
     super::remote::telegram_apply(&api, &owner_chat_id, &bot_token).await.map_err(|e| super::remote::fail(&rs, e))
 }
 
+/// 新增 server 專案（管理員）。
+#[tauri::command]
+pub async fn intake_server_project_create(rs: State<'_, Arc<RemoteState>>, name: String, work_dir: String) -> Result<super::remote::ServerProjectRow, String> {
+    let api = rs.active().ok_or("尚未連到 server")?;
+    super::remote::project_create(&api, name.trim(), &work_dir).await.map_err(|e| super::remote::fail(&rs, e))
+}
+
+#[tauri::command]
+pub async fn intake_server_project_rename(rs: State<'_, Arc<RemoteState>>, project_id: String, name: String) -> Result<(), String> {
+    let api = rs.active().ok_or("尚未連到 server")?;
+    super::remote::project_rename(&api, &project_id, name.trim()).await.map_err(|e| super::remote::fail(&rs, e))
+}
+
+/// 刪除 server 專案：該專案的題目一併消失，畫面要先確認。
+#[tauri::command]
+pub async fn intake_server_project_delete(rs: State<'_, Arc<RemoteState>>, project_id: String) -> Result<(), String> {
+    let api = rs.active().ok_or("尚未連到 server")?;
+    super::remote::project_delete(&api, &project_id).await.map_err(|e| super::remote::fail(&rs, e))
+}
+
+#[tauri::command]
+pub async fn intake_server_members(rs: State<'_, Arc<RemoteState>>) -> Result<Vec<super::remote::ServerMember>, String> {
+    let api = rs.active().ok_or("尚未連到 server")?;
+    super::remote::members_list(&api).await.map_err(|e| super::remote::fail(&rs, e))
+}
+
+/// 發邀請碼；回傳時一併帶上目前連線的位址，新成員在「連線」輸入這兩樣。
+#[derive(serde::Serialize)]
+pub struct MemberInviteView {
+    pub code: String,
+    pub expires_at: i64,
+    pub address: String,
+}
+
+#[tauri::command]
+pub async fn intake_server_member_invite(rs: State<'_, Arc<RemoteState>>, name: String, role: String) -> Result<MemberInviteView, String> {
+    let api = rs.active().ok_or("尚未連到 server")?;
+    let inv = super::remote::member_invite(&api, name.trim(), &role).await.map_err(|e| super::remote::fail(&rs, e))?;
+    Ok(MemberInviteView { code: inv.code, expires_at: inv.expires_at, address: rs.status().addr })
+}
+
+#[tauri::command]
+pub async fn intake_server_member_revoke(rs: State<'_, Arc<RemoteState>>, id: String) -> Result<(), String> {
+    let api = rs.active().ok_or("尚未連到 server")?;
+    super::remote::member_revoke(&api, &id).await.map_err(|e| super::remote::fail(&rs, e))
+}
+
+/// 開 Telegram 聊天室偵測窗（5 分鐘）：之後對機器人傳訊息的聊天室會出現在清單。
+#[tauri::command]
+pub async fn intake_server_telegram_detect(rs: State<'_, Arc<RemoteState>>) -> Result<super::remote::ServerTelegramChats, String> {
+    let api = rs.active().ok_or("尚未連到 server")?;
+    super::remote::telegram_detect(&api).await.map_err(|e| super::remote::fail(&rs, e))
+}
+
+#[tauri::command]
+pub async fn intake_server_telegram_chats(rs: State<'_, Arc<RemoteState>>) -> Result<super::remote::ServerTelegramChats, String> {
+    let api = rs.active().ok_or("尚未連到 server")?;
+    super::remote::telegram_chats(&api).await.map_err(|e| super::remote::fail(&rs, e))
+}
+
 /// 問 server 的供應商有哪些模型（可用畫面上還沒儲存的值）。
 #[tauri::command]
 pub async fn intake_server_ai_models(rs: State<'_, Arc<RemoteState>>, provider: String, base_url: String, api_key: String) -> Result<Vec<String>, String> {

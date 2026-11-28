@@ -761,6 +761,82 @@ pub async fn telegram_apply(api: &Api, owner_chat_id: &str, bot_token: &str) -> 
     Ok(())
 }
 
+// ───────── 管理介面：專案、成員、Telegram 聊天室偵測（都限管理員） ─────────
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct ServerProjectRow {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub work_dir: String,
+}
+
+pub async fn project_create(api: &Api, name: &str, work_dir: &str) -> Result<ServerProjectRow, ClientError> {
+    api.typed(Method::POST, "/v1/projects", Some(json!({ "name": name, "work_dir": work_dir }))).await
+}
+
+/// 改名時保留原本的工作資料夾（server 的更新是整列覆寫，不帶就會被清空）。
+pub async fn project_rename(api: &Api, pid: &str, name: &str) -> Result<(), ClientError> {
+    let list: Vec<ServerProjectRow> = api.get("/v1/projects").await?;
+    let work_dir = list.into_iter().find(|p| p.id == pid).map(|p| p.work_dir).ok_or_else(|| ClientError::Server("找不到這個專案".into()))?;
+    api.request(Method::PUT, &format!("/v1/projects/{}", enc(pid)), Some(json!({ "name": name, "work_dir": work_dir }))).await.map(|_| ())
+}
+
+pub async fn project_delete(api: &Api, pid: &str) -> Result<(), ClientError> {
+    api.request(Method::DELETE, &format!("/v1/projects/{}", enc(pid)), None).await.map(|_| ())
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct ServerMember {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    pub created_at: i64,
+    pub revoked_at: Option<i64>,
+}
+
+pub async fn members_list(api: &Api) -> Result<Vec<ServerMember>, ClientError> {
+    api.get("/v1/members").await
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct ServerInvite {
+    pub code: String,
+    pub expires_at: i64,
+}
+
+pub async fn member_invite(api: &Api, name: &str, role: &str) -> Result<ServerInvite, ClientError> {
+    api.typed(Method::POST, "/v1/members/invite", Some(json!({ "name": name, "role": role }))).await
+}
+
+pub async fn member_revoke(api: &Api, id: &str) -> Result<(), ClientError> {
+    api.request(Method::DELETE, &format!("/v1/members/{}", enc(id)), None).await.map(|_| ())
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct ServerSeenChat {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+    pub last_at: i64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct ServerTelegramChats {
+    pub remaining_secs: i64,
+    #[serde(default)]
+    pub chats: Vec<ServerSeenChat>,
+}
+
+pub async fn telegram_detect(api: &Api) -> Result<ServerTelegramChats, ClientError> {
+    let v = api.request(Method::POST, "/v1/telegram/detect", None).await?;
+    Ok(ServerTelegramChats { remaining_secs: v["remaining_secs"].as_i64().unwrap_or(0), chats: Vec::new() })
+}
+
+pub async fn telegram_chats(api: &Api) -> Result<ServerTelegramChats, ClientError> {
+    api.get("/v1/telegram/chats").await
+}
+
 pub async fn clear_secret(api: &Api, id: &str) -> Result<(), ClientError> {
     api.request(Method::DELETE, &format!("/v1/secrets/{}", enc(id)), None).await.map(|_| ())
 }
@@ -1105,5 +1181,35 @@ mod tests {
         let err = super::super::commands::intake_list(app.state(), "p".into(), None, app.state()).await.unwrap_err();
         assert!(err.contains("已被移除"), "{err}");
         assert!(rs.status().error.is_some_and(|e| e.contains("已被移除")));
+    }
+
+    /// 管理介面的桌面端函式打到真的 server：專案新增／改名（保留工作資料夾）／刪除、成員發碼／撤銷、聊天室偵測的權限。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn admin_ui_functions_work_against_a_real_server() {
+        let srv = TestServer::start().await;
+        let (admin, member) = (srv.paired("小華", Role::Admin).await, srv.paired("小明", Role::Member).await);
+        let p = project_create(&admin, "新專案", "/srv/work").await.unwrap();
+        assert!(project_create(&member, "x", "").await.is_err(), "成員不能新增專案");
+        assert!(project_create(&admin, "  ", "").await.is_err(), "名稱不能空");
+        project_rename(&admin, &p.id, "改名後").await.unwrap();
+        let list: Vec<ServerProjectRow> = admin.get("/v1/projects").await.unwrap();
+        let row = list.iter().find(|r| r.id == p.id).unwrap();
+        assert_eq!((row.name.as_str(), row.work_dir.as_str()), ("改名後", "/srv/work"), "改名不會清掉工作資料夾");
+        project_delete(&admin, &p.id).await.unwrap();
+        assert!(project_rename(&admin, &p.id, "再改").await.is_err(), "刪掉後找不到");
+
+        let inv = member_invite(&admin, "新人", "member").await.unwrap();
+        assert!(member_invite(&member, "x", "member").await.is_err());
+        let paired = aiterm_intake_client::pair::pair(&srv.addr(), &inv.code).await.expect("邀請碼可配對");
+        let members = members_list(&admin).await.unwrap();
+        let newbie = members.iter().find(|m| m.name == "新人").unwrap();
+        assert!(newbie.revoked_at.is_none() && newbie.role == "member");
+        member_revoke(&admin, &newbie.id).await.unwrap();
+        let api = Api::new(&srv.addr(), &paired.token, Some(paired.response.fingerprint)).unwrap();
+        assert!(api.request(Method::GET, "/v1/me", None).await.is_err(), "撤銷後連線失效");
+
+        assert!(telegram_detect(&admin).await.is_err(), "沒有機器人金鑰不能偵測");
+        assert!(telegram_chats(&member).await.is_err());
+        assert_eq!(telegram_chats(&admin).await.unwrap(), ServerTelegramChats { remaining_secs: 0, chats: vec![] });
     }
 }

@@ -83,6 +83,54 @@ struct ReplyTo {
 #[derive(Debug, Deserialize)]
 struct Chat {
     id: i64,
+    #[serde(rename = "type", default)]
+    kind: String,
+    title: Option<String>,
+    first_name: Option<String>,
+    last_name: Option<String>,
+    username: Option<String>,
+}
+
+impl Chat {
+    fn display(&self) -> String {
+        if let Some(t) = self.title.as_deref().filter(|t| !t.trim().is_empty()) {
+            return t.to_string();
+        }
+        let full = [self.first_name.as_deref(), self.last_name.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        if !full.trim().is_empty() { full } else { self.username.as_deref().map(|n| format!("@{n}")).unwrap_or_default() }
+    }
+}
+
+/// 偵測窗的長度（秒）。
+pub const DETECT_WINDOW_SECS: i64 = 300;
+const SEEN_MAX: usize = 10;
+
+/// 偵測窗內看到的聊天室，給設定畫面讓管理員點選（不用自己去找 id）。
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SeenChat {
+    pub id: i64,
+    pub name: String,
+    /// private／group／supergroup／channel
+    pub kind: String,
+    pub last_at: i64,
+}
+
+pub fn detecting(st: &AppState) -> bool {
+    crate::db::now() < *st.channels.telegram_detect_until.lock()
+}
+
+/// 開（或延長）偵測窗，並清掉上一次的結果。
+pub fn start_detect(st: &AppState) {
+    *st.channels.telegram_detect_until.lock() = crate::db::now() + DETECT_WINDOW_SECS;
+    st.channels.telegram_seen.lock().clear();
+}
+
+fn note_chat(st: &AppState, chat: &Chat) {
+    let mut seen = st.channels.telegram_seen.lock();
+    let entry = SeenChat { id: chat.id, name: chat.display(), kind: chat.kind.clone(), last_at: crate::db::now() };
+    seen.retain(|c| c.id != chat.id);
+    seen.insert(0, entry);
+    seen.truncate(SEEN_MAX);
 }
 
 #[derive(Debug, Deserialize)]
@@ -206,7 +254,8 @@ pub async fn poll_once(st: &Arc<AppState>, offset: &mut i64) -> Result<usize, St
     let cands = candidates(st).await;
     let owner = load(&st.pools.intake).await.owner_chat_id.trim().parse::<i64>().ok();
     // 沒有專案啟用 Telegram、也沒有主人聊天室（Agent 提問的通知與回答用）：不必輪詢。
-    if cands.is_empty() && owner.is_none() {
+    let detect = detecting(st);
+    if cands.is_empty() && owner.is_none() && !detect {
         return Ok(0);
     }
     let base = st.telegram_api_base.lock().clone();
@@ -231,6 +280,9 @@ pub async fn poll_once(st: &Arc<AppState>, offset: &mut i64) -> Result<usize, St
             crate::asknotify::handle_callback(st, &base, &token_value, owner, cb).await;
         }
         if let Some(msg) = update.message {
+            if detect {
+                note_chat(st, &msg.chat);
+            }
             // 主人「回覆」Agent 的問題：回覆文字就是答案，不當成新題目。
             let reply_to = msg.reply_to_message.as_ref().map(|r| r.message_id);
             if crate::asknotify::handle_reply(st, owner, msg.chat.id, reply_to, msg.body_text().unwrap_or("")).await {

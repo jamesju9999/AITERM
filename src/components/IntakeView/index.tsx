@@ -68,6 +68,9 @@ import { systemsList, type SystemConnection } from "../../ipc/systems";
 import { useIntakeChanged } from "../../hooks/useIntakeChanged";
 import { useIntakeRemote } from "../../hooks/useIntakeRemote";
 import { useLocale } from "../../contexts/LocaleContext";
+import { ServerProjectsCard } from "./ServerProjectsCard";
+import { ServerMembersCard } from "./ServerMembersCard";
+import { TelegramDetect } from "./TelegramDetect";
 import { displayAddress, validAddress } from "../../lib/intakeAddress";
 import { flowSteps } from "../../lib/intakeFlow";
 import "./index.css";
@@ -226,7 +229,7 @@ export function IntakeView() {
       {noProject ? (
         <p className="intake__empty">{t.intake_no_projects}</p>
       ) : showSettings && !inUnassigned ? (
-        <SettingsPanel key={projectId} projectId={projectId} projectName={current?.name ?? ""} legacySettings={legacySettings} remote={remote} onError={setError} />
+        <SettingsPanel key={projectId} projectId={projectId} projectName={current?.name ?? ""} legacySettings={legacySettings} remote={remote} onError={setError} onProjectsChanged={loadProjects} />
       ) : (
         <>
           {inUnassigned && <AdoptBar projects={projects} run={run} />}
@@ -764,6 +767,7 @@ function ServerTelegramCard({ canEdit, onError }: { canEdit: boolean; onError: (
         </button>
         {done && <span role="status" className="intake__mailcard-ok">{t.intake_server_tg_saved}</span>}
       </div>
+      <TelegramDetect hasToken={tg?.has_token ?? false} onPick={(id) => { setOwner(id); setDone(false); }} onError={onError} />
       <p className="intake__mailcard-hint">{t.intake_server_tg_hint}</p>
     </fieldset>
   );
@@ -1132,7 +1136,7 @@ function ServerAiCard({ canEdit, onError }: { canEdit: boolean; onError: (m: str
   );
 }
 
-function SettingsPanel({ projectId, projectName, legacySettings, remote, onError }: { projectId: string; projectName: string; legacySettings: boolean; remote: IntakeRemoteStatus; onError: (m: string | null) => void }) {
+function SettingsPanel({ projectId, projectName, legacySettings, remote, onError, onProjectsChanged }: { projectId: string; projectName: string; legacySettings: boolean; remote: IntakeRemoteStatus; onError: (m: string | null) => void; onProjectsChanged: () => void }) {
   const { t } = useLocale();
   const navigate = useNavigate();
   // 連到 server 時：設定是 server 的，只有管理員能改；資料夾是 server 上的路徑，不能用本機的選擇器。
@@ -1389,6 +1393,8 @@ function SettingsPanel({ projectId, projectName, legacySettings, remote, onError
       <div className="intake__editing">{t.intake_editing_project.replace("{name}", projectName)}</div>
       {readOnly && <div className="intake__meta intake__readonly" role="status">{t.intake_conn_readonly}</div>}
       {remote.connected && <div className="intake__meta intake__hint">{t.intake_conn_channels_note}</div>}
+      {remote.connected && !readOnly && <ServerProjectsCard onError={onError} onChanged={onProjectsChanged} />}
+      {remote.connected && !readOnly && <ServerMembersCard onError={onError} />}
       {remote.connected && <ServerAiCard canEdit={!readOnly} onError={onError} />}
       {remote.connected && <ServerRunnerCard canEdit={!readOnly} onError={onError} />}
       {remote.connected && <LocalRefsCard projectId={projectId} onError={onError} />}

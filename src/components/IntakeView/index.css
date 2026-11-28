@@ -320,3 +320,10 @@
 .intake__conn .aiterm-btn--primary:disabled { opacity: 0.45; cursor: not-allowed; }
 .intake__mailcard-row input { padding: 6px 10px; font: inherit; font-size: 13px; color: inherit; background: var(--bg-primary, #0a0b14); border: 1px solid var(--border, #333); border-radius: 6px; min-width: 140px; }
 .intake__mailcard-row input:focus { outline: none; border-color: var(--accent, #a855f7); }
+.intake__srvlist { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.intake__srvlist-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; min-width: 0; }
+.intake__srvlist-name { flex: 1 1 140px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.intake__invite { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding: 10px 12px; border-radius: 8px; background: rgba(74, 222, 128, 0.06); border: 1px solid rgba(74, 222, 128, 0.35); font-size: 13px; }
+.intake__invite code { user-select: all; font-size: 13px; }
+.intake__invite-label { color: var(--text-secondary, #888); }
+.intake__detect { display: flex; flex-direction: column; gap: 6px; }

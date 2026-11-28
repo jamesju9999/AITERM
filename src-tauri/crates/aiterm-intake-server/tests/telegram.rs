@@ -131,3 +131,45 @@ async fn a_token_with_no_project_turning_telegram_on_is_reported_idle_not_receiv
     .await;
     assert_eq!(v["idle"].as_bool(), Some(false), "{v}");
 }
+
+/// 偵測聊天室：沒有任何專案啟用 Telegram、也沒設主人時 server 不輪詢；開偵測窗後才輪詢並記下出現的聊天室。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detecting_chats_polls_only_inside_the_window_and_lists_who_wrote() {
+    let tg = MockServer::start().await;
+    let srv = TestServer::start().await;
+    *srv.state().telegram_api_base.lock() = tg.uri();
+    let (admin, member) = (srv.paired("小華", Role::Admin).await, srv.paired("小明", Role::Member).await);
+    let msg = |id: i64, chat: Value, text: &str| json!({"update_id": id, "message": {"message_id": id, "chat": chat, "from": {"first_name": "小明"}, "text": text}});
+    Mock::given(method("GET")).and(path(format!("/bot{TOKEN}/getUpdates"))).respond_with(updates(json!([
+        msg(1, json!({"id": 555, "type": "supergroup", "title": "客服群"}), "哈囉"),
+        msg(2, json!({"id": 777, "type": "private", "first_name": "小美", "last_name": "王"}), "嗨"),
+    ])))
+    .up_to_n_times(1)
+    .mount(&tg)
+    .await;
+    Mock::given(method("GET")).and(path(format!("/bot{TOKEN}/getUpdates"))).respond_with(updates(json!([]))).mount(&tg).await;
+
+    assert!(admin.request(Method::POST, "/v1/telegram/detect", None).await.is_err(), "沒有機器人金鑰不能偵測");
+    admin.request(Method::PUT, "/v1/secrets/telegram_bot_token", Some(json!({"value": TOKEN}))).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(tg.received_requests().await.unwrap().iter().all(|r| !r.url.path().ends_with("getUpdates")), "沒開偵測窗又沒人需要時不輪詢");
+    assert!(member.request(Method::POST, "/v1/telegram/detect", None).await.is_err(), "成員不能開偵測窗");
+    assert!(member.request(Method::GET, "/v1/telegram/chats", None).await.is_err(), "成員不能看聊天室清單");
+
+    let r = admin.request(Method::POST, "/v1/telegram/detect", None).await.unwrap();
+    assert!(r["remaining_secs"].as_i64().unwrap() > 0);
+    let chats = eventually(|| async {
+        let v = admin.request(Method::GET, "/v1/telegram/chats", None).await.unwrap();
+        (v["chats"].as_array().map(|a| a.len()).unwrap_or(0) >= 2).then_some(v)
+    })
+    .await;
+    let list = chats["chats"].as_array().unwrap();
+    let find = |id: i64| list.iter().find(|c| c["id"] == id).cloned().unwrap_or_default();
+    assert_eq!((find(555)["name"].as_str(), find(555)["kind"].as_str()), (Some("客服群"), Some("supergroup")));
+    assert_eq!((find(777)["name"].as_str(), find(777)["kind"].as_str()), (Some("小美 王"), Some("private")));
+    assert!(chats["remaining_secs"].as_i64().unwrap() > 0);
+
+    // 窗結束：不再記錄新的聊天室。
+    *srv.state().channels.telegram_detect_until.lock() = 0;
+    assert_eq!(admin.request(Method::GET, "/v1/telegram/chats", None).await.unwrap()["remaining_secs"], 0);
+}

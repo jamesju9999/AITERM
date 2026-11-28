@@ -688,6 +688,22 @@ async fn get_telegram(State(st): St) -> Response {
     Json(telegram_view(&st).await).into_response()
 }
 
+/// 開偵測窗：請管理員對機器人傳一則訊息，出現的聊天室會列在 `chats`。
+async fn detect_telegram(State(st): St, Admin(me): Admin) -> Response {
+    if st.secrets.get(crate::telegram::TOKEN_SECRET).is_none() {
+        return bad("請先設定機器人金鑰");
+    }
+    crate::telegram::start_detect(&st);
+    crate::audit::record(&st.pools.server, &me.name, "telegram.detect", "").await;
+    Json(serde_json::json!({ "remaining_secs": crate::telegram::DETECT_WINDOW_SECS })).into_response()
+}
+
+async fn telegram_chats(State(st): St, Admin(_): Admin) -> Response {
+    let remaining = (*st.channels.telegram_detect_until.lock() - crate::db::now()).max(0);
+    let chats = st.channels.telegram_seen.lock().clone();
+    Json(serde_json::json!({ "remaining_secs": remaining, "chats": chats })).into_response()
+}
+
 async fn set_telegram(State(st): St, Admin(me): Admin, Json(s): Json<crate::telegram::TelegramSettings>) -> Response {
     if let Err(e) = crate::telegram::save(&st.pools.intake, &s).await {
         return bad(&e);
@@ -800,6 +816,8 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/v1/ai/test", post(ai_test))
         .route("/v1/mail", get(get_mail).put(set_mail))
         .route("/v1/telegram", get(get_telegram).put(set_telegram))
+        .route("/v1/telegram/detect", post(detect_telegram))
+        .route("/v1/telegram/chats", get(telegram_chats))
         .route("/v1/status", get(status))
         .route("/v1/audit", get(audit_log))
 }

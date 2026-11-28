@@ -24,6 +24,10 @@ pub struct Channels {
     pub email_health: Mutex<crate::imap::Health>,
     telegram: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub telegram_health: Mutex<crate::telegram::Health>,
+    /// 「偵測聊天室」的偵測窗結束時間（unix 秒）；窗內即使沒人需要輪詢也輪詢，並記下出現過的聊天室。
+    pub telegram_detect_until: Mutex<i64>,
+    /// 偵測窗內最近出現的聊天室（只放記憶體，重啟就沒了）。
+    pub telegram_seen: Mutex<Vec<crate::telegram::SeenChat>>,
     web_on: AtomicBool,
     /// 網頁表單網址的短代碼要對回專案；表單路由是同步查詢，所以這裡放一份快照（重載與每次掃描時更新）。
     web_projects: Arc<Mutex<Vec<(String, String)>>>,
