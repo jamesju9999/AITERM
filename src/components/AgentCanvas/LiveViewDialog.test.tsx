@@ -160,7 +160,8 @@ describe("LiveViewDialog：Agent 執行中", () => {
   it("開啟失敗顯示原因；關閉對話框會中斷連線", async () => {
     live.failWith = "找不到這個畫面（瀏覽器可能已經結束了）";
     mount(agent);
-    expect(await screen.findByTestId("live-status")).toHaveTextContent("找不到這個畫面");
+    // 失敗訊息在「連線中…」之後才出現，要等文字而不是只等元素。
+    await waitFor(() => expect(screen.getByTestId("live-status")).toHaveTextContent("找不到這個畫面"));
     cleanup();
     live.failWith = null;
     mount(agent);
