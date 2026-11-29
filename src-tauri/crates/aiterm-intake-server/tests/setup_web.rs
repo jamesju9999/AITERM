@@ -135,11 +135,15 @@ fn service_plans_are_per_user_and_name_the_port_and_log() {
     use std::path::Path;
     let (exe, dir, home) = (Path::new("/opt/a b/aiterm-intake-server"), Path::new("/srv/it data"), Path::new("/home/u"));
     let ld = plan("launchd", exe, dir, 9443, home, "501").unwrap();
-    assert_eq!(ld.file.as_deref(), Some(Path::new("/home/u/Library/LaunchAgents/com.aiterm.intake.plist")));
-    assert!(ld.content.contains("<string>0.0.0.0:9443</string>") && ld.content.contains("KeepAlive") && ld.content.contains("/srv/it data/server.log"));
-    assert!(ld.enable.iter().any(|c| c.join(" ") == "launchctl bootstrap gui/501 /home/u/Library/LaunchAgents/com.aiterm.intake.plist"));
+    // 預期值用同樣的方式組出來：Windows 的路徑分隔符是 `\`，寫死 `/` 會對不上。
+    let plist = home.join("Library/LaunchAgents").join("com.aiterm.intake.plist");
+    let log = dir.join("server.log").display().to_string();
+    assert_eq!(ld.file.as_deref(), Some(plist.as_path()));
+    assert!(ld.content.contains("<string>0.0.0.0:9443</string>") && ld.content.contains("KeepAlive") && ld.content.contains(&log));
+    assert!(ld.enable.iter().any(|c| c.join(" ") == format!("launchctl bootstrap gui/501 {}", plist.display())));
     let sd = plan("systemd", exe, dir, 9443, home, "1000").unwrap();
-    assert_eq!(sd.file.as_deref(), Some(Path::new("/home/u/.config/systemd/user/aiterm-intake.service")));
+    let unit = home.join(".config/systemd/user").join("aiterm-intake.service");
+    assert_eq!(sd.file.as_deref(), Some(unit.as_path()));
     assert!(sd.content.contains("ExecStart=\"/opt/a b/aiterm-intake-server\" --data-dir \"/srv/it data\" run --bind 0.0.0.0:9443"), "路徑有空白要加引號");
     assert!(sd.content.contains("WantedBy=default.target") && sd.enable.iter().any(|c| c.join(" ").contains("--user enable --now")));
     let win = plan("windows", exe, dir, 9443, home, "").unwrap();
