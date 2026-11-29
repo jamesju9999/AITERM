@@ -220,18 +220,26 @@
     </section>
 
     <section class="card" id="s6">
-      <div class="card-h"><span class="num">6</span><h2>開機自動執行</h2><span class="chip">選用</span></div>
-      <p class="desc">這裡只產生設定文字，不會替你安裝；照第一行註解貼到對應位置即可。</p>
+      <div class="card-h"><span class="num">6</span><h2>開機自動執行</h2><span class="chip" id="b6">選用</span></div>
+      <p class="desc" id="svc-desc">註冊後，登入時會自動啟動 server，當掉會自動重啟，關掉精靈也不受影響。不需要管理員權限。</p>
       <div class="body">
-        <div class="row" style="margin-top:0">
-          <div class="seg" role="group" aria-label="系統">
-            <button data-k="systemd" aria-pressed="false">Linux</button>
-            <button data-k="launchd" aria-pressed="false">macOS</button>
-            <button data-k="windows" aria-pressed="false">Windows</button>
-          </div>
-          <button class="btn sec" id="copy-svc" style="margin-left:auto">複製</button>
+        <div class="grid">
+          <label class="f">連接埠<input id="svc-port" type="number" min="1" max="65535"><span class="help" id="svc-state"></span></label>
+          <div class="row" style="margin:0"><button class="btn" id="do-svc-on">註冊並啟動</button><button class="btn sec" id="do-svc-off">移除</button></div>
         </div>
-        <pre class="code" id="svc"></pre>
+        <div class="err" id="e-svc"></div>
+        <details style="margin-top:14px">
+          <summary class="help" style="cursor:pointer">要改成系統層級（開機即執行、不用登入）？看手動設定</summary>
+          <div class="row" style="margin-top:10px">
+            <div class="seg" role="group" aria-label="系統">
+              <button data-k="systemd" aria-pressed="false">Linux</button>
+              <button data-k="launchd" aria-pressed="false">macOS</button>
+              <button data-k="windows" aria-pressed="false">Windows</button>
+            </div>
+            <button class="btn sec" id="copy-svc" style="margin-left:auto">複製</button>
+          </div>
+          <pre class="code" id="svc"></pre>
+        </details>
       </div>
     </section>
   </main>
@@ -296,9 +304,21 @@ function render() {
   nav(1, envOk ? "done" : "warn"); nav(2, init ? "done" : "todo");
   nav(3, !init ? "lock" : S.projects.length ? "done" : "todo");
   nav(4, !init ? "lock" : S.running ? "done" : "todo");
-  nav(5, !init ? "lock" : S.members.active ? "done" : "todo"); nav(6, "");
+  nav(5, !init ? "lock" : S.members.active ? "done" : "todo");
 }
-async function refresh() { S = await api("GET", "/api/state"); render(); await loadService(); }
+let SV = null, svcPortTouched = false;
+async function refresh() { S = await api("GET", "/api/state"); render(); await loadService(); await loadSvcStatus(); }
+async function loadSvcStatus() {
+  SV = await api("GET", "/api/service/status");
+  const init = S.initialized;
+  if (!svcPortTouched) $("svc-port").value = SV.port || $("port").value || S.default_port;
+  chip("b6", SV.installed ? (SV.active ? "已註冊 · 執行中" : "已註冊 · 未回應") : "選用", SV.installed ? (SV.active ? "ok" : "warn") : "");
+  $("svc-state").textContent = SV.installed ? "已註冊，埠 " + SV.port + (SV.active ? "，目前執行中" : "，目前沒有回應") : "尚未註冊";
+  $("do-svc-on").textContent = SV.installed ? "重新註冊" : "註冊並啟動";
+  if (!$("do-svc-on").classList.contains("busy")) $("do-svc-on").disabled = !init;
+  $("do-svc-off").disabled = !SV.installed;
+  nav(6, SV.installed ? (SV.active ? "done" : "warn") : "");
+}
 async function loadService() {
   if (!svcKind) svcKind = /Mac/.test(navigator.platform) ? "launchd" : /Win/.test(navigator.platform) ? "windows" : "systemd";
   document.querySelectorAll(".seg button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.k === svcKind)));
@@ -317,6 +337,9 @@ action("do-init", "e-init", () => api("POST", "/api/init", { sans: $("sans").val
 action("do-proj", "e-proj", async () => { await api("POST", "/api/project", { name: $("pname").value, work_dir: $("pdir").value }); $("pname").value = ""; $("pdir").value = ""; }, "專案已新增");
 action("do-start", "e-start", () => api("POST", "/api/start", { port: Number($("port").value) }), "服務已啟動");
 action("do-stop", "e-start", () => api("POST", "/api/stop"), "服務已停止");
+action("do-svc-on", "e-svc", async () => { const j = await api("POST", "/api/service/install", { port: Number($("svc-port").value) }); if (j.note) toast(j.note); }, "已註冊並啟動");
+action("do-svc-off", "e-svc", async () => { const j = await api("POST", "/api/service/remove"); if (j.note) toast(j.note); }, "已移除");
+$("svc-port").oninput = () => { svcPortTouched = true; };
 action("do-inv", "e-inv", async () => {
   const j = await api("POST", "/api/invite", { name: $("iname").value, role: $("irole").value, address: $("iaddr").value });
   $("invbox").hidden = false;

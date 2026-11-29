@@ -91,6 +91,9 @@ pub async fn start(dir: PathBuf, port: u16, exe: PathBuf) -> std::io::Result<Han
         .route("/api/start", post(start_server))
         .route("/api/stop", post(stop_server))
         .route("/api/service", get(service))
+        .route("/api/service/status", get(service_status))
+        .route("/api/service/install", post(service_install))
+        .route("/api/service/remove", post(service_remove))
         .layer(middleware::from_fn_with_state(ctx.clone(), guard))
         .with_state(ctx.clone());
     let task = tokio::spawn(async move {
@@ -334,12 +337,70 @@ async fn service(State(ctx): State<Arc<Ctx>>, Query(q): Query<ServiceQuery>) -> 
 }
 
 fn default_kind() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "launchd"
-    } else if cfg!(windows) {
-        "windows"
-    } else {
-        "systemd"
+    crate::service::current_kind()
+}
+
+fn own_plan(ctx: &Ctx, port: u16) -> Result<crate::service::Plan, Response> {
+    let Some(home) = crate::service::home_dir() else { return Err(internal("找不到使用者家目錄")) };
+    crate::service::plan(default_kind(), &ctx.exe, &ctx.dir, port, &home, &crate::service::uid()).ok_or_else(|| internal("不支援的系統"))
+}
+
+async fn service_status(State(ctx): State<Arc<Ctx>>) -> Response {
+    let plan = match own_plan(&ctx, DEFAULT_PORT) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let content = tokio::task::spawn_blocking(move || crate::service::installed_content(&plan)).await.ok().flatten();
+    let port = content.as_deref().and_then(crate::service::port_in);
+    let active = match port {
+        Some(p) => port_open(p).await,
+        None => false,
+    };
+    Json(json!({"kind": default_kind(), "installed": content.is_some(), "port": port, "active": active})).into_response()
+}
+
+async fn service_install(State(ctx): State<Arc<Ctx>>, Json(b): Json<StartBody>) -> Response {
+    if !initialized(&ctx.dir) {
+        return bad("請先完成初始化");
+    }
+    if b.port == 0 {
+        return bad("埠號必須是 1–65535");
+    }
+    // 精靈自己啟動的那一份先停掉，常駐服務要接手同一個埠。
+    ctx.stop_child();
+    if port_open(b.port).await {
+        return bad(format!("埠 {} 已被其他程式使用，請換一個埠", b.port));
+    }
+    let plan = match own_plan(&ctx, b.port) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let p2 = plan.clone();
+    if let Err(e) = tokio::task::spawn_blocking(move || crate::service::install(&p2)).await.unwrap_or_else(|e| Err(e.to_string())) {
+        let p3 = plan.clone();
+        let _ = tokio::task::spawn_blocking(move || crate::service::remove(&p3)).await;
+        return internal(e);
+    }
+    for _ in 0..80 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if port_open(b.port).await {
+            return Json(json!({"port": b.port, "note": plan.note})).into_response();
+        }
+    }
+    // 沒起來就還原，免得留下一個每次開機都失敗的項目。
+    let _ = tokio::task::spawn_blocking(move || crate::service::remove(&plan)).await;
+    internal(format!("常駐服務 8 秒內沒有開始接受連線，已還原：\n{}", log_tail(&ctx.dir)))
+}
+
+async fn service_remove(State(ctx): State<Arc<Ctx>>) -> Response {
+    let plan = match own_plan(&ctx, DEFAULT_PORT) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let note = plan.note.clone();
+    match tokio::task::spawn_blocking(move || crate::service::remove(&plan)).await.unwrap_or_else(|e| Err(e.to_string())) {
+        Ok(()) => Json(json!({"removed": true, "note": note})).into_response(),
+        Err(e) => internal(e),
     }
 }
 

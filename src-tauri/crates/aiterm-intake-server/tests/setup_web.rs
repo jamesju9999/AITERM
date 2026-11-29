@@ -128,3 +128,24 @@ fn service_text_names_the_binary_and_the_data_folder() {
     assert!(win.contains("schtasks") && win.contains("aiterm-intake-server") && win.contains("8443"), "{win}");
     assert!(setup::service_text("nope", exe, dir, 8443).is_none());
 }
+
+#[test]
+fn service_plans_are_per_user_and_name_the_port_and_log() {
+    use aiterm_intake_server::service::{plan, port_in};
+    use std::path::Path;
+    let (exe, dir, home) = (Path::new("/opt/a b/aiterm-intake-server"), Path::new("/srv/it data"), Path::new("/home/u"));
+    let ld = plan("launchd", exe, dir, 9443, home, "501").unwrap();
+    assert_eq!(ld.file.as_deref(), Some(Path::new("/home/u/Library/LaunchAgents/com.aiterm.intake.plist")));
+    assert!(ld.content.contains("<string>0.0.0.0:9443</string>") && ld.content.contains("KeepAlive") && ld.content.contains("/srv/it data/server.log"));
+    assert!(ld.enable.iter().any(|c| c.join(" ") == "launchctl bootstrap gui/501 /home/u/Library/LaunchAgents/com.aiterm.intake.plist"));
+    let sd = plan("systemd", exe, dir, 9443, home, "1000").unwrap();
+    assert_eq!(sd.file.as_deref(), Some(Path::new("/home/u/.config/systemd/user/aiterm-intake.service")));
+    assert!(sd.content.contains("ExecStart=\"/opt/a b/aiterm-intake-server\" --data-dir \"/srv/it data\" run --bind 0.0.0.0:9443"), "路徑有空白要加引號");
+    assert!(sd.content.contains("WantedBy=default.target") && sd.enable.iter().any(|c| c.join(" ").contains("--user enable --now")));
+    let win = plan("windows", exe, dir, 9443, home, "").unwrap();
+    assert!(win.file.is_none() && win.enable[0].join(" ").starts_with("reg add HKCU"));
+    assert!(plan("nope", exe, dir, 1, home, "").is_none());
+    for p in [&ld, &sd, &win] {
+        assert_eq!(port_in(&p.content), Some(9443), "要能從定義讀回埠：{}", p.kind);
+    }
+}
