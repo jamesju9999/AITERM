@@ -3,100 +3,245 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>AITerm Server 管理精靈</title>
 <style>
-  :root { color-scheme: dark; --bg:#111318; --card:#1a1d24; --line:#2a2f3a; --fg:#e6e8ee; --mut:#9aa1b2; --ok:#4cc38a; --warn:#f0b24a; --bad:#ef6b6b; --acc:#6c8cff; }
-  * { box-sizing: border-box; }
-  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.6 -apple-system,"Segoe UI","Noto Sans TC",sans-serif; }
-  main { max-width: 760px; margin: 0 auto; padding: 32px 20px 80px; }
-  h1 { font-size: 22px; margin: 0 0 4px; }
-  .sub { color: var(--mut); margin: 0 0 24px; }
-  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:18px 20px; margin-bottom:14px; }
-  .card h2 { font-size:16px; margin:0 0 6px; display:flex; align-items:center; gap:10px; }
-  .badge { font-size:12px; padding:1px 9px; border-radius:99px; border:1px solid var(--line); color:var(--mut); font-weight:400; }
-  .badge.ok { color:var(--ok); border-color:var(--ok); } .badge.warn { color:var(--warn); border-color:var(--warn); }
-  p.hint { color:var(--mut); margin:4px 0 10px; font-size:13px; }
-  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:8px; }
-  input, select { background:#0f1116; color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:8px 10px; font:inherit; min-width:0; }
-  input.w { flex:1 1 200px; }
-  button { background:var(--acc); color:#fff; border:0; border-radius:8px; padding:8px 16px; font:inherit; cursor:pointer; }
-  button.sec { background:transparent; color:var(--fg); border:1px solid var(--line); }
-  button:disabled { opacity:.4; cursor:not-allowed; }
-  .box { background:#0f1116; border:1px solid var(--line); border-radius:8px; padding:10px 12px; margin-top:10px; font-family:ui-monospace,Menlo,Consolas,monospace; font-size:13px; white-space:pre-wrap; word-break:break-all; }
-  .err { color:var(--bad); margin-top:8px; white-space:pre-wrap; font-size:13px; }
-  .kv { color:var(--mut); font-size:13px; } .kv b { color:var(--fg); font-weight:500; }
-  ul.plain { margin:6px 0 0; padding-left:18px; color:var(--mut); font-size:13px; }
+  :root {
+    --bg:#f4f5f8; --panel:#ffffff; --panel2:#f8f9fb; --line:#e3e6ee; --line2:#d3d8e4;
+    --fg:#171a22; --mut:#5d6579; --faint:#8a92a6;
+    --acc:#4f6bff; --acc-fg:#ffffff; --acc-soft:#e9edff;
+    --ok:#12805c; --ok-soft:#e2f5ee; --warn:#a15c00; --warn-soft:#fff1d9; --bad:#c23b3b; --bad-soft:#fde9e9;
+    --code-bg:#f1f3f8; --shadow:0 1px 2px rgba(20,24,40,.05),0 4px 16px rgba(20,24,40,.04);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg:#0e1015; --panel:#161922; --panel2:#1b1f2a; --line:#262b38; --line2:#323847;
+      --fg:#e8eaf1; --mut:#9aa2b6; --faint:#6e7790;
+      --acc:#7b92ff; --acc-fg:#0b0e18; --acc-soft:#1f2640;
+      --ok:#4cc38a; --ok-soft:#12302a; --warn:#f0b24a; --warn-soft:#352a12; --bad:#ef6b6b; --bad-soft:#3a1d20;
+      --code-bg:#0f1219; --shadow:none;
+    }
+  }
+  * { box-sizing:border-box; }
+  html { scroll-behavior:smooth; scroll-padding-top:84px; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans TC","PingFang TC",sans-serif; -webkit-font-smoothing:antialiased; }
+  button,input,select { font:inherit; color:inherit; }
+
+  /* 頂列 */
+  header.top { position:sticky; top:0; z-index:20; background:color-mix(in srgb,var(--panel) 88%,transparent); backdrop-filter:saturate(1.4) blur(10px); border-bottom:1px solid var(--line); }
+  .top-in { max-width:1120px; margin:0 auto; padding:12px 24px; display:flex; align-items:center; gap:14px; }
+  .logo { width:32px; height:32px; border-radius:9px; background:linear-gradient(135deg,#6c8cff,#a06bff); display:grid; place-items:center; color:#fff; font-weight:700; font-size:15px; flex:none; }
+  .brand { font-weight:650; font-size:15px; letter-spacing:.1px; }
+  .brand small { display:block; font-weight:400; font-size:12px; color:var(--mut); margin-top:-3px; }
+  .spacer { flex:1; }
+  .pill { display:inline-flex; align-items:center; gap:7px; padding:3px 11px; border-radius:99px; font-size:12px; border:1px solid var(--line2); color:var(--mut); background:var(--panel2); white-space:nowrap; }
+  .pill i { width:8px; height:8px; border-radius:50%; background:var(--faint); }
+  .pill.ok { color:var(--ok); background:var(--ok-soft); border-color:transparent; } .pill.ok i { background:var(--ok); box-shadow:0 0 0 3px color-mix(in srgb,var(--ok) 25%,transparent); }
+  .pill.warn { color:var(--warn); background:var(--warn-soft); border-color:transparent; } .pill.warn i { background:var(--warn); }
+
+  /* 版面 */
+  .wrap { max-width:1120px; margin:0 auto; padding:24px; display:grid; grid-template-columns:220px minmax(0,1fr); gap:28px; align-items:start; }
+  nav.steps { position:sticky; top:84px; display:flex; flex-direction:column; gap:2px; }
+  nav.steps h3 { margin:0 0 8px 10px; font-size:11px; letter-spacing:.8px; text-transform:uppercase; color:var(--faint); font-weight:600; }
+  nav.steps a { display:flex; align-items:center; gap:10px; padding:8px 10px; border-radius:9px; color:var(--mut); text-decoration:none; font-size:13.5px; }
+  nav.steps a:hover { background:var(--panel); color:var(--fg); }
+  nav.steps a .n { width:22px; height:22px; border-radius:50%; display:grid; place-items:center; font-size:11.5px; font-weight:600; border:1.5px solid var(--line2); color:var(--faint); flex:none; }
+  nav.steps a.done .n { background:var(--ok); border-color:var(--ok); color:#fff; }
+  nav.steps a.todo .n { border-color:var(--acc); color:var(--acc); }
+  nav.steps a.warn .n { border-color:var(--warn); color:var(--warn); }
+  nav.steps a.lock { opacity:.55; }
+  main { min-width:0; }
+
+  /* 總覽 */
+  .stats { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; margin-bottom:18px; }
+  .stat { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:14px 16px; box-shadow:var(--shadow); min-width:0; }
+  .stat .k { font-size:12px; color:var(--mut); }
+  .stat .v { font-size:22px; font-weight:650; margin-top:2px; letter-spacing:-.2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .stat .s { font-size:12px; color:var(--faint); margin-top:1px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+
+  /* 卡片 */
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:20px 22px; margin-bottom:14px; box-shadow:var(--shadow); }
+  .card.locked { opacity:.6; }
+  .card-h { display:flex; align-items:center; gap:12px; margin-bottom:4px; }
+  .card-h .num { width:26px; height:26px; border-radius:8px; background:var(--acc-soft); color:var(--acc); display:grid; place-items:center; font-weight:650; font-size:13px; flex:none; }
+  .card-h h2 { margin:0; font-size:16px; font-weight:650; }
+  .chip { margin-left:auto; font-size:12px; padding:2px 10px; border-radius:99px; background:var(--panel2); color:var(--mut); border:1px solid var(--line); white-space:nowrap; }
+  .chip.ok { background:var(--ok-soft); color:var(--ok); border-color:transparent; } .chip.warn { background:var(--warn-soft); color:var(--warn); border-color:transparent; }
+  .desc { color:var(--mut); margin:0 0 14px 38px; font-size:13px; }
+  .body { margin-left:38px; }
+  @media (max-width:760px){ .desc,.body{ margin-left:0; } }
+
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:12px; align-items:end; }
+  label.f { display:flex; flex-direction:column; gap:5px; font-size:12.5px; color:var(--mut); font-weight:500; min-width:0; }
+  input,select { height:38px; background:var(--panel2); border:1px solid var(--line2); border-radius:9px; padding:8px 11px; min-width:0; width:100%; outline:none; transition:border-color .12s, box-shadow .12s; color:var(--fg); }
+  input:focus,select:focus { border-color:var(--acc); box-shadow:0 0 0 3px color-mix(in srgb,var(--acc) 22%,transparent); }
+  select { appearance:none; -webkit-appearance:none; padding-right:30px; background-image:linear-gradient(45deg,transparent 50%,var(--faint) 50%),linear-gradient(135deg,var(--faint) 50%,transparent 50%); background-position:calc(100% - 17px) 16px,calc(100% - 12px) 16px; background-size:5px 5px,5px 5px; background-repeat:no-repeat; }
+  input::placeholder { color:var(--faint); }
+  .help { font-size:12px; color:var(--faint); font-weight:400; }
+
+  .btn { display:inline-flex; align-items:center; justify-content:center; gap:8px; padding:8px 16px; border-radius:9px; border:1px solid transparent; background:var(--acc); color:var(--acc-fg); font-weight:600; cursor:pointer; white-space:nowrap; transition:filter .12s, transform .05s; }
+  .btn:hover:not(:disabled) { filter:brightness(1.07); } .btn:active:not(:disabled) { transform:translateY(1px); }
+  .btn.sec { background:var(--panel2); color:var(--fg); border-color:var(--line2); font-weight:500; }
+  .btn.danger { background:var(--bad-soft); color:var(--bad); border-color:transparent; }
+  .btn:disabled { opacity:.45; cursor:not-allowed; }
+  .btn.busy::before { content:""; width:13px; height:13px; border-radius:50%; border:2px solid currentColor; border-right-color:transparent; animation:spin .7s linear infinite; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-top:14px; }
+  :focus-visible { outline:2px solid var(--acc); outline-offset:2px; }
+
+  .checks { list-style:none; margin:0; padding:0; display:grid; gap:8px; }
+  .checks li { display:flex; gap:10px; align-items:flex-start; padding:10px 12px; border:1px solid var(--line); border-radius:10px; background:var(--panel2); }
+  .checks .ic { width:20px; height:20px; border-radius:50%; display:grid; place-items:center; font-size:12px; font-weight:700; flex:none; margin-top:1px; }
+  .checks .ic.ok { background:var(--ok-soft); color:var(--ok); } .checks .ic.warn { background:var(--warn-soft); color:var(--warn); }
+  .checks b { font-weight:600; } .checks span.m { display:block; color:var(--mut); font-size:12.5px; }
+
+  .kv { display:grid; grid-template-columns:max-content 1fr; gap:6px 14px; font-size:13px; margin:0; }
+  .kv dt { color:var(--mut); } .kv dd { margin:0; min-width:0; word-break:break-all; }
+  .mono { font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace; font-size:12.5px; }
+  .list { margin:0 0 12px; padding:0; list-style:none; display:grid; gap:6px; }
+  .list li { display:flex; gap:10px; align-items:center; padding:8px 12px; border:1px solid var(--line); border-radius:9px; background:var(--panel2); }
+  .list li .t { font-weight:600; } .list li .m { color:var(--faint); font-size:12.5px; margin-left:auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+
+  .invite { margin-top:16px; border:1px solid var(--line2); border-radius:12px; overflow:hidden; background:var(--panel2); }
+  .invite .hd { display:flex; justify-content:space-between; gap:10px; padding:10px 14px; border-bottom:1px solid var(--line); font-size:12.5px; color:var(--mut); }
+  .invite .code { padding:16px 14px 6px; font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace; font-size:21px; letter-spacing:1.5px; font-weight:600; word-break:break-all; }
+  .invite .addr { padding:0 14px 14px; color:var(--mut); font-size:13px; }
+  .invite .ft { display:flex; gap:10px; align-items:center; padding:10px 14px; border-top:1px solid var(--line); flex-wrap:wrap; }
+  .timer { font-size:12.5px; color:var(--mut); margin-left:auto; } .timer.exp { color:var(--bad); }
+
+  .seg { display:inline-flex; background:var(--panel2); border:1px solid var(--line2); border-radius:9px; padding:3px; gap:2px; }
+  .seg button { border:0; background:transparent; padding:5px 12px; border-radius:7px; color:var(--mut); cursor:pointer; font-size:13px; }
+  .seg button[aria-pressed="true"] { background:var(--panel); color:var(--fg); box-shadow:0 1px 3px rgba(0,0,0,.12); font-weight:600; }
+  pre.code { margin:12px 0 0; background:var(--code-bg); border:1px solid var(--line); border-radius:10px; padding:14px 16px; overflow:auto; max-height:340px; font:12.5px/1.65 ui-monospace,"SF Mono",Menlo,Consolas,monospace; }
+
+  .note { display:flex; gap:10px; padding:10px 12px; border-radius:10px; font-size:12.5px; margin-top:12px; background:var(--warn-soft); color:var(--warn); }
+  .note.info { background:var(--acc-soft); color:var(--acc); }
+  .err { margin-top:12px; padding:10px 12px; border-radius:10px; background:var(--bad-soft); color:var(--bad); font-size:13px; white-space:pre-wrap; display:none; }
+  .err.on { display:block; }
+
+  #toasts { position:fixed; right:20px; bottom:20px; display:grid; gap:8px; z-index:50; }
+  .toast { background:var(--fg); color:var(--bg); padding:10px 16px; border-radius:10px; font-size:13px; box-shadow:0 8px 28px rgba(0,0,0,.25); animation:in .18s ease-out; }
+  @keyframes in { from { opacity:0; transform:translateY(6px); } }
+
+  @media (max-width:900px){ .wrap{ grid-template-columns:1fr; } nav.steps{ display:none; } .stats{ grid-template-columns:repeat(2,minmax(0,1fr)); } }
 </style>
 </head>
 <body>
-<main>
-  <h1>AITerm Server 管理精靈</h1>
-  <p class="sub" id="sub">讀取中…</p>
+<header class="top"><div class="top-in">
+  <div class="logo" aria-hidden="true">A</div>
+  <div class="brand">AITerm Server<small>管理精靈（只接受本機連線）</small></div>
+  <div class="spacer"></div>
+  <span class="pill" id="p-ver">v…</span>
+  <span class="pill" id="p-run"><i></i><span>讀取中</span></span>
+</div></header>
 
-  <section class="card" id="c-env">
-    <h2>① 環境檢查 <span class="badge" id="b-env"></span></h2>
-    <div id="env"></div>
-  </section>
+<div class="wrap">
+  <nav class="steps" aria-label="設定步驟">
+    <h3>設定步驟</h3>
+    <a href="#s1" id="n1"><span class="n">1</span>環境檢查</a>
+    <a href="#s2" id="n2"><span class="n">2</span>初始化</a>
+    <a href="#s3" id="n3"><span class="n">3</span>建立專案</a>
+    <a href="#s4" id="n4"><span class="n">4</span>啟動服務</a>
+    <a href="#s5" id="n5"><span class="n">5</span>發邀請碼</a>
+    <a href="#s6" id="n6"><span class="n">6</span>開機自動執行</a>
+  </nav>
 
-  <section class="card" id="c-init">
-    <h2>② 初始化 <span class="badge" id="b-init"></span></h2>
-    <p class="hint">建立資料夾、金鑰、自簽憑證與資料庫。可重複執行，不會覆蓋既有的金鑰與憑證。</p>
-    <div class="row">
-      <input class="w" id="sans" placeholder="憑證涵蓋的主機名稱或 IP（選填，逗號分隔）">
-      <button id="do-init">初始化</button>
+  <main>
+    <div class="stats">
+      <div class="stat"><div class="k">服務狀態</div><div class="v" id="st-run">—</div><div class="s" id="st-run-s">&nbsp;</div></div>
+      <div class="stat"><div class="k">專案</div><div class="v" id="st-proj">—</div><div class="s">題目與看板的分類</div></div>
+      <div class="stat"><div class="k">有效成員</div><div class="v" id="st-mem">—</div><div class="s" id="st-mem-s">&nbsp;</div></div>
+      <div class="stat"><div class="k">憑證指紋</div><div class="v mono" id="st-fp" style="font-size:16px;line-height:34px">—</div><div class="s">SHA-256 前 16 碼</div></div>
     </div>
-    <div class="kv" id="fp"></div><div class="err" id="e-init"></div>
-  </section>
 
-  <section class="card" id="c-proj">
-    <h2>③ 專案 <span class="badge" id="b-proj"></span></h2>
-    <p class="hint">題目、看板與 Agent 協作都屬於某個專案。工作資料夾選填，是這台主機上的 git 專案路徑。</p>
-    <div id="projs" class="kv"></div>
-    <div class="row">
-      <input class="w" id="pname" placeholder="專案名稱">
-      <input class="w" id="pdir" placeholder="工作資料夾（選填）">
-      <button id="do-proj">新增專案</button>
-    </div>
-    <div class="err" id="e-proj"></div>
-  </section>
+    <section class="card" id="s1">
+      <div class="card-h"><span class="num">1</span><h2>環境檢查</h2><span class="chip" id="b1"></span></div>
+      <p class="desc">這些不是必要條件，缺少時只會影響對應的功能。</p>
+      <div class="body"><ul class="checks" id="env"></ul></div>
+    </section>
 
-  <section class="card" id="c-start">
-    <h2>④ 啟動服務 <span class="badge" id="b-start"></span></h2>
-    <p class="hint">由精靈啟動的服務會在關閉精靈時一併停止；要長期執行請做第 ⑥ 步的常駐設定。</p>
-    <div class="row">
-      <input id="port" type="number" min="1" max="65535" style="width:110px">
-      <button id="do-start">啟動</button>
-      <button id="do-stop" class="sec">停止</button>
-    </div>
-    <div class="err" id="e-start"></div>
-  </section>
+    <section class="card" id="s2">
+      <div class="card-h"><span class="num">2</span><h2>初始化</h2><span class="chip" id="b2"></span></div>
+      <p class="desc">建立資料夾、金鑰、自簽憑證與資料庫。可重複執行，不會覆蓋既有的金鑰與憑證。</p>
+      <div class="body">
+        <dl class="kv" id="initkv"></dl>
+        <div class="grid" style="margin-top:12px">
+          <label class="f">憑證涵蓋的主機名稱或 IP（選填）<input id="sans" placeholder="例如 intake.example.com, 192.168.1.20"><span class="help">用逗號分隔。內網模式由 AITerm 釘住指紋，名稱不影響安全。</span></label>
+          <div><button class="btn" id="do-init">初始化</button></div>
+        </div>
+        <div class="err" id="e-init"></div>
+      </div>
+    </section>
 
-  <section class="card" id="c-inv">
-    <h2>⑤ 邀請碼 <span class="badge" id="b-inv"></span></h2>
-    <p class="hint">在 AITerm 的「問題收集 → 連線」輸入位址與邀請碼。第一位請發管理員，之後的成員可以在 AITerm 內自己發。</p>
-    <div class="row">
-      <input class="w" id="iname" placeholder="名稱，例如：小華">
-      <select id="irole"><option value="admin">管理員</option><option value="member">成員</option></select>
-      <input class="w" id="iaddr" placeholder="位址（給對方輸入的）">
-      <button id="do-inv">產生邀請碼</button>
-    </div>
-    <div class="box" id="invbox" hidden></div>
-    <div class="row"><button class="sec" id="copy-inv" hidden>複製位址與邀請碼</button></div>
-    <div class="err" id="e-inv"></div>
-  </section>
+    <section class="card" id="s3">
+      <div class="card-h"><span class="num">3</span><h2>建立專案</h2><span class="chip" id="b3"></span></div>
+      <p class="desc">題目、看板與 Agent 協作都屬於某個專案。之後也可以在 AITerm 內新增、改名、刪除。</p>
+      <div class="body">
+        <ul class="list" id="projs"></ul>
+        <div class="grid">
+          <label class="f">專案名稱<input id="pname" placeholder="例如：範例科技"></label>
+          <label class="f">工作資料夾（選填）<input id="pdir" placeholder="/srv/projects/app"><span class="help">這台主機上的 git 專案路徑。</span></label>
+          <div><button class="btn" id="do-proj">新增專案</button></div>
+        </div>
+        <div class="err" id="e-proj"></div>
+      </div>
+    </section>
 
-  <section class="card" id="c-svc">
-    <h2>⑥ 常駐設定（開機自動執行）</h2>
-    <p class="hint">這裡只產生設定文字，不會替你安裝。照上面的註解貼到對應位置即可。</p>
-    <div class="row"><select id="skind"><option value="systemd">Linux（systemd）</option><option value="launchd">macOS（launchd）</option><option value="windows">Windows（工作排程器）</option></select>
-      <button class="sec" id="copy-svc">複製</button></div>
-    <div class="box" id="svc"></div>
-  </section>
-</main>
+    <section class="card" id="s4">
+      <div class="card-h"><span class="num">4</span><h2>啟動服務</h2><span class="chip" id="b4"></span></div>
+      <p class="desc">由精靈啟動的服務會在關閉精靈（Ctrl+C）時一併停止；要長期執行請做第 6 步。</p>
+      <div class="body">
+        <div class="grid">
+          <label class="f">連接埠<input id="port" type="number" min="1" max="65535"></label>
+          <div class="row" style="margin:0"><button class="btn" id="do-start">啟動</button><button class="btn sec" id="do-stop">停止</button></div>
+        </div>
+        <div class="err" id="e-start"></div>
+      </div>
+    </section>
+
+    <section class="card" id="s5">
+      <div class="card-h"><span class="num">5</span><h2>發邀請碼</h2><span class="chip" id="b5"></span></div>
+      <p class="desc">對方在 AITerm 的「問題收集 → 連線」輸入位址與邀請碼。第一位請發管理員，之後的成員可以在 AITerm 內自己發。</p>
+      <div class="body">
+        <div class="grid">
+          <label class="f">名稱<input id="iname" placeholder="例如：小華"></label>
+          <label class="f">角色<select id="irole"><option value="admin">管理員</option><option value="member">成員</option></select></label>
+          <label class="f">位址（給對方輸入）<input id="iaddr" placeholder="192.168.1.20:8443"></label>
+          <div><button class="btn" id="do-inv">產生邀請碼</button></div>
+        </div>
+        <div class="err" id="e-inv"></div>
+        <div class="invite" id="invbox" hidden>
+          <div class="hd"><span id="inv-who"></span><span>一次性</span></div>
+          <div class="code" id="inv-code"></div>
+          <div class="addr">位址　<span class="mono" id="inv-addr"></span></div>
+          <div class="ft"><button class="btn sec" id="copy-inv">複製位址與邀請碼</button><span class="timer" id="inv-timer"></span></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card" id="s6">
+      <div class="card-h"><span class="num">6</span><h2>開機自動執行</h2><span class="chip">選用</span></div>
+      <p class="desc">這裡只產生設定文字，不會替你安裝；照第一行註解貼到對應位置即可。</p>
+      <div class="body">
+        <div class="row" style="margin-top:0">
+          <div class="seg" role="group" aria-label="系統">
+            <button data-k="systemd" aria-pressed="false">Linux</button>
+            <button data-k="launchd" aria-pressed="false">macOS</button>
+            <button data-k="windows" aria-pressed="false">Windows</button>
+          </div>
+          <button class="btn sec" id="copy-svc" style="margin-left:auto">複製</button>
+        </div>
+        <pre class="code" id="svc"></pre>
+      </div>
+    </section>
+  </main>
+</div>
+<div id="toasts" aria-live="polite"></div>
+
 <script>
 const TOKEN = "__SETUP_TOKEN__";
 const $ = (id) => document.getElementById(id);
-let S = null, portTouched = false, addrTouched = false;
+let S = null, portTouched = false, addrTouched = false, svcKind = null, inviteTimer = null;
 
 async function api(method, path, body) {
   const r = await fetch(path, { method, headers: { "x-setup-token": TOKEN, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
@@ -104,57 +249,92 @@ async function api(method, path, body) {
   if (!r.ok) throw new Error(j.error || ("錯誤 " + r.status));
   return j;
 }
-function badge(id, text, cls) { const e = $(id); e.textContent = text; e.className = "badge " + (cls || ""); }
-const copy = async (text, btn) => { await navigator.clipboard.writeText(text); const o = btn.textContent; btn.textContent = "已複製"; setTimeout(() => btn.textContent = o, 1500); };
+function toast(msg) { const d = document.createElement("div"); d.className = "toast"; d.textContent = msg; $("toasts").appendChild(d); setTimeout(() => d.remove(), 2600); }
+function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+function chip(id, text, cls) { const e = $(id); e.textContent = text; e.className = "chip " + (cls || ""); }
+function nav(i, cls) { const a = $("n" + i); a.className = cls; a.querySelector(".n").textContent = cls === "done" ? "✓" : String(i); }
+async function copy(text, label) { try { await navigator.clipboard.writeText(text); toast((label || "內容") + "已複製"); } catch { toast("無法存取剪貼簿，請手動選取複製"); } }
 
-async function refresh() {
-  S = await api("GET", "/api/state");
-  $("sub").textContent = `版本 ${S.version}　資料夾 ${S.dir}`;
-  $("env").innerHTML = `<ul class="plain">
-    <li>Claude Code：${S.claude ? "找到了" : "找不到（要用「由 server 執行」需先安裝並 claude login）"}</li>
-    <li>Node.js：${S.node ? "找到了" : "找不到（網頁類專案的驗收需要）"}</li>
-    <li>本機位址：${S.local_ip || "偵測不到"}</li></ul>`;
-  badge("b-env", S.claude && S.node ? "完整" : "可略過", S.claude && S.node ? "ok" : "warn");
-  badge("b-init", S.initialized ? "已完成" : "尚未", S.initialized ? "ok" : "warn");
-  $("fp").innerHTML = S.fingerprint ? `憑證指紋（SHA-256）：<b>${S.fingerprint}</b>` : "";
-  badge("b-proj", S.projects.length ? S.projects.length + " 個" : "尚無", S.projects.length ? "ok" : "warn");
-  $("projs").textContent = S.projects.map((p) => p.name + (p.work_dir ? "　" + p.work_dir : "")).join("\n");
-  $("projs").style.whiteSpace = "pre-wrap";
-  badge("b-start", S.running ? "執行中，埠 " + S.listen_port : "未執行", S.running ? "ok" : "warn");
+function render() {
+  const init = S.initialized;
+  $("p-ver").textContent = "v" + S.version;
+  const run = $("p-run"); run.className = "pill " + (S.running ? "ok" : "warn"); run.lastChild.textContent = S.running ? "服務執行中 · 埠 " + S.listen_port : "服務未啟動";
+  $("st-run").textContent = S.running ? "執行中" : "未啟動";
+  $("st-run-s").textContent = S.running ? "https://…:" + S.listen_port : "按「啟動」開始";
+  $("st-proj").textContent = S.projects.length;
+  $("st-mem").textContent = S.members.active;
+  $("st-mem-s").textContent = S.members.admins + " 位管理員";
+  $("st-fp").textContent = S.fingerprint ? S.fingerprint.slice(0, 16) : "—";
+
+  const env = $("env"); env.replaceChildren();
+  [["Claude Code", S.claude, "已找到", "找不到。要使用「由 server 執行」需先安裝並執行 claude login。"],
+   ["Node.js", S.node, "已找到", "找不到。網頁類專案的自動驗收需要它。"]].forEach(([name, ok, yes, no]) => {
+    const li = el("li"); li.append(el("span", "ic " + (ok ? "ok" : "warn"), ok ? "✓" : "!"));
+    const d = el("div"); d.append(el("b", null, name)); d.append(el("span", "m", ok ? yes : no)); li.append(d); env.append(li);
+  });
+  { const li = el("li"); li.append(el("span", "ic ok", "i")); const d = el("div"); d.append(el("b", null, "本機位址")); d.append(el("span", "m", S.local_ip ? S.local_ip + "（成員連線時輸入的位址）" : "偵測不到，請自行填入位址")); li.append(d); env.append(li); }
+  const envOk = S.claude && S.node; chip("b1", envOk ? "完整" : "可略過", envOk ? "ok" : "warn");
+
+  chip("b2", init ? "已完成" : "尚未", init ? "ok" : "warn");
+  const kv = $("initkv"); kv.replaceChildren();
+  [["資料夾", S.dir], ["執行檔", S.exe]].concat(S.fingerprint ? [["憑證指紋", S.fingerprint]] : []).forEach(([k, v]) => { kv.append(el("dt", null, k)); kv.append(el("dd", "mono", v)); });
+  $("do-init").textContent = init ? "重新確認" : "初始化";
+
+  chip("b3", S.projects.length ? S.projects.length + " 個" : "尚無", S.projects.length ? "ok" : "warn");
+  const pl = $("projs"); pl.replaceChildren();
+  S.projects.forEach((p) => { const li = el("li"); li.append(el("span", "t", p.name)); if (p.work_dir) li.append(el("span", "m mono", p.work_dir)); pl.append(li); });
+  chip("b4", S.running ? "執行中" : "未執行", S.running ? "ok" : "warn");
+  chip("b5", S.members.active ? S.members.active + " 位成員" : "尚無成員", S.members.active ? "ok" : "warn");
+
   if (!portTouched) $("port").value = S.listen_port || S.default_port;
   if (!addrTouched) $("iaddr").value = (S.local_ip || "127.0.0.1") + ":" + ($("port").value || S.default_port);
-  badge("b-inv", S.members.active ? S.members.active + " 位成員" : "尚無成員", S.members.active ? "ok" : "warn");
-  ["do-proj", "do-inv", "do-start"].forEach((id) => $(id).disabled = !S.initialized);
+  ["s3", "s4", "s5"].forEach((id) => $(id).classList.toggle("locked", !init));
+  ["do-proj", "do-inv", "do-start"].forEach((id) => { if (!$(id).classList.contains("busy")) $(id).disabled = !init; });
+  if (!$("do-start").classList.contains("busy")) $("do-start").disabled = !init || S.running;
   $("do-stop").disabled = !S.running;
-  $("do-start").disabled = !S.initialized || S.running;
-  await loadService();
+
+  nav(1, envOk ? "done" : "warn"); nav(2, init ? "done" : "todo");
+  nav(3, !init ? "lock" : S.projects.length ? "done" : "todo");
+  nav(4, !init ? "lock" : S.running ? "done" : "todo");
+  nav(5, !init ? "lock" : S.members.active ? "done" : "todo"); nav(6, "");
 }
+async function refresh() { S = await api("GET", "/api/state"); render(); await loadService(); }
 async function loadService() {
-  try { const j = await api("GET", `/api/service?kind=${$("skind").value}&port=${$("port").value || 8443}`); $("svc").textContent = j.text; } catch (e) { $("svc").textContent = e.message; }
+  if (!svcKind) svcKind = /Mac/.test(navigator.platform) ? "launchd" : /Win/.test(navigator.platform) ? "windows" : "systemd";
+  document.querySelectorAll(".seg button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.k === svcKind)));
+  try { $("svc").textContent = (await api("GET", `/api/service?kind=${svcKind}&port=${$("port").value || 8443}`)).text; } catch (e) { $("svc").textContent = e.message; }
 }
-function guard(btn, errId, fn) {
+function action(btn, errId, fn, okMsg) {
   $(btn).onclick = async () => {
-    $(errId).textContent = ""; $(btn).disabled = true;
-    try { await fn(); } catch (e) { $(errId).textContent = e.message; }
+    const b = $(btn); $(errId).classList.remove("on"); b.disabled = true; b.classList.add("busy");
+    try { await fn(); if (okMsg) toast(okMsg); }
+    catch (e) { $(errId).textContent = e.message; $(errId).classList.add("on"); }
+    b.classList.remove("busy");
     await refresh().catch(() => {});
   };
 }
-guard("do-init", "e-init", () => api("POST", "/api/init", { sans: $("sans").value.split(",").map((s) => s.trim()).filter(Boolean) }));
-guard("do-proj", "e-proj", async () => { await api("POST", "/api/project", { name: $("pname").value, work_dir: $("pdir").value }); $("pname").value = ""; $("pdir").value = ""; });
-guard("do-start", "e-start", () => api("POST", "/api/start", { port: Number($("port").value) }));
-guard("do-stop", "e-start", () => api("POST", "/api/stop"));
-guard("do-inv", "e-inv", async () => {
+action("do-init", "e-init", () => api("POST", "/api/init", { sans: $("sans").value.split(",").map((s) => s.trim()).filter(Boolean) }), "初始化完成");
+action("do-proj", "e-proj", async () => { await api("POST", "/api/project", { name: $("pname").value, work_dir: $("pdir").value }); $("pname").value = ""; $("pdir").value = ""; }, "專案已新增");
+action("do-start", "e-start", () => api("POST", "/api/start", { port: Number($("port").value) }), "服務已啟動");
+action("do-stop", "e-start", () => api("POST", "/api/stop"), "服務已停止");
+action("do-inv", "e-inv", async () => {
   const j = await api("POST", "/api/invite", { name: $("iname").value, role: $("irole").value, address: $("iaddr").value });
-  const text = `位址：${j.address}\n邀請碼：${j.code}`;
-  $("invbox").hidden = false; $("invbox").textContent = text + "\n15 分鐘內有效，只能使用一次。";
-  $("copy-inv").hidden = false; $("copy-inv").onclick = (ev) => copy(text, ev.target);
-});
+  $("invbox").hidden = false;
+  $("inv-who").textContent = $("iname").value.trim() + "（" + ($("irole").value === "admin" ? "管理員" : "成員") + "）";
+  $("inv-code").textContent = j.code; $("inv-addr").textContent = j.address || "（未填）";
+  $("copy-inv").onclick = () => copy((j.address ? "位址：" + j.address + "\n" : "") + "邀請碼：" + j.code, "位址與邀請碼");
+  clearInterval(inviteTimer);
+  const tick = () => { const left = j.expires_at - Math.floor(Date.now() / 1000); const t = $("inv-timer");
+    if (left <= 0) { t.textContent = "已過期，請重新產生"; t.className = "timer exp"; clearInterval(inviteTimer); }
+    else { t.className = "timer"; t.textContent = "剩餘 " + String(Math.floor(left / 60)).padStart(2, "0") + ":" + String(left % 60).padStart(2, "0"); } };
+  tick(); inviteTimer = setInterval(tick, 1000);
+  $("iname").value = "";
+}, "邀請碼已產生");
 $("port").oninput = () => { portTouched = true; if (!addrTouched && S) $("iaddr").value = (S.local_ip || "127.0.0.1") + ":" + $("port").value; loadService(); };
 $("iaddr").oninput = () => { addrTouched = true; };
-$("skind").onchange = loadService;
-$("copy-svc").onclick = (ev) => copy($("svc").textContent, ev.target);
-$("skind").value = /Mac/.test(navigator.platform) ? "launchd" : /Win/.test(navigator.platform) ? "windows" : "systemd";
-refresh().catch((e) => { $("sub").textContent = e.message; });
+document.querySelectorAll(".seg button").forEach((b) => b.onclick = () => { svcKind = b.dataset.k; loadService(); });
+$("copy-svc").onclick = () => copy($("svc").textContent, "設定文字");
+refresh().catch((e) => { $("p-run").lastChild.textContent = e.message; });
 setInterval(() => refresh().catch(() => {}), 5000);
 </script>
 </body>
