@@ -120,6 +120,16 @@ beforeEach(() => {
 });
 
 describe("IntakeView", () => {
+  it("a load error goes away once a later load succeeds, e.g. after re-pairing", async () => {
+    vi.mocked(ipc.intakeList).mockResolvedValue([item({})]);
+    vi.mocked(ipc.intakeList).mockRejectedValueOnce("server 憑證與上次不同");
+    wrap();
+    expect((await screen.findByRole("alert")).textContent).toContain("憑證與上次不同");
+    fireEvent.change(await screen.findByLabelText(t.intake_filter_label), { target: { value: "pending" } });
+    await screen.findByText("壞掉了");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("lists items with their status and lets a pending one be dispatched", async () => {
     vi.mocked(ipc.intakeList).mockResolvedValue([item({})]);
     wrap();

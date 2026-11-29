@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   intakeAdoptLegacy,
@@ -119,6 +119,18 @@ export function IntakeView() {
   const remote = useIntakeRemote();
   const navigate = useNavigate();
 
+  // 載入失敗留下的錯誤，等之後載入成功（例如重新配對後）就收掉；使用者操作的錯誤不受影響。
+  const loadError = useRef<string | null>(null);
+  const loadFailed = useCallback((e: unknown) => {
+    loadError.current = errText(e);
+    setError(loadError.current);
+  }, []);
+  const loadOk = useCallback(() => {
+    const stale = loadError.current;
+    loadError.current = null;
+    if (stale) setError((cur) => (cur === stale ? null : cur));
+  }, []);
+
   const loadProjects = useCallback(() => {
     intakeProjects()
       .then((v) => {
@@ -126,9 +138,10 @@ export function IntakeView() {
         setUnassigned(v.unassigned);
         setLegacySettings(v.legacy_settings);
         setLoaded(true);
+        loadOk();
       })
-      .catch((e) => setError(errText(e)));
-  }, []);
+      .catch(loadFailed);
+  }, [loadFailed, loadOk]);
 
   // 選到的專案不存在（被移除、第一次使用）就用第一個專案；「未歸屬」只有在使用者自己選、且還有舊資料時才看。
   const known = choice !== null && (projects.some((p) => p.id === choice) || (choice === "" && unassigned > 0));
@@ -146,9 +159,12 @@ export function IntakeView() {
   const reload = useCallback(() => {
     loadProjects();
     intakeList(projectId, filter === "all" ? undefined : filter)
-      .then(setItems)
-      .catch((e) => setError(errText(e)));
-  }, [filter, projectId, loadProjects]);
+      .then((v) => {
+        setItems(v);
+        loadOk();
+      })
+      .catch(loadFailed);
+  }, [filter, projectId, loadProjects, loadFailed, loadOk]);
 
   useEffect(reload, [reload]);
   useIntakeChanged(reload);
