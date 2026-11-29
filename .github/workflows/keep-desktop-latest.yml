@@ -1,0 +1,47 @@
+name: Keep desktop release as Latest
+
+# 桌面版的自動更新讀 `releases/latest/download/latest.json`，而一個 repo 只有一個 Latest。
+# Server 的 release（intake-server-v*）發佈時 GitHub 預設會把它設成 Latest，
+# 桌面版使用者就會找不到 latest.json。這條線在 Server release 發佈後：
+#   1. 把它標成非 Latest；
+#   2. 確認 Latest 仍是桌面版（v<數字>…）；不是的話，把最新發佈的桌面版標回 Latest。
+# 發佈是人在 GitHub 上按的，draft 階段無法預先指定，所以只能在發佈事件後修正。
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  keep-latest:
+    if: startsWith(github.event.release.tag_name, 'intake-server-v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Unmark the server release and verify the desktop release is Latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          gh release edit "$TAG" --latest=false
+          # Latest 有時要幾秒才反映；等一下再讀。
+          sleep 5
+          LATEST=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
+          echo "Latest is now: $LATEST"
+          if [[ "$LATEST" =~ ^v[0-9] ]]; then
+            echo "OK: desktop release is still Latest."
+            exit 0
+          fi
+          # 桌面版 tag 是 v<數字>…；host-v*、intake-server-v* 都不算。
+          DESKTOP=$(gh release list --limit 100 --json tagName,isDraft,isPrerelease,publishedAt \
+            --jq '[.[] | select((.isDraft|not) and (.isPrerelease|not) and (.tagName|test("^v[0-9]")))] | sort_by(.publishedAt) | last | .tagName // empty')
+          if [ -z "$DESKTOP" ]; then
+            echo "::error::找不到已發佈的桌面版 release，無法把 Latest 還給它。"
+            exit 1
+          fi
+          echo "Restoring Latest to $DESKTOP"
+          gh release edit "$DESKTOP" --latest
+          echo "::warning::Latest was $LATEST; restored to $DESKTOP."

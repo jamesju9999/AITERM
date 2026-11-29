@@ -5,7 +5,8 @@ name: Release Intake Server
 # 桌面版與 Server 靠 `/v1/hello` 的協定版本在連線時互檢，不靠版本號相等。
 #
 # 這條線只建立 **draft** release 並上傳各平台執行檔與 SHA256SUMS，不會自動公開；
-# 確認執行檔與說明後由人在 GitHub 上按發佈。
+# 確認執行檔與說明後由人在 GitHub 上按發佈。發佈時 GitHub 會預設把它設成 Latest，
+# 由 keep-desktop-latest.yml 在發佈後改回非 Latest 並確認桌面版仍是 Latest（桌面版更新器讀 releases/latest）。
 on:
   push:
     tags:
