@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AITerm Server 管理精靈</title>
+<style>
+  :root { color-scheme: dark; --bg:#111318; --card:#1a1d24; --line:#2a2f3a; --fg:#e6e8ee; --mut:#9aa1b2; --ok:#4cc38a; --warn:#f0b24a; --bad:#ef6b6b; --acc:#6c8cff; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.6 -apple-system,"Segoe UI","Noto Sans TC",sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 32px 20px 80px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .sub { color: var(--mut); margin: 0 0 24px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:18px 20px; margin-bottom:14px; }
+  .card h2 { font-size:16px; margin:0 0 6px; display:flex; align-items:center; gap:10px; }
+  .badge { font-size:12px; padding:1px 9px; border-radius:99px; border:1px solid var(--line); color:var(--mut); font-weight:400; }
+  .badge.ok { color:var(--ok); border-color:var(--ok); } .badge.warn { color:var(--warn); border-color:var(--warn); }
+  p.hint { color:var(--mut); margin:4px 0 10px; font-size:13px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:8px; }
+  input, select { background:#0f1116; color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:8px 10px; font:inherit; min-width:0; }
+  input.w { flex:1 1 200px; }
+  button { background:var(--acc); color:#fff; border:0; border-radius:8px; padding:8px 16px; font:inherit; cursor:pointer; }
+  button.sec { background:transparent; color:var(--fg); border:1px solid var(--line); }
+  button:disabled { opacity:.4; cursor:not-allowed; }
+  .box { background:#0f1116; border:1px solid var(--line); border-radius:8px; padding:10px 12px; margin-top:10px; font-family:ui-monospace,Menlo,Consolas,monospace; font-size:13px; white-space:pre-wrap; word-break:break-all; }
+  .err { color:var(--bad); margin-top:8px; white-space:pre-wrap; font-size:13px; }
+  .kv { color:var(--mut); font-size:13px; } .kv b { color:var(--fg); font-weight:500; }
+  ul.plain { margin:6px 0 0; padding-left:18px; color:var(--mut); font-size:13px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>AITerm Server 管理精靈</h1>
+  <p class="sub" id="sub">讀取中…</p>
+
+  <section class="card" id="c-env">
+    <h2>① 環境檢查 <span class="badge" id="b-env"></span></h2>
+    <div id="env"></div>
+  </section>
+
+  <section class="card" id="c-init">
+    <h2>② 初始化 <span class="badge" id="b-init"></span></h2>
+    <p class="hint">建立資料夾、金鑰、自簽憑證與資料庫。可重複執行，不會覆蓋既有的金鑰與憑證。</p>
+    <div class="row">
+      <input class="w" id="sans" placeholder="憑證涵蓋的主機名稱或 IP（選填，逗號分隔）">
+      <button id="do-init">初始化</button>
+    </div>
+    <div class="kv" id="fp"></div><div class="err" id="e-init"></div>
+  </section>
+
+  <section class="card" id="c-proj">
+    <h2>③ 專案 <span class="badge" id="b-proj"></span></h2>
+    <p class="hint">題目、看板與 Agent 協作都屬於某個專案。工作資料夾選填，是這台主機上的 git 專案路徑。</p>
+    <div id="projs" class="kv"></div>
+    <div class="row">
+      <input class="w" id="pname" placeholder="專案名稱">
+      <input class="w" id="pdir" placeholder="工作資料夾（選填）">
+      <button id="do-proj">新增專案</button>
+    </div>
+    <div class="err" id="e-proj"></div>
+  </section>
+
+  <section class="card" id="c-start">
+    <h2>④ 啟動服務 <span class="badge" id="b-start"></span></h2>
+    <p class="hint">由精靈啟動的服務會在關閉精靈時一併停止；要長期執行請做第 ⑥ 步的常駐設定。</p>
+    <div class="row">
+      <input id="port" type="number" min="1" max="65535" style="width:110px">
+      <button id="do-start">啟動</button>
+      <button id="do-stop" class="sec">停止</button>
+    </div>
+    <div class="err" id="e-start"></div>
+  </section>
+
+  <section class="card" id="c-inv">
+    <h2>⑤ 邀請碼 <span class="badge" id="b-inv"></span></h2>
+    <p class="hint">在 AITerm 的「問題收集 → 連線」輸入位址與邀請碼。第一位請發管理員，之後的成員可以在 AITerm 內自己發。</p>
+    <div class="row">
+      <input class="w" id="iname" placeholder="名稱，例如：小華">
+      <select id="irole"><option value="admin">管理員</option><option value="member">成員</option></select>
+      <input class="w" id="iaddr" placeholder="位址（給對方輸入的）">
+      <button id="do-inv">產生邀請碼</button>
+    </div>
+    <div class="box" id="invbox" hidden></div>
+    <div class="row"><button class="sec" id="copy-inv" hidden>複製位址與邀請碼</button></div>
+    <div class="err" id="e-inv"></div>
+  </section>
+
+  <section class="card" id="c-svc">
+    <h2>⑥ 常駐設定（開機自動執行）</h2>
+    <p class="hint">這裡只產生設定文字，不會替你安裝。照上面的註解貼到對應位置即可。</p>
+    <div class="row"><select id="skind"><option value="systemd">Linux（systemd）</option><option value="launchd">macOS（launchd）</option><option value="windows">Windows（工作排程器）</option></select>
+      <button class="sec" id="copy-svc">複製</button></div>
+    <div class="box" id="svc"></div>
+  </section>
+</main>
+<script>
+const TOKEN = "__SETUP_TOKEN__";
+const $ = (id) => document.getElementById(id);
+let S = null, portTouched = false, addrTouched = false;
+
+async function api(method, path, body) {
+  const r = await fetch(path, { method, headers: { "x-setup-token": TOKEN, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || ("錯誤 " + r.status));
+  return j;
+}
+function badge(id, text, cls) { const e = $(id); e.textContent = text; e.className = "badge " + (cls || ""); }
+const copy = async (text, btn) => { await navigator.clipboard.writeText(text); const o = btn.textContent; btn.textContent = "已複製"; setTimeout(() => btn.textContent = o, 1500); };
+
+async function refresh() {
+  S = await api("GET", "/api/state");
+  $("sub").textContent = `版本 ${S.version}　資料夾 ${S.dir}`;
+  $("env").innerHTML = `<ul class="plain">
+    <li>Claude Code：${S.claude ? "找到了" : "找不到（要用「由 server 執行」需先安裝並 claude login）"}</li>
+    <li>Node.js：${S.node ? "找到了" : "找不到（網頁類專案的驗收需要）"}</li>
+    <li>本機位址：${S.local_ip || "偵測不到"}</li></ul>`;
+  badge("b-env", S.claude && S.node ? "完整" : "可略過", S.claude && S.node ? "ok" : "warn");
+  badge("b-init", S.initialized ? "已完成" : "尚未", S.initialized ? "ok" : "warn");
+  $("fp").innerHTML = S.fingerprint ? `憑證指紋（SHA-256）：<b>${S.fingerprint}</b>` : "";
+  badge("b-proj", S.projects.length ? S.projects.length + " 個" : "尚無", S.projects.length ? "ok" : "warn");
+  $("projs").textContent = S.projects.map((p) => p.name + (p.work_dir ? "　" + p.work_dir : "")).join("\n");
+  $("projs").style.whiteSpace = "pre-wrap";
+  badge("b-start", S.running ? "執行中，埠 " + S.listen_port : "未執行", S.running ? "ok" : "warn");
+  if (!portTouched) $("port").value = S.listen_port || S.default_port;
+  if (!addrTouched) $("iaddr").value = (S.local_ip || "127.0.0.1") + ":" + ($("port").value || S.default_port);
+  badge("b-inv", S.members.active ? S.members.active + " 位成員" : "尚無成員", S.members.active ? "ok" : "warn");
+  ["do-proj", "do-inv", "do-start"].forEach((id) => $(id).disabled = !S.initialized);
+  $("do-stop").disabled = !S.running;
+  $("do-start").disabled = !S.initialized || S.running;
+  await loadService();
+}
+async function loadService() {
+  try { const j = await api("GET", `/api/service?kind=${$("skind").value}&port=${$("port").value || 8443}`); $("svc").textContent = j.text; } catch (e) { $("svc").textContent = e.message; }
+}
+function guard(btn, errId, fn) {
+  $(btn).onclick = async () => {
+    $(errId).textContent = ""; $(btn).disabled = true;
+    try { await fn(); } catch (e) { $(errId).textContent = e.message; }
+    await refresh().catch(() => {});
+  };
+}
+guard("do-init", "e-init", () => api("POST", "/api/init", { sans: $("sans").value.split(",").map((s) => s.trim()).filter(Boolean) }));
+guard("do-proj", "e-proj", async () => { await api("POST", "/api/project", { name: $("pname").value, work_dir: $("pdir").value }); $("pname").value = ""; $("pdir").value = ""; });
+guard("do-start", "e-start", () => api("POST", "/api/start", { port: Number($("port").value) }));
+guard("do-stop", "e-start", () => api("POST", "/api/stop"));
+guard("do-inv", "e-inv", async () => {
+  const j = await api("POST", "/api/invite", { name: $("iname").value, role: $("irole").value, address: $("iaddr").value });
+  const text = `位址：${j.address}\n邀請碼：${j.code}`;
+  $("invbox").hidden = false; $("invbox").textContent = text + "\n15 分鐘內有效，只能使用一次。";
+  $("copy-inv").hidden = false; $("copy-inv").onclick = (ev) => copy(text, ev.target);
+});
+$("port").oninput = () => { portTouched = true; if (!addrTouched && S) $("iaddr").value = (S.local_ip || "127.0.0.1") + ":" + $("port").value; loadService(); };
+$("iaddr").oninput = () => { addrTouched = true; };
+$("skind").onchange = loadService;
+$("copy-svc").onclick = (ev) => copy($("svc").textContent, ev.target);
+$("skind").value = /Mac/.test(navigator.platform) ? "launchd" : /Win/.test(navigator.platform) ? "windows" : "systemd";
+refresh().catch((e) => { $("sub").textContent = e.message; });
+setInterval(() => refresh().catch(() => {}), 5000);
+</script>
+</body>
+</html>

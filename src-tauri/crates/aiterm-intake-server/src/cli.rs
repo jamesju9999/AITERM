@@ -94,6 +94,15 @@ pub enum Cmd {
     },
     /// 顯示目前狀態。
     Status,
+    /// 開啟網頁管理精靈（只接受本機連線）：初始化、建專案、發邀請碼、啟動服務、取得常駐設定。
+    Setup {
+        /// 精靈的埠；預設 8450。
+        #[arg(long, default_value_t = 8450)]
+        port: u16,
+        /// 不要自動開啟瀏覽器。
+        #[arg(long)]
+        no_open: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -129,6 +138,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Mail { smtp_host, smtp_port, imap_host, imap_port, username, from } => mail_set(&dir, smtp_host, smtp_port, imap_host, imap_port, username, from).await,
         Cmd::Telegram { owner_chat_id } => telegram_set(&dir, owner_chat_id).await,
         Cmd::Status => status(&dir).await,
+        Cmd::Setup { port, no_open } => crate::setup::run_cli(dir, port, !no_open).await,
     }
 }
 

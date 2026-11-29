@@ -18,6 +18,18 @@ aiterm-intake-server pair --name 管理員 --role admin --address intake.example
 aiterm-intake-server run
 ```
 
+**不想打命令列：用網頁管理精靈（server 0.8.0）**
+
+```bash
+aiterm-intake-server setup        # 印出網址並開啟瀏覽器；--port 改埠（預設 8450）、--no-open 不自動開
+```
+
+精靈依序帶你做：環境檢查（Claude Code、Node.js、本機位址）→ 初始化 → 建專案 → 啟動／停止服務 → 發邀請碼（連同位址，可一鍵複製）→ 常駐設定範例（systemd／launchd／Windows 工作排程器，只產生文字，不替你安裝）。
+
+- **只接受本機連線**，並要帶終端機印出的一次性 token，另外檢查 Host 標頭；因為它能發管理員邀請碼。遠端主機請用 SSH 轉埠：`ssh -L 8450:127.0.0.1:8450 <主機>`，再用本機瀏覽器開網址。
+- **由精靈啟動的服務會在關閉精靈（Ctrl+C）時一併停止**；要長期執行請照第 ⑥ 步做常駐。服務輸出寫在資料夾裡的 `server.log`。
+- 還沒做：安裝包、自動註冊服務、升級、備份。
+
 資料夾預設是 `~/.aiterm-intake`，可用 `--data-dir` 改。裡面有 `intake.db`（問題清單與設定）、`server.db`（成員、邀請、稽核、專案）、`secrets.key` 與 `secrets.json`（加密後的祕密）、`tls/`（憑證）。**備份整個資料夾**；`secrets.key` 遺失就解不開 `secrets.json`。
 
 ## 二、成員連線

@@ -39,5 +39,6 @@ pub mod routes_board;
 pub mod routes_verify;
 pub mod routes_skills;
 pub mod server;
+pub mod setup;
 #[doc(hidden)]
 pub mod testkit;
