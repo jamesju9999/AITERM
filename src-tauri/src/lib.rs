@@ -63,6 +63,10 @@ use commands::{
         kb_create_chat_session, kb_list_chat_sessions, kb_load_chat_session, kb_delete_chat_session,
         kb_list_embedding_models,
     },
+    teams::{
+        teams_get_config, teams_save_config, teams_status, teams_login, teams_logout,
+        teams_list_teams, teams_list_channels, teams_sync,
+    },
     config::{
         get_config, is_appimage_integration_declined, is_claude_notif_declined, is_onboarding_done,
         set_appimage_integration_declined, set_claude_notif_declined,
@@ -684,6 +688,14 @@ pub fn run() {
             // Knowledge Base
             kb_create_notebook,
             kb_list_embedding_models,
+            teams_get_config,
+            teams_save_config,
+            teams_status,
+            teams_login,
+            teams_logout,
+            teams_list_teams,
+            teams_list_channels,
+            teams_sync,
             kb_list_notebooks,
             kb_delete_notebook,
             kb_sync_notebook,
