@@ -127,10 +127,15 @@ pub async fn export_channel(
                     }
                     match graph.download_shared_file(url).await {
                         Ok(bytes) => {
-                            std::fs::create_dir_all(&att_dir).map_err(io_err)?;
-                            std::fs::write(&target, bytes).map_err(io_err)?;
-                            outcomes.insert(a.id.clone(), Some(rel));
-                            report.attachments_saved += 1;
+                            // 單一附件寫檔失敗（路徑太長、磁碟滿…）不可中止整個頻道，否則游標不前進、下次同樣卡住。
+                            let saved = std::fs::create_dir_all(&att_dir).and_then(|_| std::fs::write(&target, bytes));
+                            if saved.is_ok() {
+                                outcomes.insert(a.id.clone(), Some(rel));
+                                report.attachments_saved += 1;
+                            } else {
+                                outcomes.insert(a.id.clone(), None);
+                                report.attachments_failed += 1;
+                            }
                         }
                         Err(e) => {
                             if matches!(e, GraphError::Forbidden(_)) {

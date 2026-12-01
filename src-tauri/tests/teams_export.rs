@@ -146,3 +146,30 @@ async fn existing_file_name_is_reused_when_title_changes() {
     assert_eq!(md_count, 1, "不能因為標題變了就多出一份");
     assert!(std::fs::read_to_string(ch.join("2026-11-20-舊標題-100.md")).unwrap().contains("先跑 CI"));
 }
+
+#[tokio::test]
+async fn attachment_io_failure_does_not_abort_channel() {
+    let server = MockServer::start().await;
+    mount_all(&server, true).await;
+    let dir = tempdir().unwrap();
+    let g = GraphClient::new(&server.uri(), "tok");
+    let mut st = ChannelState::default();
+    export_channel(&g, dir.path(), &sel(), &mut st, &opts(true, false), now()).await.unwrap();
+
+    // 取得實際檔名後，把 md 與附件資料夾換成「同名的一般檔案」，讓 create_dir_all 失敗。
+    let ch = dir.path().join("teams").join("研發").join("一般");
+    let md_file = std::fs::read_dir(&ch).unwrap().filter_map(|e| e.ok()).map(|e| e.path())
+        .find(|p| p.extension().map(|e| e == "md").unwrap_or(false)).unwrap();
+    let stem = md_file.file_stem().unwrap().to_string_lossy().to_string();
+    let att_dir = ch.join(format!("{stem}.attachments"));
+    std::fs::remove_dir_all(&att_dir).unwrap();
+    std::fs::remove_file(&md_file).unwrap();
+    std::fs::write(&att_dir, b"i am a file").unwrap();
+
+    let mut st2 = ChannelState::default();
+    let rep = export_channel(&g, dir.path(), &sel(), &mut st2, &opts(true, false), now()).await.unwrap();
+    assert_eq!(rep.threads_written, 1);
+    assert_eq!(rep.attachments_failed, 1);
+    assert_eq!(st2.last_synced.as_deref(), Some("2026-11-20T10:00:00.000Z"));
+    assert!(std::fs::read_to_string(&md_file).unwrap().contains("spec.pdf（下載失敗）"));
+}
