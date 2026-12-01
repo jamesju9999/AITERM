@@ -173,3 +173,52 @@ async fn attachment_io_failure_does_not_abort_channel() {
     assert_eq!(st2.last_synced.as_deref(), Some("2026-11-20T10:00:00.000Z"));
     assert!(std::fs::read_to_string(&md_file).unwrap().contains("spec.pdf（下載失敗）"));
 }
+
+#[tokio::test]
+async fn same_named_attachments_in_one_thread_get_distinct_files() {
+    use base64::Engine;
+    let server = MockServer::start().await;
+    let mut root = root_with_attachment();
+    root["attachments"] = json!([
+        {"id": "a1", "name": "image.png", "contentUrl": "https://contoso.sharepoint.com/a.pdf"},
+        {"id": "a2", "name": "image.png", "contentUrl": "https://contoso.sharepoint.com/b.pdf"},
+    ]);
+    Mock::given(method("GET")).and(path(format!("/teams/{T}/channels/{C}/messages")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": [root]})))
+        .mount(&server).await;
+    Mock::given(method("GET")).and(path(format!("/teams/{T}/channels/{C}/messages/100/replies")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": []})))
+        .mount(&server).await;
+    for (url, body) in [("https://contoso.sharepoint.com/a.pdf", "AAA"), ("https://contoso.sharepoint.com/b.pdf", "BBB")] {
+        let enc = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(url);
+        Mock::given(method("GET")).and(path(format!("/shares/u!{enc}/driveItem/content")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body.as_bytes().to_vec()))
+            .mount(&server).await;
+    }
+    let dir = tempdir().unwrap();
+    let g = GraphClient::new(&server.uri(), "tok");
+    let mut st = ChannelState::default();
+    let rep = export_channel(&g, dir.path(), &sel(), &mut st, &opts(true, true), now()).await.unwrap();
+    assert_eq!(rep.attachments_saved, 2);
+
+    let ch = dir.path().join("teams").join("研發").join("一般");
+    let md_file = std::fs::read_dir(&ch).unwrap().filter_map(|e| e.ok()).map(|e| e.path())
+        .find(|p| p.extension().map(|e| e == "md").unwrap_or(false)).unwrap();
+    let stem = md_file.file_stem().unwrap().to_string_lossy().to_string();
+    let att_dir = ch.join(format!("{stem}.attachments"));
+    let mut contents: Vec<Vec<u8>> = std::fs::read_dir(&att_dir).unwrap().filter_map(|e| e.ok())
+        .map(|e| std::fs::read(e.path()).unwrap()).collect();
+    contents.sort();
+    assert_eq!(contents, vec![b"AAA".to_vec(), b"BBB".to_vec()]);
+
+    let md = std::fs::read_to_string(&md_file).unwrap();
+    let links: Vec<&str> = md.split("](").skip(1).filter_map(|s| s.split(')').next())
+        .filter(|l| l.contains(".attachments/")).collect();
+    assert_eq!(links.len(), 2, "{md}");
+    assert_ne!(links[0], links[1]);
+
+    // 重新同步：檔名穩定，不新增檔案、不重寫 md
+    let rep2 = export_channel(&g, dir.path(), &sel(), &mut st, &opts(true, true), now()).await.unwrap();
+    assert_eq!(rep2.threads_unchanged, 1);
+    assert_eq!(std::fs::read_dir(&att_dir).unwrap().count(), 2);
+}

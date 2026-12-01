@@ -1,5 +1,5 @@
 //! 單一頻道的增量匯出：抓訊息 → 抓回覆 → （選配）下載附件 → 渲染 → 內容有變才寫檔。
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
@@ -109,6 +109,8 @@ pub async fn export_channel(
         let stem = md_path.file_stem().unwrap_or_default().to_string_lossy().to_string();
 
         let mut outcomes: AttachmentOutcomes = HashMap::new();
+        // 同一討論串內已用過的附件檔名（小寫比較，相容不分大小寫的檔案系統）。
+        let mut used_names: HashSet<String> = HashSet::new();
         if opts.include_attachments {
             for msg in std::iter::once(root).chain(replies.iter()) {
                 if msg.is_deleted() {
@@ -117,7 +119,12 @@ pub async fn export_channel(
                 for a in &msg.attachments {
                     let (Some(name), Some(url)) = (a.name.as_deref(), a.content_url.as_deref()) else { continue };
                     let att_dir = dir.join(format!("{stem}.attachments"));
-                    let file_name = sanitize_component(name, 80);
+                    let mut file_name = sanitize_component(name, 80);
+                    if !used_names.insert(file_name.to_lowercase()) {
+                        // 撞名：加上附件 id 前綴。依附件出現順序與 id 決定，重新同步時檔名穩定。
+                        file_name = format!("{}-{file_name}", sanitize_component(&a.id, 40));
+                        used_names.insert(file_name.to_lowercase());
+                    }
                     let target = att_dir.join(&file_name);
                     let rel = format!("{stem}.attachments/{file_name}");
                     if target.exists() {
