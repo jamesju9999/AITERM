@@ -175,6 +175,7 @@ export function TeamsSyncDialog({ notebook, onClose, onSyncNotebook }: Props) {
               <input type="checkbox" checked={full} onChange={(e) => setFull(e.target.checked)} />
               {t.teams_full_resync}
             </label>
+            <small>{t.teams_resync_hint}</small>
             <button className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" onClick={onSync} disabled={busy}>
               {t.teams_sync}
             </button>

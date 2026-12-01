@@ -87,6 +87,12 @@ describe("TeamsSyncDialog", () => {
     expect(await screen.findByText(/附件下載被拒絕/)).toBeTruthy();
   });
 
+  it("shows the full-resync hint when signed in", async () => {
+    vi.mocked(ipc.teamsStatus).mockResolvedValue(true);
+    renderDialog();
+    expect(await screen.findByText(/14 天/)).toBeTruthy();
+  });
+
   it("refuses to sync with no channel selected", async () => {
     vi.mocked(ipc.teamsStatus).mockResolvedValue(true);
     renderDialog();
