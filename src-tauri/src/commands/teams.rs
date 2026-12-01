@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -149,6 +150,7 @@ pub async fn teams_sync(
     secrets: State<'_, Arc<SecretStore>>,
     kb: State<'_, kb_db::KnowledgeBaseDb>,
 ) -> Result<TeamsSyncSummary, String> {
+    let _sync_guard = try_acquire_sync().ok_or_else(|| "已有 Teams 同步正在進行中".to_string())?;
     let cfg = config.get().teams;
     let notebook_id = cfg.notebook_id.clone().ok_or("請先選擇要寫入的筆記本")?;
     if cfg.channels.is_empty() {
@@ -160,7 +162,7 @@ pub async fn teams_sync(
     let root = std::path::PathBuf::from(&notebook.folder_path);
 
     let token = fresh_access_token(&config, &secrets).await?;
-    let graph = GraphClient::new(GRAPH_BASE, &token);
+    let mut graph = GraphClient::new(GRAPH_BASE, &token);
     let opts = ExportOptions { include_attachments: cfg.include_attachments, full, rescan_days: RESCAN_DAYS };
 
     let mut state = SyncState::load(&root);
@@ -171,8 +173,25 @@ pub async fn teams_sync(
         let _ = app.emit(TEAMS_SYNC_EVENT, TeamsSyncEvent::Progress {
             index: i + 1, total, channel_name: sel.channel_name.clone(),
         });
-        let ch_state = state.channel_mut(&sel.team_id, &sel.channel_id);
-        match export_channel(&graph, &root, sel, ch_state, &opts, chrono::Utc::now()).await {
+        let mut result =
+            export_channel(&graph, &root, sel, state.channel_mut(&sel.team_id, &sel.channel_id), &opts, chrono::Utc::now()).await;
+        // 長時間同步 access token 會過期：換新 token、重建 client，該頻道只重試一次。
+        if matches!(result, Err(GraphError::Unauthorized)) {
+            match fresh_access_token(&config, &secrets).await {
+                Ok(t) => {
+                    graph = GraphClient::new(GRAPH_BASE, &t);
+                    result = export_channel(
+                        &graph, &root, sel, state.channel_mut(&sel.team_id, &sel.channel_id), &opts, chrono::Utc::now(),
+                    ).await;
+                }
+                Err(e) => {
+                    sum.channels_failed += 1;
+                    sum.errors.push(format!("{}／{}：重新取得授權失敗：{e}", sel.team_name, sel.channel_name));
+                    break;
+                }
+            }
+        }
+        match result {
             Ok(ChannelReport {
                 threads_written, threads_unchanged, attachments_saved, attachments_failed, files_permission_missing,
             }) => {
@@ -183,7 +202,12 @@ pub async fn teams_sync(
                 sum.attachments_failed += attachments_failed;
                 sum.files_permission_missing |= files_permission_missing;
             }
-            Err(GraphError::Unauthorized) => return Err(GraphError::Unauthorized.to_string()),
+            Err(GraphError::Unauthorized) => {
+                // 換過 token 仍未授權：保留已累積的結果，停止後面的頻道。
+                sum.channels_failed += 1;
+                sum.errors.push(format!("{}／{}：{}", sel.team_name, sel.channel_name, GraphError::Unauthorized));
+                break;
+            }
             Err(e) => {
                 sum.channels_failed += 1;
                 sum.errors.push(format!("{}／{}：{e}", sel.team_name, sel.channel_name));
@@ -193,4 +217,37 @@ pub async fn teams_sync(
         state.save(&root).map_err(|e| format!("無法寫入同步狀態：{e}"))?;
     }
     Ok(sum)
+}
+
+/// 同一時間只允許一個 Teams 同步（避免兩個同步同時寫同一份游標與檔案）。
+static SYNC_RUNNING: AtomicBool = AtomicBool::new(false);
+
+struct SyncGuard;
+
+impl Drop for SyncGuard {
+    fn drop(&mut self) {
+        SYNC_RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
+fn try_acquire_sync() -> Option<SyncGuard> {
+    SYNC_RUNNING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .ok()
+        .map(|_| SyncGuard)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_lock_is_exclusive_and_released_on_drop() {
+        let g = try_acquire_sync();
+        assert!(g.is_some());
+        assert!(try_acquire_sync().is_none());
+        drop(g);
+        let again = try_acquire_sync();
+        assert!(again.is_some());
+    }
 }
