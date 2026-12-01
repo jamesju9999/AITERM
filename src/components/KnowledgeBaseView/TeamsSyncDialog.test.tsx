@@ -1,0 +1,95 @@
+import { render, screen, waitFor, fireEvent } from "@testing-library/react";
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { TeamsSyncDialog } from "./TeamsSyncDialog";
+import { LocaleProvider } from "../../contexts/LocaleContext";
+import type { Notebook } from "../../ipc/knowledgeBase";
+
+vi.mock("../../ipc/teams", () => ({
+  teamsGetConfig: vi.fn(), teamsSaveConfig: vi.fn(), teamsStatus: vi.fn(), teamsLogin: vi.fn(),
+  teamsLogout: vi.fn(), teamsListTeams: vi.fn(), teamsListChannels: vi.fn(), teamsSync: vi.fn(),
+  TEAMS_SYNC_EVENT: "teams-sync-event",
+}));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn().mockResolvedValue(() => {}) }));
+
+import * as ipc from "../../ipc/teams";
+
+const NB: Notebook = {
+  id: "nb-1", name: "公司知識", folder_path: "/tmp/kb", embed_provider_id: "p", embed_model: "m",
+  embed_dim: 3, last_synced_at: null, created_at: "",
+};
+
+const BASE_CFG = {
+  client_id: "cid", tenant_id: "tid", notebook_id: null, include_attachments: false, channels: [],
+};
+
+function renderDialog(onSyncNotebook = vi.fn().mockResolvedValue(undefined)) {
+  render(
+    <LocaleProvider>
+      <TeamsSyncDialog notebook={NB} onClose={vi.fn()} onSyncNotebook={onSyncNotebook} />
+    </LocaleProvider>,
+  );
+  return onSyncNotebook;
+}
+
+describe("TeamsSyncDialog", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(ipc.teamsGetConfig).mockResolvedValue(BASE_CFG);
+    vi.mocked(ipc.teamsSaveConfig).mockResolvedValue(undefined);
+  });
+
+  it("shows the login button when not signed in and hides the sync button", async () => {
+    vi.mocked(ipc.teamsStatus).mockResolvedValue(false);
+    renderDialog();
+    expect(await screen.findByRole("button", { name: "登入 Microsoft" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "同步並索引" })).toBeNull();
+  });
+
+  it("after login lists channels, syncs, then triggers the notebook index sync", async () => {
+    vi.mocked(ipc.teamsStatus).mockResolvedValue(true);
+    vi.mocked(ipc.teamsListTeams).mockResolvedValue([{ id: "t1", name: "研發" }]);
+    vi.mocked(ipc.teamsListChannels).mockResolvedValue([{ id: "c1", name: "一般" }]);
+    vi.mocked(ipc.teamsSync).mockResolvedValue({
+      channels_ok: 1, channels_failed: 0, threads_written: 3, threads_unchanged: 0,
+      attachments_saved: 0, attachments_failed: 0, files_permission_missing: false, errors: [],
+    });
+    const onSyncNotebook = renderDialog();
+
+    fireEvent.click(await screen.findByRole("button", { name: "載入團隊" }));
+    fireEvent.change(await screen.findByRole("combobox"), { target: { value: "t1" } });
+    fireEvent.click(await screen.findByLabelText("一般"));
+    fireEvent.click(screen.getByRole("button", { name: "同步並索引" }));
+
+    await waitFor(() => expect(ipc.teamsSync).toHaveBeenCalledWith(false));
+    await waitFor(() => expect(onSyncNotebook).toHaveBeenCalledWith("nb-1"));
+    // 勾選結果與筆記本綁定要先存起來，後端才讀得到。
+    const saved = vi.mocked(ipc.teamsSaveConfig).mock.calls.at(-1)![0];
+    expect(saved.notebook_id).toBe("nb-1");
+    expect(saved.channels).toEqual([
+      { team_id: "t1", team_name: "研發", channel_id: "c1", channel_name: "一般" },
+    ]);
+  });
+
+  it("shows the Files.Read.All hint when the backend reports missing permission", async () => {
+    vi.mocked(ipc.teamsStatus).mockResolvedValue(true);
+    vi.mocked(ipc.teamsGetConfig).mockResolvedValue({
+      ...BASE_CFG, include_attachments: true, notebook_id: "nb-1",
+      channels: [{ team_id: "t1", team_name: "研發", channel_id: "c1", channel_name: "一般" }],
+    });
+    vi.mocked(ipc.teamsSync).mockResolvedValue({
+      channels_ok: 1, channels_failed: 0, threads_written: 1, threads_unchanged: 0,
+      attachments_saved: 0, attachments_failed: 2, files_permission_missing: true, errors: [],
+    });
+    renderDialog();
+    fireEvent.click(await screen.findByRole("button", { name: "同步並索引" }));
+    expect(await screen.findByText(/Files\.Read\.All/)).toBeTruthy();
+  });
+
+  it("refuses to sync with no channel selected", async () => {
+    vi.mocked(ipc.teamsStatus).mockResolvedValue(true);
+    renderDialog();
+    fireEvent.click(await screen.findByRole("button", { name: "同步並索引" }));
+    expect(await screen.findByText("請至少勾選一個頻道")).toBeTruthy();
+    expect(ipc.teamsSync).not.toHaveBeenCalled();
+  });
+});
