@@ -70,7 +70,7 @@ describe("TeamsSyncDialog", () => {
     ]);
   });
 
-  it("shows the Files.Read.All hint when the backend reports missing permission", async () => {
+  it("shows the permission-denied warning after sync when the backend reports missing permission", async () => {
     vi.mocked(ipc.teamsStatus).mockResolvedValue(true);
     vi.mocked(ipc.teamsGetConfig).mockResolvedValue({
       ...BASE_CFG, include_attachments: true, notebook_id: "nb-1",
@@ -82,7 +82,9 @@ describe("TeamsSyncDialog", () => {
     });
     renderDialog();
     fireEvent.click(await screen.findByRole("button", { name: "同步並索引" }));
-    expect(await screen.findByText(/Files\.Read\.All/)).toBeTruthy();
+    // 常駐的 teams_attachments_hint 也含 "Files.Read.All"，所以不能比對那個字串；
+    // 要比對只有同步後、且後端回報 files_permission_missing 才會出現的整句。
+    expect(await screen.findByText(/附件下載被拒絕/)).toBeTruthy();
   });
 
   it("refuses to sync with no channel selected", async () => {
