@@ -116,3 +116,14 @@ async fn refresh_returns_new_tokens_and_error_text_on_failure() {
     let err = refresh(&ep, "ten", "cid", "RT2", &scopes(false)).await.unwrap_err();
     assert!(err.contains("AADSTS70008"), "{err}");
 }
+
+#[tokio::test]
+async fn callback_survives_idle_preconnect() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    // 瀏覽器投機預連線：連上但不送資料也不關閉
+    let _idle = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    tokio::spawn(async move { hit(port, "GET /?code=ok&state=S1 HTTP/1.1").await });
+    let code = wait_for_callback(l, "S1", Duration::from_secs(6)).await.unwrap();
+    assert_eq!(code, "ok");
+}

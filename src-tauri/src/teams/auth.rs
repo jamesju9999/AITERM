@@ -66,10 +66,17 @@ pub async fn wait_for_callback(listener: TcpListener, expected_state: &str, time
         loop {
             let (mut stream, _) = listener.accept().await.map_err(|e| format!("本機回呼伺服器錯誤：{e}"))?;
             let mut buf = vec![0u8; 8192];
-            let n = stream.read(&mut buf).await.map_err(|e| e.to_string())?;
+            // 瀏覽器可能開投機預連線（不送資料也不關閉）；每條連線只給 2 秒，否則略過看下一條。
+            let n = match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await {
+                Ok(Ok(n)) => n,
+                _ => continue,
+            };
             let req = String::from_utf8_lossy(&buf[..n]).to_string();
             let target = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
-            let parsed = url::Url::parse(&format!("http://localhost{target}")).map_err(|e| e.to_string())?;
+            let Ok(parsed) = url::Url::parse(&format!("http://localhost{target}")) else {
+                respond(&mut stream, "400 Bad Request", "").await;
+                continue;
+            };
             let q: HashMap<String, String> = parsed.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
 
             if let Some(err) = q.get("error") {
