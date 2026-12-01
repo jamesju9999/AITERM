@@ -93,6 +93,43 @@ describe("TeamsSyncDialog", () => {
     expect(await screen.findByText(/14 天/)).toBeTruthy();
   });
 
+  it("ignores a stale channel list when the team selection changed", async () => {
+    vi.mocked(ipc.teamsStatus).mockResolvedValue(true);
+    vi.mocked(ipc.teamsListTeams).mockResolvedValue([{ id: "t1", name: "研發" }, { id: "t2", name: "業務" }]);
+    let resolveT1: (v: { id: string; name: string }[]) => void = () => {};
+    const slow = new Promise<{ id: string; name: string }[]>((r) => { resolveT1 = r; });
+    vi.mocked(ipc.teamsListChannels)
+      .mockReturnValueOnce(slow)
+      .mockResolvedValueOnce([{ id: "c2", name: "頻道二" }]);
+    renderDialog();
+
+    fireEvent.click(await screen.findByRole("button", { name: "載入團隊" }));
+    const select = await screen.findByRole("combobox");
+    fireEvent.change(select, { target: { value: "t1" } });
+    fireEvent.change(select, { target: { value: "t2" } });
+    expect(await screen.findByLabelText("頻道二")).toBeTruthy();
+    resolveT1([{ id: "c1", name: "頻道一" }]);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByLabelText("頻道一")).toBeNull();
+    expect(screen.getByLabelText("頻道二")).toBeTruthy();
+  });
+
+  it("keeps the export summary when indexing fails", async () => {
+    vi.mocked(ipc.teamsStatus).mockResolvedValue(true);
+    vi.mocked(ipc.teamsGetConfig).mockResolvedValue({
+      ...BASE_CFG, notebook_id: "nb-1",
+      channels: [{ team_id: "t1", team_name: "研發", channel_id: "c1", channel_name: "一般" }],
+    });
+    vi.mocked(ipc.teamsSync).mockResolvedValue({
+      channels_ok: 1, channels_failed: 0, threads_written: 3, threads_unchanged: 0,
+      attachments_saved: 0, attachments_failed: 0, files_permission_missing: false, errors: [],
+    });
+    renderDialog(vi.fn().mockRejectedValue("索引炸了"));
+    fireEvent.click(await screen.findByRole("button", { name: "同步並索引" }));
+    expect(await screen.findByText(/已更新 3 個討論串/)).toBeTruthy();
+    expect(await screen.findByText(/索引失敗/)).toBeTruthy();
+  });
+
   it("refuses to sync with no channel selected", async () => {
     vi.mocked(ipc.teamsStatus).mockResolvedValue(true);
     renderDialog();

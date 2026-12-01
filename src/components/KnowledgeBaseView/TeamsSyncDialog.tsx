@@ -29,6 +29,8 @@ export function TeamsSyncDialog({ notebook, onClose, onSyncNotebook }: Props) {
   const [channels, setChannels] = useState<NamedItem[]>([]);
   const [full, setFull] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [channelsLoading, setChannelsLoading] = useState(false);
+  const latestTeam = useRef("");
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -81,10 +83,24 @@ export function TeamsSyncDialog({ notebook, onClose, onSyncNotebook }: Props) {
   const onLoadTeams = () => run(async () => { const list = await teamsListTeams(); if (mounted.current) setTeams(list); });
 
   const onPickTeam = (id: string) => {
+    latestTeam.current = id;
     setTeamId(id);
     setChannels([]);
-    if (!id) return;
-    void run(async () => { const list = await teamsListChannels(id); if (mounted.current) setChannels(list); });
+    if (!id) { setChannelsLoading(false); return; }
+    setChannelsLoading(true);
+    setError(null);
+    void (async () => {
+      try {
+        const list = await teamsListChannels(id);
+        if (mounted.current && latestTeam.current === id) setChannels(list);
+      } catch (e) {
+        if (mounted.current && latestTeam.current === id) {
+          setError(typeof e === "string" ? e : String((e as Error)?.message ?? e));
+        }
+      } finally {
+        if (mounted.current && latestTeam.current === id) setChannelsLoading(false);
+      }
+    })();
   };
 
   const isSelected = (channelId: string) => cfg.channels.some((c) => c.channel_id === channelId);
@@ -106,12 +122,16 @@ export function TeamsSyncDialog({ notebook, onClose, onSyncNotebook }: Props) {
     setCfg(next);
     const sum = await teamsSync(full);
     if (!mounted.current) return;
-    setMessage(t.teams_indexing);
-    await onSyncNotebook(notebook.id);
-    if (!mounted.current) return;
     const lines = [t.teams_done(sum.threads_written, sum.threads_unchanged, sum.channels_failed)];
     if (sum.files_permission_missing) lines.push(t.teams_files_permission_missing);
     lines.push(...sum.errors);
+    setMessage([t.teams_indexing, ...lines].join("\n"));
+    try {
+      await onSyncNotebook(notebook.id);
+    } catch (e) {
+      lines.push(t.teams_index_failed(typeof e === "string" ? e : String((e as Error)?.message ?? e)));
+    }
+    if (!mounted.current) return;
     setMessage(lines.join("\n"));
   });
 
@@ -151,7 +171,7 @@ export function TeamsSyncDialog({ notebook, onClose, onSyncNotebook }: Props) {
             <div>
               <button className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={onLoadTeams} disabled={busy}>{t.teams_load_teams}</button>
               {teams.length > 0 && (
-                <select value={teamId} onChange={(e) => onPickTeam(e.target.value)} aria-label={t.teams_pick_team}>
+                <select value={teamId} onChange={(e) => onPickTeam(e.target.value)} disabled={busy} aria-label={t.teams_pick_team}>
                   <option value="">{t.teams_pick_team}</option>
                   {teams.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
                 </select>
@@ -176,7 +196,7 @@ export function TeamsSyncDialog({ notebook, onClose, onSyncNotebook }: Props) {
               {t.teams_full_resync}
             </label>
             <small>{t.teams_resync_hint}</small>
-            <button className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" onClick={onSync} disabled={busy}>
+            <button className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" onClick={onSync} disabled={busy || channelsLoading}>
               {t.teams_sync}
             </button>
           </>
