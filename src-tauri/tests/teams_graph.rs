@@ -101,3 +101,42 @@ async fn downloads_shared_file_via_shares_endpoint() {
     let bytes = g.download_shared_file("https://contoso.sharepoint.com/a.pdf").await.unwrap();
     assert_eq!(bytes, b"PDFDATA");
 }
+
+const A_PDF: &str = "https://contoso.sharepoint.com/a.pdf";
+const A_PDF_PATH: &str = "/shares/u!aHR0cHM6Ly9jb250b3NvLnNoYXJlcG9pbnQuY29tL2EucGRm/driveItem/content";
+
+#[tokio::test]
+async fn download_over_limit_is_rejected() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET")).and(path(A_PDF_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"1234567".to_vec()))
+        .mount(&server).await;
+    let g = GraphClient::new(&server.uri(), "tok");
+    match g.download_shared_file_limited(A_PDF, 3).await {
+        Err(GraphError::Other(msg)) => assert!(msg.contains("超過"), "{msg}"),
+        other => panic!("expected size-limit error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn download_within_limit_ok() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET")).and(path(A_PDF_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"1234567".to_vec()))
+        .mount(&server).await;
+    let g = GraphClient::new(&server.uri(), "tok");
+    assert_eq!(g.download_shared_file_limited(A_PDF, 7).await.unwrap(), b"1234567");
+}
+
+#[tokio::test]
+async fn rejects_next_link_to_foreign_host() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET")).and(path("/me/joinedTeams"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"value": [], "@odata.nextLink": "http://evil.example.invalid/steal"})))
+        .expect(1)
+        .mount(&server).await;
+    let g = GraphClient::new(&server.uri(), "tok");
+    let err = g.list_teams().await.unwrap_err();
+    assert!(err.to_string().contains("非預期網域"), "{err}");
+}

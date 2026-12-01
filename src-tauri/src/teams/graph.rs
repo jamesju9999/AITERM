@@ -8,6 +8,8 @@ use serde::Deserialize;
 
 pub const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
 const MAX_RETRIES: u32 = 5;
+/// 單一附件下載的大小上限。
+pub const MAX_DOWNLOAD_BYTES: usize = 100 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum GraphError {
@@ -125,6 +127,8 @@ pub enum MessageFilter<'a> {
 
 pub struct GraphClient {
     http: reqwest::Client,
+    /// 下載專用：不設總逾時（大檔／慢網路），只限連線與「兩次讀取之間」的靜默時間。
+    download_http: reqwest::Client,
     base: String,
     token: String,
 }
@@ -140,16 +144,24 @@ impl GraphClient {
                 .timeout(Duration::from_secs(60))
                 .build()
                 .expect("reqwest client"),
+            download_http: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(15))
+                .read_timeout(Duration::from_secs(60))
+                .build()
+                .expect("reqwest download client"),
             base: base.trim_end_matches('/').to_string(),
             token: token.to_string(),
         }
     }
 
     async fn send(&self, url: &str) -> Result<reqwest::Response, GraphError> {
+        self.send_with(&self.http, url).await
+    }
+
+    async fn send_with(&self, client: &reqwest::Client, url: &str) -> Result<reqwest::Response, GraphError> {
         let mut attempt = 0;
         loop {
-            let resp = self
-                .http
+            let resp = client
                 .get(url)
                 .bearer_auth(&self.token)
                 .send()
@@ -193,9 +205,27 @@ impl GraphClient {
                 .map_err(|e| GraphError::Other(format!("回應格式錯誤：{e}")))?;
             out.extend(page.value);
             match page.next_link {
-                Some(next) => url = next,
+                Some(next) => {
+                    self.check_same_origin(&next)?;
+                    url = next;
+                }
                 None => return Ok(out),
             }
+        }
+    }
+
+    /// @odata.nextLink 會被帶著 bearer token 再請求一次，所以必須與 base 同 scheme／host／port。
+    fn check_same_origin(&self, link: &str) -> Result<(), GraphError> {
+        let reject = || GraphError::Other("分頁連結指向非預期網域，已拒絕".to_string());
+        let a = url::Url::parse(link).map_err(|_| reject())?;
+        let b = url::Url::parse(&self.base).map_err(|_| reject())?;
+        if a.scheme() == b.scheme()
+            && a.host_str() == b.host_str()
+            && a.port_or_known_default() == b.port_or_known_default()
+        {
+            Ok(())
+        } else {
+            Err(reject())
         }
     }
 
@@ -241,14 +271,28 @@ impl GraphClient {
 
     /// 下載附件（SharePoint／OneDrive 連結）。需要 Files.Read.All。
     pub async fn download_shared_file(&self, content_url: &str) -> Result<Vec<u8>, GraphError> {
+        self.download_shared_file_limited(content_url, MAX_DOWNLOAD_BYTES).await
+    }
+
+    /// 串流下載，累積超過 `max_bytes` 就中止（不讀完整個 body）。
+    pub async fn download_shared_file_limited(&self, content_url: &str, max_bytes: usize) -> Result<Vec<u8>, GraphError> {
+        use futures_util::StreamExt;
+        let too_big = || GraphError::Other(format!("附件超過大小上限（{} MB）", max_bytes / (1024 * 1024)));
         let encoded = format!("u!{}", URL_SAFE_NO_PAD.encode(content_url));
         let url = format!("{}/shares/{encoded}/driveItem/content", self.base);
-        let bytes = self
-            .send(&url)
-            .await?
-            .bytes()
-            .await
-            .map_err(|e| GraphError::Other(e.to_string()))?;
-        Ok(bytes.to_vec())
+        let resp = self.send_with(&self.download_http, &url).await?;
+        if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
+            return Err(too_big());
+        }
+        let mut out: Vec<u8> = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| GraphError::Other(e.to_string()))?;
+            if out.len() + chunk.len() > max_bytes {
+                return Err(too_big());
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
     }
 }
