@@ -16,7 +16,8 @@ use sha2::Sha256;
 use sqlx::SqlitePool;
 use std::path::Path;
 
-/// 單則 LINE 文字訊息上限 5000 字元；留餘裕。
+/// 單則 LINE 文字訊息上限 5000 字；留餘裕。單位是 UTF-16 code unit（LINE 官方計法），
+/// 不是 `char` 數——見 `split_message`。常數名稱沿用 `CHARS` 以免動到所有引用處。
 pub const SEGMENT_CHARS: usize = 4500;
 /// 一次 push 請求最多 5 則訊息。
 pub const MAX_PER_REQUEST: usize = 5;
@@ -184,7 +185,48 @@ pub fn parse_events(body: &[u8]) -> Vec<Incoming> {
 
 /// 內容切成不超過 `max` 字元的段落（依行，再不行依字元）。
 pub fn split_message(text: &str, max: usize) -> Vec<String> {
-    crate::telegram_source::split_message(text, max)
+    split_utf16(text, max)
+}
+
+/// 依 UTF-16 code unit 切段：LINE 官方「The Messaging API counts text characters in UTF-16 code
+/// units」，所以 🍎 這類補充平面字元算 2，不能像 Telegram 那樣按 `char` 數。
+/// 先依行切（盡量在換行處斷開），單行超長再按字元硬切，且絕不把一個字元（含 surrogate pair）切成兩半。
+/// 只含 BMP 字元的一般中英文，結果與按字元數切完全相同。
+fn split_utf16(text: &str, max: usize) -> Vec<String> {
+    let units = |s: &str| s.encode_utf16().count();
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut cur_units = 0usize;
+    for line in text.split_inclusive('\n') {
+        let line_units = units(line);
+        if cur_units + line_units > max && !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+            cur_units = 0;
+        }
+        if line_units > max {
+            let mut piece = String::new();
+            let mut piece_units = 0usize;
+            for c in line.chars() {
+                let w = c.len_utf16();
+                if piece_units + w > max && !piece.is_empty() {
+                    out.push(std::mem::take(&mut piece));
+                    piece_units = 0;
+                }
+                piece.push(c);
+                piece_units += w;
+            }
+            if !piece.is_empty() {
+                out.push(piece);
+            }
+        } else {
+            cur.push_str(line);
+            cur_units += line_units;
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 /// 決定訊息屬於哪個專案再入列：`line:<id>` 在哪個（已啟用 LINE 的）專案的白名單就進哪個。
@@ -588,6 +630,47 @@ mod tests {
         assert!(parts.len() >= 2);
         assert!(parts.iter().all(|s| s.chars().count() <= SEGMENT_CHARS));
         assert_eq!(parts.concat(), text);
+    }
+
+    fn utf16_len(s: &str) -> usize {
+        s.encode_utf16().count()
+    }
+
+    #[test]
+    fn segments_are_measured_in_utf16_units_because_that_is_how_line_counts() {
+        // 🍎 是 1 個字元但 2 個 UTF-16 單位；LINE 官方以 UTF-16 code unit 計字數。
+        // 4000 個 🍎 = 4000 字元（舊作法不會切）= 8000 單位，會被 LINE 以 400 拒收。
+        let text = "🍎".repeat(4000);
+        let parts = split_message(&text, SEGMENT_CHARS);
+        assert!(parts.len() >= 2, "超過 {SEGMENT_CHARS} 個 UTF-16 單位必須切開");
+        assert!(parts.iter().all(|s| utf16_len(s) <= SEGMENT_CHARS), "每段的 UTF-16 長度都不能超過上限");
+        assert_eq!(parts.concat(), text, "切段不能弄丟或弄壞字元");
+    }
+
+    #[test]
+    fn utf16_splitting_never_cuts_a_surrogate_pair_and_prefers_line_breaks() {
+        let line = "🍎".repeat(1500); // 3000 單位
+        let text = format!("{line}\n{line}\n{line}");
+        let parts = split_message(&text, SEGMENT_CHARS);
+        // 每行 3000 單位（加換行 3001）；兩行 6002 > 4500，所以每段只能放一行。
+        assert_eq!(parts.len(), 3);
+        assert!(parts.iter().all(|s| utf16_len(s) <= SEGMENT_CHARS));
+        assert_eq!(parts.concat(), text);
+        // 單一超長行硬切時，每段仍是完整的字元（不會把 surrogate pair 切半）。
+        let long = "🍎".repeat(3000); // 6000 單位，一行
+        let cut = split_message(&long, SEGMENT_CHARS);
+        assert!(cut.len() >= 2);
+        assert!(cut.iter().all(|s| utf16_len(s) <= SEGMENT_CHARS && s.chars().all(|c| c == '🍎')));
+        assert_eq!(cut.concat(), long);
+    }
+
+    #[test]
+    fn plain_bmp_text_is_split_exactly_as_before() {
+        // 一般中英文每字元 1 單位，行為必須與舊版（按字元數）完全一致。
+        let text = format!("{}\n{}", "字".repeat(4000), "文".repeat(4000));
+        let parts = split_message(&text, SEGMENT_CHARS);
+        let old = crate::telegram_source::split_message(&text, SEGMENT_CHARS);
+        assert_eq!(parts, old);
     }
 
     // ───────── 群組 ─────────
