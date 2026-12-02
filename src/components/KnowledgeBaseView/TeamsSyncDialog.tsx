@@ -16,7 +16,7 @@ interface Props {
 }
 
 const EMPTY: TeamsConfig = {
-  client_id: "", tenant_id: "", notebook_id: null, include_attachments: false, channels: [],
+  client_id: "", tenant_id: "", notebook_id: null, include_attachments: false, since_months: null, channels: [],
 };
 
 export function TeamsSyncDialog({ notebook, onClose, onSyncNotebook }: Props) {
@@ -53,8 +53,12 @@ export function TeamsSyncDialog({ notebook, onClose, onSyncNotebook }: Props) {
     let un: (() => void) | undefined;
     let cancelled = false;
     void listen<TeamsSyncEvent>(TEAMS_SYNC_EVENT, (e) => {
-      if (e.payload.kind === "progress" && mounted.current) {
-        setMessage(t.teams_syncing(e.payload.index, e.payload.total, e.payload.channel_name));
+      if (!mounted.current) return;
+      const p = e.payload;
+      if (p.kind === "progress") {
+        setMessage(t.teams_syncing(p.index, p.total, p.channel_name));
+      } else if (p.kind === "threads") {
+        setMessage(t.teams_threads_progress(p.index, p.total, p.channel_name, p.done, p.seen));
       }
     }).then((fn) => { if (cancelled) fn(); else un = fn; });
     return () => { cancelled = true; un?.(); };
@@ -217,6 +221,23 @@ export function TeamsSyncDialog({ notebook, onClose, onSyncNotebook }: Props) {
                   <span>{t.teams_full_resync}</span>
                 </label>
                 <div className="kb-teams-hint">{t.teams_resync_hint}</div>
+              </div>
+              <div className="kb-teams-option">
+                <label className="kb-dialog__field">
+                  <span>{t.teams_since_label}</span>
+                  <select
+                    value={cfg.since_months == null ? "" : String(cfg.since_months)}
+                    onChange={(e) => setCfg({ ...cfg, since_months: e.target.value === "" ? null : Number(e.target.value) })}
+                    disabled={busy}
+                  >
+                    <option value="">{t.teams_since_all}</option>
+                    <option value="12">{t.teams_since_12}</option>
+                    <option value="6">{t.teams_since_6}</option>
+                    <option value="3">{t.teams_since_3}</option>
+                    <option value="1">{t.teams_since_1}</option>
+                  </select>
+                </label>
+                <div className="kb-teams-hint">{t.teams_since_hint}</div>
               </div>
             </section>
           </>

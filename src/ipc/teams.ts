@@ -12,6 +12,8 @@ export interface TeamsConfig {
   tenant_id: string;
   notebook_id: string | null;
   include_attachments: boolean;
+  /** 只同步最近 N 個月；null = 全部歷史。 */
+  since_months: number | null;
   channels: TeamsChannelSel[];
 }
 
@@ -31,7 +33,9 @@ export interface TeamsSyncSummary {
   errors: string[];
 }
 
-export type TeamsSyncEvent = { kind: "progress"; index: number; total: number; channel_name: string };
+export type TeamsSyncEvent =
+  | { kind: "progress"; index: number; total: number; channel_name: string }
+  | { kind: "threads"; index: number; total: number; channel_name: string; done: number; seen: number };
 export const TEAMS_SYNC_EVENT = "teams-sync-event";
 
 export const teamsGetConfig = () => invoke<TeamsConfig>("teams_get_config");

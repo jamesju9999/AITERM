@@ -11,6 +11,7 @@ vi.mock("../../ipc/teams", () => ({
 }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn().mockResolvedValue(() => {}) }));
 
+import { listen } from "@tauri-apps/api/event";
 import * as ipc from "../../ipc/teams";
 
 const NB: Notebook = {
@@ -19,7 +20,7 @@ const NB: Notebook = {
 };
 
 const BASE_CFG = {
-  client_id: "cid", tenant_id: "tid", notebook_id: null, include_attachments: false, channels: [],
+  client_id: "cid", tenant_id: "tid", notebook_id: null, include_attachments: false, since_months: null, channels: [],
 };
 
 function renderDialog(onSyncNotebook = vi.fn().mockResolvedValue(undefined)) {
@@ -56,7 +57,7 @@ describe("TeamsSyncDialog", () => {
     const onSyncNotebook = renderDialog();
 
     fireEvent.click(await screen.findByRole("button", { name: "載入團隊" }));
-    fireEvent.change(await screen.findByRole("combobox"), { target: { value: "t1" } });
+    fireEvent.change(await screen.findByLabelText("選擇團隊"), { target: { value: "t1" } });
     fireEvent.click(await screen.findByLabelText("一般"));
     fireEvent.click(screen.getByRole("button", { name: "同步並索引" }));
 
@@ -104,7 +105,7 @@ describe("TeamsSyncDialog", () => {
     renderDialog();
 
     fireEvent.click(await screen.findByRole("button", { name: "載入團隊" }));
-    const select = await screen.findByRole("combobox");
+    const select = await screen.findByLabelText("選擇團隊");
     fireEvent.change(select, { target: { value: "t1" } });
     fireEvent.change(select, { target: { value: "t2" } });
     expect(await screen.findByLabelText("頻道二")).toBeTruthy();
@@ -136,5 +137,58 @@ describe("TeamsSyncDialog", () => {
     fireEvent.click(await screen.findByRole("button", { name: "同步並索引" }));
     expect(await screen.findByText("請至少勾選一個頻道")).toBeTruthy();
     expect(ipc.teamsSync).not.toHaveBeenCalled();
+  });
+
+  it("shows thread-level progress from backend events", async () => {
+    vi.mocked(ipc.teamsStatus).mockResolvedValue(true);
+    vi.mocked(ipc.teamsGetConfig).mockResolvedValue({
+      ...BASE_CFG, notebook_id: "nb-1",
+      channels: [{ team_id: "t1", team_name: "研發", channel_id: "c1", channel_name: "一般" }],
+    });
+    const handlers: Array<(e: { payload: unknown }) => void> = [];
+    vi.mocked(listen).mockImplementation((async (_n: string, h: (e: { payload: unknown }) => void) => {
+      handlers.push(h);
+      return () => {};
+    }) as unknown as typeof listen);
+    let resolveSync: (v: ipc.TeamsSyncSummary) => void = () => {};
+    vi.mocked(ipc.teamsSync).mockReturnValue(new Promise((r) => { resolveSync = r; }));
+    renderDialog();
+    fireEvent.click(await screen.findByRole("button", { name: "同步並索引" }));
+    await waitFor(() => expect(ipc.teamsSync).toHaveBeenCalled());
+    await waitFor(() => expect(handlers.length).toBeGreaterThan(0));
+    handlers.forEach((h) => h({
+      payload: { kind: "threads", index: 1, total: 2, channel_name: "一般", done: 12, seen: 40 },
+    }));
+    expect(await screen.findByText(/已處理 12/)).toBeTruthy();
+    expect(screen.getByText(/已找到 40/)).toBeTruthy();
+    resolveSync({
+      channels_ok: 1, channels_failed: 0, threads_written: 1, threads_unchanged: 0,
+      attachments_saved: 0, attachments_failed: 0, files_permission_missing: false, errors: [],
+    });
+    await waitFor(() => expect(screen.queryByText(/已處理 12/)).toBeNull());
+    vi.mocked(listen).mockResolvedValue(() => {});
+  });
+
+  it("saves the selected time range with the config on sync", async () => {
+    vi.mocked(ipc.teamsStatus).mockResolvedValue(true);
+    vi.mocked(ipc.teamsGetConfig).mockResolvedValue({
+      ...BASE_CFG, notebook_id: "nb-1",
+      channels: [{ team_id: "t1", team_name: "研發", channel_id: "c1", channel_name: "一般" }],
+    });
+    vi.mocked(ipc.teamsSync).mockResolvedValue({
+      channels_ok: 1, channels_failed: 0, threads_written: 1, threads_unchanged: 0,
+      attachments_saved: 0, attachments_failed: 0, files_permission_missing: false, errors: [],
+    });
+    renderDialog();
+    const select = await screen.findByLabelText("同步範圍");
+    fireEvent.change(select, { target: { value: "3" } });
+    fireEvent.click(screen.getByRole("button", { name: "同步並索引" }));
+    await waitFor(() => expect(ipc.teamsSync).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(ipc.teamsSaveConfig).mock.calls.at(-1)![0].since_months).toBe(3);
+
+    fireEvent.change(select, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "同步並索引" }));
+    await waitFor(() => expect(ipc.teamsSync).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(ipc.teamsSaveConfig).mock.calls.at(-1)![0].since_months).toBeNull();
   });
 });

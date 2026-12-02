@@ -8,7 +8,7 @@ import {
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
 const CFG: TeamsConfig = {
-  client_id: "c", tenant_id: "t", notebook_id: "nb", include_attachments: true,
+  client_id: "c", tenant_id: "t", notebook_id: "nb", include_attachments: true, since_months: null,
   channels: [{ team_id: "t1", team_name: "T", channel_id: "c1", channel_name: "C" }],
 };
 
