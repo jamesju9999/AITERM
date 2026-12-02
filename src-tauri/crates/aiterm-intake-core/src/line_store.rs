@@ -37,6 +37,12 @@ pub async fn init(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     ] {
         sqlx::query(q).execute(pool).await?;
     }
+    // 認領時間（outbox 送出前原子認領用）。舊表沒有這欄；已存在時 SQLite 回「duplicate column name」，忽略。
+    if let Err(e) = sqlx::query("ALTER TABLE line_outbox ADD COLUMN claimed_at INTEGER NOT NULL DEFAULT 0").execute(pool).await {
+        if !e.to_string().contains("duplicate column") {
+            return Err(e);
+        }
+    }
     Ok(())
 }
 
@@ -260,6 +266,41 @@ pub async fn outbox_waiting_for_chat(pool: &SqlitePool, chat: &str) -> Result<Ve
 /// state 為 waiting 或 needs_staff 的，給畫面。
 pub async fn outbox_all_open(pool: &SqlitePool) -> Result<Vec<OutboxRow>, sqlx::Error> {
     sqlx::query_as("SELECT * FROM line_outbox WHERE state IN ('waiting','needs_staff') ORDER BY created_at, item_id").fetch_all(pool).await
+}
+
+/// 原子認領：把 state='waiting'（`allow_needs_staff` 時也含 'needs_staff'）改成 'sending'，並記下認領時間（claimed_at）。
+/// 只有真的改到一列才回 true；回 false 代表別人已經在送（或項目不存在／狀態不符），呼叫端必須跳過。
+pub async fn outbox_claim(pool: &SqlitePool, item_id: &str, now: i64, allow_needs_staff: bool) -> Result<bool, sqlx::Error> {
+    let sql = if allow_needs_staff {
+        "UPDATE line_outbox SET state = 'sending', claimed_at = ? WHERE item_id = ? AND state IN ('waiting','needs_staff')"
+    } else {
+        "UPDATE line_outbox SET state = 'sending', claimed_at = ? WHERE item_id = ? AND state = 'waiting'"
+    };
+    Ok(sqlx::query(sql).bind(now).bind(item_id).execute(pool).await?.rows_affected() == 1)
+}
+
+/// 送失敗或不送了：sending → waiting（其他狀態不動）。
+pub async fn outbox_release(pool: &SqlitePool, item_id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE line_outbox SET state = 'waiting', claimed_at = 0 WHERE item_id = ? AND state = 'sending'").bind(item_id).execute(pool).await?;
+    Ok(())
+}
+
+/// 把認領中（sending）的項目還原成認領前的狀態／通道／成本／備註（force_push 失敗用）。其他狀態不動。
+pub async fn outbox_restore(pool: &SqlitePool, before: &OutboxRow) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE line_outbox SET state = ?, channel = ?, cost_estimate = ?, note = ?, claimed_at = 0 WHERE item_id = ? AND state = 'sending'")
+        .bind(&before.state)
+        .bind(&before.channel)
+        .bind(before.cost_estimate)
+        .bind(&before.note)
+        .bind(&before.item_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// 認領超過 `older_than_secs` 的 sending 放回 waiting（程式當掉或失聯時避免卡死）。回傳放回的列數。
+pub async fn outbox_reclaim_stale(pool: &SqlitePool, now: i64, older_than_secs: i64) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query("UPDATE line_outbox SET state = 'waiting', claimed_at = 0 WHERE state = 'sending' AND claimed_at < ?").bind(now - older_than_secs).execute(pool).await?.rows_affected())
 }
 
 pub async fn outbox_set_state(pool: &SqlitePool, item_id: &str, state: &str, channel: &str, cost: i64, note: &str) -> Result<(), sqlx::Error> {
@@ -516,6 +557,80 @@ mod tests {
         put_token(&p, "line:c1", "new", 900).await.unwrap();
         assert_eq!(purge_tokens(&p, 1000, 300).await.unwrap(), 1);
         assert_eq!(take_fresh_token(&p, "line:c1", 1000, 300).await.unwrap().as_deref(), Some("new"));
+    }
+
+    #[tokio::test]
+    async fn outbox_claim_succeeds_once_and_release_makes_it_claimable_again() {
+        let p = pool().await;
+        outbox_put(&p, &ob("i1", "line:c1", 10)).await.unwrap();
+        assert!(outbox_claim(&p, "i1", 100, false).await.unwrap());
+        assert!(!outbox_claim(&p, "i1", 101, false).await.unwrap());
+        assert!(!outbox_claim(&p, "nope", 101, false).await.unwrap());
+        assert_eq!(outbox_get(&p, "i1").await.unwrap().unwrap().state, "sending");
+        assert!(outbox_waiting(&p).await.unwrap().is_empty());
+        assert!(outbox_waiting_for_chat(&p, "line:c1").await.unwrap().is_empty());
+        assert!(outbox_all_open(&p).await.unwrap().is_empty(), "sending 不給畫面");
+        outbox_release(&p, "i1").await.unwrap();
+        assert_eq!(outbox_get(&p, "i1").await.unwrap().unwrap().state, "waiting");
+        assert!(outbox_claim(&p, "i1", 102, false).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn outbox_claim_of_needs_staff_requires_the_flag_and_release_leaves_other_states_alone() {
+        let p = pool().await;
+        outbox_put(&p, &ob("i1", "line:c1", 10)).await.unwrap();
+        outbox_set_state(&p, "i1", "needs_staff", "", 0, "n").await.unwrap();
+        assert!(!outbox_claim(&p, "i1", 100, false).await.unwrap());
+        outbox_release(&p, "i1").await.unwrap();
+        assert_eq!(outbox_get(&p, "i1").await.unwrap().unwrap().state, "needs_staff", "release 只動 sending");
+        assert!(outbox_claim(&p, "i1", 100, true).await.unwrap());
+        assert!(!outbox_claim(&p, "i1", 100, true).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn outbox_reclaim_stale_only_releases_old_claims() {
+        let p = pool().await;
+        for id in ["old", "fresh", "wait"] {
+            outbox_put(&p, &ob(id, "line:c1", 10)).await.unwrap();
+        }
+        assert!(outbox_claim(&p, "old", 1000, false).await.unwrap());
+        assert!(outbox_claim(&p, "fresh", 1100, false).await.unwrap());
+        assert_eq!(outbox_reclaim_stale(&p, 1121, 120).await.unwrap(), 1);
+        assert_eq!(outbox_get(&p, "old").await.unwrap().unwrap().state, "waiting");
+        assert_eq!(outbox_get(&p, "fresh").await.unwrap().unwrap().state, "sending");
+        assert_eq!(outbox_get(&p, "wait").await.unwrap().unwrap().state, "waiting");
+        assert_eq!(outbox_reclaim_stale(&p, 1121, 120).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn init_is_idempotent_and_adds_claimed_at_to_an_old_table() {
+        let p = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE line_outbox (item_id TEXT PRIMARY KEY NOT NULL, chat TEXT NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'waiting', channel TEXT NOT NULL DEFAULT '', push_after INTEGER NOT NULL, ack_sent INTEGER NOT NULL DEFAULT 0, cost_estimate INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '')").execute(&p).await.unwrap();
+        init(&p).await.unwrap();
+        init(&p).await.unwrap();
+        outbox_put(&p, &ob("i1", "line:c1", 10)).await.unwrap();
+        assert!(outbox_claim(&p, "i1", 5, false).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn concurrent_claims_on_a_multi_connection_file_pool_have_exactly_one_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("t.db")).create_if_missing(true);
+        let p = SqlitePoolOptions::new().max_connections(4).connect_with(opts).await.unwrap();
+        init(&p).await.unwrap();
+        outbox_put(&p, &ob("i1", "line:c1", 10)).await.unwrap();
+        let mut hs = vec![];
+        for _ in 0..8 {
+            let p = p.clone();
+            hs.push(tokio::spawn(async move { outbox_claim(&p, "i1", 100, false).await.unwrap() }));
+        }
+        let mut wins = 0;
+        for h in hs {
+            if h.await.unwrap() {
+                wins += 1;
+            }
+        }
+        assert_eq!(wins, 1);
     }
 
     #[tokio::test]

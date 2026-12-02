@@ -235,6 +235,7 @@ pub struct Ctx<'a> {
 
 const MEMBER_CACHE_TTL: i64 = 3600;
 const MAX_TRIES: i64 = 5;
+const STALE_CLAIM_SECS: i64 = 120;
 const TOKEN_KEEP_SECS: i64 = 300;
 
 fn db(e: sqlx::Error) -> String {
@@ -321,10 +322,26 @@ async fn send_reply(ctx: &Ctx<'_>, chat: &str, texts: &[String]) -> Result<Reply
 /// 用免費 token 送出某聊天室 waiting 的項目。只送「整則能在一次 reply（≤5 物件）內送完」的項目。
 async fn deliver_free(ctx: &Ctx<'_>, chat: &str) -> Result<Vec<(String, Channel)>, String> {
     let rows = line_store::outbox_waiting_for_chat(ctx.pool, chat).await.map_err(db)?;
-    let items: Vec<(OutboxRow, Vec<String>)> = rows.into_iter().map(|r| { let s = segments(&r.text); (r, s) }).filter(|(_, s)| !s.is_empty() && s.len() <= MAX_PER_REQUEST).collect();
+    let candidates: Vec<(OutboxRow, Vec<String>)> = rows.into_iter().map(|r| { let s = segments(&r.text); (r, s) }).filter(|(_, s)| !s.is_empty() && s.len() <= MAX_PER_REQUEST).collect();
+    // 每一個都要先認領成功才納入；認領不到＝別人正在送，跳過。
+    let mut items = Vec::with_capacity(candidates.len());
+    for c in candidates {
+        if line_store::outbox_claim(ctx.pool, &c.0.item_id, ctx.now, false).await.map_err(db)? {
+            items.push(c);
+        }
+    }
     if items.is_empty() {
         return Ok(vec![]);
     }
+    let result = deliver_claimed(ctx, chat, &items).await;
+    // 沒送出（沒 token／失敗／沒輪到／中途出錯）的放回 waiting；已刪除或已轉人工的不受影響（只動 sending）。
+    for (r, _) in &items {
+        line_store::outbox_release(ctx.pool, &r.item_id).await.map_err(db)?;
+    }
+    result
+}
+
+async fn deliver_claimed(ctx: &Ctx<'_>, chat: &str, items: &[(OutboxRow, Vec<String>)]) -> Result<Vec<(String, Channel)>, String> {
     let total: usize = items.iter().map(|(_, s)| s.len()).sum();
     let groups: Vec<Vec<usize>> = if total <= MAX_PER_REQUEST { vec![(0..items.len()).collect()] } else { (0..items.len()).map(|i| vec![i]).collect() };
     let mut done = vec![];
@@ -354,6 +371,16 @@ async fn push_row(ctx: &Ctx<'_>, row: &OutboxRow) -> Result<bool, String> {
     if ctx.now < row.push_after {
         return Ok(false);
     }
+    if !line_store::outbox_claim(ctx.pool, &row.item_id, ctx.now, false).await.map_err(db)? {
+        return Ok(false);
+    }
+    let result = push_row_claimed(ctx, row).await;
+    // 還在 sending（等待中／失敗／出錯）就放回 waiting；已刪除或轉人工的不受影響。
+    line_store::outbox_release(ctx.pool, &row.item_id).await.map_err(db)?;
+    result
+}
+
+async fn push_row_claimed(ctx: &Ctx<'_>, row: &OutboxRow) -> Result<bool, String> {
     let is_group = line_source::is_chat_key(&row.chat);
     let to = line_source::reply_target(&row.chat).ok_or("無法判斷要回覆的 LINE 聊天室")?;
     let mut members = None;
@@ -436,19 +463,31 @@ pub async fn force_push(ctx: &Ctx<'_>, item_id: &str) -> Result<(), String> {
     if segs.is_empty() {
         return Err("回覆內容是空的".into());
     }
+    if !line_store::outbox_claim(ctx.pool, item_id, ctx.now, true).await.map_err(db)? {
+        return Err("這題正在送出中".into());
+    }
+    let result = force_push_claimed(ctx, &row, &to, &segs, is_group).await;
+    if result.is_err() {
+        // 失敗要「狀態維持原樣」：還原成認領前的狀態（可能是 needs_staff，不能一律放回 waiting）。
+        line_store::outbox_restore(ctx.pool, &row).await.map_err(db)?;
+    }
+    result
+}
+
+async fn force_push_claimed(ctx: &Ctx<'_>, row: &OutboxRow, to: &str, segs: &[String], is_group: bool) -> Result<(), String> {
     let mut members = None;
     if is_group {
         members = line_store::member_count_cached(ctx.pool, &row.chat, ctx.now, MEMBER_CACHE_TTL).await.map_err(db)?;
         if members.is_none() {
-            members = ctx.api.member_count(&to).await;
+            members = ctx.api.member_count(to).await;
             if let Some(n) = members {
                 line_store::member_count_put(ctx.pool, &row.chat, n, ctx.now).await.map_err(db)?;
             }
         }
     }
-    ctx.api.push(&to, &segs).await?;
+    ctx.api.push(to, segs).await?;
     let per = if is_group { members.unwrap_or(0) as i64 } else { 1 };
-    finalize(ctx, &row, Channel::Push, segs.len() as i64, segs.len() as i64 * per).await
+    finalize(ctx, row, Channel::Push, segs.len() as i64, segs.len() as i64 * per).await
 }
 
 /// 某聊天室剛有新 token（webhook 呼叫）：沖刷該聊天室所有 waiting。回傳實際送出的 item_id 清單。
@@ -519,11 +558,13 @@ pub async fn on_postback(ctx: &Ctx<'_>, pb: &line_source::Postback) -> Result<bo
         }
     };
     if let Some(row) = line_store::outbox_get(ctx.pool, item_id).await.map_err(db)? {
-        if row.state == "waiting" {
-            let segs = segments(&row.text);
-            if segs.is_empty() {
-                return Ok(false);
-            }
+        let segs = segments(&row.text);
+        if row.state == "waiting" && segs.is_empty() {
+            return Ok(false);
+        }
+        // 先原子認領；認領不到（別人正在送）就當作「還在處理中」往下走，不重複送。
+        if row.state == "waiting" && line_store::outbox_claim(ctx.pool, item_id, ctx.now, false).await.map_err(db)? {
+            let sent: Result<(), String> = async {
             if segs.len() <= MAX_PER_REQUEST {
                 match ctx.api.reply(token, &segs).await {
                     Ok(()) => finalize(ctx, &row, Channel::ReplyButton, segs.len() as i64, 0).await?,
@@ -543,6 +584,12 @@ pub async fn on_postback(ctx: &Ctx<'_>, pb: &line_source::Postback) -> Result<bo
                     Err(e) => log_err("點按鈕回覆", Err(e)),
                 }
             }
+            Ok(())
+            }
+            .await;
+            // 已完成的項目已刪除；還有後續的已用 outbox_put 放回 waiting；其餘（失敗）在這裡放回。
+            line_store::outbox_release(ctx.pool, item_id).await.map_err(db)?;
+            sent?;
             return Ok(true);
         }
     }
@@ -559,6 +606,8 @@ pub async fn on_postback(ctx: &Ctx<'_>, pb: &line_source::Postback) -> Result<bo
 
 /// 定時：對所有 waiting 嘗試免費 token → 到時間的依 decide_push 兜底；清舊 token。回傳狀態有變的 item_id 數。
 pub async fn tick(ctx: &Ctx<'_>) -> Result<usize, String> {
+    // 認領超過 STALE_CLAIM_SECS 視為失聯（程式當掉等），放回 waiting 讓它能再送。
+    line_store::outbox_reclaim_stale(ctx.pool, ctx.now, STALE_CLAIM_SECS).await.map_err(db)?;
     let mut changed = 0;
     let mut chats: Vec<String> = vec![];
     for r in line_store::outbox_waiting(ctx.pool).await.map_err(db)? {
@@ -764,6 +813,7 @@ mod tests {
     impl LineApi for Fake {
         async fn reply(&self, token: &str, texts: &[String]) -> Result<(), ReplyError> {
             self.calls.lock().push(Call::Reply(token.into(), texts.to_vec()));
+            tokio::task::yield_now().await; // 讓併發測試在網路呼叫處真的交錯
             self.reply_results.lock().pop_front().unwrap_or(Ok(()))
         }
         async fn reply_with_button(&self, token: &str, text: &str, label: &str, data: &str) -> Result<(), ReplyError> {
@@ -776,6 +826,7 @@ mod tests {
         }
         async fn push(&self, to: &str, texts: &[String]) -> Result<(), String> {
             self.calls.lock().push(Call::Push(to.into(), texts.to_vec()));
+            tokio::task::yield_now().await;
             self.push_result.lock().clone().unwrap_or(Ok(()))
         }
         async fn member_count(&self, _chat_id: &str) -> Option<u32> {
@@ -1457,5 +1508,136 @@ mod tests {
                 assert!(!t.contains(bad), "{t} 含有 {bad}");
             }
         }
+    }
+
+    // ───────── 送出前原子認領：併發不重複送 ─────────
+
+    fn answer_replies(api: &Fake) -> usize {
+        api.calls().iter().filter(|c| matches!(c, Call::Reply(_, t) if t == &vec!["答案".to_string()])).count()
+    }
+    async fn sent_usage(p: &SqlitePool) -> i64 {
+        line_store::usage_since(p, "0000").await.unwrap().iter().map(|u| u.messages).sum()
+    }
+
+    #[tokio::test]
+    async fn two_concurrent_flushes_send_the_same_item_only_once() {
+        let (p, api, pol) = (pool().await, Fake::default(), policy());
+        waiting(&p, &api, "i1", USER, "答案").await;
+        line_store::put_token(&p, USER, "t1", 1100).await.unwrap();
+        line_store::put_token(&p, USER, "t2", 1101).await.unwrap();
+        let c = ctx(&p, &api, &pol);
+        let (a, b) = tokio::join!(flush_chat(&c, USER), flush_chat(&c, USER));
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!(a.len() + b.len(), 1, "只有一邊送出");
+        assert_eq!(answer_replies(&api), 1);
+        assert_eq!(sent_usage(&p).await, 1, "只記一次用量");
+        assert_eq!(status(&p, "i1").await, store::DONE);
+        assert!(line_store::outbox_get(&p, "i1").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_flush_and_a_tick_running_together_send_only_once() {
+        let (p, api, pol) = (pool().await, Fake::default(), policy());
+        waiting(&p, &api, "i1", USER, "答案").await;
+        line_store::put_token(&p, USER, "t1", 1700).await.unwrap();
+        let c = Ctx { now: 1700, ..ctx(&p, &api, &pol) };
+        let (a, b) = tokio::join!(flush_chat(&c, USER), tick(&c));
+        a.unwrap();
+        b.unwrap();
+        let sends = api.calls().iter().filter(|c| matches!(c, Call::Reply(..) | Call::Push(..))).count();
+        assert_eq!(sends, 1, "{:?}", api.calls());
+        assert_eq!(sent_usage(&p).await, 1);
+        assert_eq!(status(&p, "i1").await, store::DONE);
+    }
+
+    #[tokio::test]
+    async fn a_postback_and_a_flush_running_together_deliver_the_answer_once() {
+        let (p, api, pol) = (pool().await, Fake::default(), policy());
+        waiting(&p, &api, "i1", USER, "答案").await;
+        line_store::put_token(&p, USER, "t1", 1100).await.unwrap();
+        let c = ctx(&p, &api, &pol);
+        let pb = pb_user("pt", "p=i1");
+        let (a, b) = tokio::join!(flush_chat(&c, USER), on_postback(&c, &pb));
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(answer_replies(&api), 1, "{:?}", api.calls());
+        assert_eq!(sent_usage(&p).await, 1);
+        assert_eq!(status(&p, "i1").await, store::DONE);
+    }
+
+    #[tokio::test]
+    async fn two_concurrent_postbacks_deliver_the_answer_once() {
+        let (p, api, pol) = (pool().await, Fake::default(), policy());
+        waiting(&p, &api, "i1", USER, "答案").await;
+        let c = ctx(&p, &api, &pol);
+        let (pa, pb) = (pb_user("pa", "p=i1"), pb_user("pb", "p=i1"));
+        let (a, b) = tokio::join!(on_postback(&c, &pa), on_postback(&c, &pb));
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(answer_replies(&api), 1, "{:?}", api.calls());
+        assert_eq!(sent_usage(&p).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_free_reply_puts_the_item_back_to_waiting_not_sending() {
+        let (p, api, pol) = (pool().await, Fake::default(), policy());
+        waiting(&p, &api, "i1", USER, "答案").await;
+        line_store::put_token(&p, USER, "t1", 1100).await.unwrap();
+        api.reply_results.lock().push_back(Err(ReplyError::Other("boom".into())));
+        flush_chat(&ctx(&p, &api, &pol), USER).await.unwrap();
+        let r = line_store::outbox_get(&p, "i1").await.unwrap().unwrap();
+        assert_eq!((r.state.as_str(), r.tries), ("waiting", 1));
+    }
+
+    #[tokio::test]
+    async fn items_not_reached_after_a_missing_token_are_released_too() {
+        let (p, api, pol) = (pool().await, Fake::default(), policy());
+        waiting(&p, &api, "i1", USER, "答案").await;
+        // 沒有 token：認領後送不出去，必須放回。
+        flush_chat(&ctx(&p, &api, &pol), USER).await.unwrap();
+        assert_eq!(line_store::outbox_get(&p, "i1").await.unwrap().unwrap().state, "waiting");
+    }
+
+    #[tokio::test]
+    async fn a_failed_push_puts_the_item_back_to_waiting_and_a_postback_failure_too() {
+        let (p, api, pol) = (pool().await, Fake::default(), policy());
+        waiting(&p, &api, "i1", USER, "答案").await;
+        *api.push_result.lock() = Some(Err("HTTP 500".into()));
+        tick(&Ctx { now: 1700, ..ctx(&p, &api, &pol) }).await.unwrap();
+        let r = line_store::outbox_get(&p, "i1").await.unwrap().unwrap();
+        assert_eq!((r.state.as_str(), r.tries), ("waiting", 1));
+        api.reply_results.lock().push_back(Err(ReplyError::InvalidToken));
+        on_postback(&ctx(&p, &api, &pol), &pb_user("pt", "p=i1")).await.unwrap();
+        assert_eq!(line_store::outbox_get(&p, "i1").await.unwrap().unwrap().state, "waiting");
+    }
+
+    #[tokio::test]
+    async fn a_failed_force_push_restores_a_needs_staff_row_and_a_waiting_row() {
+        let (p, api, pol) = (pool().await, Fake::default(), policy());
+        waiting(&p, &api, "i1", USER, "答案").await;
+        line_store::outbox_set_state(&p, "i1", "needs_staff", "", 0, "群組太大").await.unwrap();
+        *api.push_result.lock() = Some(Err("HTTP 500".into()));
+        assert!(force_push(&ctx(&p, &api, &pol), "i1").await.is_err());
+        let r = line_store::outbox_get(&p, "i1").await.unwrap().unwrap();
+        assert_eq!((r.state.as_str(), r.note.as_str()), ("needs_staff", "群組太大"));
+        line_store::outbox_set_state(&p, "i1", "waiting", "", 0, "").await.unwrap();
+        assert!(force_push(&ctx(&p, &api, &pol), "i1").await.is_err());
+        assert_eq!(line_store::outbox_get(&p, "i1").await.unwrap().unwrap().state, "waiting");
+    }
+
+    #[tokio::test]
+    async fn a_claimed_item_is_skipped_and_a_stale_claim_is_reclaimed_by_tick() {
+        let (p, api, pol) = (pool().await, Fake::default(), policy());
+        waiting(&p, &api, "i1", USER, "答案").await;
+        assert!(line_store::outbox_claim(&p, "i1", 1000, false).await.unwrap());
+        line_store::put_token(&p, USER, "t1", 1100).await.unwrap();
+        // 別人認領中：不送。
+        tick(&ctx(&p, &api, &pol)).await.unwrap();
+        assert!(api.calls().is_empty());
+        assert_eq!(line_store::outbox_get(&p, "i1").await.unwrap().unwrap().state, "sending");
+        // 認領超過 120 秒：tick 放回並送出。
+        tick(&Ctx { now: 1121, ..ctx(&p, &api, &pol) }).await.unwrap();
+        assert_eq!(status(&p, "i1").await, store::DONE);
+        assert_eq!(answer_replies(&api), 1);
     }
 }
