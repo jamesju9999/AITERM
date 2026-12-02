@@ -59,3 +59,22 @@ LINE 的埠號（`GlobalConfig.line_port`）、Channel secret（`line_channel_se
 ## 不納入
 
 改變 AI 診斷與專案資料夾派送流程（本來就是每專案獨立）；其他管道（Email、Telegram）。
+
+## 實作紀錄（2026-12-02）與實機驗證清單
+
+**已實作並通過自動化測試（整個 workspace 全量）：** 頻道清單（`line_channels.rs`）、專案欄位 `line_channel`、送達核心與資料表的頻道維度（含舊資料庫遷移）、webhook 同埠多路徑（`/line/webhook` ＝ default、`/line/webhook/{id}`）、每頻道自己的 secret 驗簽章與候選專案限縮、頻道狀態與憑證測試、server 管理 API（`/v1/line/channels…`）、桌面命令（含連到 server 的 remote 模式）、設定畫面的頻道管理與專案的頻道選擇。
+
+**與計畫不同之處**
+1. 憑證相關桌面命令的 `channel` 參數是 `Option<String>`（Tauri 對缺少的 `String` 參數會直接拒絕），省略或空字串＝default。前端 `intakeLineSetCredentials(secret, token, channel?)`，`channel` 為第三個可選參數，只有非空時才帶進 invoke，所以 default 呼叫與舊版完全相同。
+2. `listening` 的語意是「伺服器在跑 ∧ 頻道啟用 ∧ 已設 secret」。
+3. `/line/webhook/default` 回 404（`default` 是保留字，只走舊路徑）。
+4. 名稱快取（`line_names`）與未知來源（`line_unknown`）仍是全域，沒有頻道維度（同一個 userId 在不同頻道的名稱可能共用）。
+5. `PATCH` 不存在的頻道回 400（核心回的是一般 Err），`POST …/test` 不存在的頻道回 404。
+6. 前端只從 `intakeLineStatus().line_channels` 讀頻道，`intakeLineChannels()` 包裝存在但畫面沒用到。
+
+**尚未實機驗證（需要兩個 LINE 官方帳號）**
+1. 兩個官方帳號各填 `…/line/webhook` 與 `…/line/webhook/<id>`，LINE 後台的 Verify 都回 200。
+2. 各自傳訊息進對應專案、回覆用對應帳號（確認 Authorization 用的是各自 token）。
+3. 同一個人同時加了兩個屬於同一 provider 的官方帳號時，token 池不混用。
+4. 刪除使用中的頻道被拒並列出專案名稱。
+5. 舊的單一帳號安裝升級後不用任何操作、行為不變（建議在備份過的資料庫上驗證 `init` 的資料表遷移）。
