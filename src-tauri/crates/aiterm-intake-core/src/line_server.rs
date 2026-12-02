@@ -98,9 +98,19 @@ async fn handle(st: &LineState, cands: &[Candidate], parsed: line_source::Parsed
         // 先路由、再記 token 並沖刷：同一則事件的 token 也能送出「剛好已有草稿」的回覆。
         // 沒設憑證就只記錄不沖刷（沖刷只會白白用掉 token 與重試次數）。
         if let (Some(chat), Some(token)) = (token_chat, ev.reply_token.as_deref()) {
-            line_store::put_token(&st.pool, &chat, token, now).await?;
+            let ctx = crate::line_delivery::Ctx { pool: &st.pool, api: st.api.as_ref(), policy: &policy, usage_pct: None, now };
+            // 新題目：用這個（最新鮮的）token 免費回「已收到」＋按鈕；用掉的 token 不進池。
+            let mut spent = false;
+            if let (Ingested::Queued(item_id), true) = (&result, st.token.is_some()) {
+                match crate::line_delivery::ack_if_needed(&ctx, item_id, &chat, token).await {
+                    Ok(s) => spent = s,
+                    Err(e) => log::warn!("intake: LINE 送出「已收到」失敗：{e}"),
+                }
+            }
+            if !spent {
+                line_store::put_token(&st.pool, &chat, token, now).await?;
+            }
             if st.token.is_some() {
-                let ctx = crate::line_delivery::Ctx { pool: &st.pool, api: st.api.as_ref(), policy: &policy, usage_pct: None, now };
                 match crate::line_delivery::flush_chat(&ctx, &chat).await {
                     Ok(sent) => changed |= !sent.is_empty(),
                     Err(e) => log::warn!("intake: LINE 沖刷待送回覆失敗：{e}"),
@@ -558,5 +568,97 @@ mod tests {
     fn group_text_with_token(id: &str, text: &str, reply_token: &str) -> String {
         let now_ms = chrono::Utc::now().timestamp_millis();
         format!(r#"{{"events":[{{"type":"message","replyToken":"{reply_token}","timestamp":{now_ms},"source":{{"type":"group","groupId":"{GROUP}","userId":"{MEMBER}"}},"message":{{"type":"text","id":"{id}","text":"{text}"}}}}]}}"#)
+    }
+
+    // ───────── 第二期：已收到＋按鈕 ─────────
+
+    async fn enable_ack(pool: &SqlitePool) {
+        let mut g = crate::config::load_global(pool).await;
+        g.line_ack_with_button = true;
+        crate::config::save_global(pool, &g).await.unwrap();
+    }
+    async fn reply_bodies(server: &MockServer) -> Vec<serde_json::Value> {
+        server.received_requests().await.unwrap().iter().filter(|r| r.url.path() == "/v2/bot/message/reply").map(|r| serde_json::from_slice(&r.body).unwrap()).collect()
+    }
+    async fn mount_reply_ok(server: &MockServer) {
+        Mock::given(method("POST")).and(path("/v2/bot/message/reply")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({}))).mount(server).await;
+    }
+
+    #[tokio::test]
+    async fn with_the_switch_off_no_ack_is_sent_and_the_token_is_pooled() {
+        let server = MockServer::start().await;
+        mount_reply_ok(&server).await;
+        let (r, pool, _) = app_with(Some("tok".into()), server.uri()).await;
+        assert_eq!(signed(&r, &text_event_with_token("1", "電腦壞了", "rt-1")).await, StatusCode::OK);
+        assert_eq!(store::list_items(&pool, "", None).await.unwrap().len(), 1);
+        assert!(reply_bodies(&server).await.is_empty());
+        assert_eq!(line_store::take_fresh_token(&pool, &ukey(), chrono::Utc::now().timestamp(), 55).await.unwrap().as_deref(), Some("rt-1"));
+    }
+
+    #[tokio::test]
+    async fn a_new_question_gets_one_free_ack_with_a_postback_button_and_its_token_is_spent() {
+        let server = MockServer::start().await;
+        mount_reply_ok(&server).await;
+        let (r, pool, _) = app_with(Some("tok".into()), server.uri()).await;
+        enable_ack(&pool).await;
+        assert_eq!(signed(&r, &text_event_with_token("1", "電腦壞了", "rt-1")).await, StatusCode::OK);
+        let items = store::list_items(&pool, "", None).await.unwrap();
+        assert_eq!(items.len(), 1);
+        let bodies = reply_bodies(&server).await;
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["replyToken"], "rt-1");
+        let m = &bodies[0]["messages"][0];
+        assert_eq!(m["text"], crate::line_delivery::ACK_TEXT);
+        let a = &m["quickReply"]["items"][0]["action"];
+        assert_eq!((a["type"].as_str(), a["label"].as_str(), a["data"].as_str()), (Some("postback"), Some("查看回覆"), Some(format!("p={}", items[0].id).as_str())));
+        assert!(line_store::ack_exists(&pool, &items[0].id).await.unwrap());
+        assert!(line_store::take_fresh_token(&pool, &ukey(), chrono::Utc::now().timestamp(), 55).await.unwrap().is_none(), "用掉的 token 不可再被取用");
+        // LINE 重送同一則（新 token）：不是新題目，不再送 ack，token 照常入池。
+        assert_eq!(signed(&r, &text_event_with_token("1", "電腦壞了", "rt-2")).await, StatusCode::OK);
+        assert_eq!(reply_bodies(&server).await.len(), 1, "每題只送一次");
+        assert_eq!(line_store::take_fresh_token(&pool, &ukey(), chrono::Utc::now().timestamp(), 55).await.unwrap().as_deref(), Some("rt-2"));
+    }
+
+    #[tokio::test]
+    async fn an_invalid_token_does_not_stop_the_item_from_being_queued_and_is_not_retried() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/v2/bot/message/reply")).respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({"message":"Invalid reply token"}))).mount(&server).await;
+        let (r, pool, _) = app_with(Some("tok".into()), server.uri()).await;
+        enable_ack(&pool).await;
+        assert_eq!(signed(&r, &text_event_with_token("1", "電腦壞了", "rt-1")).await, StatusCode::OK);
+        assert_eq!(store::list_items(&pool, "", None).await.unwrap().len(), 1);
+        assert_eq!(reply_bodies(&server).await.len(), 1);
+        assert!(line_store::take_fresh_token(&pool, &ukey(), chrono::Utc::now().timestamp(), 55).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_group_mention_gets_the_ack_too() {
+        let server = MockServer::start().await;
+        mount_reply_ok(&server).await;
+        let (r, pool, _) = app_with(Some("tok".into()), server.uri()).await;
+        allow_group(&pool).await;
+        enable_ack(&pool).await;
+        // 沒 @ 只是記錄，不送 ack、token 入池。
+        assert_eq!(signed(&r, &group_text_with_token("1", "電腦開不了機", "rt-a")).await, StatusCode::OK);
+        assert!(reply_bodies(&server).await.is_empty());
+        let body = group_text_with_token("2", "請看一下", "rt-b").replace(r#""text":"請看一下""#, r#""text":"@AI 請看一下","mention":{"mentionees":[{"index":0,"length":3,"type":"user","isSelf":true}]}"#);
+        assert_eq!(signed(&r, &body).await, StatusCode::OK);
+        let items = store::list_items(&pool, "", None).await.unwrap();
+        assert_eq!(items.len(), 1);
+        let bodies = reply_bodies(&server).await;
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["replyToken"], "rt-b");
+        assert_eq!(bodies[0]["messages"][0]["quickReply"]["items"][0]["action"]["data"], format!("p={}", items[0].id));
+        assert_eq!(line_store::take_fresh_token(&pool, &gkey(), chrono::Utc::now().timestamp(), 55).await.unwrap().as_deref(), Some("rt-a"), "只有 rt-b 被用掉");
+    }
+
+    #[tokio::test]
+    async fn without_credentials_no_ack_is_attempted_even_when_enabled() {
+        let (r, pool, _) = app().await;
+        enable_ack(&pool).await;
+        assert_eq!(signed(&r, &text_event_with_token("1", "電腦壞了", "rt-1")).await, StatusCode::OK);
+        assert_eq!(store::list_items(&pool, "", None).await.unwrap().len(), 1);
+        let items = store::list_items(&pool, "", None).await.unwrap();
+        assert!(!line_store::ack_exists(&pool, &items[0].id).await.unwrap());
     }
 }

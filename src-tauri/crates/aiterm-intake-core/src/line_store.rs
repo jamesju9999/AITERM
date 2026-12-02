@@ -32,6 +32,7 @@ pub async fn init(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         "CREATE INDEX IF NOT EXISTS idx_line_tokens_chat ON line_tokens(chat, received_at)",
         "CREATE TABLE IF NOT EXISTS line_outbox (item_id TEXT PRIMARY KEY NOT NULL, chat TEXT NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'waiting', channel TEXT NOT NULL DEFAULT '', push_after INTEGER NOT NULL, ack_sent INTEGER NOT NULL DEFAULT 0, cost_estimate INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '')",
         "CREATE TABLE IF NOT EXISTS line_members (chat TEXT PRIMARY KEY NOT NULL, count INTEGER NOT NULL, fetched_at INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS line_acks (item_id TEXT PRIMARY KEY NOT NULL, sent_at INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS line_usage (day TEXT NOT NULL, chat TEXT NOT NULL, channel TEXT NOT NULL, messages INTEGER NOT NULL DEFAULT 0, est_cost INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, chat, channel))",
     ] {
         sqlx::query(q).execute(pool).await?;
@@ -314,6 +315,15 @@ pub async fn usage_since(pool: &SqlitePool, day_from: &str) -> Result<Vec<UsageR
     sqlx::query_as("SELECT day, chat, channel, messages, est_cost FROM line_usage WHERE day >= ? ORDER BY day, chat, channel").bind(day_from).fetch_all(pool).await
 }
 
+/// 記下這題已送過「已收到」。回傳是否為第一次（`true`＝這次才新增，呼叫端該送）。
+pub async fn ack_mark(pool: &SqlitePool, item_id: &str, now: i64) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query("INSERT OR IGNORE INTO line_acks (item_id, sent_at) VALUES (?, ?)").bind(item_id).bind(now).execute(pool).await?.rows_affected() > 0)
+}
+
+pub async fn ack_exists(pool: &SqlitePool, item_id: &str) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM line_acks WHERE item_id = ?").bind(item_id).fetch_one(pool).await? > 0)
+}
+
 /// line_messages 中該聊天室我方送出（outgoing=1）且 ts >= since_ts 的則數。
 pub async fn count_outgoing_today(pool: &SqlitePool, chat: &str, since_ts: i64) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar("SELECT COUNT(*) FROM line_messages WHERE chat = ? AND outgoing = 1 AND ts >= ?").bind(chat).bind(since_ts).fetch_one(pool).await
@@ -331,6 +341,18 @@ mod tests {
     }
     fn msg<'a>(chat: &'a str, id: &'a str, ts: i64, text: &'a str) -> NewMessage<'a> {
         NewMessage { chat, msg_id: id, user_id: "u1", name: "小明", text, ts, outgoing: false }
+    }
+
+    #[tokio::test]
+    async fn ack_mark_is_true_only_the_first_time_per_item() {
+        let p = pool().await;
+        assert!(!ack_exists(&p, "i1").await.unwrap());
+        assert!(ack_mark(&p, "i1", 100).await.unwrap());
+        assert!(ack_exists(&p, "i1").await.unwrap());
+        assert!(!ack_mark(&p, "i1", 200).await.unwrap(), "第二次不再新增");
+        assert!(ack_mark(&p, "i2", 100).await.unwrap(), "別題各自獨立");
+        let at: i64 = sqlx::query_scalar("SELECT sent_at FROM line_acks WHERE item_id = 'i1'").fetch_one(&p).await.unwrap();
+        assert_eq!(at, 100, "保留第一次的時間");
     }
 
     #[tokio::test]

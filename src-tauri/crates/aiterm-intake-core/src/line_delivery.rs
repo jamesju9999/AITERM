@@ -42,6 +42,8 @@ pub struct Quota {
 pub trait LineApi: Send + Sync {
     /// 用 replyToken 送最多 5 個文字物件（呼叫端已切段／合併）。400「Invalid reply token」要回 `InvalidToken`。
     async fn reply(&self, token: &str, texts: &[String]) -> Result<(), ReplyError>;
+    /// 用 replyToken 送一則文字，附一個 quick reply 的 postback 按鈕（`data` 上限 300、`label` 上限 20 字元）。
+    async fn reply_with_button(&self, token: &str, text: &str, button_label: &str, postback_data: &str) -> Result<(), ReplyError>;
     /// push 到 `to`（已切段，≤5 個物件）。
     async fn push(&self, to: &str, texts: &[String]) -> Result<(), String>;
     /// group 或 room（依 id 開頭 C／R）。
@@ -90,6 +92,9 @@ impl LineApi for NoCredentialsApi {
     async fn reply(&self, _token: &str, _texts: &[String]) -> Result<(), ReplyError> {
         Err(ReplyError::Other(NO_CREDENTIALS.into()))
     }
+    async fn reply_with_button(&self, _token: &str, _text: &str, _label: &str, _data: &str) -> Result<(), ReplyError> {
+        Err(ReplyError::Other(NO_CREDENTIALS.into()))
+    }
     async fn push(&self, _to: &str, _texts: &[String]) -> Result<(), String> {
         Err(NO_CREDENTIALS.into())
     }
@@ -133,22 +138,22 @@ impl HttpLineApi {
 impl LineApi for HttpLineApi {
     async fn reply(&self, token: &str, texts: &[String]) -> Result<(), ReplyError> {
         let messages: Vec<_> = texts.iter().map(|t| serde_json::json!({ "type": "text", "text": t })).collect();
-        let res = reqwest::Client::new()
-            .post(format!("{}/v2/bot/message/reply", self.base))
-            .bearer_auth(&self.token)
-            .json(&serde_json::json!({ "replyToken": token, "messages": messages }))
-            .send()
-            .await
-            .map_err(|e| ReplyError::Other(format!("LINE reply 失敗：{e}")))?;
-        let status = res.status();
-        if status.is_success() {
-            return Ok(());
+        self.post_reply(token, messages).await
+    }
+
+    async fn reply_with_button(&self, token: &str, text: &str, button_label: &str, postback_data: &str) -> Result<(), ReplyError> {
+        if button_label.chars().count() > BUTTON_LABEL_MAX {
+            return Err(ReplyError::Other(format!("按鈕文字超過 {BUTTON_LABEL_MAX} 字元")));
         }
-        let detail = res.json::<serde_json::Value>().await.ok().and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_string)).unwrap_or_default();
-        if status.as_u16() == 400 && detail.to_lowercase().contains("invalid reply token") {
-            return Err(ReplyError::InvalidToken);
+        if postback_data.chars().count() > POSTBACK_DATA_MAX {
+            return Err(ReplyError::Other(format!("postback data 超過 {POSTBACK_DATA_MAX} 字元")));
         }
-        Err(ReplyError::Other(format!("LINE reply 失敗：HTTP {status} {detail}").trim_end().to_string()))
+        let message = serde_json::json!({
+            "type": "text",
+            "text": text,
+            "quickReply": { "items": [{ "type": "action", "action": { "type": "postback", "label": button_label, "data": postback_data, "displayText": button_label } }] }
+        });
+        self.post_reply(token, vec![message]).await
     }
 
     async fn push(&self, to: &str, texts: &[String]) -> Result<(), String> {
@@ -176,6 +181,30 @@ impl LineApi for HttpLineApi {
 
     async fn consumption(&self) -> Option<u64> {
         self.get_json("/v2/bot/message/quota/consumption").await?.get("totalUsage")?.as_u64()
+    }
+}
+
+const BUTTON_LABEL_MAX: usize = 20;
+const POSTBACK_DATA_MAX: usize = 300;
+
+impl HttpLineApi {
+    async fn post_reply(&self, token: &str, messages: Vec<serde_json::Value>) -> Result<(), ReplyError> {
+        let res = reqwest::Client::new()
+            .post(format!("{}/v2/bot/message/reply", self.base))
+            .bearer_auth(&self.token)
+            .json(&serde_json::json!({ "replyToken": token, "messages": messages }))
+            .send()
+            .await
+            .map_err(|e| ReplyError::Other(format!("LINE reply 失敗：{e}")))?;
+        let status = res.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let detail = res.json::<serde_json::Value>().await.ok().and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_string)).unwrap_or_default();
+        if status.as_u16() == 400 && detail.to_lowercase().contains("invalid reply token") {
+            return Err(ReplyError::InvalidToken);
+        }
+        Err(ReplyError::Other(format!("LINE reply 失敗：HTTP {status} {detail}").trim_end().to_string()))
     }
 }
 
@@ -415,6 +444,32 @@ pub async fn flush_chat(ctx: &Ctx<'_>, chat: &str) -> Result<Vec<String>, String
     Ok(deliver_free(ctx, chat).await?.into_iter().map(|(id, _)| id).collect())
 }
 
+/// 第二期按鈕上的文字與 postback 資料格式。這幾句是唯一會出現在 LINE 的系統文字；不含任何用量／額度資訊。
+pub const ACK_TEXT: &str = "已收到，處理完成後請點下方按鈕查看回覆";
+pub const BUTTON_LABEL: &str = "查看回覆";
+pub const BUTTON_DATA_PREFIX: &str = "p=";
+
+pub fn button_data(item_id: &str) -> String {
+    format!("{BUTTON_DATA_PREFIX}{item_id}")
+}
+
+/// 新題目入列後呼叫：開關開啟且這題還沒送過，就用這則事件的 token 免費 reply「已收到」＋按鈕。
+/// 回傳 `true`＝這個 token 已被使用（成功或失敗都不重試），呼叫端不可再把它放進 token 池。
+pub async fn ack_if_needed(ctx: &Ctx<'_>, item_id: &str, chat: &str, reply_token: &str) -> Result<bool, String> {
+    if !ctx.policy.ack_with_button {
+        return Ok(false);
+    }
+    if !line_store::ack_mark(ctx.pool, item_id, ctx.now).await.map_err(db)? {
+        return Ok(false);
+    }
+    // 即使它碰巧在池裡也先標成已用，避免被 `take_fresh_token` 重複取走。
+    line_store::mark_token_used(ctx.pool, chat, reply_token).await.map_err(db)?;
+    if let Err(e) = ctx.api.reply_with_button(reply_token, ACK_TEXT, BUTTON_LABEL, &button_data(item_id)).await {
+        log::debug!("intake: LINE 「已收到」按鈕送出失敗（不重試）：{e:?}");
+    }
+    Ok(true)
+}
+
 /// 定時：對所有 waiting 嘗試免費 token → 到時間的依 decide_push 兜底；清舊 token。回傳狀態有變的 item_id 數。
 pub async fn tick(ctx: &Ctx<'_>) -> Result<usize, String> {
     let mut changed = 0;
@@ -596,6 +651,8 @@ mod tests {
     enum Call {
         Reply(String, Vec<String>),
         Push(String, Vec<String>),
+        /// (token, text, label, data)
+        Button(String, String, String, String),
     }
 
     #[derive(Default)]
@@ -618,6 +675,10 @@ mod tests {
     impl LineApi for Fake {
         async fn reply(&self, token: &str, texts: &[String]) -> Result<(), ReplyError> {
             self.calls.lock().push(Call::Reply(token.into(), texts.to_vec()));
+            self.reply_results.lock().pop_front().unwrap_or(Ok(()))
+        }
+        async fn reply_with_button(&self, token: &str, text: &str, label: &str, data: &str) -> Result<(), ReplyError> {
+            self.calls.lock().push(Call::Button(token.into(), text.into(), label.into(), data.into()));
             self.reply_results.lock().pop_front().unwrap_or(Ok(()))
         }
         async fn push(&self, to: &str, texts: &[String]) -> Result<(), String> {
@@ -987,6 +1048,9 @@ mod tests {
         async fn reply(&self, _: &str, _: &[String]) -> Result<(), ReplyError> {
             Ok(())
         }
+        async fn reply_with_button(&self, _: &str, _: &str, _: &str, _: &str) -> Result<(), ReplyError> {
+            Ok(())
+        }
         async fn push(&self, _: &str, _: &[String]) -> Result<(), String> {
             Ok(())
         }
@@ -1110,5 +1174,50 @@ mod tests {
         // 序列化後的欄位名稱就是前端要讀的。
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert!(v["usage"]["pct"].is_number() && v["outbox"].is_array() && v["top_chats"].is_array());
+    }
+
+    // ───────── 第二期：ack_if_needed ─────────
+
+    fn button(token: &str, text: &str, data: &str) -> Call {
+        Call::Button(token.into(), text.into(), "查看回覆".into(), data.into())
+    }
+
+    #[tokio::test]
+    async fn ack_is_sent_once_per_item_and_only_when_enabled() {
+        let (p, api) = (pool().await, Fake::default());
+        let off = Policy { ack_with_button: false, ..policy() };
+        let ctx = Ctx { pool: &p, api: &api, policy: &off, usage_pct: None, now: 1000 };
+        assert!(!ack_if_needed(&ctx, "i1", USER, "t1").await.unwrap(), "關閉時不用 token");
+        assert!(api.calls().is_empty());
+        assert!(!line_store::ack_exists(&p, "i1").await.unwrap(), "關閉時不記錄");
+        let on = policy();
+        let ctx = Ctx { pool: &p, api: &api, policy: &on, usage_pct: None, now: 1000 };
+        assert!(ack_if_needed(&ctx, "i1", USER, "t1").await.unwrap());
+        assert_eq!(api.calls(), vec![button("t1", ACK_TEXT, "p=i1")]);
+        assert!(!ack_if_needed(&ctx, "i1", USER, "t2").await.unwrap(), "同一題第二次不再送、token 沒用掉");
+        assert_eq!(api.calls().len(), 1);
+        assert!(ack_if_needed(&ctx, "i2", USER, "t3").await.unwrap(), "別題各自送一次");
+        assert_eq!(api.calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_ack_is_not_retried_and_does_not_error() {
+        let (p, api, pol) = (pool().await, Fake::default(), policy());
+        api.reply_results.lock().push_back(Err(ReplyError::InvalidToken));
+        api.reply_results.lock().push_back(Err(ReplyError::Other("boom".into())));
+        let ctx = Ctx { pool: &p, api: &api, policy: &pol, usage_pct: None, now: 1000 };
+        assert!(ack_if_needed(&ctx, "i1", USER, "t1").await.unwrap());
+        assert!(ack_if_needed(&ctx, "i2", USER, "t2").await.unwrap());
+        assert!(!ack_if_needed(&ctx, "i1", USER, "t3").await.unwrap());
+        assert_eq!(api.calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_token_spent_on_an_ack_is_marked_used_in_the_pool() {
+        let (p, api, pol) = (pool().await, Fake::default(), policy());
+        line_store::put_token(&p, USER, "t1", 1000).await.unwrap();
+        let ctx = Ctx { pool: &p, api: &api, policy: &pol, usage_pct: None, now: 1001 };
+        assert!(ack_if_needed(&ctx, "i1", USER, "t1").await.unwrap());
+        assert!(line_store::take_fresh_token(&p, USER, 1001, TOKEN_TTL_SECS).await.unwrap().is_none());
     }
 }

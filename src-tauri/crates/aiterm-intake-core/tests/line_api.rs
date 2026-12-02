@@ -93,3 +93,48 @@ async fn consumption_total_usage() {
     Mock::given(method("GET")).and(path("/v2/bot/message/quota/consumption")).and(header("authorization", "Bearer tok")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"totalUsage":500}))).mount(&s).await;
     assert_eq!(api(&s).consumption().await, Some(500));
 }
+
+#[tokio::test]
+async fn reply_with_button_sends_text_with_one_postback_quick_reply() {
+    let s = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v2/bot/message/reply"))
+        .and(header("authorization", "Bearer tok"))
+        .and(body_partial_json(serde_json::json!({
+            "replyToken": "rt",
+            "messages": [{
+                "type": "text",
+                "text": "已收到",
+                "quickReply": { "items": [{ "type": "action", "action": { "type": "postback", "label": "查看回覆", "data": "p=item1", "displayText": "查看回覆" } }] }
+            }]
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .expect(1)
+        .mount(&s)
+        .await;
+    api(&s).reply_with_button("rt", "已收到", "查看回覆", "p=item1").await.unwrap();
+    let reqs = s.received_requests().await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(body["messages"][0]["quickReply"]["items"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn reply_with_button_refuses_oversized_label_or_data_without_calling_line() {
+    let s = MockServer::start().await;
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200)).expect(0).mount(&s).await;
+    let a = api(&s);
+    assert!(matches!(a.reply_with_button("rt", "x", &"字".repeat(21), "p=1").await, Err(ReplyError::Other(_))));
+    assert!(matches!(a.reply_with_button("rt", "x", &"字".repeat(20), &"d".repeat(301)).await, Err(ReplyError::Other(_))));
+    // 剛好在上限內可以送（另開一個伺服器，因為上面的 expect(0)）。
+    let s2 = MockServer::start().await;
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({}))).expect(1).mount(&s2).await;
+    api(&s2).reply_with_button("rt", "x", &"字".repeat(20), &"d".repeat(300)).await.unwrap();
+}
+
+#[tokio::test]
+async fn reply_with_button_400_invalid_token_is_distinguished() {
+    let s = MockServer::start().await;
+    Mock::given(method("POST")).and(path("/v2/bot/message/reply")).respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({"message":"Invalid reply token"}))).mount(&s).await;
+    assert_eq!(api(&s).reply_with_button("rt", "x", "查看回覆", "p=1").await, Err(ReplyError::InvalidToken));
+}
