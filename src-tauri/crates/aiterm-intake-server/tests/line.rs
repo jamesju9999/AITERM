@@ -238,3 +238,36 @@ async fn the_status_shows_usage_waiting_replies_and_top_chats_without_leaking_cr
     assert_eq!(status["top_chats"][0]["chat"], sender.as_str());
     assert_eq!(status["top_chats"][0]["push"], 2);
 }
+
+#[tokio::test]
+async fn sending_again_an_item_that_needs_staff_pushes_it_right_away() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let line = MockServer::start().await;
+    Mock::given(method("POST")).and(path("/v2/bot/message/push")).respond_with(ResponseTemplate::new(200).set_body_json(json!({}))).expect(1).mount(&line).await;
+    let srv = TestServer::start().await;
+    *srv.state().line_api_base.lock() = line.uri();
+    let mut g = aiterm_intake_core::config::load_global(&srv.state().pools.intake).await;
+    g.line_push_after_secs = 0;
+    g.line_group_push_max_members = 0; // 群組不 push → 第一次寄出會轉人員處理
+    aiterm_intake_core::config::save_global(&srv.state().pools.intake, &g).await.unwrap();
+    let admin = srv.paired("小華", Role::Admin).await;
+    let (id, _) = group_draft(&srv, &admin).await;
+    admin.request(Method::POST, &format!("/v1/items/{id}/reply"), None).await.unwrap();
+    assert_eq!(status_of(&admin, &id).await, "draft");
+    assert_eq!(aiterm_intake_core::line_store::outbox_get(&srv.state().pools.intake, &id).await.unwrap().unwrap().state, "needs_staff");
+    admin.request(Method::POST, &format!("/v1/items/{id}/reply"), None).await.unwrap();
+    assert_eq!(status_of(&admin, &id).await, "done");
+    assert!(aiterm_intake_core::line_store::outbox_get(&srv.state().pools.intake, &id).await.unwrap().is_none());
+}
+
+async fn group_draft(srv: &TestServer, admin: &aiterm_intake_client::api::Api) -> (String, String) {
+    use aiterm_intake_core::rules::Level;
+    use aiterm_intake_core::store::{self, NewItem};
+    let pid = srv.project("甲").await;
+    let sender = format!("line:{}", GROUP.to_lowercase());
+    let item = store::insert_item(&srv.state().pools.intake, NewItem { project_id: &pid, id: None, source: "line", sender: &sender, level: Level::External, subject: "問題", body: "內容", message_id: "m-g2", status: store::DRAFT }).await.unwrap().unwrap();
+    admin.request(Method::PUT, "/v1/secrets/line_channel_access_token", Some(json!({"value":"TOKEN"}))).await.unwrap();
+    admin.request(Method::PUT, &format!("/v1/items/{}/draft", item.id), Some(json!({"draft":"答案"}))).await.unwrap();
+    (item.id, sender)
+}

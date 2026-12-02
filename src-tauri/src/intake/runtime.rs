@@ -484,6 +484,10 @@ async fn line_send(pool: &sqlx::SqlitePool, api_base: &str, token: String, sende
     // 用量只影響群組的 push 決定；私訊不必為此問 LINE。
     let usage_pct = if super::line_source::is_chat_key(sender) { ld::refresh_usage(pool, &api, &policy, now, false).await.pct } else { None };
     let ctx = ld::Ctx { pool, api: &api, policy: &policy, usage_pct, now };
+    // 已在「需人員處理」的項目再按一次寄出＝人員決定立即用 push 送出（會扣額度）。
+    if super::line_store::outbox_get(pool, item_id).await.map_err(|e| e.to_string())?.is_some_and(|r| r.state == "needs_staff") {
+        return ld::force_push(&ctx, item_id).await;
+    }
     match ld::enqueue(&ctx, item_id, sender, &text).await? {
         Outcome::Delivered(_) | Outcome::Queued => {}
         Outcome::NeedsStaff(why) => store::set_error(pool, item_id, &format!("需人員處理：{why}")).await.map_err(|e| e.to_string())?,
@@ -1045,6 +1049,25 @@ mod line_delivery_wiring_tests {
         let it = store::get_item(&pool, "g1").await.unwrap().unwrap();
         assert_eq!(it.status, store::DRAFT);
         assert!(it.error.unwrap_or_default().contains("需人員處理"), "要把原因留給人員");
+    }
+
+    #[tokio::test]
+    async fn sending_again_an_item_that_needs_staff_pushes_it_right_away() {
+        let line = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/v2/bot/message/push")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({}))).expect(1).mount(&line).await;
+        let pool = pool_with_draft("g1", GROUP).await;
+        let mut g = config::load_global(&pool).await;
+        g.line_push_after_secs = 0;
+        g.line_group_push_max_members = 0;
+        config::save_global(&pool, &g).await.unwrap();
+        line_send(&pool, &line.uri(), "tok".into(), GROUP, "g1", "答案").await.unwrap();
+        assert_eq!(super::super::line_store::outbox_get(&pool, "g1").await.unwrap().unwrap().state, "needs_staff");
+        let pushes = |reqs: Vec<wiremock::Request>| reqs.iter().filter(|r| r.method.as_str() == "POST" && r.url.path() == "/v2/bot/message/push").count();
+        assert_eq!(pushes(line.received_requests().await.unwrap()), 0);
+        line_send(&pool, &line.uri(), "tok".into(), GROUP, "g1", "答案").await.unwrap();
+        assert_eq!(pushes(line.received_requests().await.unwrap()), 1);
+        assert_eq!(store::get_item(&pool, "g1").await.unwrap().unwrap().status, store::DONE);
+        assert!(super::super::line_store::outbox_get(&pool, "g1").await.unwrap().is_none());
     }
 
     #[tokio::test]

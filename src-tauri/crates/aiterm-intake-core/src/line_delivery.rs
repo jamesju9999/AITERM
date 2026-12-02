@@ -381,6 +381,35 @@ pub async fn enqueue(ctx: &Ctx<'_>, item_id: &str, chat: &str, text: &str) -> Re
     })
 }
 
+/// 人員決定「立即用 push 送出」：無視等待時間、群組人數門檻與用量停止門檻。
+/// 失敗（含 429）時 outbox 與狀態都維持原樣並回 `Err`。人數查得到就記群組成本，查不到記 0。
+pub async fn force_push(ctx: &Ctx<'_>, item_id: &str) -> Result<(), String> {
+    let row = line_store::outbox_get(ctx.pool, item_id)
+        .await
+        .map_err(db)?
+        .filter(|r| r.state == "waiting" || r.state == "needs_staff")
+        .ok_or("這題沒有等待送出的 LINE 回覆")?;
+    let is_group = line_source::is_chat_key(&row.chat);
+    let to = line_source::reply_target(&row.chat).ok_or("無法判斷要回覆的 LINE 聊天室")?;
+    let segs = segments(&row.text);
+    if segs.is_empty() {
+        return Err("回覆內容是空的".into());
+    }
+    let mut members = None;
+    if is_group {
+        members = line_store::member_count_cached(ctx.pool, &row.chat, ctx.now, MEMBER_CACHE_TTL).await.map_err(db)?;
+        if members.is_none() {
+            members = ctx.api.member_count(&to).await;
+            if let Some(n) = members {
+                line_store::member_count_put(ctx.pool, &row.chat, n, ctx.now).await.map_err(db)?;
+            }
+        }
+    }
+    ctx.api.push(&to, &segs).await?;
+    let per = if is_group { members.unwrap_or(0) as i64 } else { 1 };
+    finalize(ctx, &row, Channel::Push, segs.len() as i64, segs.len() as i64 * per).await
+}
+
 /// 某聊天室剛有新 token（webhook 呼叫）：沖刷該聊天室所有 waiting。回傳實際送出的 item_id 清單。
 pub async fn flush_chat(ctx: &Ctx<'_>, chat: &str) -> Result<Vec<String>, String> {
     Ok(deliver_free(ctx, chat).await?.into_iter().map(|(id, _)| id).collect())
@@ -787,6 +816,62 @@ mod tests {
         assert_eq!(r.state, "needs_staff");
         assert!(r.note.contains("額度已用完"));
         assert_eq!(status(&p, "i1").await, store::DRAFT);
+    }
+
+    #[tokio::test]
+    async fn force_push_sends_a_big_group_that_needed_staff_and_records_usage() {
+        let (p, api, pol) = (pool().await, Fake::default(), policy());
+        *api.members.lock() = Some(20);
+        draft(&p, "g1", GROUP).await;
+        let ctx = Ctx { pool: &p, api: &api, policy: &pol, usage_pct: None, now: 1000 };
+        enqueue(&ctx, "g1", GROUP, "答案").await.unwrap();
+        tick(&Ctx { now: 1700, ..ctx }).await.unwrap();
+        assert_eq!(line_store::outbox_get(&p, "g1").await.unwrap().unwrap().state, "needs_staff");
+        assert_eq!(api.pushes(), 0);
+        force_push(&Ctx { now: 1701, ..ctx }, "g1").await.unwrap();
+        assert_eq!(api.pushes(), 1);
+        assert_eq!(status(&p, "g1").await, store::DONE);
+        assert!(line_store::outbox_get(&p, "g1").await.unwrap().is_none());
+        let u = line_store::usage_since(&p, "0000").await.unwrap();
+        assert_eq!((u[0].channel.as_str(), u[0].messages, u[0].est_cost), ("push", 1, 20));
+    }
+
+    #[tokio::test]
+    async fn force_push_ignores_the_wait_and_the_usage_stop_and_unknown_members_cost_zero() {
+        let (p, api, pol) = (pool().await, Fake::default(), policy());
+        draft(&p, "g1", GROUP).await;
+        let ctx = Ctx { pool: &p, api: &api, policy: &pol, usage_pct: Some(99), now: 1000 };
+        enqueue(&ctx, "g1", GROUP, "答案").await.unwrap();
+        // 還在等待時間內、用量超過停止門檻、查不到人數，仍可強制
+        force_push(&Ctx { now: 1001, ..ctx }, "g1").await.unwrap();
+        assert_eq!(api.pushes(), 1);
+        assert_eq!(status(&p, "g1").await, store::DONE);
+        let u = line_store::usage_since(&p, "0000").await.unwrap();
+        assert_eq!((u[0].messages, u[0].est_cost), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn force_push_429_keeps_the_row_and_state() {
+        let (p, api, pol) = (pool().await, Fake::default(), policy());
+        *api.members.lock() = Some(20);
+        draft(&p, "g1", GROUP).await;
+        let ctx = Ctx { pool: &p, api: &api, policy: &pol, usage_pct: None, now: 1000 };
+        enqueue(&ctx, "g1", GROUP, "答案").await.unwrap();
+        tick(&Ctx { now: 1700, ..ctx }).await.unwrap();
+        *api.push_result.lock() = Some(Err("LINE 回覆失敗：HTTP 429（LINE 官方帳號本月訊息額度已用完）".into()));
+        let e = force_push(&Ctx { now: 1701, ..ctx }, "g1").await.unwrap_err();
+        assert!(e.contains("額度已用完"));
+        let r = line_store::outbox_get(&p, "g1").await.unwrap().unwrap();
+        assert_eq!(r.state, "needs_staff");
+        assert_eq!(status(&p, "g1").await, store::DRAFT);
+    }
+
+    #[tokio::test]
+    async fn force_push_without_an_outbox_row_is_an_error() {
+        let (p, api, pol) = (pool().await, Fake::default(), policy());
+        let ctx = Ctx { pool: &p, api: &api, policy: &pol, usage_pct: None, now: 1000 };
+        assert_eq!(force_push(&ctx, "nope").await.unwrap_err(), "這題沒有等待送出的 LINE 回覆");
+        assert_eq!(api.pushes(), 0);
     }
 
     #[tokio::test]
