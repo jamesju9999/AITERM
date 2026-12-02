@@ -137,75 +137,104 @@ export function TeamsSyncDialog({ notebook, onClose, onSyncNotebook }: Props) {
 
   return (
     <div className="kb-dialog-overlay" role="dialog" aria-label={t.teams_dialog_title}>
-      <div className="kb-dialog">
+      <div className="kb-dialog kb-teams-dialog">
         <h3 className="kb-dialog__title">{t.teams_dialog_title} — {notebook.name}</h3>
-        <p>{t.teams_intro}</p>
+        <p className="kb-teams-intro">{t.teams_intro}</p>
 
-        <label className="kb-dialog__field">{t.teams_client_id}
-          <input value={cfg.client_id} onChange={(e) => setCfg({ ...cfg, client_id: e.target.value })} />
-        </label>
-        <label className="kb-dialog__field">{t.teams_tenant_id}
-          <input value={cfg.tenant_id} onChange={(e) => setCfg({ ...cfg, tenant_id: e.target.value })} />
-        </label>
-        <label>
-          <input type="checkbox" checked={cfg.include_attachments}
-            onChange={(e) => setCfg({ ...cfg, include_attachments: e.target.checked })} />
-          {t.teams_include_attachments}
-        </label>
-        <small>{t.teams_attachments_hint}</small>
-        <div>
-          <button className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={onSaveIds} disabled={busy}>{t.teams_save}</button>
-          {loggedIn
-            ? <>
-                <span> {t.teams_logged_in} </span>
-                <button className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={onLogout} disabled={busy}>{t.teams_logout}</button>
-              </>
-            : <>
-                <span> {t.teams_not_logged_in} </span>
-                <button className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" onClick={onLogin} disabled={busy}>{t.teams_login}</button>
-              </>}
-        </div>
+        <section className="kb-teams-section">
+          <h4 className="kb-teams-section__title">{t.teams_section_account}</h4>
+          <label className="kb-dialog__field">
+            <span>{t.teams_client_id}</span>
+            <input value={cfg.client_id} onChange={(e) => setCfg({ ...cfg, client_id: e.target.value })} />
+          </label>
+          <label className="kb-dialog__field">
+            <span>{t.teams_tenant_id}</span>
+            <input value={cfg.tenant_id} onChange={(e) => setCfg({ ...cfg, tenant_id: e.target.value })} />
+          </label>
+          <div className="kb-teams-row">
+            <span className={`kb-teams-status${loggedIn ? " kb-teams-status--on" : ""}`}>
+              <span className="kb-teams-status__dot" aria-hidden="true" />
+              {loggedIn ? t.teams_logged_in : t.teams_not_logged_in}
+            </span>
+            <span className="kb-teams-row__spacer" />
+            <button className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={onSaveIds} disabled={busy}>{t.teams_save}</button>
+            {loggedIn
+              ? <button className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={onLogout} disabled={busy}>{t.teams_logout}</button>
+              : <button className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" onClick={onLogin} disabled={busy}>{t.teams_login}</button>}
+          </div>
+        </section>
 
         {loggedIn && (
           <>
-            <div>
-              <button className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={onLoadTeams} disabled={busy}>{t.teams_load_teams}</button>
-              {teams.length > 0 && (
-                <select value={teamId} onChange={(e) => onPickTeam(e.target.value)} disabled={busy} aria-label={t.teams_pick_team}>
-                  <option value="">{t.teams_pick_team}</option>
-                  {teams.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
-                </select>
-              )}
-            </div>
-            {channels.length > 0 && (
-              <fieldset>
-                <legend>{t.teams_channels}</legend>
-                {channels.map((ch) => (
-                  <label key={ch.id}>
-                    <input type="checkbox" checked={isSelected(ch.id)} onChange={() => toggleChannel(ch)} />
-                    {ch.name}
+            <section className="kb-teams-section">
+              <h4 className="kb-teams-section__title">{t.teams_channels}</h4>
+              <div className="kb-teams-row">
+                <button className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={onLoadTeams} disabled={busy}>{t.teams_load_teams}</button>
+                {teams.length > 0 && (
+                  <label className="kb-dialog__field kb-teams-row__grow">
+                    <select value={teamId} onChange={(e) => onPickTeam(e.target.value)} disabled={busy} aria-label={t.teams_pick_team}>
+                      <option value="">{t.teams_pick_team}</option>
+                      {teams.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
+                    </select>
                   </label>
-                ))}
-              </fieldset>
-            )}
-            {cfg.channels.length > 0 && (
-              <small>{cfg.channels.map((c) => `${c.team_name}／${c.channel_name}`).join("、")}</small>
-            )}
-            <label>
-              <input type="checkbox" checked={full} onChange={(e) => setFull(e.target.checked)} />
-              {t.teams_full_resync}
-            </label>
-            <small>{t.teams_resync_hint}</small>
-            <button className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" onClick={onSync} disabled={busy || channelsLoading}>
-              {t.teams_sync}
-            </button>
+                )}
+              </div>
+              {channels.length > 0 && (
+                <div className="kb-teams-list" role="group" aria-label={t.teams_channels}>
+                  {channels.map((ch) => (
+                    <label key={ch.id} className={`kb-teams-list__item${isSelected(ch.id) ? " kb-teams-list__item--on" : ""}`}>
+                      <input type="checkbox" checked={isSelected(ch.id)} onChange={() => toggleChannel(ch)} />
+                      <span className="kb-teams-list__name">{ch.name}</span>
+                    </label>
+                  ))}
+                </div>
+              )}
+              {cfg.channels.length > 0 && (
+                <>
+                  <div className="kb-teams-hint">{t.teams_selected_count(cfg.channels.length)}</div>
+                  <div className="kb-teams-chips">
+                    {cfg.channels.map((c) => (
+                      <span key={c.channel_id} className="kb-teams-chip">{`${c.team_name}／${c.channel_name}`}</span>
+                    ))}
+                  </div>
+                </>
+              )}
+            </section>
+
+            <section className="kb-teams-section">
+              <h4 className="kb-teams-section__title">{t.teams_section_options}</h4>
+              <div className="kb-teams-option">
+                <label className="kb-teams-option__label">
+                  <input type="checkbox" checked={cfg.include_attachments}
+                    onChange={(e) => setCfg({ ...cfg, include_attachments: e.target.checked })} />
+                  <span>{t.teams_include_attachments}</span>
+                </label>
+                <div className="kb-teams-hint">{t.teams_attachments_hint}</div>
+              </div>
+              <div className="kb-teams-option">
+                <label className="kb-teams-option__label">
+                  <input type="checkbox" checked={full} onChange={(e) => setFull(e.target.checked)} />
+                  <span>{t.teams_full_resync}</span>
+                </label>
+                <div className="kb-teams-hint">{t.teams_resync_hint}</div>
+              </div>
+            </section>
           </>
         )}
 
-        {message && <pre style={{ whiteSpace: "pre-wrap" }}>{message}</pre>}
-        {error && <pre role="alert" style={{ whiteSpace: "pre-wrap" }}>{error}</pre>}
-        <div className="kb-dialog__actions">
-          <button className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={onClose}>{t.teams_close}</button>
+        <div className="kb-teams-footer">
+          <div className="kb-teams-message">
+            {message && <div className="kb-teams-message__text">{message}</div>}
+            {error && <div role="alert" className="kb-dialog__error kb-teams-message__text">{error}</div>}
+          </div>
+          <div className="kb-dialog__actions">
+            <button className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={onClose}>{t.teams_close}</button>
+            {loggedIn && (
+              <button className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" onClick={onSync} disabled={busy || channelsLoading}>
+                {t.teams_sync}
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </div>
