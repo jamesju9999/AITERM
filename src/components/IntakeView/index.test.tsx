@@ -93,7 +93,7 @@ function cfgView(over: Partial<ipc.IntakeConfig> = {}, extra: Partial<ipc.Intake
       enabled: false, account_id: "", mode: "alias_or_tag", alias: "", tag: "[AITerm]", auth_server: "",
       internal_without_auth: false, dispatch_internal: "auto", dispatch_external: "manual",
       reply_internal_auto: true, reply_external_auto: false, rate_limit_per_hour: 10,
-      verify_command: "", verify_timeout_secs: 600, telegram_enabled: false, line_enabled: false, line_port: 8321, line_auto_open: true, line_test_mode: false, line_retention_days: 30, line_push_after_secs: 600, line_group_push_max_members: 15, line_warn_pct: 80, line_stop_group_push_pct: 95, line_daily_cap_per_chat: 30, line_ack_with_button: true, line_skip_chitchat: true, channel_handling: { email: "edit", telegram: "edit", line: "diagnose", web: "edit" }, reference_folders: { shared: [], internal: [] }, web_mode: "off", web_port: 8320, route: "board", system_id: "", ...over,
+      verify_command: "", verify_timeout_secs: 600, telegram_enabled: false, line_enabled: false, line_port: 8321, line_auto_open: true, line_test_mode: false, line_retention_days: 30, line_push_after_secs: 600, line_group_push_max_members: 15, line_warn_pct: 80, line_stop_group_push_pct: 95, line_daily_cap_per_chat: 30, line_ack_with_button: false, line_skip_chitchat: true, channel_handling: { email: "edit", telegram: "edit", line: "diagnose", web: "edit" }, reference_folders: { shared: [], internal: [] }, web_mode: "off", web_port: 8320, route: "board", system_id: "", ...over,
     },
     saved: true,
     telegram_default: false,
@@ -941,11 +941,16 @@ describe("IntakeView", () => {
       fireEvent.change(screen.getByLabelText(t.intake_line_stop_pct), { target: { value: "90" } });
       fireEvent.change(screen.getByLabelText(t.intake_line_daily_cap), { target: { value: "5" } });
       fireEvent.click(screen.getByLabelText(t.intake_line_skip_chitchat));
-      expect(screen.getByLabelText(t.intake_line_ack_button)).toBeDisabled();
+      const ack = screen.getByLabelText(t.intake_line_ack_button) as HTMLInputElement;
+      expect(ack).toBeEnabled();
+      expect(ack.checked).toBe(false);
+      fireEvent.click(ack);
+      expect(ack.checked).toBe(true);
       fireEvent.click(screen.getByText(t.intake_set_save));
       await waitFor(() =>
         expect(ipc.intakeSetConfig).toHaveBeenCalledWith("p1", expect.objectContaining({
           line_push_after_secs: 180, line_group_push_max_members: 8, line_warn_pct: 70, line_stop_group_push_pct: 90, line_daily_cap_per_chat: 5, line_skip_chitchat: false,
+          line_ack_with_button: true,
         }), false),
       );
     });

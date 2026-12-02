@@ -1688,7 +1688,7 @@ function SettingsPanel({ projectId, projectName, legacySettings, remote, onError
       </label>
       <p className="intake__meta intake__hint">{t.intake_line_skip_chitchat_hint}</p>
       <label className="intake__field">
-        <input type="checkbox" checked={cfg.line_ack_with_button} disabled onChange={() => {}} />
+        <input type="checkbox" checked={cfg.line_ack_with_button} onChange={(e) => set("line_ack_with_button", e.target.checked)} />
         {t.intake_line_ack_button}
       </label>
       <p className="intake__meta intake__hint">{t.intake_line_ack_button_hint}</p>
