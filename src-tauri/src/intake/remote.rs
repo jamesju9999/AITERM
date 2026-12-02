@@ -565,11 +565,14 @@ struct ServerStatus {
     line_port: u16,
     #[serde(flatten)]
     delivery: aiterm_intake_core::line_delivery::DeliveryStatus,
+    /// 舊版 server 沒有這個欄位：容錯為空。
+    #[serde(default)]
+    line_channels: Vec<aiterm_intake_core::line_channels::ChannelStatus>,
 }
 
 pub async fn line_status(api: &Api) -> Result<super::line_server::Status, ClientError> {
     let s: ServerStatus = api.get("/v1/status").await?;
-    Ok(super::line_server::Status { has_secret: s.has_line_secret, has_token: s.has_line_token, port: s.line_port, listening: s.line_listening, delivery: s.delivery })
+    Ok(super::line_server::Status { has_secret: s.has_line_secret, has_token: s.has_line_token, port: s.line_port, listening: s.line_listening, delivery: s.delivery, line_channels: s.line_channels })
 }
 
 pub async fn set_secret(api: &Api, id: &str, value: &str) -> Result<(), ClientError> {
@@ -1099,6 +1102,22 @@ mod tests {
         assert!(st.has_secret && !st.has_token);
         clear_secret(&api, "line_channel_secret").await.unwrap();
         assert!(!line_status(&api).await.unwrap().has_secret);
+        // 多頻道：status 帶上每個頻道，且頻道憑證用 secret_id 命名。
+        assert_eq!(line_status(&api).await.unwrap().line_channels.len(), 1);
+        api.line_channel_add("acme", "ACME").await.unwrap();
+        set_secret(&api, &aiterm_intake_core::line_channels::secret_id("acme"), "s2").await.unwrap();
+        let st = line_status(&api).await.unwrap();
+        assert_eq!(st.line_channels.iter().map(|c| (c.id.as_str(), c.has_secret)).collect::<Vec<_>>(), [("default", false), ("acme", true)]);
+        assert!(api.line_channel_remove("default").await.is_err());
+        api.line_channel_remove("acme").await.unwrap();
+    }
+
+    /// 舊版 server 的 /v1/status 沒有 line_channels：容錯為空，其餘照常。
+    #[test]
+    fn an_old_servers_status_without_line_channels_still_parses() {
+        let old = serde_json::json!({ "has_line_secret": true, "has_line_token": false, "line_listening": true, "line_port": 8317 });
+        let s: ServerStatus = serde_json::from_value(old).unwrap();
+        assert!(s.line_channels.is_empty() && s.has_line_secret && s.line_listening);
     }
 
     /// 把 mock app 接上本機資料庫與遠端狀態，並連到測試 server。

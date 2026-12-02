@@ -534,10 +534,14 @@ pub async fn intake_line_status(app: AppHandle, rs: State<'_, Arc<RemoteState>>)
 }
 
 /// 儲存 LINE 憑證。空字串代表「不變」（畫面不會回填已存的憑證）。存完重啟 webhook 伺服器。
+/// `channel` 沒帶或空字串＝default（舊呼叫端相容）。
 #[tauri::command]
-pub async fn intake_line_set_credentials(app: AppHandle, secrets: State<'_, Arc<crate::secret::SecretStore>>, channel_secret: String, access_token: String, rs: State<'_, Arc<RemoteState>>) -> Result<(), String> {
+pub async fn intake_line_set_credentials(app: AppHandle, secrets: State<'_, Arc<crate::secret::SecretStore>>, channel: Option<String>, channel_secret: String, access_token: String, rs: State<'_, Arc<RemoteState>>) -> Result<(), String> {
+    use aiterm_intake_core::line_channels::{secret_id, token_id};
+    let channel = super::line_server::normalize_channel(channel.as_deref().unwrap_or("")).to_string();
+    let pairs = [(secret_id(&channel), channel_secret), (token_id(&channel), access_token)];
     if let Some(api) = rs.active() {
-        for (id, value) in [(super::line_server::LINE_SECRET_ID, &channel_secret), (super::line_server::LINE_TOKEN_ID, &access_token)] {
+        for (id, value) in &pairs {
             let v = value.trim();
             if !v.is_empty() {
                 super::remote::set_secret(&api, id, v).await.map_err(|e| super::remote::fail(&rs, e))?;
@@ -545,7 +549,7 @@ pub async fn intake_line_set_credentials(app: AppHandle, secrets: State<'_, Arc<
         }
         return Ok(());
     }
-    for (id, value) in [(super::line_server::LINE_SECRET_ID, channel_secret), (super::line_server::LINE_TOKEN_ID, access_token)] {
+    for (id, value) in &pairs {
         let v = value.trim();
         if !v.is_empty() {
             secrets.set(id, v).map_err(|e| e.to_string())?;
@@ -556,18 +560,75 @@ pub async fn intake_line_set_credentials(app: AppHandle, secrets: State<'_, Arc<
 }
 
 #[tauri::command]
-pub async fn intake_line_clear_credentials(app: AppHandle, secrets: State<'_, Arc<crate::secret::SecretStore>>, rs: State<'_, Arc<RemoteState>>) -> Result<(), String> {
+pub async fn intake_line_clear_credentials(app: AppHandle, secrets: State<'_, Arc<crate::secret::SecretStore>>, channel: Option<String>, rs: State<'_, Arc<RemoteState>>) -> Result<(), String> {
+    use aiterm_intake_core::line_channels::{secret_id, token_id};
+    let channel = super::line_server::normalize_channel(channel.as_deref().unwrap_or("")).to_string();
+    let ids = [secret_id(&channel), token_id(&channel)];
     if let Some(api) = rs.active() {
-        for id in [super::line_server::LINE_SECRET_ID, super::line_server::LINE_TOKEN_ID] {
+        for id in &ids {
             super::remote::clear_secret(&api, id).await.map_err(|e| super::remote::fail(&rs, e))?;
         }
         return Ok(());
     }
-    for id in [super::line_server::LINE_SECRET_ID, super::line_server::LINE_TOKEN_ID] {
+    for id in &ids {
         secrets.delete(id).map_err(|e| e.to_string())?;
     }
     super::line_server::restart(&app).await;
     Ok(())
+}
+
+/// 所有 LINE 頻道的狀態（不含憑證）。
+#[tauri::command]
+pub async fn intake_line_channels(app: AppHandle, rs: State<'_, Arc<RemoteState>>) -> Result<Vec<aiterm_intake_core::line_channels::ChannelStatus>, String> {
+    remote_or!(rs, api => api.line_channels());
+    Ok(super::line_server::channel_statuses(&app).await)
+}
+
+#[tauri::command]
+pub async fn intake_line_channel_add(app: AppHandle, db: State<'_, IntakeDb>, id: String, name: String, rs: State<'_, Arc<RemoteState>>) -> Result<(), String> {
+    remote_or!(rs, api => api.line_channel_add(&id, &name));
+    aiterm_intake_core::line_channels::add(&db.pool, &id, &name).await?;
+    super::line_server::restart(&app).await;
+    changed(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn intake_line_channel_rename(app: AppHandle, db: State<'_, IntakeDb>, id: String, name: String, rs: State<'_, Arc<RemoteState>>) -> Result<(), String> {
+    remote_or!(rs, api => api.line_channel_patch(&id, Some(&name), None));
+    aiterm_intake_core::line_channels::rename(&db.pool, &id, &name).await?;
+    changed(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn intake_line_channel_set_enabled(app: AppHandle, db: State<'_, IntakeDb>, id: String, enabled: bool, rs: State<'_, Arc<RemoteState>>) -> Result<(), String> {
+    remote_or!(rs, api => api.line_channel_patch(&id, None, Some(enabled)));
+    aiterm_intake_core::line_channels::set_enabled(&db.pool, &id, enabled).await?;
+    super::line_server::restart(&app).await;
+    changed(&app);
+    Ok(())
+}
+
+/// 刪除頻道；仍有專案接著它就拒絕並列出專案名稱。
+#[tauri::command]
+pub async fn intake_line_channel_remove(app: AppHandle, db: State<'_, IntakeDb>, id: String, rs: State<'_, Arc<RemoteState>>) -> Result<(), String> {
+    remote_or!(rs, api => api.line_channel_remove(&id));
+    let using: Vec<String> = super::all_configs(&app, &db.pool).await.into_iter().filter(|(_, _, c)| aiterm_intake_core::line_channels::channel_of(c) == id).map(|(_, name, _)| name).collect();
+    aiterm_intake_core::line_channels::remove(&db.pool, &id, &using).await?;
+    super::line_server::restart(&app).await;
+    changed(&app);
+    Ok(())
+}
+
+/// 用該頻道的 token 測試憑證；不回傳 token。
+#[tauri::command]
+pub async fn intake_line_test_credentials(app: AppHandle, channel: Option<String>, rs: State<'_, Arc<RemoteState>>) -> Result<super::line_server::TestResult, String> {
+    let channel = super::line_server::normalize_channel(channel.as_deref().unwrap_or("")).to_string();
+    if let Some(api) = rs.active() {
+        return api.line_channel_test(&channel).await.map(|(ok, message)| super::line_server::TestResult { ok, message }).map_err(|e| super::remote::fail(&rs, e));
+    }
+    Ok(super::line_server::test_credentials(&app, &channel).await)
 }
 
 // ───────── 連到 server（Client 模式）─────────
