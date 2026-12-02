@@ -292,3 +292,147 @@ async fn ai_models_and_connection_test_work_on_unsaved_values_and_only_for_admin
     let view: serde_json::Value = admin.get("/v1/ai").await.unwrap();
     assert!(view["health"].is_object());
 }
+
+// ───────── LINE 頻道管理 API 與頻道憑證 ─────────
+
+#[tokio::test]
+async fn channel_credentials_are_settable_only_for_existing_valid_channels() {
+    let srv = TestServer::start().await;
+    let admin = srv.paired("小華", Role::Admin).await;
+    // 頻道不存在 → 拒絕
+    assert!(admin.request(Method::PUT, "/v1/secrets/line_channel_secret:acme", Some(json!({"value":"x"}))).await.is_err());
+    admin.request(Method::POST, "/v1/line/channels", Some(json!({"id":"acme","name":"A"}))).await.unwrap();
+    for id in ["line_channel_secret:acme", "line_channel_access_token:acme", "line_channel_secret", "line_channel_access_token"] {
+        admin.request(Method::PUT, &format!("/v1/secrets/{id}"), Some(json!({"value":"V"}))).await.unwrap();
+    }
+    admin.request(Method::DELETE, "/v1/secrets/line_channel_secret:acme", None).await.unwrap();
+    // 不合法或不存在的頻道 id、其他前綴一律拒絕
+    for id in ["line_channel_secret:ghost", "line_channel_secret:", "line_channel_secret:Acme", "line_channel_secret:default", "line_channel_secret:a/b", "line_channel_secret:..", "line_channel_access_token:ghost", "line_channel_secretx:acme", "ai_api_key:acme", "whatever:acme", "smtp_password:acme"] {
+        assert!(admin.request(Method::PUT, &format!("/v1/secrets/{id}"), Some(json!({"value":"V"}))).await.is_err(), "{id} 應被拒絕");
+        assert!(admin.request(Method::DELETE, &format!("/v1/secrets/{id}"), None).await.is_err(), "{id} 清除也應被拒絕");
+    }
+    assert!(admin.request(Method::PUT, "/v1/secrets/whatever", Some(json!({"value":"x"}))).await.is_err());
+}
+
+#[tokio::test]
+async fn channel_management_endpoints_are_admin_only() {
+    let srv = TestServer::start().await;
+    let admin = srv.paired("小華", Role::Admin).await;
+    let member = srv.paired("小明", Role::Member).await;
+    admin.request(Method::POST, "/v1/line/channels", Some(json!({"id":"acme","name":"A"}))).await.unwrap();
+    for (m, p, b) in [
+        (Method::GET, "/v1/line/channels", None),
+        (Method::POST, "/v1/line/channels", Some(json!({"id":"b2","name":"B"}))),
+        (Method::PATCH, "/v1/line/channels/acme", Some(json!({"name":"X"}))),
+        (Method::DELETE, "/v1/line/channels/acme", None),
+        (Method::POST, "/v1/line/channels/acme/test", None),
+    ] {
+        assert_eq!(member.request(m.clone(), p, b).await.unwrap_err(), ClientError::Forbidden, "{m} {p}");
+    }
+    // 沒被動到
+    let list: Vec<serde_json::Value> = admin.get("/v1/line/channels").await.unwrap();
+    assert_eq!(list.len(), 2);
+}
+
+#[tokio::test]
+async fn channels_can_be_added_renamed_disabled_and_deleted() {
+    let srv = TestServer::start().await;
+    let admin = srv.paired("小華", Role::Admin).await;
+    let list: Vec<serde_json::Value> = admin.get("/v1/line/channels").await.unwrap();
+    assert_eq!((list.len(), list[0]["id"].as_str(), list[0]["path"].as_str()), (1, Some("default"), Some("/line/webhook")));
+    admin.request(Method::POST, "/v1/line/channels", Some(json!({"id":"acme","name":"ACME"}))).await.unwrap();
+    admin.request(Method::PATCH, "/v1/line/channels/acme", Some(json!({"name":"ACME 客服"}))).await.unwrap();
+    admin.request(Method::PATCH, "/v1/line/channels/acme", Some(json!({"enabled": false}))).await.unwrap();
+    let list: Vec<serde_json::Value> = admin.get("/v1/line/channels").await.unwrap();
+    assert_eq!((list[1]["name"].as_str(), list[1]["enabled"].as_bool(), list[1]["path"].as_str()), (Some("ACME 客服"), Some(false), Some("/line/webhook/acme")));
+    // 重複、保留字、不合法 id → 400
+    for id in ["acme", "default", "Bad/Id", "", "a b"] {
+        let e = admin.request(Method::POST, "/v1/line/channels", Some(json!({"id": id, "name":"x"}))).await.unwrap_err();
+        assert!(matches!(e, ClientError::Server(_)), "{id}: {e:?}");
+    }
+    assert!(admin.request(Method::PATCH, "/v1/line/channels/ghost", Some(json!({"name":"x"}))).await.is_err());
+    assert!(admin.request(Method::DELETE, "/v1/line/channels/default", None).await.is_err(), "default 不可刪");
+    admin.request(Method::DELETE, "/v1/line/channels/acme", None).await.unwrap();
+    let list: Vec<serde_json::Value> = admin.get("/v1/line/channels").await.unwrap();
+    assert_eq!(list.len(), 1);
+}
+
+#[tokio::test]
+async fn deleting_a_channel_in_use_is_refused_with_409_naming_the_projects() {
+    let srv = TestServer::start().await;
+    let admin = srv.paired("小華", Role::Admin).await;
+    let pid = srv.project("專案甲").await;
+    admin.request(Method::POST, "/v1/line/channels", Some(json!({"id":"acme","name":"A"}))).await.unwrap();
+    let cfg = aiterm_intake_core::config::Config { line_channel: "acme".into(), ..Default::default() };
+    admin.request(Method::PUT, &format!("/v1/projects/{pid}/config"), Some(json!({"config": cfg, "telegram_default": false}))).await.unwrap();
+    // 用原始 HTTP 看狀態碼（client 會把 409 包成 Server(msg)）。
+    let code = srv.invite("原始", Role::Admin).await;
+    let p = aiterm_intake_client::pair::pair(&srv.addr(), &code).await.unwrap();
+    let raw = reqwest::Client::builder().danger_accept_invalid_certs(true).build().unwrap();
+    let url = format!("https://{}/v1/line/channels", srv.addr());
+    let r = raw.delete(format!("{url}/acme")).bearer_auth(&p.token).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 409);
+    assert!(r.text().await.unwrap().contains("專案甲"));
+    let r = raw.post(&url).bearer_auth(&p.token).json(&json!({"id":"Bad/Id","name":"x"})).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 400, "不合法 id");
+    let e = admin.request(Method::DELETE, "/v1/line/channels/acme", None).await.unwrap_err();
+    match e {
+        ClientError::Server(m) => assert!(m.contains("專案甲"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    let list: Vec<serde_json::Value> = admin.get("/v1/line/channels").await.unwrap();
+    assert_eq!(list.len(), 2, "沒被刪");
+    assert_eq!(list[1]["projects"][0], "專案甲");
+    let cfg = aiterm_intake_core::config::Config::default();
+    admin.request(Method::PUT, &format!("/v1/projects/{pid}/config"), Some(json!({"config": cfg, "telegram_default": false}))).await.unwrap();
+    admin.request(Method::DELETE, "/v1/line/channels/acme", None).await.unwrap();
+}
+
+#[tokio::test]
+async fn channel_test_uses_that_channels_token_and_never_returns_credentials() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let line = MockServer::start().await;
+    Mock::given(method("GET")).and(path("/v2/bot/message/quota")).and(header("authorization", "Bearer TOKEN-ACME-XYZ")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"type":"none"}))).expect(1..).mount(&line).await;
+    Mock::given(method("GET")).and(path("/v2/bot/message/quota")).and(header("authorization", "Bearer TOKEN-BAD-XYZ")).respond_with(ResponseTemplate::new(401)).expect(1..).mount(&line).await;
+    let srv = TestServer::start().await;
+    *srv.state().line_api_base.lock() = line.uri();
+    let admin = srv.paired("小華", Role::Admin).await;
+    admin.request(Method::POST, "/v1/line/channels", Some(json!({"id":"acme","name":"A"}))).await.unwrap();
+    admin.request(Method::POST, "/v1/line/channels", Some(json!({"id":"bad","name":"B"}))).await.unwrap();
+    // 沒有 token
+    let r = admin.request(Method::POST, "/v1/line/channels/acme/test", None).await.unwrap();
+    assert_eq!(r["ok"], false);
+    admin.request(Method::PUT, "/v1/secrets/line_channel_access_token:acme", Some(json!({"value":"TOKEN-ACME-XYZ"}))).await.unwrap();
+    admin.request(Method::PUT, "/v1/secrets/line_channel_secret:acme", Some(json!({"value":"SECRET-ACME-XYZ"}))).await.unwrap();
+    admin.request(Method::PUT, "/v1/secrets/line_channel_access_token:bad", Some(json!({"value":"TOKEN-BAD-XYZ"}))).await.unwrap();
+    let ok = admin.request(Method::POST, "/v1/line/channels/acme/test", None).await.unwrap();
+    let bad = admin.request(Method::POST, "/v1/line/channels/bad/test", None).await.unwrap();
+    assert_eq!(ok["ok"], true);
+    assert_eq!((bad["ok"].as_bool(), bad["message"].as_str()), (Some(false), Some("token 無效")));
+    assert!(admin.request(Method::POST, "/v1/line/channels/ghost/test", None).await.is_err());
+    let all = format!("{ok}{bad}");
+    assert!(!all.contains("XYZ"), "{all}");
+    // 管理 API 與狀態都不含憑證
+    let mut text = String::new();
+    for p in ["/v1/line/channels", "/v1/status"] {
+        text += &admin.request(Method::GET, p, None).await.unwrap().to_string();
+    }
+    assert!(!text.contains("XYZ"), "{text}");
+    let list: Vec<serde_json::Value> = admin.get("/v1/line/channels").await.unwrap();
+    assert_eq!((list[1]["has_secret"].as_bool(), list[1]["has_token"].as_bool()), (Some(true), Some(true)));
+}
+
+#[tokio::test]
+async fn status_keeps_the_legacy_default_fields_and_adds_every_channel() {
+    let srv = TestServer::start().await;
+    let admin = srv.paired("小華", Role::Admin).await;
+    admin.request(Method::POST, "/v1/line/channels", Some(json!({"id":"acme","name":"A"}))).await.unwrap();
+    admin.request(Method::PUT, "/v1/secrets/line_channel_secret", Some(json!({"value":"S1"}))).await.unwrap();
+    let st: serde_json::Value = admin.get("/v1/status").await.unwrap();
+    assert_eq!((st["has_line_secret"].as_bool(), st["has_line_token"].as_bool()), (Some(true), Some(false)));
+    assert!(st["usage"].is_object() && st["outbox"].is_array(), "舊欄位仍在");
+    let ch = st["line_channels"].as_array().unwrap();
+    assert_eq!(ch.len(), 2);
+    assert_eq!((ch[0]["id"].as_str(), ch[0]["has_secret"].as_bool(), ch[1]["id"].as_str(), ch[1]["has_secret"].as_bool()), (Some("default"), Some(true), Some("acme"), Some(false)));
+}

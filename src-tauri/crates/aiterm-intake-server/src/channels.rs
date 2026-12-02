@@ -2,7 +2,8 @@
 //! 設定或祕密變動後呼叫 `reload`。Email 與 Telegram 各有獨立的輪詢（見 `imap`、`telegram`）。
 use crate::state::AppState;
 use aiterm_intake_core::host::{Notifier, Secrets};
-use aiterm_intake_core::line_server::{self, LineState, LINE_SECRET_ID, LINE_TOKEN_ID};
+use aiterm_intake_core::line_server::{self, ChannelRuntime, LineState};
+use aiterm_intake_core::{line_channels, line_delivery};
 use aiterm_intake_core::telegram_source::Candidate;
 use aiterm_intake_core::web;
 use aiterm_intake_core::{config, pipeline};
@@ -113,7 +114,8 @@ async fn reload_web(st: &Arc<AppState>) {
     *st.channels.web.lock() = Some(task);
 }
 
-/// 依目前設定（重新）啟動 LINE webhook：任一專案啟用 LINE 且已設 Channel secret 才開。
+/// 依目前設定（重新）啟動 LINE webhook：至少一個專案啟用 LINE，且它接的頻道存在、啟用並已設 Channel secret 才開。
+/// 同一個埠、每個頻道自己的路徑與 secret。
 pub async fn reload(st: &Arc<AppState>) {
     reload_web(st).await;
     if let Some(h) = st.channels.line.lock().take() {
@@ -121,8 +123,17 @@ pub async fn reload(st: &Arc<AppState>) {
     }
     st.channels.line_on.store(false, Ordering::SeqCst);
     let cands = candidates(st).await;
-    let Some(secret_value) = secret(st, LINE_SECRET_ID) else { return };
-    if !cands.iter().any(|c| c.cfg.line_enabled) {
+    let line_base = st.line_api_base.lock().clone();
+    let mut runtimes = std::collections::HashMap::new();
+    for c in line_channels::list(&st.pools.intake).await {
+        if !c.enabled {
+            continue;
+        }
+        let Some(secret_value) = secret(st, &line_channels::secret_id(&c.id)) else { continue };
+        let token = secret(st, &line_channels::token_id(&c.id));
+        runtimes.insert(c.id.clone(), ChannelRuntime { id: c.id, secret: secret_value, api: line_delivery::api_for(&line_base, token.as_deref()), token });
+    }
+    if !cands.iter().any(|c| c.cfg.line_enabled && runtimes.contains_key(line_channels::channel_of(&c.cfg))) {
         return;
     }
     let port = config::load_global(&st.pools.intake).await.line_port;
@@ -135,12 +146,10 @@ pub async fn reload(st: &Arc<AppState>) {
         }
     };
     let (for_cands, for_change) = (st.clone(), st.clone());
-    let line_token = secret(st, LINE_TOKEN_ID);
-    let line_base = st.line_api_base.lock().clone();
     let state = Arc::new(LineState {
         pool: st.pools.intake.clone(),
         attach_root: st.data_dir.join("attachments"),
-        channels: std::collections::HashMap::from([(aiterm_intake_core::line_channels::DEFAULT_CHANNEL.to_string(), aiterm_intake_core::line_server::ChannelRuntime { id: aiterm_intake_core::line_channels::DEFAULT_CHANNEL.into(), secret: secret_value, api: aiterm_intake_core::line_delivery::api_for(&line_base, line_token.as_deref()), token: line_token })]),
+        channels: runtimes,
         api_base: line_base,
         candidates: Box::new(move || {
             let st = for_cands.clone();
@@ -159,24 +168,27 @@ pub async fn reload(st: &Arc<AppState>) {
     *st.channels.line.lock() = Some(task);
 }
 
-/// 定時沖刷等待中的 LINE 回覆（拿到新 token 或到了兜底時間）。沒設憑證就不動。回傳有沒有項目狀態變動。
+/// 定時沖刷等待中的 LINE 回覆（拿到新 token 或到了兜底時間）。每個頻道各自的 outbox、各自的 token；
+/// 沒設憑證的頻道不動。回傳有沒有項目狀態變動。
 async fn line_tick(st: &Arc<AppState>) -> bool {
     use aiterm_intake_core::line_delivery as ld;
-    let Some(token) = secret(st, LINE_TOKEN_ID) else { return false };
     let policy = ld::Policy::from(&config::load_global(&st.pools.intake).await);
-    let api = ld::HttpLineApi { base: st.line_api_base.lock().clone(), token };
-    let now = crate::db::now();
-    // 沒有等待中的回覆就不必問 LINE 用量（tick 要廉價）。
-    let waiting = !aiterm_intake_core::line_store::outbox_waiting(&st.pools.intake, aiterm_intake_core::line_channels::DEFAULT_CHANNEL).await.unwrap_or_default().is_empty();
-    let usage_pct = if waiting { ld::refresh_usage(&st.pools.intake, aiterm_intake_core::line_channels::DEFAULT_CHANNEL, &api, &policy, now, false).await.pct } else { None };
-    let ctx = ld::Ctx { pool: &st.pools.intake, channel: aiterm_intake_core::line_channels::DEFAULT_CHANNEL, api: &api, policy: &policy, usage_pct, now };
-    match ld::tick(&ctx).await {
-        Ok(n) => n > 0,
-        Err(e) => {
-            log::warn!("LINE 送達定時作業失敗：{e}");
-            false
+    let base = st.line_api_base.lock().clone();
+    let mut any = false;
+    for c in line_channels::list(&st.pools.intake).await {
+        let Some(token) = secret(st, &line_channels::token_id(&c.id)) else { continue };
+        let api = ld::HttpLineApi { base: base.clone(), token };
+        let now = crate::db::now();
+        // 沒有等待中的回覆就不必問 LINE 用量（tick 要廉價）。
+        let waiting = !aiterm_intake_core::line_store::outbox_waiting(&st.pools.intake, &c.id).await.unwrap_or_default().is_empty();
+        let usage_pct = if waiting { ld::refresh_usage(&st.pools.intake, &c.id, &api, &policy, now, false).await.pct } else { None };
+        let ctx = ld::Ctx { pool: &st.pools.intake, channel: &c.id, api: &api, policy: &policy, usage_pct, now };
+        match ld::tick(&ctx).await {
+            Ok(n) => any |= n > 0,
+            Err(e) => log::warn!("LINE 送達定時作業失敗（頻道 {}）：{e}", c.id),
         }
     }
+    any
 }
 
 /// 掃一次：LINE 群組的訊息安靜夠久、我方沒回、AI 判斷是新問題，就開成題目。回傳有沒有開出新題。

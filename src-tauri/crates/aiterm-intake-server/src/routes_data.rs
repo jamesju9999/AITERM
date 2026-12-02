@@ -457,13 +457,18 @@ async fn attachment_text(State(st): St, Path(att): Path<String>) -> Response {
 /// 可以經由 API 設定的祕密（白名單，避免任意寫入）。
 pub const SETTABLE_SECRETS: [&str; 5] = [aiterm_intake_core::line_server::LINE_SECRET_ID, aiterm_intake_core::line_server::LINE_TOKEN_ID, crate::ai::API_KEY_SECRET, crate::mail::PASSWORD_SECRET, crate::telegram::TOKEN_SECRET];
 
+/// 固定清單，加上「已存在頻道」的憑證（`line_channel_secret:<id>`、`line_channel_access_token:<id>`）。
+async fn settable_secret(st: &AppState, id: &str) -> bool {
+    SETTABLE_SECRETS.contains(&id) || crate::routes_line::is_channel_secret(st, id).await
+}
+
 #[derive(Deserialize)]
 pub struct SecretBody {
     pub value: String,
 }
 
 async fn set_secret(State(st): St, Admin(me): Admin, Path(id): Path<String>, Json(b): Json<SecretBody>) -> Response {
-    if !SETTABLE_SECRETS.contains(&id.as_str()) {
+    if !settable_secret(&st, &id).await {
         return bad("不認得這個祕密");
     }
     if b.value.trim().is_empty() {
@@ -479,7 +484,7 @@ async fn set_secret(State(st): St, Admin(me): Admin, Path(id): Path<String>, Jso
 }
 
 async fn clear_secret(State(st): St, Admin(me): Admin, Path(id): Path<String>) -> Response {
-    if !SETTABLE_SECRETS.contains(&id.as_str()) {
+    if !settable_secret(&st, &id).await {
         return bad("不認得這個祕密");
     }
     if let Err(e) = st.secrets.delete(&id) {
@@ -758,6 +763,9 @@ pub struct StatusView {
     /// LINE 本月用量、等待中的回覆、花費最多的聊天室（不含任何憑證）。
     #[serde(flatten)]
     pub line_delivery: aiterm_intake_core::line_delivery::DeliveryStatus,
+    /// 每個 LINE 頻道的狀態（舊版 server 沒有這個欄位）。上面的舊欄位對應 default。
+    #[serde(default)]
+    pub line_channels: Vec<aiterm_intake_core::line_channels::ChannelStatus>,
 }
 
 async fn status(State(st): St) -> Response {
@@ -770,6 +778,7 @@ async fn status(State(st): St) -> Response {
     let line_delivery = aiterm_intake_core::line_delivery::delivery_status(&st.pools.intake, aiterm_intake_core::line_channels::DEFAULT_CHANNEL, line_api.as_ref(), &line_policy, now, &aiterm_intake_core::line_delivery::month_prefix(now)).await;
     Json(StatusView {
         line_delivery,
+        line_channels: crate::routes_line::channel_statuses(&st).await,
         has_line_secret: st.secrets.get(aiterm_intake_core::line_server::LINE_SECRET_ID).is_some(),
         has_line_token: st.secrets.get(aiterm_intake_core::line_server::LINE_TOKEN_ID).is_some(),
         line_listening: crate::channels::line_listening(&st),

@@ -288,3 +288,166 @@ async fn a_quiet_chitchat_message_in_a_group_never_becomes_an_auto_opened_item_u
     assert!(channels::tick_once(srv.state()).await);
     assert_eq!(items(&admin, &pid).await.len(), 1);
 }
+
+// ───────── 多頻道（多個官方帳號） ─────────
+
+const SECRET2: &str = "s3cret-acme";
+
+fn sign_with(secret: &str, body: &str) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(body.as_bytes());
+    base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
+}
+
+async fn post_to(port: u16, path: &str, body: &str, sig: Option<&str>) -> u16 {
+    let mut req = reqwest::Client::new().post(format!("http://127.0.0.1:{port}{path}")).body(body.to_string());
+    if let Some(s) = sig {
+        req = req.header("x-line-signature", s);
+    }
+    req.send().await.unwrap().status().as_u16()
+}
+
+async fn put_secret(admin: &aiterm_intake_client::api::Api, id: &str, value: &str) {
+    admin.request(Method::PUT, &format!("/v1/secrets/{id}"), Some(json!({ "value": value }))).await.unwrap();
+}
+
+async fn set_project(admin: &aiterm_intake_client::api::Api, pid: &str, port: u16, channel: &str, group: &str) {
+    let cfg = Config { line_enabled: true, line_port: port, line_channel: channel.into(), ..Config::default() };
+    admin.request(Method::PUT, &format!("/v1/projects/{pid}/config"), Some(json!({"config": cfg, "telegram_default": false}))).await.unwrap();
+    let s = json!({"address": format!("line:{group}"), "level": "external", "skip_auth": false, "label": "客服群"});
+    admin.request(Method::PUT, &format!("/v1/projects/{pid}/senders"), Some(s)).await.unwrap();
+}
+
+/// 兩個頻道：default（專案甲、GROUP、SECRET）與 acme（專案乙、GROUP2、SECRET2）。
+async fn two_channel_server() -> (TestServer, aiterm_intake_client::api::Api, String, String, u16) {
+    let srv = TestServer::start().await;
+    let admin = srv.paired("小華", Role::Admin).await;
+    let (a, b) = (srv.project("甲").await, srv.project("乙").await);
+    let port = free_port();
+    admin.request(Method::POST, "/v1/line/channels", Some(json!({"id": "acme", "name": "ACME 客服"}))).await.unwrap();
+    put_secret(&admin, "line_channel_secret", SECRET).await;
+    put_secret(&admin, "line_channel_secret:acme", SECRET2).await;
+    set_project(&admin, &a, port, "", GROUP).await;
+    set_project(&admin, &b, port, "acme", GROUP2).await;
+    (srv, admin, a, b, port)
+}
+
+#[tokio::test]
+async fn two_channels_each_verify_with_their_own_secret_and_route_to_their_own_project() {
+    let (_srv, admin, a, b, port) = two_channel_server().await;
+    let status: serde_json::Value = admin.get("/v1/status").await.unwrap();
+    assert_eq!(status["line_listening"], true);
+
+    let to_default = group_text(GROUP, "d1", "@bot 甲的問題", true, 0);
+    let to_acme = group_text(GROUP2, "a1", "@bot 乙的問題", true, 0);
+    // 簽章用錯頻道的 secret → 401。
+    assert_eq!(post_to(port, "/line/webhook", &to_default, Some(&sign_with(SECRET2, &to_default))).await, 401);
+    assert_eq!(post_to(port, "/line/webhook/acme", &to_acme, Some(&sign_with(SECRET, &to_acme))).await, 401);
+    assert_eq!(post_to(port, "/line/webhook/acme", &to_acme, None).await, 401);
+    // 各用各的 secret → 各進各的專案。
+    assert_eq!(post_to(port, "/line/webhook", &to_default, Some(&sign_with(SECRET, &to_default))).await, 200);
+    assert_eq!(post_to(port, "/line/webhook/acme", &to_acme, Some(&sign_with(SECRET2, &to_acme))).await, 200);
+    let (la, lb) = (items(&admin, &a).await, items(&admin, &b).await);
+    assert_eq!((la.len(), lb.len()), (1, 1));
+    assert!(la[0].body.contains("甲的問題") && lb[0].body.contains("乙的問題"));
+    // 乙的群組丟到 default 頻道：default 的候選專案只有甲，白名單沒有它 → 不開題。
+    let cross = group_text(GROUP2, "x1", "@bot 走錯路", true, 0);
+    assert_eq!(post_to(port, "/line/webhook", &cross, Some(&sign_with(SECRET, &cross))).await, 200);
+    assert_eq!((items(&admin, &a).await.len(), items(&admin, &b).await.len()), (1, 1));
+    // 不存在的頻道 → 404。
+    assert_eq!(post_to(port, "/line/webhook/ghost", &cross, Some(&sign_with(SECRET, &cross))).await, 404);
+}
+
+#[tokio::test]
+async fn replies_go_out_with_the_token_of_the_channel_the_project_is_bound_to() {
+    use aiterm_intake_core::rules::Level;
+    use aiterm_intake_core::store::{self, NewItem};
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let line = MockServer::start().await;
+    Mock::given(method("POST")).and(path("/v2/bot/message/push")).and(header("authorization", "Bearer TOKEN-DEF")).respond_with(ResponseTemplate::new(200).set_body_json(json!({}))).expect(1).mount(&line).await;
+    Mock::given(method("POST")).and(path("/v2/bot/message/push")).and(header("authorization", "Bearer TOKEN-ACME")).respond_with(ResponseTemplate::new(200).set_body_json(json!({}))).expect(1).mount(&line).await;
+    let (srv, admin, a, b, _port) = two_channel_server().await;
+    *srv.state().line_api_base.lock() = line.uri();
+    let mut g = aiterm_intake_core::config::load_global(&srv.state().pools.intake).await;
+    g.line_push_after_secs = 0;
+    aiterm_intake_core::config::save_global(&srv.state().pools.intake, &g).await.unwrap();
+    put_secret(&admin, "line_channel_access_token", "TOKEN-DEF").await;
+    put_secret(&admin, "line_channel_access_token:acme", "TOKEN-ACME").await;
+    for (pid, sender, mid) in [(&a, "line:u0123456789abcdef0123456789abcdef", "m-a"), (&b, "line:u1123456789abcdef0123456789abcdef", "m-b")] {
+        let item = store::insert_item(&srv.state().pools.intake, NewItem { project_id: pid, id: None, source: "line", sender, level: Level::External, subject: "問題", body: "內容", message_id: mid, status: store::DRAFT }).await.unwrap().unwrap();
+        admin.request(Method::PUT, &format!("/v1/items/{}/draft", item.id), Some(json!({"draft":"答案"}))).await.unwrap();
+        admin.request(Method::POST, &format!("/v1/items/{}/reply", item.id), None).await.unwrap();
+        assert_eq!(status_of(&admin, &item.id).await, "done");
+    }
+}
+
+#[tokio::test]
+async fn the_tick_flushes_each_channels_waiting_reply_with_that_channels_token() {
+    use aiterm_intake_core::rules::Level;
+    use aiterm_intake_core::store::{self, NewItem};
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let line = MockServer::start().await;
+    Mock::given(method("POST")).and(path("/v2/bot/message/reply")).and(header("authorization", "Bearer TOKEN-ACME")).respond_with(ResponseTemplate::new(200).set_body_json(json!({}))).expect(1).mount(&line).await;
+    Mock::given(method("POST")).and(path("/v2/bot/message/push")).respond_with(ResponseTemplate::new(200)).expect(0).mount(&line).await;
+    let (srv, admin, _a, b, _port) = two_channel_server().await;
+    *srv.state().line_api_base.lock() = line.uri();
+    put_secret(&admin, "line_channel_access_token", "TOKEN-DEF").await;
+    put_secret(&admin, "line_channel_access_token:acme", "TOKEN-ACME").await;
+    let sender = "line:u1123456789abcdef0123456789abcdef";
+    let item = store::insert_item(&srv.state().pools.intake, NewItem { project_id: &b, id: None, source: "line", sender, level: Level::External, subject: "問題", body: "內容", message_id: "m-b", status: store::DRAFT }).await.unwrap().unwrap();
+    admin.request(Method::PUT, &format!("/v1/items/{}/draft", item.id), Some(json!({"draft":"答案"}))).await.unwrap();
+    admin.request(Method::POST, &format!("/v1/items/{}/reply", item.id), None).await.unwrap();
+    assert_eq!(status_of(&admin, &item.id).await, "draft", "沒有免費 token → 排隊");
+    let pool = &srv.state().pools.intake;
+    assert!(aiterm_intake_core::line_store::outbox_waiting(pool, "acme").await.unwrap().len() == 1);
+    assert!(aiterm_intake_core::line_store::outbox_waiting(pool, "default").await.unwrap().is_empty(), "排在 acme 的 outbox，不是 default");
+    aiterm_intake_core::line_store::put_token(pool, "acme", sender, "rt-acme", chrono::Utc::now().timestamp()).await.unwrap();
+    channels::tick_once(srv.state()).await;
+    assert_eq!(status_of(&admin, &item.id).await, "done");
+}
+
+#[tokio::test]
+async fn a_reply_for_a_channel_without_a_token_fails_with_the_usual_message() {
+    use aiterm_intake_core::rules::Level;
+    use aiterm_intake_core::store::{self, NewItem};
+    let (srv, admin, _a, b, _port) = two_channel_server().await;
+    put_secret(&admin, "line_channel_access_token", "TOKEN-DEF").await; // 只有 default 有 token
+    let item = store::insert_item(&srv.state().pools.intake, NewItem { project_id: &b, id: None, source: "line", sender: "line:u1123456789abcdef0123456789abcdef", level: Level::External, subject: "問題", body: "內容", message_id: "m-b", status: store::DRAFT }).await.unwrap().unwrap();
+    admin.request(Method::PUT, &format!("/v1/items/{}/draft", item.id), Some(json!({"draft":"答案"}))).await.unwrap();
+    let err = admin.request(Method::POST, &format!("/v1/items/{}/reply", item.id), None).await.unwrap_err();
+    assert!(format!("{err:?}").contains("尚未設定 LINE 的 Channel access token"), "{err:?}");
+}
+
+#[tokio::test]
+async fn a_disabled_channel_answers_404_and_enabling_it_again_restores_it() {
+    let (_srv, admin, _a, b, port) = two_channel_server().await;
+    let body = group_text(GROUP2, "a1", "@bot 乙", true, 0);
+    let sig = sign_with(SECRET2, &body);
+    assert_eq!(post_to(port, "/line/webhook/acme", &body, Some(&sig)).await, 200);
+    admin.request(Method::PATCH, "/v1/line/channels/acme", Some(json!({"enabled": false}))).await.unwrap();
+    assert_eq!(post_to(port, "/line/webhook/acme", &body, Some(&sig)).await, 404, "停用＝不存在，不洩漏差別");
+    // default 仍然正常。
+    let d = group_text(GROUP, "d1", "@bot 甲", true, 0);
+    assert_eq!(post_to(port, "/line/webhook", &d, Some(&sign_with(SECRET, &d))).await, 200);
+    admin.request(Method::PATCH, "/v1/line/channels/acme", Some(json!({"enabled": true}))).await.unwrap();
+    assert_eq!(post_to(port, "/line/webhook/acme", &body, Some(&sig)).await, 200);
+    let _ = b;
+}
+
+#[tokio::test]
+async fn a_project_alone_on_a_secretless_channel_does_not_start_the_webhook() {
+    let srv = TestServer::start().await;
+    let admin = srv.paired("小華", Role::Admin).await;
+    let pid = srv.project("乙").await;
+    let port = free_port();
+    admin.request(Method::POST, "/v1/line/channels", Some(json!({"id": "acme", "name": "ACME"}))).await.unwrap();
+    put_secret(&admin, "line_channel_secret", SECRET).await; // 只有 default 有 secret，但專案接的是 acme
+    set_project(&admin, &pid, port, "acme", GROUP2).await;
+    let status: serde_json::Value = admin.get("/v1/status").await.unwrap();
+    assert_eq!(status["line_listening"], false);
+    put_secret(&admin, "line_channel_secret:acme", SECRET2).await;
+    let status: serde_json::Value = admin.get("/v1/status").await.unwrap();
+    assert_eq!(status["line_listening"], true);
+}

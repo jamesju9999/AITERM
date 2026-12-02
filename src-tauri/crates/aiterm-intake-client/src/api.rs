@@ -88,6 +88,31 @@ impl Api {
         serde_json::from_value(v).map_err(|e| ClientError::Server(format!("回應不是預期的格式：{e}")))
     }
 
+    /// LINE 頻道清單與狀態（不含憑證）。
+    pub async fn line_channels(&self) -> Result<Vec<aiterm_intake_core::line_channels::ChannelStatus>, ClientError> {
+        self.get("/v1/line/channels").await
+    }
+
+    pub async fn line_channel_add(&self, id: &str, name: &str) -> Result<(), ClientError> {
+        self.request(reqwest::Method::POST, "/v1/line/channels", Some(serde_json::json!({ "id": id, "name": name }))).await.map(|_| ())
+    }
+
+    /// 改名與／或啟停；沒給的欄位不動。
+    pub async fn line_channel_patch(&self, id: &str, name: Option<&str>, enabled: Option<bool>) -> Result<(), ClientError> {
+        self.request(reqwest::Method::PATCH, &format!("/v1/line/channels/{id}"), Some(serde_json::json!({ "name": name, "enabled": enabled }))).await.map(|_| ())
+    }
+
+    /// 仍有專案使用時 server 回 409，錯誤訊息列出專案名稱。
+    pub async fn line_channel_remove(&self, id: &str) -> Result<(), ClientError> {
+        self.request(reqwest::Method::DELETE, &format!("/v1/line/channels/{id}"), None).await.map(|_| ())
+    }
+
+    /// 用該頻道的 token 測試；回 `(ok, message)`，不含 token。
+    pub async fn line_channel_test(&self, id: &str) -> Result<(bool, String), ClientError> {
+        let v = self.request(reqwest::Method::POST, &format!("/v1/line/channels/{id}/test"), None).await?;
+        Ok((v["ok"].as_bool().unwrap_or(false), v["message"].as_str().unwrap_or_default().to_string()))
+    }
+
     /// 確認 server 的協定版本與此版本相容。
     pub async fn check_version(&self) -> Result<Hello, ClientError> {
         let hello: Hello = self.get("/v1/hello").await?;

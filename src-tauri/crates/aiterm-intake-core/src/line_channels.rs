@@ -130,7 +130,7 @@ pub async fn remove(pool: &SqlitePool, id: &str, projects_using: &[String]) -> R
 }
 
 /// 設定畫面用的單一頻道狀態。只有「已設定／未設定」，不含任何憑證內容。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelStatus {
     pub id: String,
     pub name: String,
@@ -155,7 +155,7 @@ pub struct ChannelStatus {
 pub async fn channel_statuses(
     pool: &SqlitePool,
     channels: &[LineChannel],
-    has_credential: &dyn Fn(&str) -> bool,
+    has_credential: &(dyn Fn(&str) -> bool + Sync),
     apis: &HashMap<String, Arc<dyn LineApi>>,
     server_listening: bool,
     projects: &[(String, Config)],

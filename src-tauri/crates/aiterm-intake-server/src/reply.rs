@@ -1,7 +1,7 @@
 //! 寄出草稿。Server 支援 LINE、網頁表單、Email（用信件回覆）與 Telegram。
 use crate::state::AppState;
 use aiterm_intake_core::host::{Notifier, Secrets};
-use aiterm_intake_core::{config, filter, line_delivery, line_server, line_source, line_text, store};
+use aiterm_intake_core::{config, filter, line_delivery, line_source, line_text, store};
 
 pub async fn send(st: &AppState, item_id: &str) -> Result<(), String> {
     let item = store::get_item(&st.pools.intake, item_id).await.map_err(|e| e.to_string())?.ok_or("找不到項目")?;
@@ -43,7 +43,9 @@ pub async fn send(st: &AppState, item_id: &str) -> Result<(), String> {
         return Err(format!("server 目前還不能用「{}」管道回覆", item.source));
     }
     line_source::reply_target(&item.sender).ok_or("無法判斷要回覆的 LINE 使用者")?;
-    let token = st.secrets.get(line_server::LINE_TOKEN_ID).filter(|t| !t.trim().is_empty()).ok_or("尚未設定 LINE 的 Channel access token")?;
+    // 依專案接的頻道找憑證與 outbox。
+    let channel = aiterm_intake_core::line_channels::channel_of(&config::load(&st.pools.intake, &item.project_id).await).to_string();
+    let token = st.secrets.get(&aiterm_intake_core::line_channels::token_id(&channel)).filter(|t| !t.trim().is_empty()).ok_or("尚未設定 LINE 的 Channel access token")?;
     let text = line_text::to_plain(&filter::redact(&body));
     let base = st.line_api_base.lock().clone();
     // 交給送達核心：免費 reply 優先，等不到才依政策 push。送出成功的收尾（已寄出、群組前情、用量）核心已做。
@@ -52,8 +54,8 @@ pub async fn send(st: &AppState, item_id: &str) -> Result<(), String> {
     let api = line_delivery::HttpLineApi { base, token };
     let now = chrono::Utc::now().timestamp();
     // 用量只影響群組的 push 決定；私訊不必為此問 LINE。
-    let usage_pct = if line_source::is_chat_key(&item.sender) { line_delivery::refresh_usage(&st.pools.intake, aiterm_intake_core::line_channels::DEFAULT_CHANNEL, &api, &policy, now, false).await.pct } else { None };
-    let ctx = line_delivery::Ctx { pool: &st.pools.intake, channel: aiterm_intake_core::line_channels::DEFAULT_CHANNEL, api: &api, policy: &policy, usage_pct, now };
+    let usage_pct = if line_source::is_chat_key(&item.sender) { line_delivery::refresh_usage(&st.pools.intake, &channel, &api, &policy, now, false).await.pct } else { None };
+    let ctx = line_delivery::Ctx { pool: &st.pools.intake, channel: &channel, api: &api, policy: &policy, usage_pct, now };
     // 已在「需人員處理」的項目再按一次寄出＝人員決定立即用 push 送出（會扣額度）。
     if aiterm_intake_core::line_store::outbox_get(&st.pools.intake, item_id).await.map_err(|e| e.to_string())?.is_some_and(|r| r.state == "needs_staff") {
         line_delivery::force_push(&ctx, item_id).await?;

@@ -289,6 +289,16 @@ async fn status(dir: &std::path::Path) -> anyhow::Result<()> {
     println!("資料夾：{}", dir.display());
     println!("成員：{} 位有效", members::list(&pools.server).await.iter().filter(|m| m.revoked_at.is_none()).count());
     println!("LINE：Channel secret {}、access token {}", yes(secrets.get(aiterm_intake_core::line_server::LINE_SECRET_ID).is_some()), yes(secrets.get(aiterm_intake_core::line_server::LINE_TOKEN_ID).is_some()));
+    for c in aiterm_intake_core::line_channels::list(&pools.intake).await.iter().filter(|c| c.id != aiterm_intake_core::line_channels::DEFAULT_CHANNEL) {
+        println!(
+            "LINE 頻道「{}」（{}）{}：Channel secret {}、access token {}",
+            c.name,
+            c.id,
+            if c.enabled { "" } else { "（已停用）" },
+            yes(secrets.get(&aiterm_intake_core::line_channels::secret_id(&c.id)).is_some()),
+            yes(secrets.get(&aiterm_intake_core::line_channels::token_id(&c.id)).is_some())
+        );
+    }
     let mail = crate::mail::load(&pools.intake).await;
     println!("收信（Email）：{}", if crate::imap::receiving(&mail, &secrets) { mail.imap_host.clone() } else { "未設定".into() });
     println!("寄信：{}", if crate::mail::configured(&mail, &secrets) { format!("{}（{}）", mail.smtp_host, mail.sender()) } else { "尚未設定".into() });
