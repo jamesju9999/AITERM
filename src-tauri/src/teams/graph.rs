@@ -133,6 +133,33 @@ pub struct GraphClient {
     token: String,
 }
 
+/// 根訊息的分頁游標：每次 `next_page` 只抓一頁。
+pub struct RootPager<'a> {
+    graph: &'a GraphClient,
+    next: Option<String>,
+    total: usize,
+}
+
+impl RootPager<'_> {
+    pub async fn next_page(&mut self) -> Result<Option<Vec<GraphMessage>>, GraphError> {
+        let Some(url) = self.next.take() else { return Ok(None) };
+        let page: Page<GraphMessage> = self
+            .graph
+            .send(&url)
+            .await?
+            .json()
+            .await
+            .map_err(|e| GraphError::Other(format!("回應格式錯誤：{e}")))?;
+        self.total += page.value.len();
+        log::info!("Teams／Graph 分頁：本頁 {} 筆，累計 {} 筆，{}", page.value.len(), self.total, if page.next_link.is_some() { "還有下一頁" } else { "最後一頁" });
+        if let Some(next) = page.next_link {
+            self.graph.check_same_origin(&next)?;
+            self.next = Some(next);
+        }
+        Ok(Some(page.value))
+    }
+}
+
 fn short(s: &str) -> String {
     s.chars().take(200).collect()
 }
@@ -177,12 +204,14 @@ impl GraphClient {
                     .unwrap_or(2)
                     .min(60);
                 attempt += 1;
+                log::warn!("Teams／Graph 被限流（429），等待 {secs} 秒後重試（第 {attempt}/{MAX_RETRIES} 次）");
                 tokio::time::sleep(Duration::from_secs(secs)).await;
                 continue;
             }
             if status.is_success() {
                 return Ok(resp);
             }
+            log::warn!("Teams／Graph 回應 HTTP {}", status.as_u16());
             let body = resp.text().await.unwrap_or_default();
             return Err(match status.as_u16() {
                 401 => GraphError::Unauthorized,
@@ -203,6 +232,7 @@ impl GraphClient {
                 .json()
                 .await
                 .map_err(|e| GraphError::Other(format!("回應格式錯誤：{e}")))?;
+            log::info!("Teams／Graph 分頁：本頁 {} 筆，累計 {} 筆，{}", page.value.len(), out.len() + page.value.len(), if page.next_link.is_some() { "還有下一頁" } else { "最後一頁" });
             out.extend(page.value);
             match page.next_link {
                 Some(next) => {
@@ -237,12 +267,7 @@ impl GraphClient {
         self.get_paged(format!("{}/teams/{team_id}/channels", self.base)).await
     }
 
-    pub async fn list_root_messages(
-        &self,
-        team_id: &str,
-        channel_id: &str,
-        filter: MessageFilter<'_>,
-    ) -> Result<Vec<GraphMessage>, GraphError> {
+    fn root_messages_url(&self, team_id: &str, channel_id: &str, filter: MessageFilter<'_>) -> String {
         let mut url = format!("{}/teams/{team_id}/channels/{channel_id}/messages?$top=50", self.base);
         match filter {
             MessageFilter::All => {}
@@ -253,7 +278,26 @@ impl GraphClient {
                 "&$orderby=createdDateTime%20desc&$filter=createdDateTime%20gt%20{ts}"
             )),
         }
-        self.get_paged(url).await
+        url
+    }
+
+    /// 一次一頁地列出根訊息（讓呼叫端邊抓邊處理，不必等整個頻道抓完）。
+    pub fn root_pager(&self, team_id: &str, channel_id: &str, filter: MessageFilter<'_>) -> RootPager<'_> {
+        RootPager { graph: self, next: Some(self.root_messages_url(team_id, channel_id, filter)), total: 0 }
+    }
+
+    pub async fn list_root_messages(
+        &self,
+        team_id: &str,
+        channel_id: &str,
+        filter: MessageFilter<'_>,
+    ) -> Result<Vec<GraphMessage>, GraphError> {
+        let mut pager = self.root_pager(team_id, channel_id, filter);
+        let mut out = Vec::new();
+        while let Some(page) = pager.next_page().await? {
+            out.extend(page);
+        }
+        Ok(out)
     }
 
     pub async fn list_replies(

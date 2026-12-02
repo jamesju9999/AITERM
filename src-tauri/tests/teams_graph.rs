@@ -140,3 +140,23 @@ async fn rejects_next_link_to_foreign_host() {
     let err = g.list_teams().await.unwrap_err();
     assert!(err.to_string().contains("非預期網域"), "{err}");
 }
+
+#[tokio::test]
+async fn root_pager_yields_pages_in_order_then_none() {
+    let server = MockServer::start().await;
+    let next = format!("{}/page2", server.uri());
+    Mock::given(method("GET")).and(path("/teams/t/channels/c/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"value": [msg("1")], "@odata.nextLink": next})))
+        .mount(&server).await;
+    Mock::given(method("GET")).and(path("/page2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": [msg("2")]})))
+        .mount(&server).await;
+    let g = GraphClient::new(&server.uri(), "tok");
+    let mut pager = g.root_pager("t", "c", MessageFilter::All);
+    let ids = |p: Vec<aiterm_lib::teams::graph::GraphMessage>| p.into_iter().map(|m| m.id).collect::<Vec<_>>();
+    assert_eq!(ids(pager.next_page().await.unwrap().unwrap()), vec!["1"]);
+    assert_eq!(ids(pager.next_page().await.unwrap().unwrap()), vec!["2"]);
+    assert!(pager.next_page().await.unwrap().is_none());
+    assert!(pager.next_page().await.unwrap().is_none());
+}

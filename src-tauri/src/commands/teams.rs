@@ -8,7 +8,7 @@ use crate::config::{ConfigStore, TeamsConfig};
 use crate::db::knowledge_base as kb_db;
 use crate::secret::SecretStore;
 use crate::teams::auth::{self, Endpoints};
-use crate::teams::export::{export_channel, ChannelReport, ExportOptions, RESCAN_DAYS};
+use crate::teams::export::{export_channel, ChannelReport, ExportOptions, ExportProgress, RESCAN_DAYS};
 use crate::teams::graph::{GraphClient, GraphError, GRAPH_BASE};
 use crate::teams::state::SyncState;
 
@@ -36,6 +36,13 @@ pub struct TeamsSyncSummary {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum TeamsSyncEvent {
     Progress { index: usize, total: usize, channel_name: String },
+    /// 單一頻道內的討論串進度（已節流）。
+    Threads { index: usize, total: usize, channel_name: String, done: usize, seen: usize },
+}
+
+/// 只在第 1 串、每 5 串、全部完成時才通知前端，避免大頻道事件洪水。
+fn should_emit_threads(p: ExportProgress) -> bool {
+    p.threads_done == 1 || p.threads_done % 5 == 0 || p.threads_done == p.threads_seen
 }
 
 pub const TEAMS_SYNC_EVENT: &str = "teams-sync-event";
@@ -163,7 +170,12 @@ pub async fn teams_sync(
 
     let token = fresh_access_token(&config, &secrets).await?;
     let mut graph = GraphClient::new(GRAPH_BASE, &token);
-    let opts = ExportOptions { include_attachments: cfg.include_attachments, full, rescan_days: RESCAN_DAYS };
+    let opts = ExportOptions {
+        include_attachments: cfg.include_attachments,
+        full,
+        rescan_days: RESCAN_DAYS,
+        since_months: cfg.since_months,
+    };
 
     let mut state = SyncState::load(&root);
     let mut sum = TeamsSyncSummary::default();
@@ -173,15 +185,28 @@ pub async fn teams_sync(
         let _ = app.emit(TEAMS_SYNC_EVENT, TeamsSyncEvent::Progress {
             index: i + 1, total, channel_name: sel.channel_name.clone(),
         });
-        let mut result =
-            export_channel(&graph, &root, sel, state.channel_mut(&sel.team_id, &sel.channel_id), &opts, chrono::Utc::now()).await;
+        let on_progress = {
+            let app = app.clone();
+            let channel_name = sel.channel_name.clone();
+            move |p: ExportProgress| {
+                if should_emit_threads(p) {
+                    let _ = app.emit(TEAMS_SYNC_EVENT, TeamsSyncEvent::Threads {
+                        index: i + 1, total, channel_name: channel_name.clone(),
+                        done: p.threads_done, seen: p.threads_seen,
+                    });
+                }
+            }
+        };
+        let mut result = export_channel(
+            &graph, &root, sel, state.channel_mut(&sel.team_id, &sel.channel_id), &opts, chrono::Utc::now(), &on_progress,
+        ).await;
         // 長時間同步 access token 會過期：換新 token、重建 client，該頻道只重試一次。
         if matches!(result, Err(GraphError::Unauthorized)) {
             match fresh_access_token(&config, &secrets).await {
                 Ok(t) => {
                     graph = GraphClient::new(GRAPH_BASE, &t);
                     result = export_channel(
-                        &graph, &root, sel, state.channel_mut(&sel.team_id, &sel.channel_id), &opts, chrono::Utc::now(),
+                        &graph, &root, sel, state.channel_mut(&sel.team_id, &sel.channel_id), &opts, chrono::Utc::now(), &on_progress,
                     ).await;
                 }
                 Err(e) => {
@@ -240,6 +265,16 @@ fn try_acquire_sync() -> Option<SyncGuard> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thread_progress_is_throttled() {
+        let p = |d, s| ExportProgress { threads_done: d, threads_seen: s };
+        assert!(should_emit_threads(p(1, 100)));
+        assert!(!should_emit_threads(p(2, 100)));
+        assert!(should_emit_threads(p(5, 100)));
+        assert!(should_emit_threads(p(7, 7)));
+        assert!(!should_emit_threads(p(6, 100)));
+    }
 
     #[test]
     fn sync_lock_is_exclusive_and_released_on_drop() {

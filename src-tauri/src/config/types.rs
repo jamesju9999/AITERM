@@ -671,6 +671,9 @@ pub struct TeamsConfig {
     pub notebook_id: Option<String>,
     #[serde(default)]
     pub include_attachments: bool,
+    /// 完整同步只抓最近 N 個月（None = 全部歷史）。
+    #[serde(default)]
+    pub since_months: Option<u32>,
     #[serde(default)]
     pub channels: Vec<TeamsChannelSel>,
 }
@@ -1359,5 +1362,15 @@ mod teams_config_tests {
         let text = toml::to_string(&cfg).unwrap();
         let back: AppConfig = toml::from_str(&text).unwrap();
         assert_eq!(back.teams, cfg.teams);
+    }
+
+    #[test]
+    fn since_months_defaults_to_none_and_round_trips() {
+        let old: TeamsConfig = serde_json::from_str(r#"{"client_id":"c","include_attachments":true}"#).unwrap();
+        assert_eq!(old.since_months, None);
+        let mut cfg = AppConfig::default();
+        cfg.teams.since_months = Some(6);
+        let back: AppConfig = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(back.teams.since_months, Some(6));
     }
 }
