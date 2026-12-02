@@ -28,6 +28,11 @@ pub async fn init(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             first_seen INTEGER NOT NULL,
             last_seen INTEGER NOT NULL
         )",
+        "CREATE TABLE IF NOT EXISTS line_tokens (chat TEXT NOT NULL, token TEXT NOT NULL, received_at INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (chat, token))",
+        "CREATE INDEX IF NOT EXISTS idx_line_tokens_chat ON line_tokens(chat, received_at)",
+        "CREATE TABLE IF NOT EXISTS line_outbox (item_id TEXT PRIMARY KEY NOT NULL, chat TEXT NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'waiting', channel TEXT NOT NULL DEFAULT '', push_after INTEGER NOT NULL, ack_sent INTEGER NOT NULL DEFAULT 0, cost_estimate INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '')",
+        "CREATE TABLE IF NOT EXISTS line_members (chat TEXT PRIMARY KEY NOT NULL, count INTEGER NOT NULL, fetched_at INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS line_usage (day TEXT NOT NULL, chat TEXT NOT NULL, channel TEXT NOT NULL, messages INTEGER NOT NULL DEFAULT 0, est_cost INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, chat, channel))",
     ] {
         sqlx::query(q).execute(pool).await?;
     }
@@ -179,6 +184,146 @@ pub async fn forget_unknown(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::E
     Ok(sqlx::query("DELETE FROM line_unknown WHERE id = ?").bind(id).execute(pool).await?.rows_affected() > 0)
 }
 
+// ───────── 省費：replyToken 池、待送 outbox、群組人數快取、用量 ─────────
+
+pub async fn put_token(pool: &SqlitePool, chat: &str, token: &str, now: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT OR IGNORE INTO line_tokens (chat, token, received_at) VALUES (?,?,?)").bind(chat).bind(token).bind(now).execute(pool).await?;
+    Ok(())
+}
+
+/// 取該聊天室「最新、未用、年齡 ≤ ttl」的 token，並在同一個交易內標記已用。沒有就 None。
+pub async fn take_fresh_token(pool: &SqlitePool, chat: &str, now: i64, ttl: i64) -> Result<Option<String>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let token: Option<String> = sqlx::query_scalar("SELECT token FROM line_tokens WHERE chat = ? AND used = 0 AND received_at >= ? ORDER BY received_at DESC, rowid DESC LIMIT 1")
+        .bind(chat)
+        .bind(now - ttl)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if let Some(t) = &token {
+        sqlx::query("UPDATE line_tokens SET used = 1 WHERE chat = ? AND token = ?").bind(chat).bind(t).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(token)
+}
+
+pub async fn mark_token_used(pool: &SqlitePool, chat: &str, token: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE line_tokens SET used = 1 WHERE chat = ? AND token = ?").bind(chat).bind(token).execute(pool).await?;
+    Ok(())
+}
+
+/// 刪 received_at < now - keep_secs 的 token。
+pub async fn purge_tokens(pool: &SqlitePool, now: i64, keep_secs: i64) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query("DELETE FROM line_tokens WHERE received_at < ?").bind(now - keep_secs).execute(pool).await?.rows_affected())
+}
+
+#[derive(sqlx::FromRow, serde::Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct OutboxRow {
+    pub item_id: String,
+    pub chat: String,
+    pub text: String,
+    pub created_at: i64,
+    pub state: String,
+    pub channel: String,
+    pub push_after: i64,
+    pub ack_sent: i64,
+    pub cost_estimate: i64,
+    pub tries: i64,
+    pub note: String,
+}
+
+pub async fn outbox_put(pool: &SqlitePool, row: &OutboxRow) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT OR REPLACE INTO line_outbox (item_id, chat, text, created_at, state, channel, push_after, ack_sent, cost_estimate, tries, note) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+        .bind(&row.item_id)
+        .bind(&row.chat)
+        .bind(&row.text)
+        .bind(row.created_at)
+        .bind(&row.state)
+        .bind(&row.channel)
+        .bind(row.push_after)
+        .bind(row.ack_sent)
+        .bind(row.cost_estimate)
+        .bind(row.tries)
+        .bind(&row.note)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn outbox_get(pool: &SqlitePool, item_id: &str) -> Result<Option<OutboxRow>, sqlx::Error> {
+    sqlx::query_as("SELECT * FROM line_outbox WHERE item_id = ?").bind(item_id).fetch_optional(pool).await
+}
+
+pub async fn outbox_waiting(pool: &SqlitePool) -> Result<Vec<OutboxRow>, sqlx::Error> {
+    sqlx::query_as("SELECT * FROM line_outbox WHERE state = 'waiting' ORDER BY created_at, item_id").fetch_all(pool).await
+}
+
+pub async fn outbox_waiting_for_chat(pool: &SqlitePool, chat: &str) -> Result<Vec<OutboxRow>, sqlx::Error> {
+    sqlx::query_as("SELECT * FROM line_outbox WHERE state = 'waiting' AND chat = ? ORDER BY created_at, item_id").bind(chat).fetch_all(pool).await
+}
+
+/// state 為 waiting 或 needs_staff 的，給畫面。
+pub async fn outbox_all_open(pool: &SqlitePool) -> Result<Vec<OutboxRow>, sqlx::Error> {
+    sqlx::query_as("SELECT * FROM line_outbox WHERE state IN ('waiting','needs_staff') ORDER BY created_at, item_id").fetch_all(pool).await
+}
+
+pub async fn outbox_set_state(pool: &SqlitePool, item_id: &str, state: &str, channel: &str, cost: i64, note: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE line_outbox SET state = ?, channel = ?, cost_estimate = ?, note = ? WHERE item_id = ?").bind(state).bind(channel).bind(cost).bind(note).bind(item_id).execute(pool).await?;
+    Ok(())
+}
+
+pub async fn outbox_bump_tries(pool: &SqlitePool, item_id: &str) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("UPDATE line_outbox SET tries = tries + 1 WHERE item_id = ? RETURNING tries").bind(item_id).fetch_one(pool).await
+}
+
+pub async fn outbox_delete(pool: &SqlitePool, item_id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM line_outbox WHERE item_id = ?").bind(item_id).execute(pool).await?;
+    Ok(())
+}
+
+/// 快取的群組人數；`now - fetched_at > ttl` 視為過期。
+pub async fn member_count_cached(pool: &SqlitePool, chat: &str, now: i64, ttl: i64) -> Result<Option<u32>, sqlx::Error> {
+    let r: Option<i64> = sqlx::query_scalar("SELECT count FROM line_members WHERE chat = ? AND ? - fetched_at <= ?").bind(chat).bind(now).bind(ttl).fetch_optional(pool).await?;
+    Ok(r.map(|c| c.max(0) as u32))
+}
+
+pub async fn member_count_put(pool: &SqlitePool, chat: &str, count: u32, now: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT OR REPLACE INTO line_members (chat, count, fetched_at) VALUES (?,?,?)").bind(chat).bind(i64::from(count)).bind(now).execute(pool).await?;
+    Ok(())
+}
+
+pub async fn usage_add(pool: &SqlitePool, day: &str, chat: &str, channel: &str, messages: i64, est_cost: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO line_usage (day, chat, channel, messages, est_cost) VALUES (?,?,?,?,?)
+         ON CONFLICT(day, chat, channel) DO UPDATE SET messages = messages + excluded.messages, est_cost = est_cost + excluded.est_cost",
+    )
+    .bind(day)
+    .bind(chat)
+    .bind(channel)
+    .bind(messages)
+    .bind(est_cost)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[derive(sqlx::FromRow, serde::Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct UsageRow {
+    pub day: String,
+    pub chat: String,
+    pub channel: String,
+    pub messages: i64,
+    pub est_cost: i64,
+}
+
+pub async fn usage_since(pool: &SqlitePool, day_from: &str) -> Result<Vec<UsageRow>, sqlx::Error> {
+    sqlx::query_as("SELECT day, chat, channel, messages, est_cost FROM line_usage WHERE day >= ? ORDER BY day, chat, channel").bind(day_from).fetch_all(pool).await
+}
+
+/// line_messages 中該聊天室我方送出（outgoing=1）且 ts >= since_ts 的則數。
+pub async fn count_outgoing_today(pool: &SqlitePool, chat: &str, since_ts: i64) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT COUNT(*) FROM line_messages WHERE chat = ? AND outgoing = 1 AND ts >= ?").bind(chat).bind(since_ts).fetch_one(pool).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,5 +414,126 @@ mod tests {
         assert!(forget_unknown(&p, "c1").await.unwrap());
         assert!(!forget_unknown(&p, "c1").await.unwrap());
         assert_eq!(list_unknown(&p).await.unwrap().len(), 1);
+    }
+
+    fn ob(item: &str, chat: &str, created: i64) -> OutboxRow {
+        OutboxRow {
+            item_id: item.into(),
+            chat: chat.into(),
+            text: "答覆".into(),
+            created_at: created,
+            state: "waiting".into(),
+            channel: String::new(),
+            push_after: created + 600,
+            ack_sent: 0,
+            cost_estimate: 0,
+            tries: 0,
+            note: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn take_fresh_token_takes_the_newest_unused_one_and_never_the_same_twice() {
+        let p = pool().await;
+        put_token(&p, "line:c1", "old", 100).await.unwrap();
+        put_token(&p, "line:c1", "new", 120).await.unwrap();
+        assert_eq!(take_fresh_token(&p, "line:c1", 130, 55).await.unwrap().as_deref(), Some("new"));
+        assert_eq!(take_fresh_token(&p, "line:c1", 130, 55).await.unwrap().as_deref(), Some("old"));
+        assert_eq!(take_fresh_token(&p, "line:c1", 130, 55).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn take_fresh_token_respects_the_age_boundary_and_the_chat() {
+        let p = pool().await;
+        put_token(&p, "line:c1", "t", 100).await.unwrap();
+        assert_eq!(take_fresh_token(&p, "line:c1", 156, 55).await.unwrap(), None, "56 秒已過期");
+        assert_eq!(take_fresh_token(&p, "line:c2", 120, 55).await.unwrap(), None, "別的聊天室不取");
+        assert_eq!(take_fresh_token(&p, "line:c1", 154, 55).await.unwrap().as_deref(), Some("t"), "54 秒可用");
+    }
+
+    #[tokio::test]
+    async fn concurrent_takes_hand_the_same_token_to_only_one_caller() {
+        let p = pool().await;
+        put_token(&p, "line:c1", "only", 100).await.unwrap();
+        let (a, b) = tokio::join!(take_fresh_token(&p, "line:c1", 110, 55), take_fresh_token(&p, "line:c1", 110, 55));
+        let got: Vec<_> = [a.unwrap(), b.unwrap()].into_iter().flatten().collect();
+        assert_eq!(got, vec!["only".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn mark_token_used_removes_it_from_the_pool() {
+        let p = pool().await;
+        put_token(&p, "line:c1", "t", 100).await.unwrap();
+        mark_token_used(&p, "line:c1", "t").await.unwrap();
+        assert_eq!(take_fresh_token(&p, "line:c1", 101, 55).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn purge_tokens_drops_old_ones_and_keeps_new_ones() {
+        let p = pool().await;
+        put_token(&p, "line:c1", "old", 100).await.unwrap();
+        put_token(&p, "line:c1", "new", 900).await.unwrap();
+        assert_eq!(purge_tokens(&p, 1000, 300).await.unwrap(), 1);
+        assert_eq!(take_fresh_token(&p, "line:c1", 1000, 300).await.unwrap().as_deref(), Some("new"));
+    }
+
+    #[tokio::test]
+    async fn outbox_round_trips_and_filters_by_chat_and_state() {
+        let p = pool().await;
+        outbox_put(&p, &ob("i1", "line:c1", 10)).await.unwrap();
+        outbox_put(&p, &ob("i2", "line:c2", 20)).await.unwrap();
+        outbox_put(&p, &ob("i3", "line:c1", 5)).await.unwrap();
+        assert_eq!(outbox_get(&p, "i1").await.unwrap(), Some(ob("i1", "line:c1", 10)));
+        assert_eq!(outbox_get(&p, "nope").await.unwrap(), None);
+        let ids = |v: Vec<OutboxRow>| v.into_iter().map(|r| r.item_id).collect::<Vec<_>>();
+        assert_eq!(ids(outbox_waiting(&p).await.unwrap()), vec!["i3", "i1", "i2"]);
+        assert_eq!(ids(outbox_waiting_for_chat(&p, "line:c1").await.unwrap()), vec!["i3", "i1"]);
+        outbox_set_state(&p, "i1", "needs_staff", "", 0, "群組太大").await.unwrap();
+        let r = outbox_get(&p, "i1").await.unwrap().unwrap();
+        assert_eq!((r.state.as_str(), r.note.as_str()), ("needs_staff", "群組太大"));
+        assert_eq!(ids(outbox_waiting(&p).await.unwrap()), vec!["i3", "i2"]);
+        assert_eq!(ids(outbox_all_open(&p).await.unwrap()), vec!["i3", "i1", "i2"]);
+        outbox_set_state(&p, "i3", "sent", "push", 1, "").await.unwrap();
+        assert_eq!(ids(outbox_all_open(&p).await.unwrap()), vec!["i1", "i2"]);
+        assert_eq!(outbox_bump_tries(&p, "i2").await.unwrap(), 1);
+        assert_eq!(outbox_bump_tries(&p, "i2").await.unwrap(), 2);
+        outbox_delete(&p, "i2").await.unwrap();
+        assert_eq!(outbox_get(&p, "i2").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn member_count_cache_expires_after_the_ttl() {
+        let p = pool().await;
+        member_count_put(&p, "line:c1", 12, 1000).await.unwrap();
+        assert_eq!(member_count_cached(&p, "line:c1", 1100, 100).await.unwrap(), Some(12));
+        assert_eq!(member_count_cached(&p, "line:c1", 1101, 100).await.unwrap(), None);
+        assert_eq!(member_count_cached(&p, "line:zz", 1000, 100).await.unwrap(), None);
+        member_count_put(&p, "line:c1", 20, 1200).await.unwrap();
+        assert_eq!(member_count_cached(&p, "line:c1", 1200, 100).await.unwrap(), Some(20));
+    }
+
+    #[tokio::test]
+    async fn usage_accumulates_per_key_and_is_read_from_a_day_onward() {
+        let p = pool().await;
+        usage_add(&p, "2026-12-01", "line:c1", "push", 1, 2).await.unwrap();
+        usage_add(&p, "2026-12-01", "line:c1", "push", 2, 3).await.unwrap();
+        usage_add(&p, "2026-12-01", "line:c1", "reply_pool", 1, 0).await.unwrap();
+        usage_add(&p, "2026-11-30", "line:c1", "push", 9, 9).await.unwrap();
+        let rows = usage_since(&p, "2026-12-01").await.unwrap();
+        assert_eq!(rows.len(), 2);
+        let push = rows.iter().find(|r| r.channel == "push").unwrap();
+        assert_eq!((push.messages, push.est_cost), (3, 5));
+    }
+
+    #[tokio::test]
+    async fn count_outgoing_today_counts_only_our_messages_in_that_chat_since_the_time() {
+        let p = pool().await;
+        let out = |id: &'static str, ts| NewMessage { outgoing: true, ..msg("line:c1", id, ts, "我方") };
+        insert_message(&p, &out("o1", 50)).await.unwrap();
+        insert_message(&p, &out("o2", 150)).await.unwrap();
+        insert_message(&p, &out("o3", 200)).await.unwrap();
+        insert_message(&p, &msg("line:c1", "in", 160, "客戶")).await.unwrap();
+        insert_message(&p, &NewMessage { outgoing: true, ..msg("line:c2", "o4", 170, "別處") }).await.unwrap();
+        assert_eq!(count_outgoing_today(&p, "line:c1", 100).await.unwrap(), 2);
     }
 }
