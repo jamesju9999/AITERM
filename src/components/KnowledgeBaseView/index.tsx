@@ -12,6 +12,7 @@ import { MarkdownText } from "../../lib/markdown";
 import { ModelPickerButton } from "../ModelPickerButton";
 import { NotebookSidebar } from "./NotebookSidebar";
 import { NotebookCreateDialog } from "./NotebookCreateDialog";
+import { TeamsSyncDialog } from "./TeamsSyncDialog";
 import { ChatHistorySidebar } from "./ChatHistorySidebar";
 import { usePythonEnvGate } from "../PythonEnv/usePythonEnvGate";
 import { PythonEnvGate } from "../PythonEnv/PythonEnvGate";
@@ -111,6 +112,7 @@ function KnowledgeBaseViewInner({ isActive }: Props) {
   const pythonEnv = usePythonEnvGate();
   const [activeNotebookId, setActiveNotebookId] = useState<string | null>(loadSavedNotebookId);
   const [showCreateDialog, setShowCreateDialog] = useState(false);
+  const [teamsNotebookId, setTeamsNotebookId] = useState<string | null>(null);
   const [input, setInput] = useState("");
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [selectedProviderId, setSelectedProviderId] = useState("");
@@ -267,6 +269,7 @@ function KnowledgeBaseViewInner({ isActive }: Props) {
         syncProgressById={syncProgressById}
         onSelect={setActiveNotebookId}
         onSync={handleSync}
+        onTeams={setTeamsNotebookId}
         onDelete={handleDeleteNotebook}
         onAddClick={() => setShowCreateDialog(true)}
       />
@@ -454,6 +457,17 @@ function KnowledgeBaseViewInner({ isActive }: Props) {
           />
         </>
       )}
+
+      {teamsNotebookId && (() => {
+        const nb = notebooks.find((n) => n.id === teamsNotebookId);
+        return nb ? (
+          <TeamsSyncDialog
+            notebook={nb}
+            onClose={() => setTeamsNotebookId(null)}
+            onSyncNotebook={handleSync}
+          />
+        ) : null;
+      })()}
 
       {showCreateDialog && (
         <NotebookCreateDialog

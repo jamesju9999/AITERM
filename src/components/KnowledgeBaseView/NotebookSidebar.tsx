@@ -11,12 +11,13 @@ interface Props {
   syncProgressById: Record<string, SyncProgressState>;
   onSelect: (id: string) => void;
   onSync: (id: string) => void;
+  onTeams: (id: string) => void;
   onDelete: (id: string) => void;
   onAddClick: () => void;
 }
 
 export function NotebookSidebar({
-  notebooks, activeId, syncingIds, syncProgressById, onSelect, onSync, onDelete, onAddClick,
+  notebooks, activeId, syncingIds, syncProgressById, onSelect, onSync, onTeams, onDelete, onAddClick,
 }: Props) {
   const { t } = useLocale();
 
@@ -57,6 +58,13 @@ export function NotebookSidebar({
                   disabled={isSyncing}
                 >
                   {t.kb_sync_button}
+                </button>
+                <button
+                  className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm"
+                  onClick={() => onTeams(nb.id)}
+                  disabled={isSyncing}
+                >
+                  {t.teams_button}
                 </button>
                 <button
                   className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm"

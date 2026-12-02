@@ -87,6 +87,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub mail_accounts: Vec<MailAccountConfig>,
 
+    /// Teams 頻道 → 知識庫（見 docs/superpowers/specs/2026-11-30-teams-knowledge-source-design.md）。
+    #[serde(default)]
+    pub teams: TeamsConfig,
+
     /// Enterprise Management Server URL. When set, enterprise mode is active.
     #[serde(default)]
     pub enterprise_server_url: Option<String>,
@@ -405,6 +409,7 @@ impl Default for AppConfig {
             vcs_connections: vec![],
             remote_hosts: vec![],
             mail_accounts: vec![],
+            teams: TeamsConfig::default(),
             enterprise_server_url: None,
             enterprise_device_id: None,
             enterprise_policy: None,
@@ -652,6 +657,33 @@ pub struct RemoteHost {
     pub name: String,
     pub host: String,
     pub port: u16,
+}
+
+/// Teams 知識庫來源的設定。refresh token 存 keyring（`teams:refresh_token`），不在這裡。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TeamsConfig {
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub tenant_id: String,
+    /// 匯出檔案寫進哪個筆記本的資料夾。
+    #[serde(default)]
+    pub notebook_id: Option<String>,
+    #[serde(default)]
+    pub include_attachments: bool,
+    /// 完整同步只抓最近 N 個月（None = 全部歷史）。
+    #[serde(default)]
+    pub since_months: Option<u32>,
+    #[serde(default)]
+    pub channels: Vec<TeamsChannelSel>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TeamsChannelSel {
+    pub team_id: String,
+    pub team_name: String,
+    pub channel_id: String,
+    pub channel_name: String,
 }
 
 /// A saved mail account (IMAP/SMTP). Password lives in Keychain under "mail:{id}".
@@ -1301,5 +1333,44 @@ model = "Qwen3.6-35B-A3B-4bit"
         assert_eq!(back.global_hotkey, "");
         assert!(!back.keep_in_tray);
         assert!(back.autostart);
+    }
+}
+
+#[cfg(test)]
+mod teams_config_tests {
+    use super::*;
+
+    #[test]
+    fn old_config_without_teams_section_still_loads() {
+        let cfg: AppConfig = toml::from_str("").unwrap();
+        assert_eq!(cfg.teams, TeamsConfig::default());
+        assert!(!cfg.teams.include_attachments);
+        assert!(cfg.teams.channels.is_empty());
+    }
+
+    #[test]
+    fn teams_section_round_trips() {
+        let mut cfg = AppConfig::default();
+        cfg.teams.client_id = "cid".into();
+        cfg.teams.tenant_id = "tid".into();
+        cfg.teams.notebook_id = Some("nb-1".into());
+        cfg.teams.include_attachments = true;
+        cfg.teams.channels.push(TeamsChannelSel {
+            team_id: "t".into(), team_name: "T".into(),
+            channel_id: "c".into(), channel_name: "C".into(),
+        });
+        let text = toml::to_string(&cfg).unwrap();
+        let back: AppConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.teams, cfg.teams);
+    }
+
+    #[test]
+    fn since_months_defaults_to_none_and_round_trips() {
+        let old: TeamsConfig = serde_json::from_str(r#"{"client_id":"c","include_attachments":true}"#).unwrap();
+        assert_eq!(old.since_months, None);
+        let mut cfg = AppConfig::default();
+        cfg.teams.since_months = Some(6);
+        let back: AppConfig = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(back.teams.since_months, Some(6));
     }
 }

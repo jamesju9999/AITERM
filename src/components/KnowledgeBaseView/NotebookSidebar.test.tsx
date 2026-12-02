@@ -33,6 +33,7 @@ function renderSidebar(onDelete = vi.fn()) {
         syncProgressById={{}}
         onSelect={vi.fn()}
         onSync={vi.fn()}
+        onTeams={vi.fn()}
         onDelete={onDelete}
         onAddClick={vi.fn()}
       />

@@ -29,6 +29,7 @@ pub mod python_env;
 pub mod secret;
 pub mod share;
 pub mod systems;
+pub mod teams;
 pub mod tasks;
 pub mod terminal_tool;
 pub mod telegram;
@@ -61,6 +62,10 @@ use commands::{
         kb_create_notebook, kb_list_notebooks, kb_delete_notebook, kb_sync_notebook, kb_chat, kb_open_document,
         kb_create_chat_session, kb_list_chat_sessions, kb_load_chat_session, kb_delete_chat_session,
         kb_list_embedding_models,
+    },
+    teams::{
+        teams_get_config, teams_save_config, teams_status, teams_login, teams_logout,
+        teams_list_teams, teams_list_channels, teams_sync,
     },
     config::{
         get_config, is_appimage_integration_declined, is_claude_notif_declined, is_onboarding_done,
@@ -683,6 +688,14 @@ pub fn run() {
             // Knowledge Base
             kb_create_notebook,
             kb_list_embedding_models,
+            teams_get_config,
+            teams_save_config,
+            teams_status,
+            teams_login,
+            teams_logout,
+            teams_list_teams,
+            teams_list_channels,
+            teams_sync,
             kb_list_notebooks,
             kb_delete_notebook,
             kb_sync_notebook,

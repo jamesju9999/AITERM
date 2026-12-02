@@ -30,6 +30,7 @@ pub mod share_viewer;
 pub mod shell;
 pub mod task_board_config;
 pub mod tasks;
+pub mod teams;
 pub mod agents;
 pub mod schedules;
 pub mod formations;
