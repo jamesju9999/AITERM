@@ -24,6 +24,13 @@ pub async fn get_config(pool: &SqlitePool, project_id: &str) -> ConfigView {
     config.web_port = global.web_port; // 埠號是所有專案共用的
     config.line_port = global.line_port;
     config.line_retention_days = global.line_retention_days;
+    config.line_push_after_secs = global.line_push_after_secs;
+    config.line_group_push_max_members = global.line_group_push_max_members;
+    config.line_warn_pct = global.line_warn_pct;
+    config.line_stop_group_push_pct = global.line_stop_group_push_pct;
+    config.line_daily_cap_per_chat = global.line_daily_cap_per_chat;
+    config.line_ack_with_button = global.line_ack_with_button;
+    config.line_skip_chitchat = global.line_skip_chitchat;
     ConfigView {
         saved: config::exists(pool, project_id).await,
         telegram_default: !project_id.is_empty() && global.telegram_default_project == project_id,
@@ -68,6 +75,13 @@ pub async fn set_config(pool: &SqlitePool, project_id: &str, config: Config, tel
     global.web_port = config.web_port;
     global.line_port = config.line_port;
     global.line_retention_days = config.line_retention_days;
+    global.line_push_after_secs = config.line_push_after_secs;
+    global.line_group_push_max_members = config.line_group_push_max_members;
+    global.line_warn_pct = config.line_warn_pct;
+    global.line_stop_group_push_pct = config.line_stop_group_push_pct;
+    global.line_daily_cap_per_chat = config.line_daily_cap_per_chat;
+    global.line_ack_with_button = config.line_ack_with_button;
+    global.line_skip_chitchat = config.line_skip_chitchat;
     if telegram_default && !project_id.is_empty() {
         global.telegram_default_project = project_id.to_string();
     } else if global.telegram_default_project == project_id {
@@ -140,6 +154,29 @@ mod tests {
         assert!(v.saved);
         assert_eq!((v.config.line_port, v.config.line_retention_days), (9123, 7));
         assert!(!get_config(&p, "p2").await.saved, "沒存過的專案不算已儲存");
+    }
+
+    #[tokio::test]
+    async fn line_cost_policy_fields_round_trip_through_the_global_config() {
+        let p = pool().await;
+        let cfg = Config {
+            line_push_after_secs: 120,
+            line_group_push_max_members: 7,
+            line_warn_pct: 70,
+            line_stop_group_push_pct: 90,
+            line_daily_cap_per_chat: 12,
+            line_ack_with_button: false,
+            line_skip_chitchat: false,
+            ..Config::default()
+        };
+        set_config(&p, "p1", cfg, false, &[("p1".into(), "甲".into())]).await.unwrap();
+        // 另一個專案讀到的是共用值，不是自己的舊值。
+        let c = get_config(&p, "p2").await.config;
+        assert_eq!((c.line_push_after_secs, c.line_group_push_max_members, c.line_warn_pct), (120, 7, 70));
+        assert_eq!((c.line_stop_group_push_pct, c.line_daily_cap_per_chat), (90, 12));
+        assert_eq!((c.line_ack_with_button, c.line_skip_chitchat), (false, false));
+        let g = config::load_global(&p).await;
+        assert_eq!((g.line_push_after_secs, g.line_daily_cap_per_chat, g.line_ack_with_button, g.line_skip_chitchat), (120, 12, false, false));
     }
 
     #[tokio::test]

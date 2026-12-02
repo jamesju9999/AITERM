@@ -125,6 +125,20 @@ pub struct Config {
     pub line_test_mode: bool,
     /// LINE 群組訊息在本機保存幾天（所有專案共用；0＝不保存，此時沒有前情也不能自動開題）。
     pub line_retention_days: u32,
+    /// LINE 省費（全域）：答案等不到免費 reply 時，最多等幾秒才考慮 push（0＝不等待）。
+    pub line_push_after_secs: u32,
+    /// 群組（含多人聊天室）人數超過這個數就不 push，改請人員處理（0＝群組永不 push）。
+    pub line_group_push_max_members: u32,
+    /// 本月用量達到這個百分比時顯示警告。
+    pub line_warn_pct: u32,
+    /// 本月用量達到這個百分比時停止群組 push。
+    pub line_stop_group_push_pct: u32,
+    /// 單一聊天室每日我方訊息上限（0＝不限）。
+    pub line_daily_cap_per_chat: u32,
+    /// 收到訊息時先用按鈕訊息確認（第二期，換取新的免費 token）。
+    pub line_ack_with_button: bool,
+    /// 略過不需要回覆的閒聊。
+    pub line_skip_chitchat: bool,
     pub web_mode: WebMode,
     pub web_port: u16,
     /// 各管道的處理方式（只診斷／可改檔案）。
@@ -161,6 +175,13 @@ impl Default for Config {
             line_auto_open: true,
             line_test_mode: false,
             line_retention_days: 30,
+            line_push_after_secs: 600,
+            line_group_push_max_members: 15,
+            line_warn_pct: 80,
+            line_stop_group_push_pct: 95,
+            line_daily_cap_per_chat: 30,
+            line_ack_with_button: true,
+            line_skip_chitchat: true,
             web_mode: WebMode::Off,
             web_port: 8320,
             channel_handling: ChannelHandling::default(),
@@ -230,13 +251,32 @@ pub struct GlobalConfig {
     pub web_port: u16,
     pub line_port: u16,
     pub line_retention_days: u32,
+    pub line_push_after_secs: u32,
+    pub line_group_push_max_members: u32,
+    pub line_warn_pct: u32,
+    pub line_stop_group_push_pct: u32,
+    pub line_daily_cap_per_chat: u32,
+    pub line_ack_with_button: bool,
+    pub line_skip_chitchat: bool,
     /// 主人用 `/ask 問題` 而沒指定專案時，問題進哪個專案（空＝只有一個已啟用 Telegram 的專案時用它）。
     pub telegram_default_project: String,
 }
 
 impl Default for GlobalConfig {
     fn default() -> Self {
-        Self { web_port: 8320, line_port: 8321, line_retention_days: 30, telegram_default_project: String::new() }
+        Self {
+            web_port: 8320,
+            line_port: 8321,
+            line_retention_days: 30,
+            line_push_after_secs: 600,
+            line_group_push_max_members: 15,
+            line_warn_pct: 80,
+            line_stop_group_push_pct: 95,
+            line_daily_cap_per_chat: 30,
+            line_ack_with_button: true,
+            line_skip_chitchat: true,
+            telegram_default_project: String::new(),
+        }
     }
 }
 
@@ -286,6 +326,33 @@ mod tests {
 
     fn c(mode: MatchMode, alias: &str, tag: &str) -> Config {
         Config { enabled: true, account_id: "acc".into(), mode, alias: alias.into(), tag: tag.into(), ..Config::default() }
+    }
+
+    #[test]
+    fn old_settings_without_line_cost_fields_load_with_defaults_and_round_trip() {
+        let g: GlobalConfig = serde_json::from_str(r#"{"web_port":8320,"line_port":8321,"line_retention_days":30}"#).unwrap();
+        let c: Config = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        for (a, b, c2, d, e, f, s) in [(
+            g.line_push_after_secs,
+            g.line_group_push_max_members,
+            g.line_warn_pct,
+            g.line_stop_group_push_pct,
+            g.line_daily_cap_per_chat,
+            g.line_ack_with_button,
+            g.line_skip_chitchat,
+        )] {
+            assert_eq!((a, b, c2, d, e, f, s), (600, 15, 80, 95, 30, true, true));
+        }
+        assert_eq!(
+            (c.line_push_after_secs, c.line_group_push_max_members, c.line_warn_pct, c.line_stop_group_push_pct, c.line_daily_cap_per_chat, c.line_ack_with_button, c.line_skip_chitchat),
+            (600, 15, 80, 95, 30, true, true)
+        );
+        let custom = GlobalConfig { line_push_after_secs: 0, line_group_push_max_members: 3, line_warn_pct: 50, line_stop_group_push_pct: 60, line_daily_cap_per_chat: 5, line_ack_with_button: false, line_skip_chitchat: false, ..GlobalConfig::default() };
+        let back: GlobalConfig = serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
+        assert_eq!((back.line_push_after_secs, back.line_group_push_max_members, back.line_warn_pct, back.line_stop_group_push_pct, back.line_daily_cap_per_chat, back.line_ack_with_button, back.line_skip_chitchat), (0, 3, 50, 60, 5, false, false));
+        let cc = Config { line_push_after_secs: 1, line_ack_with_button: false, line_skip_chitchat: false, ..Config::default() };
+        let back: Config = serde_json::from_str(&serde_json::to_string(&cc).unwrap()).unwrap();
+        assert_eq!((back.line_push_after_secs, back.line_ack_with_button, back.line_skip_chitchat), (1, false, false));
     }
 
     #[test]
