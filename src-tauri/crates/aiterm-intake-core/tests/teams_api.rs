@@ -1,0 +1,243 @@
+//! Teams Connector 出站（wiremock）。路徑與錯誤碼的行為依官方文件推定，**待實機驗證**。
+use aiterm_intake_core::teams_api::{HttpTeamsApi, Sleeper, TeamsApi, TeamsSendError};
+use aiterm_intake_core::teams_auth::Clock;
+use aiterm_intake_core::teams_source::ConvRef;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use wiremock::matchers::{body_partial_json, body_string_contains, header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const SECRET: &str = "SECRET-do-not-leak-42";
+const TOKEN: &str = "TOKEN-do-not-leak-77";
+const T0: i64 = 1_800_000_000;
+
+#[derive(Default)]
+struct Rec(Mutex<Vec<Duration>>);
+#[async_trait::async_trait]
+impl Sleeper for Rec {
+    async fn sleep(&self, d: Duration) {
+        self.0.lock().unwrap().push(d);
+    }
+}
+
+struct Fx {
+    s: MockServer,
+    sleeps: Arc<Rec>,
+    now: Arc<AtomicI64>,
+    api: HttpTeamsApi,
+}
+
+async fn fx() -> Fx {
+    let s = MockServer::start().await;
+    let sleeps = Arc::new(Rec::default());
+    let now = Arc::new(AtomicI64::new(T0));
+    let n = now.clone();
+    let clock: Clock = Arc::new(move || n.load(Ordering::SeqCst));
+    let api = HttpTeamsApi::new("app-1", "tid-1", SECRET).with_login_base(&s.uri()).with_clock(clock).with_sleeper(sleeps.clone());
+    Fx { s, sleeps, now, api }
+}
+
+async fn mount_token(s: &MockServer, times: u64) {
+    Mock::given(method("POST"))
+        .and(path("/tid-1/oauth2/v2.0/token"))
+        .and(body_string_contains("grant_type=client_credentials"))
+        .and(body_string_contains("client_id=app-1"))
+        .and(body_string_contains("scope=https%3A%2F%2Fapi.botframework.com%2F.default"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"token_type":"Bearer","expires_in":3600,"access_token":TOKEN})))
+        .expect(times)
+        .mount(s)
+        .await;
+}
+
+fn personal(s: &MockServer) -> ConvRef {
+    ConvRef {
+        service_url: format!("{}/amer/", s.uri()),
+        conversation_id: "a:1xyz".into(),
+        channel_id: None,
+        reply_chain_id: None,
+        activity_id: "act-1".into(),
+        tenant: "tid-1".into(),
+    }
+}
+fn channel(s: &MockServer) -> ConvRef {
+    ConvRef {
+        service_url: format!("{}/amer", s.uri()),
+        conversation_id: "19:abc@thread.skype;messageid=111".into(),
+        channel_id: Some("19:abc@thread.skype".into()),
+        reply_chain_id: Some("111".into()),
+        activity_id: "111".into(),
+        tenant: "tid-1".into(),
+    }
+}
+const P_PERSONAL: &str = "/amer/v3/conversations/a%3A1xyz/activities";
+const P_CHAIN: &str = "/amer/v3/conversations/19%3Aabc%40thread.skype/replyChains/111";
+const P_FALLBACK: &str = "/amer/v3/conversations/19%3Aabc%40thread.skype%3Bmessageid%3D111/activities/111";
+
+fn ok() -> ResponseTemplate {
+    ResponseTemplate::new(201).set_body_json(serde_json::json!({"id":"new"}))
+}
+
+#[tokio::test]
+async fn a_personal_reply_posts_markdown_to_the_conversation_with_the_bearer_token() {
+    let f = fx().await;
+    mount_token(&f.s, 1).await;
+    Mock::given(method("POST"))
+        .and(path(P_PERSONAL))
+        .and(header("authorization", format!("Bearer {TOKEN}").as_str()))
+        .and(body_partial_json(serde_json::json!({"type":"message","text":"**答案**","textFormat":"markdown"})))
+        .respond_with(ok())
+        .expect(1)
+        .mount(&f.s)
+        .await;
+    f.api.send_reply(&personal(&f.s), "**答案**").await.unwrap();
+}
+
+#[tokio::test]
+async fn the_token_is_cached_until_sixty_seconds_before_it_expires() {
+    let f = fx().await;
+    mount_token(&f.s, 2).await;
+    Mock::given(method("POST")).and(path(P_PERSONAL)).respond_with(ok()).expect(3).mount(&f.s).await;
+    let c = personal(&f.s);
+    f.api.send_reply(&c, "1").await.unwrap();
+    f.now.store(T0 + 3600 - 61, Ordering::SeqCst);
+    f.api.send_reply(&c, "2").await.unwrap(); // 仍用快取
+    f.now.store(T0 + 3600 - 59, Ordering::SeqCst);
+    f.api.send_reply(&c, "3").await.unwrap(); // 提前更新
+}
+
+#[tokio::test]
+async fn a_channel_reply_goes_to_the_reply_chain() {
+    let f = fx().await;
+    mount_token(&f.s, 1).await;
+    Mock::given(method("POST")).and(path(P_CHAIN)).and(body_partial_json(serde_json::json!({"text":"hi"}))).respond_with(ok()).expect(1).mount(&f.s).await;
+    Mock::given(method("POST")).and(path(P_FALLBACK)).respond_with(ok()).expect(0).mount(&f.s).await;
+    f.api.send_reply(&channel(&f.s), "hi").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_reply_chain_400_or_404_falls_back_to_replying_to_the_activity() {
+    for status in [400u16, 404] {
+        let f = fx().await;
+        mount_token(&f.s, 1).await;
+        Mock::given(method("POST")).and(path(P_CHAIN)).respond_with(ResponseTemplate::new(status)).expect(1).mount(&f.s).await;
+        Mock::given(method("POST")).and(path(P_FALLBACK)).and(body_partial_json(serde_json::json!({"text":"hi"}))).respond_with(ok()).expect(1).mount(&f.s).await;
+        f.api.send_reply(&channel(&f.s), "hi").await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_channel_without_a_reply_chain_replies_to_the_activity_directly() {
+    let f = fx().await;
+    mount_token(&f.s, 1).await;
+    Mock::given(method("POST")).and(path(P_FALLBACK)).respond_with(ok()).expect(1).mount(&f.s).await;
+    let c = ConvRef { reply_chain_id: None, ..channel(&f.s) };
+    f.api.send_reply(&c, "hi").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_429_waits_for_retry_after_capped_at_thirty_seconds() {
+    let f = fx().await;
+    mount_token(&f.s, 1).await;
+    Mock::given(method("POST")).and(path(P_PERSONAL)).respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "100")).up_to_n_times(1).mount(&f.s).await;
+    Mock::given(method("POST")).and(path(P_PERSONAL)).respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "2")).up_to_n_times(1).mount(&f.s).await;
+    Mock::given(method("POST")).and(path(P_PERSONAL)).respond_with(ok()).expect(1).mount(&f.s).await;
+    f.api.send_reply(&personal(&f.s), "x").await.unwrap();
+    assert_eq!(*f.sleeps.0.lock().unwrap(), vec![Duration::from_secs(30), Duration::from_secs(2)]);
+}
+
+#[tokio::test]
+async fn retries_give_up_after_three() {
+    let f = fx().await;
+    mount_token(&f.s, 1).await;
+    Mock::given(method("POST")).and(path(P_PERSONAL)).respond_with(ResponseTemplate::new(429)).expect(4).mount(&f.s).await;
+    let e = f.api.send_reply(&personal(&f.s), "x").await.unwrap_err();
+    assert!(matches!(e, TeamsSendError::Http { status: 429, .. }), "{e:?}");
+    assert_eq!(f.sleeps.0.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn server_errors_and_412_back_off_exponentially() {
+    let f = fx().await;
+    mount_token(&f.s, 1).await;
+    for st in [503u16, 412, 502] {
+        Mock::given(method("POST")).and(path(P_PERSONAL)).respond_with(ResponseTemplate::new(st)).up_to_n_times(1).mount(&f.s).await;
+    }
+    Mock::given(method("POST")).and(path(P_PERSONAL)).respond_with(ok()).expect(1).mount(&f.s).await;
+    f.api.send_reply(&personal(&f.s), "x").await.unwrap();
+    assert_eq!(*f.sleeps.0.lock().unwrap(), vec![Duration::from_millis(500), Duration::from_millis(1000), Duration::from_millis(2000)]);
+}
+
+#[tokio::test]
+async fn a_413_is_too_large_and_is_not_retried() {
+    let f = fx().await;
+    mount_token(&f.s, 1).await;
+    Mock::given(method("POST")).and(path(P_PERSONAL)).respond_with(ResponseTemplate::new(413)).expect(1).mount(&f.s).await;
+    assert_eq!(f.api.send_reply(&personal(&f.s), "x").await.unwrap_err(), TeamsSendError::TooLarge);
+}
+
+#[tokio::test]
+async fn a_403_means_the_bot_was_removed_or_blocked() {
+    let f = fx().await;
+    mount_token(&f.s, 1).await;
+    Mock::given(method("POST"))
+        .and(path(P_PERSONAL))
+        .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({"error":{"code":"ConversationBlockedByUser","message":"User blocked the conversation with the bot."}})))
+        .expect(1)
+        .mount(&f.s)
+        .await;
+    let e = f.api.send_reply(&personal(&f.s), "x").await.unwrap_err();
+    assert!(matches!(&e, TeamsSendError::Blocked(d) if d.contains("ConversationBlockedByUser")), "{e:?}");
+    assert!(e.to_string().contains("移除或封鎖"), "{e}");
+}
+
+#[tokio::test]
+async fn a_401_clears_the_cached_token_and_retries_once() {
+    let f = fx().await;
+    mount_token(&f.s, 2).await;
+    Mock::given(method("POST")).and(path(P_PERSONAL)).respond_with(ResponseTemplate::new(401)).up_to_n_times(1).mount(&f.s).await;
+    Mock::given(method("POST")).and(path(P_PERSONAL)).respond_with(ok()).expect(1).mount(&f.s).await;
+    f.api.send_reply(&personal(&f.s), "x").await.unwrap();
+
+    let g = fx().await;
+    mount_token(&g.s, 2).await;
+    Mock::given(method("POST")).and(path(P_PERSONAL)).respond_with(ResponseTemplate::new(401)).expect(2).mount(&g.s).await;
+    assert!(matches!(g.api.send_reply(&personal(&g.s), "x").await.unwrap_err(), TeamsSendError::Auth(_)));
+}
+
+#[tokio::test]
+async fn long_text_is_sent_as_several_messages() {
+    let f = fx().await;
+    mount_token(&f.s, 1).await;
+    Mock::given(method("POST")).and(path(P_PERSONAL)).respond_with(ok()).expect(3).mount(&f.s).await;
+    f.api.send_reply(&personal(&f.s), &"字".repeat(50_000)).await.unwrap(); // 150 KB
+}
+
+#[tokio::test]
+async fn test_credentials_fetches_a_token_and_reports_rejection_without_leaking_secrets() {
+    let f = fx().await;
+    mount_token(&f.s, 1).await;
+    f.api.test_credentials().await.unwrap();
+
+    let g = fx().await;
+    Mock::given(method("POST"))
+        .and(path("/tid-1/oauth2/v2.0/token"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({"error":"invalid_client","error_description":"AADSTS7000215: Invalid client secret provided."})))
+        .mount(&g.s)
+        .await;
+    let e = g.api.test_credentials().await.unwrap_err();
+    assert!(matches!(&e, TeamsSendError::Auth(d) if d.contains("invalid_client")), "{e:?}");
+    assert!(!e.to_string().contains(SECRET));
+    assert!(matches!(g.api.send_reply(&personal(&g.s), "x").await.unwrap_err(), TeamsSendError::Auth(_)));
+}
+
+#[tokio::test]
+async fn no_error_message_contains_the_secret_or_the_token() {
+    let f = fx().await;
+    mount_token(&f.s, 1).await;
+    Mock::given(method("POST")).and(path(P_PERSONAL)).respond_with(ResponseTemplate::new(400).set_body_string("bad")).mount(&f.s).await;
+    let e = f.api.send_reply(&personal(&f.s), "x").await.unwrap_err();
+    let msg = format!("{e} {e:?}");
+    assert!(matches!(e, TeamsSendError::Http { status: 400, .. }));
+    assert!(!msg.contains(SECRET) && !msg.contains(TOKEN), "{msg}");
+}

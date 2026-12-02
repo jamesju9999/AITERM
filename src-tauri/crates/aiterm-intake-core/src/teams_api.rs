@@ -1,0 +1,375 @@
+//! Teams（Bot Framework Connector）出站：取 token、回覆到原對話。
+//! 協定：docs/superpowers/specs/teams-bot-protocol-notes.md「出站」。標「待實機驗證」處是依官方文件推定、未經真實 Teams 確認的行為。
+//! 日誌與錯誤字串絕不含 client secret 或 access token。
+use crate::host::Secrets;
+use crate::teams_auth::{system_clock, Clock};
+use crate::teams_source::ConvRef;
+use serde_json::Value;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// client secret 在祕密庫（桌面：鑰匙圈；server：祕密檔）的鍵名。只存在那裡，不進設定 JSON。
+pub const TEAMS_SECRET_ID: &str = "teams_bot_secret";
+pub const LOGIN_BASE: &str = "https://login.microsoftonline.com";
+pub const BOT_SCOPE: &str = "https://api.botframework.com/.default";
+/// 單則上限 100 KB（官方建議 ≤80 KB）；我們以 UTF-8 位元組 60 KB 切段。
+pub const MAX_MESSAGE_BYTES: usize = 60_000;
+/// 最多重試幾次（429／412／5xx）。
+pub const MAX_RETRIES: u32 = 3;
+/// `Retry-After` 最多等多久。
+pub const MAX_RETRY_AFTER_SECS: u64 = 30;
+/// token 在過期前多久就視為過期。
+pub const TOKEN_EARLY_SECS: i64 = 60;
+
+/// 從祕密庫取 client secret（空白視為沒有）。
+pub fn teams_secret(secrets: &dyn Secrets) -> Option<String> {
+    secrets.get(TEAMS_SECRET_ID).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TeamsSendError {
+    NotConfigured,
+    /// 取 token 失敗或憑證被拒（不含 secret／token）。
+    Auth(String),
+    /// 413 MessageSizeTooBig。
+    TooLarge,
+    /// 403：Bot 已被移除、被封鎖或不在對話中。
+    Blocked(String),
+    Http { status: u16, detail: String },
+    Network(String),
+}
+
+impl std::fmt::Display for TeamsSendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TeamsSendError::NotConfigured => write!(f, "尚未設定 Teams Bot 的 App ID、租戶 ID 或 client secret"),
+            TeamsSendError::Auth(d) => write!(f, "Teams 驗證失敗：{d}"),
+            TeamsSendError::TooLarge => write!(f, "訊息太大，Teams 拒收（413）"),
+            TeamsSendError::Blocked(d) => write!(f, "Bot 已被移除或封鎖，無法在這個對話送訊息（403 {d}）"),
+            TeamsSendError::Http { status, detail } => write!(f, "Teams 回應 HTTP {status} {detail}"),
+            TeamsSendError::Network(d) => write!(f, "連不到 Teams：{d}"),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+pub trait TeamsApi: Send + Sync {
+    /// 回覆到 `conv`；超過 [`MAX_MESSAGE_BYTES`] 會切成多則依序送出。內容以 Markdown 送。
+    async fn send_reply(&self, conv: &ConvRef, text: &str) -> Result<(), TeamsSendError>;
+    /// 用 client credentials 取一次 token（不送訊息），成功＝憑證有效。
+    async fn test_credentials(&self) -> Result<(), TeamsSendError>;
+}
+
+/// 沒設憑證時用的實作：所有呼叫都回 `NotConfigured`。
+pub struct NoCredentialsApi;
+
+#[async_trait::async_trait]
+impl TeamsApi for NoCredentialsApi {
+    async fn send_reply(&self, _conv: &ConvRef, _text: &str) -> Result<(), TeamsSendError> {
+        Err(TeamsSendError::NotConfigured)
+    }
+    async fn test_credentials(&self) -> Result<(), TeamsSendError> {
+        Err(TeamsSendError::NotConfigured)
+    }
+}
+
+/// 依憑證有無組出 API：三個值都有才用 HTTP。
+pub fn api_for(app_id: &str, tenant_id: &str, secret: Option<&str>) -> Arc<dyn TeamsApi> {
+    match secret.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) if !app_id.trim().is_empty() && !tenant_id.trim().is_empty() => Arc::new(HttpTeamsApi::new(app_id, tenant_id, s)),
+        _ => Arc::new(NoCredentialsApi),
+    }
+}
+
+/// 重試前的等待。測試注入記錄用的實作，不真的睡。
+#[async_trait::async_trait]
+pub trait Sleeper: Send + Sync {
+    async fn sleep(&self, d: Duration);
+}
+
+pub struct TokioSleeper;
+
+#[async_trait::async_trait]
+impl Sleeper for TokioSleeper {
+    async fn sleep(&self, d: Duration) {
+        tokio::time::sleep(d).await
+    }
+}
+
+pub struct HttpTeamsApi {
+    pub app_id: String,
+    pub tenant_id: String,
+    secret: String,
+    /// 登入端點（預設 [`LOGIN_BASE`]；測試指向 wiremock）。
+    pub login_base: String,
+    client: reqwest::Client,
+    clock: Clock,
+    sleeper: Arc<dyn Sleeper>,
+    /// (access token, 過期時間 Unix 秒)
+    token: tokio::sync::Mutex<Option<(String, i64)>>,
+}
+
+impl std::fmt::Debug for HttpTeamsApi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpTeamsApi").field("app_id", &self.app_id).field("tenant_id", &self.tenant_id).field("login_base", &self.login_base).finish_non_exhaustive()
+    }
+}
+
+impl HttpTeamsApi {
+    pub fn new(app_id: &str, tenant_id: &str, secret: &str) -> Self {
+        Self {
+            app_id: app_id.trim().to_string(),
+            tenant_id: tenant_id.trim().to_string(),
+            secret: secret.trim().to_string(),
+            login_base: LOGIN_BASE.to_string(),
+            client: reqwest::Client::new(),
+            clock: system_clock(),
+            sleeper: Arc::new(TokioSleeper),
+            token: tokio::sync::Mutex::new(None),
+        }
+    }
+    pub fn with_login_base(mut self, base: &str) -> Self {
+        self.login_base = base.trim_end_matches('/').to_string();
+        self
+    }
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
+    }
+    pub fn with_sleeper(mut self, sleeper: Arc<dyn Sleeper>) -> Self {
+        self.sleeper = sleeper;
+        self
+    }
+}
+
+/// 路徑段的百分比編碼（與 Bot Framework SDK 的 encodeURIComponent 一致：只保留 unreserved 字元）。
+fn enc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// 從錯誤回應取出可記錄的摘要（Bot Framework：`error.code`＋`error.message`；AAD：`error`）。截斷，不含請求內容。
+fn detail_of(body: &str) -> String {
+    let d = match serde_json::from_str::<Value>(body) {
+        Ok(v) => {
+            let code = v.pointer("/error/code").and_then(Value::as_str).or_else(|| v.get("error").and_then(Value::as_str)).unwrap_or_default();
+            let msg = v.pointer("/error/message").and_then(Value::as_str).unwrap_or_default();
+            format!("{code} {msg}").trim().to_string()
+        }
+        Err(_) => body.trim().to_string(),
+    };
+    d.chars().take(200).collect()
+}
+
+enum Outcome {
+    Ok,
+    Err(TeamsSendError),
+}
+
+impl HttpTeamsApi {
+    async fn token(&self, force: bool) -> Result<String, TeamsSendError> {
+        let now = (self.clock)();
+        let mut cache = self.token.lock().await;
+        if !force {
+            if let Some((t, exp)) = cache.as_ref() {
+                if now < exp - TOKEN_EARLY_SECS {
+                    return Ok(t.clone());
+                }
+            }
+        }
+        let body = format!(
+            "grant_type=client_credentials&client_id={}&client_secret={}&scope={}",
+            enc(&self.app_id),
+            enc(&self.secret),
+            enc(BOT_SCOPE)
+        );
+        let url = format!("{}/{}/oauth2/v2.0/token", self.login_base, enc(&self.tenant_id));
+        let res = self
+            .client
+            .post(url)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| TeamsSendError::Network(format!("取 token 連線失敗：{}", e.without_url())))?;
+        let status = res.status().as_u16();
+        let text = res.text().await.unwrap_or_default();
+        if !(200..300).contains(&status) {
+            *cache = None;
+            return Err(TeamsSendError::Auth(format!("取 token 失敗：HTTP {status} {}", detail_of(&text))));
+        }
+        let v: Value = serde_json::from_str(&text).map_err(|_| TeamsSendError::Auth("token 回應不是 JSON".into()))?;
+        let token = v.get("access_token").and_then(Value::as_str).filter(|t| !t.is_empty()).ok_or_else(|| TeamsSendError::Auth("token 回應沒有 access_token".into()))?;
+        let expires_in = v.get("expires_in").and_then(|x| x.as_i64().or_else(|| x.as_str().and_then(|s| s.parse().ok()))).unwrap_or(3600);
+        *cache = Some((token.to_string(), now + expires_in));
+        Ok(token.to_string())
+    }
+
+    async fn clear_token(&self) {
+        *self.token.lock().await = None;
+    }
+
+    /// POST 一則 activity：429 依 Retry-After（上限 30 秒）、412／5xx 指數退避，最多重試 3 次；401 清 token 重試一次。
+    /// 連線錯誤不重試（可能已送達，避免重複）。
+    async fn post(&self, url: &str, text: &str) -> Outcome {
+        let body = serde_json::json!({"type": "message", "text": text, "textFormat": "markdown"});
+        let mut retries = 0u32;
+        let mut reauthed = false;
+        loop {
+            let token = match self.token(false).await {
+                Ok(t) => t,
+                Err(e) => return Outcome::Err(e),
+            };
+            let res = match self.client.post(url).bearer_auth(&token).json(&body).timeout(Duration::from_secs(30)).send().await {
+                Ok(r) => r,
+                Err(e) => return Outcome::Err(TeamsSendError::Network(e.without_url().to_string())),
+            };
+            let status = res.status().as_u16();
+            if (200..300).contains(&status) {
+                return Outcome::Ok;
+            }
+            let retry_after = res.headers().get("retry-after").and_then(|h| h.to_str().ok()).and_then(|s| s.trim().parse::<u64>().ok());
+            let detail = detail_of(&res.text().await.unwrap_or_default());
+            let wait = match status {
+                429 => Some(Duration::from_secs(retry_after.unwrap_or(1).min(MAX_RETRY_AFTER_SECS))),
+                412 | 500..=599 => Some(Duration::from_millis(500 * (1u64 << retries))),
+                _ => None,
+            };
+            match (status, wait) {
+                (401, _) if !reauthed => {
+                    reauthed = true;
+                    self.clear_token().await;
+                    continue;
+                }
+                (401, _) => return Outcome::Err(TeamsSendError::Auth(format!("Teams 拒絕 Bot 的 token（401 {detail}）"))),
+                (403, _) => return Outcome::Err(TeamsSendError::Blocked(detail)),
+                (413, _) => return Outcome::Err(TeamsSendError::TooLarge),
+                (_, Some(w)) if retries < MAX_RETRIES => {
+                    retries += 1;
+                    log::warn!("Teams 回應 HTTP {status}，{} 毫秒後重試（第 {retries} 次）", w.as_millis());
+                    self.sleeper.sleep(w).await;
+                }
+                _ => return Outcome::Err(TeamsSendError::Http { status, detail }),
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl TeamsApi for HttpTeamsApi {
+    async fn send_reply(&self, conv: &ConvRef, text: &str) -> Result<(), TeamsSendError> {
+        let base = format!("{}/v3/conversations", conv.service_url.trim().trim_end_matches('/'));
+        let to_activity = format!("{base}/{}/activities/{}", enc(&conv.conversation_id), enc(&conv.activity_id));
+        let personal = conv.channel_id.is_none();
+        let mut url = if personal {
+            format!("{base}/{}/activities", enc(&conv.conversation_id))
+        } else {
+            match (&conv.channel_id, &conv.reply_chain_id) {
+                (Some(ch), Some(rc)) => format!("{base}/{}/replyChains/{}", enc(ch), enc(rc)),
+                _ => to_activity.clone(),
+            }
+        };
+        for part in split_utf8(text, MAX_MESSAGE_BYTES) {
+            match self.post(&url, &part).await {
+                Outcome::Ok => {}
+                // replyChains 是 preview：400／404 時退回舊做法（回覆到那則 activity）。落點待實機驗證。
+                Outcome::Err(TeamsSendError::Http { status: 400 | 404, detail }) if url != to_activity && !personal => {
+                    log::warn!("Teams replyChains 失敗（{detail}），改用 activities/{{id}} 回覆（待實機驗證落點）");
+                    url = to_activity.clone();
+                    if let Outcome::Err(e) = self.post(&url, &part).await {
+                        return Err(e);
+                    }
+                }
+                Outcome::Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    async fn test_credentials(&self) -> Result<(), TeamsSendError> {
+        self.token(true).await.map(|_| ())
+    }
+}
+
+/// 依 UTF-8 位元組切段：每段 ≤ `max_bytes`、不拆字元、優先在換行處切（換行留在前一段）。
+/// 各段依序接起來等於原文。
+pub fn split_utf8(text: &str, max_bytes: usize) -> Vec<String> {
+    let max = max_bytes.max(4); // 至少放得下一個 UTF-8 字元
+    let mut out = Vec::new();
+    let mut rest = text;
+    while rest.len() > max {
+        let mut cut = max;
+        while !rest.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        if let Some(nl) = rest[..cut].rfind('\n') {
+            cut = nl + 1;
+        }
+        out.push(rest[..cut].to_string());
+        rest = &rest[cut..];
+    }
+    if !rest.is_empty() || out.is_empty() {
+        out.push(rest.to_string());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(parts: &[String], original: &str, max: usize) {
+        assert_eq!(parts.concat(), original, "接回去要等於原文");
+        for p in parts {
+            assert!(p.len() <= max, "段落 {} 位元組超過 {max}", p.len());
+            assert!(!p.is_empty());
+        }
+    }
+
+    #[test]
+    fn short_text_and_text_exactly_at_the_limit_stay_in_one_piece() {
+        assert_eq!(split_utf8("hello", 10), vec!["hello".to_string()]);
+        let exact = "a".repeat(10);
+        assert_eq!(split_utf8(&exact, 10), vec![exact.clone()]);
+        assert_eq!(split_utf8(&"a".repeat(11), 10), vec!["a".repeat(10), "a".to_string()]);
+    }
+
+    #[test]
+    fn splits_prefer_the_last_newline_within_the_limit() {
+        let t = "line one\nline two\nline three";
+        let parts = split_utf8(t, 20);
+        assert_eq!(parts, vec!["line one\nline two\n".to_string(), "line three".to_string()]);
+        check(&parts, t, 20);
+    }
+
+    #[test]
+    fn full_width_characters_are_never_cut_in_half() {
+        let t = "中文字".repeat(10); // 每字 3 位元組，共 90
+        let parts = split_utf8(&t, 10);
+        check(&parts, &t, 10);
+        assert!(parts.iter().all(|p| p.chars().count() == 3), "10 位元組只放得下 3 個全形字：{parts:?}");
+    }
+
+    #[test]
+    fn a_very_long_line_without_newlines_is_cut_at_the_limit() {
+        let t = format!("{}\n{}", "短", "長".repeat(50_000));
+        let parts = split_utf8(&t, MAX_MESSAGE_BYTES);
+        check(&parts, &t, MAX_MESSAGE_BYTES);
+        assert_eq!(parts[0], "短\n", "第一段在換行處切");
+        assert!(parts.len() >= 3);
+    }
+
+    #[test]
+    fn the_secret_never_appears_in_debug_output() {
+        let api = HttpTeamsApi::new("app", "tenant", "SUPER-SECRET-VALUE");
+        assert!(!format!("{api:?}").contains("SUPER-SECRET-VALUE"));
+    }
+}

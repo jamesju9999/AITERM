@@ -33,3 +33,4 @@ pub mod verifier;
 pub mod skills;
 pub mod teams_source;
 pub mod teams_auth;
+pub mod teams_api;
