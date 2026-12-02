@@ -161,6 +161,22 @@ pub async fn reload(st: &Arc<AppState>) {
     *st.channels.line.lock() = Some(task);
 }
 
+/// 定時沖刷等待中的 LINE 回覆（拿到新 token 或到了兜底時間）。沒設憑證就不動。回傳有沒有項目狀態變動。
+async fn line_tick(st: &Arc<AppState>) -> bool {
+    use aiterm_intake_core::line_delivery as ld;
+    let Some(token) = secret(st, LINE_TOKEN_ID) else { return false };
+    let policy = ld::Policy::from(&config::load_global(&st.pools.intake).await);
+    let api = ld::HttpLineApi { base: st.line_api_base.lock().clone(), token };
+    let ctx = ld::Ctx { pool: &st.pools.intake, api: &api, policy: &policy, usage_pct: None, now: crate::db::now() };
+    match ld::tick(&ctx).await {
+        Ok(n) => n > 0,
+        Err(e) => {
+            log::warn!("LINE 送達定時作業失敗：{e}");
+            false
+        }
+    }
+}
+
 /// 掃一次：LINE 群組的訊息安靜夠久、我方沒回、AI 判斷是新問題，就開成題目。回傳有沒有開出新題。
 pub async fn tick_once(st: &Arc<AppState>) -> bool {
     // 租約逾期（領取者關機、當機、斷線）的題目放回待派送，讓別人可以領。
@@ -174,6 +190,9 @@ pub async fn tick_once(st: &Arc<AppState>) -> bool {
         if n > 0 {
             st.events.changed();
         }
+    }
+    if line_tick(st).await {
+        st.events.changed();
     }
     refresh_projects(st).await;
     let cands = candidates(st).await;

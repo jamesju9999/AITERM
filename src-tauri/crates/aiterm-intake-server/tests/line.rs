@@ -133,3 +133,81 @@ async fn disabling_line_or_removing_the_secret_stops_the_webhook() {
     assert!(reqwest::Client::new().post(format!("http://127.0.0.1:{port}/line/webhook")).body(body).send().await.is_err(), "埠已關閉");
     let _ = pid;
 }
+
+// ───────── 省費：回覆優先用免費 token，等不到才依政策兜底 push ─────────
+
+/// 一個已在待寄出狀態、帶著草稿的 LINE 一對一項目。
+async fn line_draft(srv: &TestServer, admin: &aiterm_intake_client::api::Api) -> (String, String) {
+    use aiterm_intake_core::rules::Level;
+    use aiterm_intake_core::store::{self, NewItem};
+    let pid = srv.project("甲").await;
+    let sender = "line:u0123456789abcdef0123456789abcdef";
+    let item = store::insert_item(&srv.state().pools.intake, NewItem { project_id: &pid, id: None, source: "line", sender, level: Level::External, subject: "問題", body: "內容", message_id: "m-1", status: store::DRAFT }).await.unwrap().unwrap();
+    admin.request(Method::PUT, "/v1/secrets/line_channel_access_token", Some(json!({"value":"TOKEN"}))).await.unwrap();
+    admin.request(Method::PUT, &format!("/v1/items/{}/draft", item.id), Some(json!({"draft":"請按 **確定**"}))).await.unwrap();
+    (item.id, sender.to_string())
+}
+
+async fn status_of(admin: &aiterm_intake_client::api::Api, id: &str) -> String {
+    admin.get::<IntakeItem>(&format!("/v1/items/{id}")).await.unwrap().status
+}
+
+#[tokio::test]
+async fn a_reply_without_a_free_token_waits_and_the_next_tick_sends_it_with_a_fresh_token() {
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let line = MockServer::start().await;
+    Mock::given(method("POST")).and(path("/v2/bot/message/reply")).and(body_partial_json(json!({"replyToken": "rt-1", "messages": [{"type": "text", "text": "請按 確定"}]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({}))).expect(1).mount(&line).await;
+    Mock::given(method("POST")).and(path("/v2/bot/message/push")).respond_with(ResponseTemplate::new(200)).expect(0).mount(&line).await;
+    let srv = TestServer::start().await;
+    *srv.state().line_api_base.lock() = line.uri();
+    let admin = srv.paired("小華", Role::Admin).await;
+    let (id, sender) = line_draft(&srv, &admin).await;
+    admin.request(Method::POST, &format!("/v1/items/{id}/reply"), None).await.unwrap();
+    assert_eq!(status_of(&admin, &id).await, "draft", "排隊中，項目仍是草稿");
+    assert!(aiterm_intake_core::line_store::outbox_get(&srv.state().pools.intake, &id).await.unwrap().is_some());
+
+    aiterm_intake_core::line_store::put_token(&srv.state().pools.intake, &sender, "rt-1", chrono::Utc::now().timestamp()).await.unwrap();
+    channels::tick_once(srv.state()).await;
+    assert_eq!(status_of(&admin, &id).await, "done");
+    assert!(aiterm_intake_core::line_store::outbox_get(&srv.state().pools.intake, &id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn with_no_waiting_time_the_reply_is_pushed_immediately_like_before() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let line = MockServer::start().await;
+    Mock::given(method("POST")).and(path("/v2/bot/message/push")).respond_with(ResponseTemplate::new(200).set_body_json(json!({}))).expect(1).mount(&line).await;
+    let srv = TestServer::start().await;
+    *srv.state().line_api_base.lock() = line.uri();
+    let mut g = aiterm_intake_core::config::load_global(&srv.state().pools.intake).await;
+    g.line_push_after_secs = 0;
+    aiterm_intake_core::config::save_global(&srv.state().pools.intake, &g).await.unwrap();
+    let admin = srv.paired("小華", Role::Admin).await;
+    let (id, _) = line_draft(&srv, &admin).await;
+    admin.request(Method::POST, &format!("/v1/items/{id}/reply"), None).await.unwrap();
+    assert_eq!(status_of(&admin, &id).await, "done");
+}
+
+#[tokio::test]
+async fn a_group_reply_that_needs_staff_is_flagged_without_failing_the_request() {
+    use aiterm_intake_core::rules::Level;
+    use aiterm_intake_core::store::{self, NewItem};
+    let srv = TestServer::start().await;
+    let mut g = aiterm_intake_core::config::load_global(&srv.state().pools.intake).await;
+    g.line_push_after_secs = 0;
+    g.line_group_push_max_members = 0;
+    aiterm_intake_core::config::save_global(&srv.state().pools.intake, &g).await.unwrap();
+    let admin = srv.paired("小華", Role::Admin).await;
+    let pid = srv.project("甲").await;
+    let sender = format!("line:{}", GROUP.to_lowercase());
+    let item = store::insert_item(&srv.state().pools.intake, NewItem { project_id: &pid, id: None, source: "line", sender: &sender, level: Level::External, subject: "問題", body: "內容", message_id: "m-g", status: store::DRAFT }).await.unwrap().unwrap();
+    admin.request(Method::PUT, "/v1/secrets/line_channel_access_token", Some(json!({"value":"TOKEN"}))).await.unwrap();
+    admin.request(Method::PUT, &format!("/v1/items/{}/draft", item.id), Some(json!({"draft":"答案"}))).await.unwrap();
+    admin.request(Method::POST, &format!("/v1/items/{}/reply", item.id), None).await.unwrap();
+    let after: IntakeItem = admin.get(&format!("/v1/items/{}", item.id)).await.unwrap();
+    assert_eq!(after.status, "draft");
+    assert!(after.error.unwrap_or_default().contains("需人員處理"));
+}

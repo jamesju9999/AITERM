@@ -112,6 +112,10 @@ async fn replying_to_a_line_item_pushes_plain_text_and_marks_it_sent() {
     Mock::given(method("POST")).and(path("/v2/bot/message/push")).and(header("authorization", "Bearer TOKEN")).respond_with(ResponseTemplate::new(200).set_body_json(json!({}))).expect(1).mount(&line).await;
     let srv = TestServer::start().await;
     *srv.state().line_api_base.lock() = line.uri();
+    // 預設會先等免費 reply token 十分鐘；這個測試驗的是「不等待」時的舊行為（立刻 push）。
+    let mut g = aiterm_intake_core::config::load_global(&srv.state().pools.intake).await;
+    g.line_push_after_secs = 0;
+    aiterm_intake_core::config::save_global(&srv.state().pools.intake, &g).await.unwrap();
     let pid = srv.project("甲").await;
     let admin = srv.paired("小華", Role::Admin).await;
     admin.request(Method::PUT, "/v1/secrets/line_channel_access_token", Some(json!({"value":"TOKEN"}))).await.unwrap();

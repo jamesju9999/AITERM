@@ -136,6 +136,9 @@ pub async fn tick<R: Runtime>(app: &AppHandle<R>) {
     if line_triage(app, &db.pool).await {
         touched = true;
     }
+    if line_tick(&db.pool, super::line_server::API_BASE, super::line_server::token(app).ok()).await {
+        touched = true;
+    }
     if route_and_settle(app, &db.pool).await {
         touched = true;
     }
@@ -468,6 +471,39 @@ pub async fn send_plain_mail<R: Runtime>(app: &AppHandle<R>, project_id: &str, t
     smtp::send(&account.smtp_host, account.smtp_port, &account.username, &password, msg).await
 }
 
+/// LINE 的送出：交給送達核心（免費 reply 優先，等不到才依政策 push）。
+/// 送出成功的收尾（標記已寄出、群組前情、用量）核心已做完。
+/// `Queued` 時項目維持草稿；`NeedsStaff` 記成錯誤但回 `Ok`，免得自動寄出流程再把它標成寄失敗。
+async fn line_send(pool: &sqlx::SqlitePool, api_base: &str, token: String, sender: &str, item_id: &str, body: &str) -> Result<(), String> {
+    use aiterm_intake_core::line_delivery::{self as ld, Outcome};
+    super::line_source::reply_target(sender).ok_or("無法判斷要回覆的 LINE 使用者")?;
+    let text = super::line_text::to_plain(&filter::redact(body));
+    let policy = ld::Policy::from(&config::load_global(pool).await);
+    let api = ld::HttpLineApi { base: api_base.to_string(), token };
+    let ctx = ld::Ctx { pool, api: &api, policy: &policy, usage_pct: None, now: chrono::Utc::now().timestamp() };
+    match ld::enqueue(&ctx, item_id, sender, &text).await? {
+        Outcome::Delivered(_) | Outcome::Queued => {}
+        Outcome::NeedsStaff(why) => store::set_error(pool, item_id, &format!("需人員處理：{why}")).await.map_err(|e| e.to_string())?,
+    }
+    Ok(())
+}
+
+/// 定時：沖刷等待中的 LINE 回覆（拿到新 token 或到了兜底時間）。沒有憑證就不動。回傳有沒有項目狀態變動。
+async fn line_tick(pool: &sqlx::SqlitePool, api_base: &str, token: Option<String>) -> bool {
+    use aiterm_intake_core::line_delivery as ld;
+    let Some(token) = token else { return false };
+    let policy = ld::Policy::from(&config::load_global(pool).await);
+    let api = ld::HttpLineApi { base: api_base.to_string(), token };
+    let ctx = ld::Ctx { pool, api: &api, policy: &policy, usage_pct: None, now: chrono::Utc::now().timestamp() };
+    match ld::tick(&ctx).await {
+        Ok(n) => n > 0,
+        Err(e) => {
+            log::warn!("intake: LINE 送達定時作業失敗：{e}");
+            false
+        }
+    }
+}
+
 /// 寄出草稿（`draft → done`）。
 pub async fn send_reply<R: Runtime>(app: &AppHandle<R>, item_id: &str) -> Result<(), String> {
     let db = app.try_state::<IntakeDb>().ok_or("intake 未就緒")?;
@@ -493,16 +529,8 @@ pub async fn send_reply<R: Runtime>(app: &AppHandle<R>, item_id: &str) -> Result
         return Ok(());
     }
     if item.source == "line" {
-        let to = super::line_source::reply_target(&item.sender).ok_or("無法判斷要回覆的 LINE 使用者")?;
         let token = super::line_server::token(app)?;
-        let text = super::line_text::to_plain(&filter::redact(&body));
-        super::line_server::push(&token, &to, &text).await?;
-        // 回到群組的內容也記進前情，下次開題時 AI 看得到自己說過什麼，也讓人員／AI 已回覆的判斷成立。
-        if super::line_source::is_chat_key(&item.sender) {
-            let new = super::line_store::NewMessage { chat: &item.sender, msg_id: &format!("ai-{item_id}"), user_id: "", name: "AI 助理", text: &text, ts: chrono::Utc::now().timestamp(), outgoing: true };
-            super::line_store::insert_message(&db.pool, &new).await.ok();
-        }
-        store::mark_sent(&db.pool, item_id).await.map_err(|e| e.to_string())?;
+        line_send(&db.pool, super::line_server::API_BASE, token, &item.sender, item_id, &body).await?;
         changed(app);
         return Ok(());
     }
@@ -959,5 +987,63 @@ mod board_wiring_tests {
         store::approve(&env.pool, &item.id).await.unwrap();
         tick(&h).await;
         assert_eq!(wait_status(&env.pool, &item.id, store::QUEUED).await.status, store::DRAFT);
+    }
+}
+
+#[cfg(test)]
+mod line_delivery_wiring_tests {
+    use super::*;
+    use crate::intake::rules::Level;
+    use crate::intake::store::{insert_item, NewItem};
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const USER: &str = "line:u0123456789abcdef0123456789abcdef";
+    const GROUP: &str = "line:c0123456789abcdef0123456789abcdef";
+
+    async fn pool_with_draft(id: &str, sender: &str) -> sqlx::SqlitePool {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        store::init_schema(&pool).await.unwrap();
+        insert_item(&pool, NewItem { project_id: "", id: Some(id), source: "line", sender, level: Level::External, subject: "s", body: "b", message_id: id, status: store::PENDING }).await.unwrap().unwrap();
+        sqlx::query("UPDATE intake_items SET status = ? WHERE id = ?").bind(store::DRAFT).bind(id).execute(&pool).await.unwrap();
+        pool
+    }
+
+    /// 沒有可借用的 token：回 Ok、項目仍是草稿、outbox 有一筆；之後來了 token，定時作業就用免費 reply 送出。
+    #[tokio::test]
+    async fn without_a_free_token_the_reply_waits_and_the_next_tick_delivers_it() {
+        let line = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/v2/bot/message/reply")).and(body_partial_json(serde_json::json!({ "replyToken": "rt", "messages": [{ "type": "text", "text": "請按 確定" }] })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({}))).expect(1).mount(&line).await;
+        let pool = pool_with_draft("i1", USER).await;
+        line_send(&pool, &line.uri(), "tok".into(), USER, "i1", "請按 **確定**").await.unwrap();
+        assert_eq!(store::get_item(&pool, "i1").await.unwrap().unwrap().status, store::DRAFT, "排隊中，不能標成已寄出");
+        assert!(super::super::line_store::outbox_get(&pool, "i1").await.unwrap().is_some());
+        assert!(line.received_requests().await.unwrap().is_empty());
+
+        super::super::line_store::put_token(&pool, USER, "rt", chrono::Utc::now().timestamp()).await.unwrap();
+        assert!(line_tick(&pool, &line.uri(), Some("tok".into())).await);
+        assert_eq!(store::get_item(&pool, "i1").await.unwrap().unwrap().status, store::DONE);
+        assert!(super::super::line_store::outbox_get(&pool, "i1").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn needs_staff_is_recorded_on_the_item_but_returns_ok() {
+        let pool = pool_with_draft("g1", GROUP).await;
+        let mut g = config::load_global(&pool).await;
+        g.line_push_after_secs = 0;
+        g.line_group_push_max_members = 0;
+        config::save_global(&pool, &g).await.unwrap();
+        line_send(&pool, "http://127.0.0.1:1", "tok".into(), GROUP, "g1", "答案").await.unwrap();
+        let it = store::get_item(&pool, "g1").await.unwrap().unwrap();
+        assert_eq!(it.status, store::DRAFT);
+        assert!(it.error.unwrap_or_default().contains("需人員處理"), "要把原因留給人員");
+    }
+
+    #[tokio::test]
+    async fn the_tick_does_nothing_without_credentials_or_waiting_replies() {
+        let pool = pool_with_draft("i1", USER).await;
+        assert!(!line_tick(&pool, "http://127.0.0.1:1", None).await);
+        assert!(!line_tick(&pool, "http://127.0.0.1:1", Some("tok".into())).await);
     }
 }
