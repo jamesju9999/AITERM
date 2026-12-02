@@ -17,6 +17,8 @@ regex = "1"
 base64 = "0.22"
 hmac = "0.12"
 sha2 = "0.10"
+# Teams Bot 入站 JWT 的 RS256 驗章（已在相依樹裡：lettre 的 ring 功能）。
+ring = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 async-trait = "0.1"
 anyhow = "1"
