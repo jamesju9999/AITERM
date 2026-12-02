@@ -117,6 +117,8 @@ pub struct Config {
     pub telegram_enabled: bool,
     /// 是否接收 LINE 來的問題（需先設好官方帳號的憑證，並讓 LINE 連得到本機 webhook）。
     pub line_enabled: bool,
+    /// 這個專案接哪個 LINE 頻道（官方帳號）；空字串＝default（沿用既有憑證與路徑）。每專案欄位，不屬於全域設定。
+    pub line_channel: String,
     /// LINE webhook 的本機埠號（所有專案共用）。
     pub line_port: u16,
     /// 白名單內的 LINE 群組：客戶沒 @ 時，新問題也自動開題（等客戶講完、判斷是新問題、且人員還沒回才開）。
@@ -171,6 +173,7 @@ impl Default for Config {
             auto_process: false,
             telegram_enabled: false,
             line_enabled: false,
+            line_channel: String::new(),
             line_port: 8321,
             line_auto_open: true,
             line_test_mode: false,

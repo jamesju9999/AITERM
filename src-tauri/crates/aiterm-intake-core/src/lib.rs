@@ -9,6 +9,7 @@ pub mod line_text;
 pub mod config;
 pub mod queue;
 pub mod line_store;
+pub mod line_channels;
 pub mod dispatcher;
 pub mod smtp;
 pub mod store;
