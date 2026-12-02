@@ -44,6 +44,8 @@ pub trait LineApi: Send + Sync {
     async fn reply(&self, token: &str, texts: &[String]) -> Result<(), ReplyError>;
     /// 用 replyToken 送一則文字，附一個 quick reply 的 postback 按鈕（`data` 上限 300、`label` 上限 20 字元）。
     async fn reply_with_button(&self, token: &str, text: &str, button_label: &str, postback_data: &str) -> Result<(), ReplyError>;
+    /// 用 replyToken 送最多 5 個文字物件，最後一個附 quick reply 的 postback 按鈕（用在「還有後續」）。
+    async fn reply_texts_with_button(&self, token: &str, texts: &[String], button_label: &str, postback_data: &str) -> Result<(), ReplyError>;
     /// push 到 `to`（已切段，≤5 個物件）。
     async fn push(&self, to: &str, texts: &[String]) -> Result<(), String>;
     /// group 或 room（依 id 開頭 C／R）。
@@ -95,6 +97,9 @@ impl LineApi for NoCredentialsApi {
     async fn reply_with_button(&self, _token: &str, _text: &str, _label: &str, _data: &str) -> Result<(), ReplyError> {
         Err(ReplyError::Other(NO_CREDENTIALS.into()))
     }
+    async fn reply_texts_with_button(&self, _token: &str, _texts: &[String], _label: &str, _data: &str) -> Result<(), ReplyError> {
+        Err(ReplyError::Other(NO_CREDENTIALS.into()))
+    }
     async fn push(&self, _to: &str, _texts: &[String]) -> Result<(), String> {
         Err(NO_CREDENTIALS.into())
     }
@@ -142,18 +147,25 @@ impl LineApi for HttpLineApi {
     }
 
     async fn reply_with_button(&self, token: &str, text: &str, button_label: &str, postback_data: &str) -> Result<(), ReplyError> {
+        self.reply_texts_with_button(token, &[text.to_string()], button_label, postback_data).await
+    }
+
+    async fn reply_texts_with_button(&self, token: &str, texts: &[String], button_label: &str, postback_data: &str) -> Result<(), ReplyError> {
         if button_label.chars().count() > BUTTON_LABEL_MAX {
             return Err(ReplyError::Other(format!("按鈕文字超過 {BUTTON_LABEL_MAX} 字元")));
         }
         if postback_data.chars().count() > POSTBACK_DATA_MAX {
             return Err(ReplyError::Other(format!("postback data 超過 {POSTBACK_DATA_MAX} 字元")));
         }
-        let message = serde_json::json!({
-            "type": "text",
-            "text": text,
-            "quickReply": { "items": [{ "type": "action", "action": { "type": "postback", "label": button_label, "data": postback_data, "displayText": button_label } }] }
-        });
-        self.post_reply(token, vec![message]).await
+        if texts.is_empty() || texts.len() > MAX_PER_REQUEST {
+            return Err(ReplyError::Other("一次 reply 要 1 到 5 個訊息物件".into()));
+        }
+        // quick reply 要掛在最後一個訊息物件上。
+        let mut messages: Vec<_> = texts.iter().map(|t| serde_json::json!({ "type": "text", "text": t })).collect();
+        if let Some(last) = messages.last_mut() {
+            last["quickReply"] = serde_json::json!({ "items": [{ "type": "action", "action": { "type": "postback", "label": button_label, "data": postback_data, "displayText": button_label } }] });
+        }
+        self.post_reply(token, messages).await
     }
 
     async fn push(&self, to: &str, texts: &[String]) -> Result<(), String> {
@@ -470,6 +482,81 @@ pub async fn ack_if_needed(ctx: &Ctx<'_>, item_id: &str, chat: &str, reply_token
     Ok(true)
 }
 
+pub const WORKING_TEXT: &str = "還在處理中，完成後請再點一次";
+pub const ALREADY_SENT_TEXT: &str = "這題的回覆已送出";
+pub const MORE_TEXT: &str = "還有後續，請再點一次";
+/// postback 資料裡項目編號的長度上限（編號是 UUID；官方 data 上限 300）。
+const MAX_ITEM_ID_LEN: usize = 64;
+
+/// 從 `p=<item_id>` 取出項目編號；格式不對回 `None`。
+pub fn parse_button_data(data: &str) -> Option<&str> {
+    let id = data.strip_prefix(BUTTON_DATA_PREFIX)?;
+    (!id.is_empty() && id.len() <= MAX_ITEM_ID_LEN && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')).then_some(id)
+}
+
+/// 客戶點了【查看回覆】（或傳「查看回覆」）。用這個事件的新 token 免費回覆；任何情況 token 只用一次、不重試。
+/// 回傳 `true`＝token 已被使用；`false`＝整個事件被忽略（格式不對、找不到項目、不是這個聊天室的題目），沒有回任何訊息。
+pub async fn on_postback(ctx: &Ctx<'_>, pb: &line_source::Postback) -> Result<bool, String> {
+    let Some(item_id) = parse_button_data(&pb.data) else { return Ok(false) };
+    let Some(item) = store::get_item(ctx.pool, item_id).await.map_err(db)? else { return Ok(false) };
+    if item.source != "line" {
+        return Ok(false);
+    }
+    // 只有原本提問的聊天室可以取得答案：群組比群組編號、一對一比使用者編號。
+    let from = match &pb.chat {
+        Some(c) => line_source::sender_key(c),
+        None if !pb.user_id.is_empty() => line_source::sender_key(&pb.user_id),
+        None => return Ok(false),
+    };
+    if from != item.sender {
+        return Ok(false);
+    }
+    let token = pb.reply_token.as_str();
+    let data = button_data(item_id);
+    let log_err = |what: &str, r: Result<(), ReplyError>| {
+        if let Err(e) = r {
+            log::debug!("intake: LINE {what}失敗（token 只用一次，不重試）：{e:?}");
+        }
+    };
+    if let Some(row) = line_store::outbox_get(ctx.pool, item_id).await.map_err(db)? {
+        if row.state == "waiting" {
+            let segs = segments(&row.text);
+            if segs.is_empty() {
+                return Ok(false);
+            }
+            if segs.len() <= MAX_PER_REQUEST {
+                match ctx.api.reply(token, &segs).await {
+                    Ok(()) => finalize(ctx, &row, Channel::ReplyButton, segs.len() as i64, 0).await?,
+                    Err(e) => log_err("點按鈕回覆", Err(e)),
+                }
+            } else {
+                // 一個 token 最多 5 個物件：4 段答案＋「還有後續」（附按鈕），剩下的留在 outbox。
+                let take = MAX_PER_REQUEST - 1;
+                let mut texts: Vec<String> = segs[..take].to_vec();
+                texts.push(MORE_TEXT.into());
+                match ctx.api.reply_texts_with_button(token, &texts, BUTTON_LABEL, &data).await {
+                    Ok(()) => {
+                        let rest = OutboxRow { text: segs[take..].concat(), ..row.clone() };
+                        line_store::outbox_put(ctx.pool, &rest).await.map_err(db)?;
+                        line_store::usage_add(ctx.pool, &day_of(ctx.now), &row.chat, Channel::ReplyButton.as_str(), take as i64, 0).await.map_err(db)?;
+                    }
+                    Err(e) => log_err("點按鈕回覆", Err(e)),
+                }
+            }
+            return Ok(true);
+        }
+    }
+    if item.status == store::DONE {
+        log_err("回覆「已送出」", ctx.api.reply(token, &[ALREADY_SENT_TEXT.to_string()]).await);
+        return Ok(true);
+    }
+    if item.status == store::REJECTED {
+        return Ok(false);
+    }
+    log_err("回覆「還在處理中」", ctx.api.reply_with_button(token, WORKING_TEXT, BUTTON_LABEL, &data).await);
+    Ok(true)
+}
+
 /// 定時：對所有 waiting 嘗試免費 token → 到時間的依 decide_push 兜底；清舊 token。回傳狀態有變的 item_id 數。
 pub async fn tick(ctx: &Ctx<'_>) -> Result<usize, String> {
     let mut changed = 0;
@@ -653,6 +740,8 @@ mod tests {
         Push(String, Vec<String>),
         /// (token, text, label, data)
         Button(String, String, String, String),
+        /// (token, texts, label, data)
+        TextsButton(String, Vec<String>, String, String),
     }
 
     #[derive(Default)]
@@ -679,6 +768,10 @@ mod tests {
         }
         async fn reply_with_button(&self, token: &str, text: &str, label: &str, data: &str) -> Result<(), ReplyError> {
             self.calls.lock().push(Call::Button(token.into(), text.into(), label.into(), data.into()));
+            self.reply_results.lock().pop_front().unwrap_or(Ok(()))
+        }
+        async fn reply_texts_with_button(&self, token: &str, texts: &[String], label: &str, data: &str) -> Result<(), ReplyError> {
+            self.calls.lock().push(Call::TextsButton(token.into(), texts.to_vec(), label.into(), data.into()));
             self.reply_results.lock().pop_front().unwrap_or(Ok(()))
         }
         async fn push(&self, to: &str, texts: &[String]) -> Result<(), String> {
@@ -1051,6 +1144,9 @@ mod tests {
         async fn reply_with_button(&self, _: &str, _: &str, _: &str, _: &str) -> Result<(), ReplyError> {
             Ok(())
         }
+        async fn reply_texts_with_button(&self, _: &str, _: &[String], _: &str, _: &str) -> Result<(), ReplyError> {
+            Ok(())
+        }
         async fn push(&self, _: &str, _: &[String]) -> Result<(), String> {
             Ok(())
         }
@@ -1219,5 +1315,147 @@ mod tests {
         let ctx = Ctx { pool: &p, api: &api, policy: &pol, usage_pct: None, now: 1001 };
         assert!(ack_if_needed(&ctx, "i1", USER, "t1").await.unwrap());
         assert!(line_store::take_fresh_token(&p, USER, 1001, TOKEN_TTL_SECS).await.unwrap().is_none());
+    }
+
+    // ───────── 第二期：on_postback ─────────
+
+    const RAW_GROUP: &str = "C0123456789abcdef0123456789abcdef";
+    const RAW_USER: &str = "U0123456789abcdef0123456789abcdef";
+
+    fn pb_user(token: &str, data: &str) -> line_source::Postback {
+        line_source::Postback { chat: None, user_id: RAW_USER.into(), reply_token: token.into(), data: data.into(), ts: 0 }
+    }
+    fn pb_group(token: &str, data: &str) -> line_source::Postback {
+        line_source::Postback { chat: Some(RAW_GROUP.into()), user_id: String::new(), reply_token: token.into(), data: data.into(), ts: 0 }
+    }
+    /// 草稿已確認、進了 outbox 等待（沒有 token → Queued）。
+    async fn waiting(p: &SqlitePool, api: &Fake, id: &str, chat: &str, text: &str) {
+        draft(p, id, chat).await;
+        let pol = policy();
+        let ctx = Ctx { pool: p, api, policy: &pol, usage_pct: None, now: 1000 };
+        assert_eq!(enqueue(&ctx, id, chat, text).await.unwrap(), Outcome::Queued);
+    }
+    fn ctx<'a>(p: &'a SqlitePool, api: &'a Fake, pol: &'a Policy) -> Ctx<'a> {
+        Ctx { pool: p, api, policy: pol, usage_pct: None, now: 1100 }
+    }
+
+    #[tokio::test]
+    async fn a_postback_for_a_ready_answer_replies_with_it_and_finishes_the_item() {
+        let (p, api, pol) = (pool().await, Fake::default(), policy());
+        waiting(&p, &api, "i1", USER, "答案").await;
+        assert!(on_postback(&ctx(&p, &api, &pol), &pb_user("pt", "p=i1")).await.unwrap());
+        assert_eq!(api.calls(), vec![Call::Reply("pt".into(), vec!["答案".into()])]);
+        assert_eq!(status(&p, "i1").await, store::DONE);
+        assert!(line_store::outbox_get(&p, "i1").await.unwrap().is_none());
+        let usage = line_store::usage_since(&p, "0000").await.unwrap();
+        assert_eq!((usage[0].chat.as_str(), usage[0].channel.as_str(), usage[0].messages, usage[0].est_cost), (USER, "reply_button", 1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_group_postback_without_user_id_works_and_leaves_the_prior_in_history() {
+        let (p, api, pol) = (pool().await, Fake::default(), policy());
+        waiting(&p, &api, "i1", GROUP, "群組答案").await;
+        assert!(on_postback(&ctx(&p, &api, &pol), &pb_group("pt", "p=i1")).await.unwrap());
+        assert_eq!(api.calls(), vec![Call::Reply("pt".into(), vec!["群組答案".into()])]);
+        assert_eq!(status(&p, "i1").await, store::DONE);
+        assert_eq!(line_store::message_count(&p, GROUP).await.unwrap(), 1, "群組前情記下 AI 的回覆");
+    }
+
+    #[tokio::test]
+    async fn a_postback_before_the_answer_is_confirmed_says_still_working_with_the_button_again() {
+        let (p, api, pol) = (pool().await, Fake::default(), policy());
+        draft(&p, "i1", USER).await; // 草稿未確認，不在 outbox
+        assert!(on_postback(&ctx(&p, &api, &pol), &pb_user("pt", "p=i1")).await.unwrap());
+        assert_eq!(api.calls(), vec![button("pt", WORKING_TEXT, "p=i1")]);
+        assert_eq!(WORKING_TEXT, "還在處理中，完成後請再點一次");
+        assert_eq!(status(&p, "i1").await, store::DRAFT, "不動項目");
+    }
+
+    #[tokio::test]
+    async fn a_postback_for_a_sent_item_says_so_without_a_button() {
+        let (p, api, pol) = (pool().await, Fake::default(), policy());
+        draft(&p, "i1", USER).await;
+        store::mark_sent(&p, "i1").await.unwrap();
+        assert!(on_postback(&ctx(&p, &api, &pol), &pb_user("pt", "p=i1")).await.unwrap());
+        assert_eq!(api.calls(), vec![Call::Reply("pt".into(), vec!["這題的回覆已送出".into()])]);
+        assert_eq!(ALREADY_SENT_TEXT, "這題的回覆已送出");
+    }
+
+    #[tokio::test]
+    async fn a_postback_from_another_chat_is_ignored_and_answers_nothing() {
+        let (p, api, pol) = (pool().await, Fake::default(), policy());
+        waiting(&p, &api, "i1", USER, "只給原提問者").await;
+        // 別的聊天室（群組）、別的使用者，拿到同一個 item_id 也不行。
+        assert!(!on_postback(&ctx(&p, &api, &pol), &pb_group("pt", "p=i1")).await.unwrap());
+        let other = line_source::Postback { chat: None, user_id: "U9999999999999999999999999999999f".into(), reply_token: "pt2".into(), data: "p=i1".into(), ts: 0 };
+        assert!(!on_postback(&ctx(&p, &api, &pol), &other).await.unwrap());
+        assert!(api.calls().is_empty(), "不回任何訊息");
+        assert_eq!(line_store::outbox_get(&p, "i1").await.unwrap().unwrap().state, "waiting");
+        assert_eq!(status(&p, "i1").await, store::DRAFT);
+    }
+
+    #[tokio::test]
+    async fn malformed_unknown_and_non_line_postbacks_are_ignored() {
+        let (p, api, pol) = (pool().await, Fake::default(), policy());
+        waiting(&p, &api, "i1", USER, "答案").await;
+        store::insert_item(&p, store::NewItem { project_id: "", id: Some("mail1"), source: "email", sender: USER, level: Level::External, subject: "s", body: "b", message_id: "mail1", status: store::PENDING }).await.unwrap().unwrap();
+        let long = format!("p={}", "a".repeat(200));
+        for data in ["", "p=", "x=i1", "i1", "p=i1;DROP", "p=../i1", "p=nope", "p=mail1", long.as_str()] {
+            assert!(!on_postback(&ctx(&p, &api, &pol), &pb_user("pt", data)).await.unwrap(), "{data}");
+        }
+        assert!(api.calls().is_empty());
+        assert_eq!(line_store::outbox_get(&p, "i1").await.unwrap().unwrap().state, "waiting");
+    }
+
+    #[tokio::test]
+    async fn a_failed_reply_uses_the_token_once_without_retry_and_keeps_the_answer_waiting() {
+        let (p, api, pol) = (pool().await, Fake::default(), policy());
+        waiting(&p, &api, "i1", USER, "答案").await;
+        api.reply_results.lock().push_back(Err(ReplyError::InvalidToken));
+        assert!(on_postback(&ctx(&p, &api, &pol), &pb_user("pt", "p=i1")).await.unwrap());
+        assert_eq!(api.calls().len(), 1, "token 只用一次");
+        assert_eq!(line_store::outbox_get(&p, "i1").await.unwrap().unwrap().state, "waiting");
+        assert_eq!(status(&p, "i1").await, store::DRAFT);
+        // 下一次點擊（新 token）可以成功。
+        assert!(on_postback(&ctx(&p, &api, &pol), &pb_user("pt2", "p=i1")).await.unwrap());
+        assert_eq!(status(&p, "i1").await, store::DONE);
+    }
+
+    #[tokio::test]
+    async fn a_long_answer_is_sent_in_pieces_one_click_at_a_time() {
+        let (p, api, pol) = (pool().await, Fake::default(), policy());
+        // 6 段（每行剛好一段）：第一次 4 段＋「還有後續」，第二次剩下 2 段。
+        let segs: Vec<String> = (0..6).map(|i| format!("{}{}\n", i, "a".repeat(SEGMENT_CHARS - 100))).collect();
+        waiting(&p, &api, "i1", USER, &segs.concat()).await;
+        assert!(on_postback(&ctx(&p, &api, &pol), &pb_user("pt1", "p=i1")).await.unwrap());
+        let calls = api.calls();
+        assert_eq!(calls.len(), 1);
+        match &calls[0] {
+            Call::TextsButton(t, texts, label, data) => {
+                assert_eq!((t.as_str(), label.as_str(), data.as_str()), ("pt1", "查看回覆", "p=i1"));
+                assert_eq!(texts.len(), MAX_PER_REQUEST, "一個 token 最多 5 個物件");
+                assert_eq!(&texts[..4], &segs[..4]);
+                assert_eq!(texts[4], MORE_TEXT);
+            }
+            c => panic!("{c:?}"),
+        }
+        assert_eq!(MORE_TEXT, "還有後續，請再點一次");
+        let row = line_store::outbox_get(&p, "i1").await.unwrap().unwrap();
+        assert_eq!((row.state.as_str(), row.text.as_str()), ("waiting", segs[4..].concat().as_str()));
+        assert_eq!(status(&p, "i1").await, store::DRAFT);
+        assert!(on_postback(&ctx(&p, &api, &pol), &pb_user("pt2", "p=i1")).await.unwrap());
+        assert_eq!(api.calls().len(), 2);
+        assert_eq!(api.calls()[1], Call::Reply("pt2".into(), segs[4..].to_vec()));
+        assert_eq!(status(&p, "i1").await, store::DONE);
+        assert!(line_store::outbox_get(&p, "i1").await.unwrap().is_none());
+    }
+
+    #[test]
+    fn no_system_text_sent_to_line_mentions_usage_or_quota() {
+        for t in [ACK_TEXT, WORKING_TEXT, ALREADY_SENT_TEXT, MORE_TEXT, BUTTON_LABEL] {
+            for bad in ["額度", "用量", "費用", "花費", "quota", "%"] {
+                assert!(!t.contains(bad), "{t} 含有 {bad}");
+            }
+        }
     }
 }

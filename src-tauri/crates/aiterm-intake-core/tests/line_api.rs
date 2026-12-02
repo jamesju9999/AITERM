@@ -138,3 +138,19 @@ async fn reply_with_button_400_invalid_token_is_distinguished() {
     Mock::given(method("POST")).and(path("/v2/bot/message/reply")).respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({"message":"Invalid reply token"}))).mount(&s).await;
     assert_eq!(api(&s).reply_with_button("rt", "x", "查看回覆", "p=1").await, Err(ReplyError::InvalidToken));
 }
+
+#[tokio::test]
+async fn reply_texts_with_button_puts_the_quick_reply_on_the_last_object_only() {
+    let s = MockServer::start().await;
+    Mock::given(method("POST")).and(path("/v2/bot/message/reply")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({}))).expect(1).mount(&s).await;
+    api(&s).reply_texts_with_button("rt", &texts(5), "查看回覆", "p=i1").await.unwrap();
+    let reqs = s.received_requests().await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    let ms = body["messages"].as_array().unwrap();
+    assert_eq!(ms.len(), 5);
+    assert!(ms[..4].iter().all(|m| m.get("quickReply").is_none()));
+    assert_eq!(ms[4]["quickReply"]["items"][0]["action"]["data"], "p=i1");
+    // 0 個或超過 5 個物件不送。
+    assert!(matches!(api(&s).reply_texts_with_button("rt", &texts(6), "查看回覆", "p=i1").await, Err(ReplyError::Other(_))));
+    assert!(matches!(api(&s).reply_texts_with_button("rt", &[], "查看回覆", "p=i1").await, Err(ReplyError::Other(_))));
+}

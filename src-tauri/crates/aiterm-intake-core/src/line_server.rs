@@ -68,7 +68,46 @@ async fn handle(st: &LineState, cands: &[Candidate], parsed: line_source::Parsed
     let retention = global.line_retention_days;
     let policy = crate::line_delivery::Policy::from(&global);
     let mut changed = false;
+    // 第二期：按鈕只有開關開啟（且有憑證）才處理；關閉時 postback 一律忽略。
+    let buttons_on = policy.ack_with_button && st.token.is_some();
+    if buttons_on {
+        for pb in &parsed.postbacks {
+            let ctx = crate::line_delivery::Ctx { pool: &st.pool, api: st.api.as_ref(), policy: &policy, usage_pct: None, now };
+            match crate::line_delivery::on_postback(&ctx, pb).await {
+                Ok(true) => changed = true,
+                // 沒用到的 token（例如資料格式不對）才進池；白名單外的來源不記。
+                Ok(false) => {
+                    let id = pb.chat.as_deref().unwrap_or(&pb.user_id);
+                    let key = line_source::sender_key(id);
+                    if !id.is_empty() && line_source::is_whitelisted(&st.pool, cands, &key).await? {
+                        line_store::put_token(&st.pool, &key, &pb.reply_token, now).await?;
+                    }
+                }
+                Err(e) => log::warn!("intake: LINE 處理按鈕失敗：{e}"),
+            }
+        }
+    }
     for ev in parsed.messages {
+        // 文字指令：傳「查看回覆」且該聊天室有等著送的答案，視同點了按鈕（按鈕在群組有人發言後會消失）。不開題。
+        if buttons_on && ev.text.trim() == crate::line_delivery::BUTTON_LABEL {
+            if let Some(token) = ev.reply_token.as_deref() {
+                let key = line_source::sender_key(ev.chat.as_deref().unwrap_or(&ev.user_id));
+                if line_source::is_whitelisted(&st.pool, cands, &key).await? {
+                    if let Some(row) = line_store::outbox_waiting_for_chat(&st.pool, &key).await?.last() {
+                        let pb = line_source::Postback { chat: ev.chat.clone(), user_id: ev.user_id.clone(), reply_token: token.to_string(), data: crate::line_delivery::button_data(&row.item_id), ts: ev.ts };
+                        let ctx = crate::line_delivery::Ctx { pool: &st.pool, api: st.api.as_ref(), policy: &policy, usage_pct: None, now };
+                        match crate::line_delivery::on_postback(&ctx, &pb).await {
+                            Ok(true) => {
+                                changed = true;
+                                continue;
+                            }
+                            Ok(false) => {}
+                            Err(e) => log::warn!("intake: LINE 處理「查看回覆」失敗：{e}"),
+                        }
+                    }
+                }
+            }
+        }
         let mut token_chat = None;
         let result = match &ev.chat {
             Some(chat) => {
@@ -660,5 +699,130 @@ mod tests {
         assert_eq!(store::list_items(&pool, "", None).await.unwrap().len(), 1);
         let items = store::list_items(&pool, "", None).await.unwrap();
         assert!(!line_store::ack_exists(&pool, &items[0].id).await.unwrap());
+    }
+
+    // ───────── 第二期：postback 與「查看回覆」文字指令 ─────────
+
+    fn postback_user(token: &str, data: &str) -> String {
+        format!(r#"{{"events":[{{"type":"postback","timestamp":1462629479859,"replyToken":"{token}","source":{{"type":"user","userId":"{UID}"}},"postback":{{"data":"{data}"}}}}]}}"#)
+    }
+    fn postback_group(token: &str, data: &str) -> String {
+        format!(r#"{{"events":[{{"type":"postback","timestamp":1462629479859,"replyToken":"{token}","source":{{"type":"group","groupId":"{GROUP}"}},"postback":{{"data":"{data}"}}}}]}}"#)
+    }
+    fn reply_texts(b: &serde_json::Value) -> Vec<String> {
+        b["messages"].as_array().unwrap().iter().map(|m| m["text"].as_str().unwrap().to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_postback_gets_the_ready_answer_with_the_new_token() {
+        let server = MockServer::start().await;
+        mount_reply_ok(&server).await;
+        let (r, pool, changes) = app_with(Some("tok".into()), server.uri()).await;
+        enable_ack(&pool).await;
+        queue_draft(&pool, "old", &ukey(), &server.uri()).await;
+        assert_eq!(signed(&r, &postback_user("pt-1", "p=old")).await, StatusCode::OK);
+        let bodies = reply_bodies(&server).await;
+        assert_eq!(bodies.len(), 1);
+        assert_eq!((bodies[0]["replyToken"].as_str(), reply_texts(&bodies[0])), (Some("pt-1"), vec!["答案".to_string()]));
+        assert_eq!(store::get_item(&pool, "old").await.unwrap().unwrap().status, store::DONE);
+        assert!(line_store::outbox_get(&pool, "old").await.unwrap().is_none());
+        assert!(changes.load(Ordering::SeqCst) >= 1);
+        // 沒有開出新題目、token 只用一次。
+        assert_eq!(store::list_items(&pool, "", None).await.unwrap().len(), 1);
+        assert!(line_store::take_fresh_token(&pool, &ukey(), chrono::Utc::now().timestamp(), 55).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_postback_before_the_answer_gets_still_working_with_the_button_and_a_sent_one_gets_sent() {
+        let server = MockServer::start().await;
+        mount_reply_ok(&server).await;
+        let (r, pool, _) = app_with(Some("tok".into()), server.uri()).await;
+        enable_ack(&pool).await;
+        store::insert_item(&pool, store::NewItem { project_id: "", id: Some("busy"), source: "line", sender: &ukey(), level: Level::External, subject: "s", body: "b", message_id: "busy", status: store::RUNNING }).await.unwrap().unwrap();
+        assert_eq!(signed(&r, &postback_user("pt-1", "p=busy")).await, StatusCode::OK);
+        let b = reply_bodies(&server).await;
+        assert_eq!(reply_texts(&b[0]), vec![crate::line_delivery::WORKING_TEXT.to_string()]);
+        assert_eq!(b[0]["messages"][0]["quickReply"]["items"][0]["action"]["data"], "p=busy");
+        sqlx::query("UPDATE intake_items SET status = ? WHERE id = 'busy'").bind(store::DONE).execute(&pool).await.unwrap();
+        assert_eq!(signed(&r, &postback_user("pt-2", "p=busy")).await, StatusCode::OK);
+        let b = reply_bodies(&server).await;
+        assert_eq!(b.len(), 2);
+        assert_eq!(reply_texts(&b[1]), vec![crate::line_delivery::ALREADY_SENT_TEXT.to_string()]);
+        assert!(b[1]["messages"][0].get("quickReply").is_none(), "已送出不再附按鈕");
+    }
+
+    #[tokio::test]
+    async fn a_postback_from_another_chat_is_ignored_without_any_reply() {
+        let server = MockServer::start().await;
+        mount_reply_ok(&server).await;
+        let (r, pool, _) = app_with(Some("tok".into()), server.uri()).await;
+        allow_group(&pool).await;
+        enable_ack(&pool).await;
+        queue_draft(&pool, "old", &ukey(), &server.uri()).await;
+        // 白名單內的群組拿到別人的 item_id：不回任何訊息，答案原封不動。
+        assert_eq!(signed(&r, &postback_group("pt-g", "p=old")).await, StatusCode::OK);
+        assert!(reply_bodies(&server).await.is_empty());
+        assert_eq!(line_store::outbox_get(&pool, "old").await.unwrap().unwrap().state, "waiting");
+        assert_eq!(store::get_item(&pool, "old").await.unwrap().unwrap().status, store::DRAFT);
+        // 沒用到的 token 照常進該群組的池。
+        assert_eq!(line_store::take_fresh_token(&pool, &gkey(), chrono::Utc::now().timestamp(), 55).await.unwrap().as_deref(), Some("pt-g"));
+    }
+
+    #[tokio::test]
+    async fn postbacks_are_ignored_when_the_switch_is_off() {
+        let server = MockServer::start().await;
+        mount_reply_ok(&server).await;
+        let (r, pool, _) = app_with(Some("tok".into()), server.uri()).await;
+        queue_draft(&pool, "old", &ukey(), &server.uri()).await; // 開關預設關閉
+        assert_eq!(signed(&r, &postback_user("pt-1", "p=old")).await, StatusCode::OK);
+        assert!(reply_bodies(&server).await.is_empty());
+        assert_eq!(line_store::outbox_get(&pool, "old").await.unwrap().unwrap().state, "waiting");
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM line_tokens").fetch_one(&pool).await.unwrap();
+        assert_eq!(n, 0, "關閉時連 token 都不記");
+    }
+
+    #[tokio::test]
+    async fn the_view_reply_text_command_acts_like_the_button_and_opens_nothing() {
+        let server = MockServer::start().await;
+        mount_reply_ok(&server).await;
+        let (r, pool, _) = app_with(Some("tok".into()), server.uri()).await;
+        enable_ack(&pool).await;
+        queue_draft(&pool, "old", &ukey(), &server.uri()).await;
+        assert_eq!(signed(&r, &text_event_with_token("m1", " 查看回覆 ", "rt-q")).await, StatusCode::OK);
+        let b = reply_bodies(&server).await;
+        assert_eq!(b.len(), 1);
+        assert_eq!((b[0]["replyToken"].as_str(), reply_texts(&b[0])), (Some("rt-q"), vec!["答案".to_string()]));
+        assert_eq!(store::get_item(&pool, "old").await.unwrap().unwrap().status, store::DONE);
+        assert_eq!(store::list_items(&pool, "", None).await.unwrap().len(), 1, "不開題");
+    }
+
+    #[tokio::test]
+    async fn the_text_command_works_in_a_whitelisted_group_for_its_own_waiting_answer() {
+        let server = MockServer::start().await;
+        mount_reply_ok(&server).await;
+        let (r, pool, _) = app_with(Some("tok".into()), server.uri()).await;
+        allow_group(&pool).await;
+        enable_ack(&pool).await;
+        queue_draft(&pool, "g1", &gkey(), &server.uri()).await;
+        assert_eq!(signed(&r, &group_text_with_token("m1", "查看回覆", "rt-g")).await, StatusCode::OK);
+        let b = reply_bodies(&server).await;
+        assert_eq!((b.len(), b[0]["replyToken"].as_str(), reply_texts(&b[0])), (1, Some("rt-g"), vec!["答案".to_string()]));
+        assert_eq!(store::get_item(&pool, "g1").await.unwrap().unwrap().status, store::DONE);
+    }
+
+    #[tokio::test]
+    async fn the_text_command_is_an_ordinary_message_when_the_switch_is_off_or_nothing_is_waiting() {
+        let server = MockServer::start().await;
+        mount_reply_ok(&server).await;
+        // 關閉：當一般訊息（開題）。
+        let (r, pool, _) = app_with(Some("tok".into()), server.uri()).await;
+        queue_draft(&pool, "old", &ukey(), &server.uri()).await;
+        assert_eq!(signed(&r, &text_event_with_token("m1", "查看回覆", "rt-q")).await, StatusCode::OK);
+        assert_eq!(store::list_items(&pool, "", None).await.unwrap().len(), 2, "當一般訊息開題");
+        // 開啟但沒有等待中的答案：同樣當一般訊息。
+        let (r2, pool2, _) = app_with(Some("tok".into()), server.uri()).await;
+        enable_ack(&pool2).await;
+        assert_eq!(signed(&r2, &text_event_with_token("m1", "查看回覆", "rt-q")).await, StatusCode::OK);
+        assert_eq!(store::list_items(&pool2, "", None).await.unwrap().len(), 1);
     }
 }
