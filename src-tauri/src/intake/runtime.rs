@@ -474,7 +474,15 @@ pub async fn send_plain_mail<R: Runtime>(app: &AppHandle<R>, project_id: &str, t
 /// LINE 的送出：交給送達核心（免費 reply 優先，等不到才依政策 push）。`channel` 是項目所屬專案接的頻道。
 /// 送出成功的收尾（標記已寄出、群組前情、用量）核心已做完。
 /// `Queued` 時項目維持草稿；`NeedsStaff` 記成錯誤但回 `Ok`，免得自動寄出流程再把它標成寄失敗。
+#[cfg(test)]
 async fn line_send(pool: &sqlx::SqlitePool, api_base: &str, channel: &str, token: String, sender: &str, item_id: &str, body: &str) -> Result<(), String> {
+    line_send_with(pool, api_base, channel, token, sender, item_id, body, false).await
+}
+
+/// `force` 只有人員明確按「立即用 push 送出」時才為 true：outbox 內該項目（waiting／needs_staff）直接 push。
+/// 沒有 outbox 紀錄時退回一般送出。自動流程一律傳 false。
+#[allow(clippy::too_many_arguments)]
+async fn line_send_with(pool: &sqlx::SqlitePool, api_base: &str, channel: &str, token: String, sender: &str, item_id: &str, body: &str, force: bool) -> Result<(), String> {
     use aiterm_intake_core::line_delivery::{self as ld, Outcome};
     super::line_source::reply_target(sender).ok_or("無法判斷要回覆的 LINE 使用者")?;
     let text = super::line_text::to_plain(&filter::redact(body));
@@ -485,7 +493,7 @@ async fn line_send(pool: &sqlx::SqlitePool, api_base: &str, channel: &str, token
     let usage_pct = if super::line_source::is_chat_key(sender) { ld::refresh_usage(pool, channel, &api, &policy, now, false).await.pct } else { None };
     let ctx = ld::Ctx { pool, channel, api: &api, policy: &policy, usage_pct, now };
     // 已在「需人員處理」的項目再按一次寄出＝人員決定立即用 push 送出（會扣額度）。
-    if super::line_store::outbox_get(pool, item_id).await.map_err(|e| e.to_string())?.is_some_and(|r| r.state == "needs_staff") {
+    if super::line_store::outbox_get(pool, item_id).await.map_err(|e| e.to_string())?.is_some_and(|r| r.state == "needs_staff" || (force && r.state == "waiting")) {
         return ld::force_push(&ctx, item_id).await;
     }
     match ld::enqueue(&ctx, item_id, sender, &text).await? {
@@ -496,11 +504,11 @@ async fn line_send(pool: &sqlx::SqlitePool, api_base: &str, channel: &str, token
 }
 
 /// 依項目所屬專案接的頻道找 token（`token_of` 以憑證鑰匙名稱查），再交給 `line_send`。
-async fn line_send_for_item(pool: &sqlx::SqlitePool, api_base: &str, token_of: &(dyn Fn(&str) -> Option<String> + Sync), item: &store::IntakeItem, body: &str) -> Result<(), String> {
+async fn line_send_for_item(pool: &sqlx::SqlitePool, api_base: &str, token_of: &(dyn Fn(&str) -> Option<String> + Sync), item: &store::IntakeItem, body: &str, force: bool) -> Result<(), String> {
     let cfg = config::load(pool, &item.project_id).await;
     let channel = aiterm_intake_core::line_channels::channel_of(&cfg);
     let token = token_of(&aiterm_intake_core::line_channels::token_id(channel)).ok_or("尚未設定 LINE 的 Channel access token")?;
-    line_send(pool, api_base, channel, token, &item.sender, &item.id, body).await
+    line_send_with(pool, api_base, channel, token, &item.sender, &item.id, body, force).await
 }
 
 /// 定時：沖刷各頻道等待中的 LINE 回覆（拿到新 token 或到了兜底時間）。`tokens` 是（頻道 id, token）；沒有 token 的頻道不動。
@@ -526,6 +534,16 @@ async fn line_tick(pool: &sqlx::SqlitePool, api_base: &str, tokens: &[(String, S
 
 /// 寄出草稿（`draft → done`）。
 pub async fn send_reply<R: Runtime>(app: &AppHandle<R>, item_id: &str) -> Result<(), String> {
+    send_reply_impl(app, item_id, false).await
+}
+
+/// 人員明確按「立即用 push 送出」：LINE 項目在 outbox 等待中也立刻 push（會扣額度）；其他情況與 `send_reply` 相同。
+/// 只給人員的手動入口用，自動寄出流程一律走 `send_reply`。
+pub async fn send_reply_forced<R: Runtime>(app: &AppHandle<R>, item_id: &str) -> Result<(), String> {
+    send_reply_impl(app, item_id, true).await
+}
+
+async fn send_reply_impl<R: Runtime>(app: &AppHandle<R>, item_id: &str, force: bool) -> Result<(), String> {
     let db = app.try_state::<IntakeDb>().ok_or("intake 未就緒")?;
     let item = store::get_item(&db.pool, item_id).await.map_err(|e| e.to_string())?.ok_or("找不到項目")?;
     if item.status != store::DRAFT {
@@ -550,7 +568,7 @@ pub async fn send_reply<R: Runtime>(app: &AppHandle<R>, item_id: &str) -> Result
     }
     if item.source == "line" {
         let token_of = |id: &str| app.try_state::<Arc<SecretStore>>().and_then(|s| s.get(id).ok().flatten()).filter(|t| !t.trim().is_empty());
-        line_send_for_item(&db.pool, super::line_server::API_BASE, &token_of, &item, &body).await?;
+        line_send_for_item(&db.pool, super::line_server::API_BASE, &token_of, &item, &body, force).await?;
         changed(app);
         return Ok(());
     }
@@ -1079,6 +1097,47 @@ mod line_delivery_wiring_tests {
         assert!(super::super::line_store::outbox_get(&pool, "g1").await.unwrap().is_none());
     }
 
+    fn pushes(reqs: Vec<wiremock::Request>) -> usize {
+        reqs.iter().filter(|r| r.method.as_str() == "POST" && r.url.path() == "/v2/bot/message/push").count()
+    }
+
+    /// 人員明確要求強制：waiting 的項目立刻 push 並完成。
+    #[tokio::test]
+    async fn a_forced_send_pushes_a_waiting_reply_right_away() {
+        let line = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/v2/bot/message/push")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({}))).expect(1).mount(&line).await;
+        let pool = pool_with_draft("i1", USER).await;
+        line_send(&pool, &line.uri(), "default", "tok".into(), USER, "i1", "答案").await.unwrap();
+        assert_eq!(super::super::line_store::outbox_get(&pool, "i1").await.unwrap().unwrap().state, "waiting");
+        line_send_with(&pool, &line.uri(), "default", "tok".into(), USER, "i1", "答案", true).await.unwrap();
+        assert_eq!(pushes(line.received_requests().await.unwrap()), 1);
+        assert_eq!(store::get_item(&pool, "i1").await.unwrap().unwrap().status, store::DONE);
+        assert!(super::super::line_store::outbox_get(&pool, "i1").await.unwrap().is_none());
+    }
+
+    /// 回歸：一般（自動流程用的）寄出遇到 waiting 的項目不可變成強制 push。
+    #[tokio::test]
+    async fn a_normal_send_of_a_waiting_reply_does_not_push() {
+        let line = MockServer::start().await;
+        let pool = pool_with_draft("i1", USER).await;
+        line_send(&pool, &line.uri(), "default", "tok".into(), USER, "i1", "答案").await.unwrap();
+        line_send(&pool, &line.uri(), "default", "tok".into(), USER, "i1", "答案").await.unwrap();
+        line_send_with(&pool, &line.uri(), "default", "tok".into(), USER, "i1", "答案", false).await.unwrap();
+        assert_eq!(pushes(line.received_requests().await.unwrap()), 0);
+        assert_eq!(store::get_item(&pool, "i1").await.unwrap().unwrap().status, store::DRAFT);
+        assert_eq!(super::super::line_store::outbox_get(&pool, "i1").await.unwrap().unwrap().state, "waiting");
+    }
+
+    /// 強制但 outbox 沒有該項目：退回一般寄出（排進等待，不 push）。
+    #[tokio::test]
+    async fn a_forced_send_without_an_outbox_row_falls_back_to_the_normal_send() {
+        let line = MockServer::start().await;
+        let pool = pool_with_draft("i1", USER).await;
+        line_send_with(&pool, &line.uri(), "default", "tok".into(), USER, "i1", "答案", true).await.unwrap();
+        assert_eq!(pushes(line.received_requests().await.unwrap()), 0);
+        assert_eq!(super::super::line_store::outbox_get(&pool, "i1").await.unwrap().unwrap().state, "waiting");
+    }
+
     #[tokio::test]
     async fn the_tick_does_nothing_without_credentials_or_waiting_replies() {
         let pool = pool_with_draft("i1", USER).await;
@@ -1127,7 +1186,7 @@ mod line_delivery_wiring_tests {
         let pool = two_channel_pool().await;
         for id in ["ia", "ib"] {
             let item = store::get_item(&pool, id).await.unwrap().unwrap();
-            line_send_for_item(&pool, &line.uri(), &tokens, &item, "答案").await.unwrap();
+            line_send_for_item(&pool, &line.uri(), &tokens, &item, "答案", false).await.unwrap();
             assert_eq!(store::get_item(&pool, id).await.unwrap().unwrap().status, store::DONE);
         }
     }
@@ -1137,7 +1196,7 @@ mod line_delivery_wiring_tests {
         let pool = two_channel_pool().await;
         let item = store::get_item(&pool, "ib").await.unwrap().unwrap();
         let only_default = |n: &str| if n == token_id(DEFAULT_CHANNEL) { Some("TOK-DEF".to_string()) } else { None };
-        let err = line_send_for_item(&pool, "http://127.0.0.1:1", &only_default, &item, "答案").await.unwrap_err();
+        let err = line_send_for_item(&pool, "http://127.0.0.1:1", &only_default, &item, "答案", false).await.unwrap_err();
         assert_eq!(err, "尚未設定 LINE 的 Channel access token");
     }
 
@@ -1155,7 +1214,7 @@ mod line_delivery_wiring_tests {
         config::save_global(&pool, &g).await.unwrap();
         for id in ["ia", "ib"] {
             let item = store::get_item(&pool, id).await.unwrap().unwrap();
-            line_send_for_item(&pool, &line.uri(), &tokens, &item, "答案").await.unwrap();
+            line_send_for_item(&pool, &line.uri(), &tokens, &item, "答案", false).await.unwrap();
             assert_eq!(store::get_item(&pool, id).await.unwrap().unwrap().status, store::DRAFT, "排隊");
         }
         let now = chrono::Utc::now().timestamp();
@@ -1176,7 +1235,7 @@ mod line_delivery_wiring_tests {
         g.line_push_after_secs = 3600;
         config::save_global(&pool, &g).await.unwrap();
         let item = store::get_item(&pool, "ib").await.unwrap().unwrap();
-        line_send_for_item(&pool, &line.uri(), &tokens, &item, "答案").await.unwrap();
+        line_send_for_item(&pool, &line.uri(), &tokens, &item, "答案", false).await.unwrap();
         super::super::line_store::put_token(&pool, "acme", U_B, "rt-b", chrono::Utc::now().timestamp()).await.unwrap();
         // 只有 default 有 token：acme 的 outbox 不動。
         assert!(!line_tick(&pool, &line.uri(), &[(DEFAULT_CHANNEL.into(), "TOK-DEF".into())]).await);

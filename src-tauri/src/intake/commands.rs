@@ -277,9 +277,10 @@ pub async fn intake_update_draft(app: AppHandle, db: State<'_, IntakeDb>, id: St
 }
 
 #[tauri::command]
-pub async fn intake_send_reply(app: AppHandle, db: State<'_, IntakeDb>, id: String, rs: State<'_, Arc<RemoteState>>) -> Result<(), String> {
-    remote_or!(rs, api => super::remote::send_reply(&api, &id));
-    let r = runtime::send_reply(&app, &id).await;
+pub async fn intake_send_reply(app: AppHandle, db: State<'_, IntakeDb>, id: String, force: Option<bool>, rs: State<'_, Arc<RemoteState>>) -> Result<(), String> {
+    let force = force == Some(true);
+    remote_or!(rs, api => super::remote::send_reply(&api, &id, force));
+    let r = if force { runtime::send_reply_forced(&app, &id).await } else { runtime::send_reply(&app, &id).await };
     if let Err(msg) = &r {
         store::set_error(&db.pool, &id, &format!("寄出失敗：{msg}")).await.ok();
         changed(&app);

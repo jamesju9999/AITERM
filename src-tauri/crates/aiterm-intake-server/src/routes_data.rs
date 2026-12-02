@@ -293,11 +293,18 @@ async fn update_draft(State(st): St, Extension(me): Extension<Me>, Path(id): Pat
     act(&st, &me, &id, "item.draft", store::update_draft(&st.pools.intake, &id, &b.draft)).await
 }
 
-async fn reply(State(st): St, Extension(me): Extension<Me>, Path(id): Path<String>) -> Response {
+#[derive(Deserialize, Default)]
+pub struct ReplyQuery {
+    /// 人員明確要求立即用 push 送出（沒帶＝false＝一般寄出）。
+    #[serde(default)]
+    pub force: bool,
+}
+
+async fn reply(State(st): St, Extension(me): Extension<Me>, Path(id): Path<String>, Query(q): Query<ReplyQuery>) -> Response {
     if item_of(&st, &id).await.is_none() {
         return not_found();
     }
-    match crate::reply::send(&st, &id).await {
+    match crate::reply::send_with(&st, &id, q.force).await {
         Ok(()) => {
             crate::audit::record(&st.pools.server, &me.name, "item.reply", &id).await;
             StatusCode::NO_CONTENT.into_response()

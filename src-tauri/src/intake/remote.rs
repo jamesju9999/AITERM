@@ -533,8 +533,9 @@ pub async fn update_draft(api: &Api, id: &str, draft: &str) -> Result<bool, Clie
     api.typed(Method::PUT, &format!("/v1/items/{}/draft", enc(id)), Some(json!({ "draft": draft }))).await
 }
 
-pub async fn send_reply(api: &Api, id: &str) -> Result<(), ClientError> {
-    api.request(Method::POST, &format!("/v1/items/{}/reply", enc(id)), None).await.map(|_| ())
+pub async fn send_reply(api: &Api, id: &str, force: bool) -> Result<(), ClientError> {
+    let q = if force { "?force=true" } else { "" };
+    api.request(Method::POST, &format!("/v1/items/{}/reply{q}", enc(id)), None).await.map(|_| ())
 }
 
 pub async fn attachments(api: &Api, item_id: &str) -> Result<Vec<AttachmentRow>, ClientError> {

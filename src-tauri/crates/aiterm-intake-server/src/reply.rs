@@ -4,6 +4,11 @@ use aiterm_intake_core::host::{Notifier, Secrets};
 use aiterm_intake_core::{config, filter, line_delivery, line_source, line_text, store};
 
 pub async fn send(st: &AppState, item_id: &str) -> Result<(), String> {
+    send_with(st, item_id, false).await
+}
+
+/// `force` 只在人員明確要求時為 true（LINE 項目在 outbox 等待／需人員處理時立即用 push 送出）；其他情況與一般寄出相同。
+pub async fn send_with(st: &AppState, item_id: &str, force: bool) -> Result<(), String> {
     let item = store::get_item(&st.pools.intake, item_id).await.map_err(|e| e.to_string())?.ok_or("找不到項目")?;
     if item.status != store::DRAFT {
         return Err("只有草稿可以寄出".into());
@@ -57,7 +62,8 @@ pub async fn send(st: &AppState, item_id: &str) -> Result<(), String> {
     let usage_pct = if line_source::is_chat_key(&item.sender) { line_delivery::refresh_usage(&st.pools.intake, &channel, &api, &policy, now, false).await.pct } else { None };
     let ctx = line_delivery::Ctx { pool: &st.pools.intake, channel: &channel, api: &api, policy: &policy, usage_pct, now };
     // 已在「需人員處理」的項目再按一次寄出＝人員決定立即用 push 送出（會扣額度）。
-    if aiterm_intake_core::line_store::outbox_get(&st.pools.intake, item_id).await.map_err(|e| e.to_string())?.is_some_and(|r| r.state == "needs_staff") {
+    // 人員明確強制時，等待中（waiting）的也一樣立即 push；沒帶強制旗標的一般寄出只對 needs_staff 這樣做。
+    if aiterm_intake_core::line_store::outbox_get(&st.pools.intake, item_id).await.map_err(|e| e.to_string())?.is_some_and(|r| r.state == "needs_staff" || (force && r.state == "waiting")) {
         line_delivery::force_push(&ctx, item_id).await?;
         st.events.changed();
         return Ok(());

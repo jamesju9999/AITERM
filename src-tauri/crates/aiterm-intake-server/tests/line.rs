@@ -261,6 +261,41 @@ async fn sending_again_an_item_that_needs_staff_pushes_it_right_away() {
     assert!(aiterm_intake_core::line_store::outbox_get(&srv.state().pools.intake, &id).await.unwrap().is_none());
 }
 
+#[tokio::test]
+async fn a_forced_send_pushes_a_waiting_reply_but_a_normal_send_never_does() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let line = MockServer::start().await;
+    Mock::given(method("POST")).and(path("/v2/bot/message/push")).respond_with(ResponseTemplate::new(200).set_body_json(json!({}))).expect(1).mount(&line).await;
+    let srv = TestServer::start().await;
+    *srv.state().line_api_base.lock() = line.uri();
+    let admin = srv.paired("小華", Role::Admin).await;
+    let (id, _) = line_draft(&srv, &admin).await;
+    admin.request(Method::POST, &format!("/v1/items/{id}/reply"), None).await.unwrap();
+    // 一般寄出（含明說 force=false）不可變成 push：維持等待。
+    admin.request(Method::POST, &format!("/v1/items/{id}/reply"), None).await.unwrap();
+    admin.request(Method::POST, &format!("/v1/items/{id}/reply?force=false"), None).await.unwrap();
+    assert_eq!(status_of(&admin, &id).await, "draft");
+    assert_eq!(aiterm_intake_core::line_store::outbox_get(&srv.state().pools.intake, &id).await.unwrap().unwrap().state, "waiting");
+    assert!(line.received_requests().await.unwrap().is_empty());
+    // 人員強制：立刻 push 並完成。
+    admin.request(Method::POST, &format!("/v1/items/{id}/reply?force=true"), None).await.unwrap();
+    assert_eq!(status_of(&admin, &id).await, "done");
+    assert!(aiterm_intake_core::line_store::outbox_get(&srv.state().pools.intake, &id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_forced_send_without_an_outbox_row_just_waits_like_a_normal_send() {
+    let line = wiremock::MockServer::start().await;
+    let srv = TestServer::start().await;
+    *srv.state().line_api_base.lock() = line.uri();
+    let admin = srv.paired("小華", Role::Admin).await;
+    let (id, _) = line_draft(&srv, &admin).await;
+    admin.request(Method::POST, &format!("/v1/items/{id}/reply?force=true"), None).await.unwrap();
+    assert!(line.received_requests().await.unwrap().is_empty());
+    assert_eq!(aiterm_intake_core::line_store::outbox_get(&srv.state().pools.intake, &id).await.unwrap().unwrap().state, "waiting");
+}
+
 async fn group_draft(srv: &TestServer, admin: &aiterm_intake_client::api::Api) -> (String, String) {
     use aiterm_intake_core::rules::Level;
     use aiterm_intake_core::store::{self, NewItem};
