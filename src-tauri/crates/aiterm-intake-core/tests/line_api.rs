@@ -1,0 +1,95 @@
+use aiterm_intake_core::line_delivery::{HttpLineApi, LineApi, Quota, ReplyError};
+use wiremock::matchers::{body_partial_json, header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+fn api(server: &MockServer) -> HttpLineApi {
+    HttpLineApi { base: server.uri(), token: "tok".into() }
+}
+fn texts(n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("t{i}")).collect()
+}
+
+#[tokio::test]
+async fn reply_posts_token_and_messages_with_bearer() {
+    let s = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v2/bot/message/reply"))
+        .and(header("authorization", "Bearer tok"))
+        .and(body_partial_json(serde_json::json!({"replyToken":"rt","messages":[{"type":"text","text":"a"},{"type":"text","text":"b"}]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"sentMessages":[{"id":"1","quoteToken":"q"}]})))
+        .expect(1)
+        .mount(&s)
+        .await;
+    api(&s).reply("rt", &["a".into(), "b".into()]).await.unwrap();
+}
+
+#[tokio::test]
+async fn reply_400_invalid_token_is_distinguished() {
+    let s = MockServer::start().await;
+    Mock::given(method("POST")).and(path("/v2/bot/message/reply")).respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({"message":"Invalid reply token"}))).mount(&s).await;
+    assert_eq!(api(&s).reply("rt", &texts(1)).await, Err(ReplyError::InvalidToken));
+}
+
+#[tokio::test]
+async fn reply_other_400_and_500_are_other() {
+    let s = MockServer::start().await;
+    Mock::given(method("POST")).and(path("/v2/bot/message/reply")).respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({"message":"boom"}))).mount(&s).await;
+    assert!(matches!(api(&s).reply("rt", &texts(1)).await, Err(ReplyError::Other(m)) if m.contains("500")));
+    let s2 = MockServer::start().await;
+    Mock::given(method("POST")).and(path("/v2/bot/message/reply")).respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({"message":"The request body has 1 error(s)"}))).mount(&s2).await;
+    assert!(matches!(api(&s2).reply("rt", &texts(1)).await, Err(ReplyError::Other(_))));
+}
+
+#[tokio::test]
+async fn push_sends_five_objects_in_one_request() {
+    let s = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v2/bot/message/push"))
+        .and(header("authorization", "Bearer tok"))
+        .and(body_partial_json(serde_json::json!({"to":"U1"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .expect(1)
+        .mount(&s)
+        .await;
+    api(&s).push("U1", &texts(5)).await.unwrap();
+    let reqs = s.received_requests().await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    assert_eq!(body["messages"].as_array().unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn push_429_mentions_quota_exhausted() {
+    let s = MockServer::start().await;
+    Mock::given(method("POST")).and(path("/v2/bot/message/push")).respond_with(ResponseTemplate::new(429).set_body_json(serde_json::json!({"message":"limit"}))).mount(&s).await;
+    let e = api(&s).push("U1", &texts(1)).await.unwrap_err();
+    assert!(e.contains("額度已用完"), "{e}");
+}
+
+#[tokio::test]
+async fn member_count_for_group_room_and_failure() {
+    let s = MockServer::start().await;
+    Mock::given(method("GET")).and(path("/v2/bot/group/Cabc/members/count")).and(header("authorization", "Bearer tok")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"count":3}))).mount(&s).await;
+    Mock::given(method("GET")).and(path("/v2/bot/room/Rabc/members/count")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"count":7}))).mount(&s).await;
+    Mock::given(method("GET")).and(path("/v2/bot/group/Cmissing/members/count")).respond_with(ResponseTemplate::new(404)).mount(&s).await;
+    let a = api(&s);
+    assert_eq!(a.member_count("Cabc").await, Some(3));
+    assert_eq!(a.member_count("Rabc").await, Some(7));
+    assert_eq!(a.member_count("Cmissing").await, None);
+}
+
+#[tokio::test]
+async fn quota_limited_and_none() {
+    let s = MockServer::start().await;
+    Mock::given(method("GET")).and(path("/v2/bot/message/quota")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"type":"limited","value":1000}))).mount(&s).await;
+    assert_eq!(api(&s).quota().await, Some(Quota { limited: true, value: Some(1000) }));
+    let s2 = MockServer::start().await;
+    Mock::given(method("GET")).and(path("/v2/bot/message/quota")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"type":"none"}))).mount(&s2).await;
+    assert_eq!(api(&s2).quota().await, Some(Quota { limited: false, value: None }));
+}
+
+#[tokio::test]
+async fn consumption_total_usage() {
+    let s = MockServer::start().await;
+    Mock::given(method("GET")).and(path("/v2/bot/message/quota/consumption")).and(header("authorization", "Bearer tok")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"totalUsage":500}))).mount(&s).await;
+    assert_eq!(api(&s).consumption().await, Some(500));
+}

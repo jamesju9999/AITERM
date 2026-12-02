@@ -179,6 +179,11 @@ pub async fn push_to(base: &str, token: &str, to: &str, text: &str) -> Result<()
     if parts.is_empty() {
         return Err("回覆內容是空的".into());
     }
+    push_segments(base, token, to, &parts).await
+}
+
+/// 送出一組已切好的段落（每次請求最多 `MAX_PER_REQUEST` 則）。
+pub async fn push_segments(base: &str, token: &str, to: &str, parts: &[String]) -> Result<(), String> {
     let client = reqwest::Client::new();
     for batch in parts.chunks(MAX_PER_REQUEST) {
         let messages: Vec<_> = batch.iter().map(|t| serde_json::json!({ "type": "text", "text": t })).collect();

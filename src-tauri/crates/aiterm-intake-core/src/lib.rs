@@ -23,6 +23,7 @@ pub mod mail_source;
 pub mod classify;
 pub mod web;
 pub mod line_server;
+pub mod line_delivery;
 pub mod ops;
 pub mod api;
 pub mod pipeline;
