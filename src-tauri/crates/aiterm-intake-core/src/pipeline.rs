@@ -14,7 +14,8 @@ pub async fn ai_is_new_problem(ai: &dyn AiComplete, text: &str) -> bool {
 /// LINE 群組：客戶沒 @ 的新問題自動開題。等客戶講完（靜默）、我方人員還沒回、該群組沒有未結束的題目、AI 判斷是新問題，才開。
 /// 回傳有沒有開出新題。
 pub async fn line_triage(pool: &SqlitePool, cands: &[Candidate], ai: &dyn AiComplete, attach_root: &Path) -> bool {
-    let retention = config::load_global(pool).await.line_retention_days;
+    let global = config::load_global(pool).await;
+    let (retention, skip_chitchat) = (global.line_retention_days, global.line_skip_chitchat);
     let now = chrono::Utc::now().timestamp();
     line_store::purge_expired(pool, retention, now).await.ok();
     let Ok(chats) = line_store::chats_with_unhandled(pool).await else { return false };
@@ -48,7 +49,15 @@ pub async fn line_triage(pool: &SqlitePool, cands: &[Candidate], ai: &dyn AiComp
             }
             continue;
         }
-        let Ok(line_source::Triage::Candidate { messages, upto }) = line_source::triage_chat(pool, &key, staff, line_source::QUIET_SECS, now).await else { continue };
+        let Ok(line_source::Triage::Candidate { mut messages, upto }) = line_source::triage_chat(pool, &key, staff, line_source::QUIET_SECS, now).await else { continue };
+        // 閒聊（謝謝、OK、👍…）不當作開題候選；訊息仍在前情裡。整批都是閒聊就直接標成已處理。
+        if skip_chitchat {
+            messages.retain(|m| !line_source::is_chitchat(&m.text));
+            if messages.is_empty() {
+                line_store::mark_handled(pool, &key, upto).await.ok();
+                continue;
+            }
+        }
         // 已經有一題在處理：不再開新題（補充請客戶 @ 一次）。
         if store::has_open_for_sender(pool, &project.id, &key).await.unwrap_or(false) {
             line_store::mark_handled(pool, &key, upto).await.ok();

@@ -271,3 +271,20 @@ async fn group_draft(srv: &TestServer, admin: &aiterm_intake_client::api::Api) -
     admin.request(Method::PUT, &format!("/v1/items/{}/draft", item.id), Some(json!({"draft":"答案"}))).await.unwrap();
     (item.id, sender)
 }
+
+#[tokio::test]
+async fn a_quiet_chitchat_message_in_a_group_never_becomes_an_auto_opened_item_unless_the_switch_is_off() {
+    let (srv, admin, pid, port) = line_server(&[GROUP]).await;
+    let body = group_text(GROUP, "m1", "謝謝", false, 600);
+    assert_eq!(post_hook(port, &body, Some(&sign(&body))).await, 200);
+    assert!(!channels::tick_once(srv.state()).await, "閒聊不當作開題候選");
+    assert!(items(&admin, &pid).await.is_empty());
+    // 關閉過濾後，同樣的閒聊會被當成新問題（沒設 AI 時寧可多開）。
+    let mut g = aiterm_intake_core::config::load_global(&srv.state().pools.intake).await;
+    g.line_skip_chitchat = false;
+    aiterm_intake_core::config::save_global(&srv.state().pools.intake, &g).await.unwrap();
+    let body = group_text(GROUP, "m2", "好的", false, 600);
+    assert_eq!(post_hook(port, &body, Some(&sign(&body))).await, 200);
+    assert!(channels::tick_once(srv.state()).await);
+    assert_eq!(items(&admin, &pid).await.len(), 1);
+}

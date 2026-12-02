@@ -82,10 +82,10 @@ async fn handle(st: &LineState, cands: &[Candidate], parsed: line_source::Parsed
                 let group_name = chat_name(st, chat).await;
                 token_chat = Some(key);
                 let m = GroupMsg { chat, user_id: &ev.user_id, name: &name, message_id: &ev.message_id, text: &ev.text, ts: ev.ts, mentioned: ev.mentioned };
-                line_source::route_group(&st.pool, cands, &m, &group_name, retention, now, &st.attach_root).await?
+                line_source::route_group(&st.pool, cands, &m, &group_name, retention, now, global.line_skip_chitchat, &st.attach_root).await?
             }
             None => {
-                let r = line_source::route(&st.pool, cands, &ev.user_id, &ev.message_id, &ev.text, &st.attach_root).await?;
+                let r = line_source::route(&st.pool, cands, &ev.user_id, &ev.message_id, &ev.text, global.line_skip_chitchat, &st.attach_root).await?;
                 if r == Ingested::Dropped("not_allowed") {
                     note_unknown(st, &ev.user_id, "user", now).await?;
                 } else {

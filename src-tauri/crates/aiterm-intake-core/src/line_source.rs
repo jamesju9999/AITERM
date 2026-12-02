@@ -234,9 +234,18 @@ fn split_utf16(text: &str, max: usize) -> Vec<String> {
     out
 }
 
+/// 不值得開題的閒聊：去掉空白、標點與 emoji 後，剛好是一句道謝／確認用語；或整句只含 emoji、標點、空白。
+/// 只比對「整句」，「謝謝你幫我看」「OK 但是還是不能列印」都不算。
+pub fn is_chitchat(text: &str) -> bool {
+    const PHRASES: [&str; 14] = ["謝謝", "謝謝您", "感謝", "感恩", "ok", "okay", "好的", "好", "收到", "了解", "知道了", "thanks", "thx", "thankyou"];
+    // 字母、數字與漢字保留；空白、標點、符號與 emoji 一律去掉。
+    let core: String = text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
+    core.is_empty() || PHRASES.contains(&core.as_str())
+}
+
 /// 決定訊息屬於哪個專案再入列：`line:<id>` 在哪個（已啟用 LINE 的）專案的白名單就進哪個。
 /// 不在任何白名單、同時在多個專案、停用，都不入列（也不回覆，免得洩漏機器人在聽）。
-pub async fn route(pool: &SqlitePool, cands: &[Candidate], user_id: &str, message_id: &str, text: &str, attach_root: &Path) -> Result<Ingested, sqlx::Error> {
+pub async fn route(pool: &SqlitePool, cands: &[Candidate], user_id: &str, message_id: &str, text: &str, skip_chitchat: bool, attach_root: &Path) -> Result<Ingested, sqlx::Error> {
     let text = text.trim();
     let enabled: Vec<&Candidate> = cands.iter().filter(|c| c.cfg.line_enabled).collect();
     if enabled.is_empty() || text.is_empty() {
@@ -257,6 +266,9 @@ pub async fn route(pool: &SqlitePool, cands: &[Candidate], user_id: &str, messag
             Ok(Ingested::Dropped("not_allowed"))
         }
         [(c, level)] => {
+            if skip_chitchat && is_chitchat(text) {
+                return Ok(Ingested::Dropped("chitchat"));
+            }
             let mid = format!("line:{}:{message_id}", user_id.to_lowercase());
             queue::enqueue(pool, &c.cfg, &c.id, *level, "line", &key, &subject_of(text), text, &mid, attach_root, Vec::<attach::Raw>::new()).await
         }
@@ -377,7 +389,7 @@ pub async fn is_whitelisted(pool: &SqlitePool, cands: &[Candidate], key: &str) -
 /// 群組訊息：群組在（啟用 LINE 的）專案白名單內才保存；有 @ 到機器人就立即開題。
 /// 沒 @ 的訊息只存起來，由 `triage_chat` 判斷要不要自動開題。
 /// 白名單外一律不存也不回覆（編號由呼叫端記到「未知來源」）；`retention_days` 為 0 表示不保存，只剩 @ 的單則開題。
-pub async fn route_group(pool: &SqlitePool, cands: &[Candidate], m: &GroupMsg<'_>, group_name: &str, retention_days: u32, now: i64, attach_root: &Path) -> Result<Ingested, sqlx::Error> {
+pub async fn route_group(pool: &SqlitePool, cands: &[Candidate], m: &GroupMsg<'_>, group_name: &str, retention_days: u32, now: i64, skip_chitchat: bool, attach_root: &Path) -> Result<Ingested, sqlx::Error> {
     let text = m.text.trim();
     let enabled: Vec<&Candidate> = cands.iter().filter(|c| c.cfg.line_enabled).collect();
     if enabled.is_empty() || text.is_empty() {
@@ -417,6 +429,10 @@ pub async fn route_group(pool: &SqlitePool, cands: &[Candidate], m: &GroupMsg<'_
     };
     if !m.mentioned {
         return Ok(Ingested::Dropped(if row.is_some() { "recorded" } else { "not_for_us" }));
+    }
+    // 閒聊（謝謝、OK、👍…）即使 @ 了機器人也不開題；訊息已存進前情。
+    if skip_chitchat && is_chitchat(strip_mention(text)) {
+        return Ok(Ingested::Dropped(if row.is_some() { "recorded" } else { "chitchat" }));
     }
     let this = LineMessage { id: row.unwrap_or(0), chat: key.clone(), msg_id: m.message_id.into(), user_id: m.user_id.to_lowercase(), name: m.name.into(), text: text.into(), ts: m.ts, outgoing: 0, handled: 0 };
     let context = match row {
@@ -520,7 +536,7 @@ mod tests {
     }
     async fn go(p: &SqlitePool, cands: &[Candidate], mid: &str, text: &str) -> Ingested {
         let tmp = tempfile::tempdir().unwrap();
-        route(p, cands, UID, mid, text, tmp.path()).await.unwrap()
+        route(p, cands, UID, mid, text, true, tmp.path()).await.unwrap()
     }
     fn sign(secret: &str, body: &[u8]) -> String {
         let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
@@ -750,7 +766,7 @@ mod tests {
     }
     async fn grp(p: &SqlitePool, cands: &[Candidate], m: &GroupMsg<'_>, retention: u32, now: i64) -> Ingested {
         let tmp = tempfile::tempdir().unwrap();
-        route_group(p, cands, m, "範例客服群", retention, now, tmp.path()).await.unwrap()
+        route_group(p, cands, m, "範例客服群", retention, now, true, tmp.path()).await.unwrap()
     }
     fn gkey() -> String {
         sender_key(GROUP)
@@ -919,10 +935,56 @@ mod tests {
         store::set_sender_label(&p, "", &format!("line:{GROUP}"), "  範例科技客服群\n").await.unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let m = gm("1", CUSTOMER, "小明", "@AI 請看", 100, true);
-        let r = route_group(&p, &[cand("", true)], &m, "", 30, 200, tmp.path()).await.unwrap();
+        let r = route_group(&p, &[cand("", true)], &m, "", 30, 200, true, tmp.path()).await.unwrap();
         let Ingested::Queued(id) = r else { panic!() };
         let it = store::get_item(&p, &id).await.unwrap().unwrap();
         assert_eq!(it.sender_name.as_deref(), Some("範例科技客服群 / 小明"));
         assert!(it.body.contains("範例科技客服群"), "{}", it.body);
+    }
+
+    // ───────── 閒聊過濾 ─────────
+
+    #[test]
+    fn chitchat_is_only_a_whole_message_of_thanks_or_acknowledgement() {
+        for t in [
+            "謝謝", "謝謝您", "感謝", "感恩", "ok", "OK", "Ok", "okay", "好的", "好", "收到", "了解", "知道了", "👍", "🙏", "thanks", "Thanks!", "thx", "Thank you", "thank  you.",
+            "  謝謝  ", "謝謝！", "謝謝。", "謝謝!!", "好的～", "OK！", "好的，", "「收到」", "👍👍", "🙏 🙏", "。。。", "!!!", "  ", "😀", "👌 ！", "知道了~",
+        ] {
+            assert!(is_chitchat(t), "{t:?} 應視為閒聊");
+        }
+        for t in ["謝謝你幫我看", "OK 但是還是不能列印", "好像壞了", "好的，但是打不開", "thanks but it still fails", "收到了嗎", "電腦開不了機", "1", "ok123", "?? 為什麼"] {
+            assert!(!is_chitchat(t), "{t:?} 不是閒聊");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_private_chitchat_message_is_dropped_without_opening_anything_unless_the_switch_is_off() {
+        let p = pool().await;
+        allow(&p, "a", Level::External).await;
+        let c = [cand("a", true)];
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(route(&p, &c, UID, "1", "  謝謝！ ", true, tmp.path()).await.unwrap(), Ingested::Dropped("chitchat"));
+        assert_eq!(route(&p, &c, UID, "2", "👍", true, tmp.path()).await.unwrap(), Ingested::Dropped("chitchat"));
+        assert!(store::list_items(&p, "a", None).await.unwrap().is_empty(), "閒聊不入列");
+        assert!(matches!(route(&p, &c, UID, "3", "OK 但是還是不能列印", true, tmp.path()).await.unwrap(), Ingested::Queued(_)));
+        assert!(matches!(route(&p, &c, UID, "4", "謝謝", false, tmp.path()).await.unwrap(), Ingested::Queued(_)), "設定關閉時不過濾");
+    }
+
+    #[tokio::test]
+    async fn group_chitchat_is_kept_as_context_but_never_opens_an_item_even_with_a_mention() {
+        let p = pool().await;
+        allow_key(&p, "", &format!("line:{GROUP}"), Level::External).await;
+        let c = [cand("", true)];
+        let tmp = tempfile::tempdir().unwrap();
+        let thanks = gm("1", CUSTOMER, "小明", "@AI助理 謝謝", 100, true);
+        assert_eq!(route_group(&p, &c, &thanks, "範例客服群", 30, 200, true, tmp.path()).await.unwrap(), Ingested::Dropped("recorded"));
+        assert_eq!(line_store::message_count(&p, &gkey()).await.unwrap(), 1, "仍存進前情");
+        assert!(store::list_items(&p, "", None).await.unwrap().is_empty());
+        let real = gm("2", CUSTOMER, "小明", "@AI助理 印表機卡紙", 110, true);
+        let Ingested::Queued(id) = route_group(&p, &c, &real, "範例客服群", 30, 200, true, tmp.path()).await.unwrap() else { panic!() };
+        assert!(store::get_item(&p, &id).await.unwrap().unwrap().body.contains("謝謝"), "閒聊還是會出現在後續題目的前情");
+        // 設定關閉：照舊開題。
+        let off = gm("3", CUSTOMER, "小明", "@AI助理 謝謝", 120, true);
+        assert!(matches!(route_group(&p, &c, &off, "範例客服群", 30, 200, false, tmp.path()).await.unwrap(), Ingested::Queued(_)));
     }
 }
