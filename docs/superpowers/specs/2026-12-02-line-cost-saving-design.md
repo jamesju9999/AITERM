@@ -126,3 +126,24 @@ line_usage    (day TEXT, chat TEXT, channel TEXT, messages INTEGER, est_cost INT
 ## 平台
 
 只用 HTTP 與資料庫，macOS／Windows／Linux 通用；桌面版與 server 版共用 `aiterm-intake-core`。
+
+## 實作紀錄（2026-12-02）與實機驗證清單
+
+**已實作並通過自動化測試（整個 workspace 0 失敗）：** 第一期全部（token 池、兜底政策、合併、每日上限、用量與額度顯示、等待中徽章、閒聊過濾、需人員處理的強制 push）與第二期（postback 解析、「已收到」＋按鈕、點按鈕／傳「查看回覆」取得答案）。
+
+**與原設計不同之處**
+1. 觸發訊息的 token 與聊天室最新 token 合為同一個 token 池（永遠取最新、未用、年齡 ≤ 55 秒的一個）。
+2. 兜底政策等設定放 `GlobalConfig`（一個官方帳號一組 token），不是每專案各一份。
+3. 按鈕只做 **quick reply**（官方明文支援私訊與群組），不做 template 卡片（官方未載明群組可用性）。另外支援文字指令「查看回覆」（quick reply 在群組有人發言就會消失）。
+4. **`line_ack_with_button` 預設關閉**（opt-in），等群組實機驗證後再決定是否預設開。
+5. 單一 replyToken 最多 5 個物件：答案超過時，先送前 4 段加「還有後續，請再點一次」並附按鈕，其餘留在 outbox。
+6. 送出前以 `outbox_claim` 原子認領（`sending` 狀態，120 秒未完成視為失聯放回），避免並發重複送出。
+7. 每日回覆上限目前只算群組的 outgoing 前情，私訊不計（私訊每次僅扣 1 則）。
+8. 用量與每日邊界以 UTC 計。
+
+**尚未實機驗證（需要 LINE 官方帳號）**
+1. 私訊：問一題，一分鐘內確認寄出 → 應為 reply（不扣額度）；用 `GET /v2/bot/message/delivery/reply` 與 `/push` 統計核對。
+2. 群組：答案好時群組剛有人發言 → 應借用該 token reply；安靜時等 `push_after_secs` 後依人數政策 push 或標「需人員處理」。
+3. 用量：畫面「本月已用／上限」與 LINE OA Manager 一致；80%／95% 提示。
+4. 開啟「已收到＋按鈕」後：群組是否顯示 quick reply、點擊的 postback 是否可 reply、群組 postback 是否帶 userId、含按鈕的 reply 是否不計費。
+5. 確認任何 LINE 訊息內都沒有用量／額度字樣（程式已有測試保證系統文字不含這些字）。
