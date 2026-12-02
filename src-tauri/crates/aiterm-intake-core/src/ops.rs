@@ -165,7 +165,7 @@ mod tests {
             line_warn_pct: 70,
             line_stop_group_push_pct: 90,
             line_daily_cap_per_chat: 12,
-            line_ack_with_button: false,
+            line_ack_with_button: true,
             line_skip_chitchat: false,
             ..Config::default()
         };
@@ -174,9 +174,9 @@ mod tests {
         let c = get_config(&p, "p2").await.config;
         assert_eq!((c.line_push_after_secs, c.line_group_push_max_members, c.line_warn_pct), (120, 7, 70));
         assert_eq!((c.line_stop_group_push_pct, c.line_daily_cap_per_chat), (90, 12));
-        assert_eq!((c.line_ack_with_button, c.line_skip_chitchat), (false, false));
+        assert_eq!((c.line_ack_with_button, c.line_skip_chitchat), (true, false));
         let g = config::load_global(&p).await;
-        assert_eq!((g.line_push_after_secs, g.line_daily_cap_per_chat, g.line_ack_with_button, g.line_skip_chitchat), (120, 12, false, false));
+        assert_eq!((g.line_push_after_secs, g.line_daily_cap_per_chat, g.line_ack_with_button, g.line_skip_chitchat), (120, 12, true, false));
     }
 
     #[tokio::test]

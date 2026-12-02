@@ -135,7 +135,7 @@ pub struct Config {
     pub line_stop_group_push_pct: u32,
     /// 單一聊天室每日我方訊息上限（0＝不限）。
     pub line_daily_cap_per_chat: u32,
-    /// 收到訊息時先用按鈕訊息確認（第二期，換取新的免費 token）。
+    /// 收到訊息時先免費回「已收到」並附【查看回覆】按鈕（換取新的免費 token）。預設關閉：群組行為尚待實機驗證。
     pub line_ack_with_button: bool,
     /// 略過不需要回覆的閒聊。
     pub line_skip_chitchat: bool,
@@ -180,7 +180,7 @@ impl Default for Config {
             line_warn_pct: 80,
             line_stop_group_push_pct: 95,
             line_daily_cap_per_chat: 30,
-            line_ack_with_button: true,
+            line_ack_with_button: false,
             line_skip_chitchat: true,
             web_mode: WebMode::Off,
             web_port: 8320,
@@ -273,7 +273,7 @@ impl Default for GlobalConfig {
             line_warn_pct: 80,
             line_stop_group_push_pct: 95,
             line_daily_cap_per_chat: 30,
-            line_ack_with_button: true,
+            line_ack_with_button: false,
             line_skip_chitchat: true,
             telegram_default_project: String::new(),
         }
@@ -341,18 +341,18 @@ mod tests {
             g.line_ack_with_button,
             g.line_skip_chitchat,
         )] {
-            assert_eq!((a, b, c2, d, e, f, s), (600, 15, 80, 95, 30, true, true));
+            assert_eq!((a, b, c2, d, e, f, s), (600, 15, 80, 95, 30, false, true), "按鈕預設關閉（群組行為尚待實機驗證）");
         }
         assert_eq!(
             (c.line_push_after_secs, c.line_group_push_max_members, c.line_warn_pct, c.line_stop_group_push_pct, c.line_daily_cap_per_chat, c.line_ack_with_button, c.line_skip_chitchat),
-            (600, 15, 80, 95, 30, true, true)
+            (600, 15, 80, 95, 30, false, true)
         );
-        let custom = GlobalConfig { line_push_after_secs: 0, line_group_push_max_members: 3, line_warn_pct: 50, line_stop_group_push_pct: 60, line_daily_cap_per_chat: 5, line_ack_with_button: false, line_skip_chitchat: false, ..GlobalConfig::default() };
+        let custom = GlobalConfig { line_push_after_secs: 0, line_group_push_max_members: 3, line_warn_pct: 50, line_stop_group_push_pct: 60, line_daily_cap_per_chat: 5, line_ack_with_button: true, line_skip_chitchat: false, ..GlobalConfig::default() };
         let back: GlobalConfig = serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
-        assert_eq!((back.line_push_after_secs, back.line_group_push_max_members, back.line_warn_pct, back.line_stop_group_push_pct, back.line_daily_cap_per_chat, back.line_ack_with_button, back.line_skip_chitchat), (0, 3, 50, 60, 5, false, false));
-        let cc = Config { line_push_after_secs: 1, line_ack_with_button: false, line_skip_chitchat: false, ..Config::default() };
+        assert_eq!((back.line_push_after_secs, back.line_group_push_max_members, back.line_warn_pct, back.line_stop_group_push_pct, back.line_daily_cap_per_chat, back.line_ack_with_button, back.line_skip_chitchat), (0, 3, 50, 60, 5, true, false));
+        let cc = Config { line_push_after_secs: 1, line_ack_with_button: true, line_skip_chitchat: false, ..Config::default() };
         let back: Config = serde_json::from_str(&serde_json::to_string(&cc).unwrap()).unwrap();
-        assert_eq!((back.line_push_after_secs, back.line_ack_with_button, back.line_skip_chitchat), (1, false, false));
+        assert_eq!((back.line_push_after_secs, back.line_ack_with_button, back.line_skip_chitchat), (1, true, false));
     }
 
     #[test]
