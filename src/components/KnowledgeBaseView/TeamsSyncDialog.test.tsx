@@ -91,7 +91,7 @@ describe("TeamsSyncDialog", () => {
   it("shows the full-resync hint when signed in", async () => {
     vi.mocked(ipc.teamsStatus).mockResolvedValue(true);
     renderDialog();
-    expect(await screen.findByText(/14 天/)).toBeTruthy();
+    expect(await screen.findByText(/新動靜/)).toBeTruthy();
   });
 
   it("ignores a stale channel list when the team selection changed", async () => {
