@@ -139,10 +139,8 @@ pub async fn reload(st: &Arc<AppState>) {
     let line_base = st.line_api_base.lock().clone();
     let state = Arc::new(LineState {
         pool: st.pools.intake.clone(),
-        secret: secret_value,
         attach_root: st.data_dir.join("attachments"),
-        api: aiterm_intake_core::line_delivery::api_for(&line_base, line_token.as_deref()),
-        token: line_token,
+        channels: std::collections::HashMap::from([(aiterm_intake_core::line_channels::DEFAULT_CHANNEL.to_string(), aiterm_intake_core::line_server::ChannelRuntime { id: aiterm_intake_core::line_channels::DEFAULT_CHANNEL.into(), secret: secret_value, api: aiterm_intake_core::line_delivery::api_for(&line_base, line_token.as_deref()), token: line_token })]),
         api_base: line_base,
         candidates: Box::new(move || {
             let st = for_cands.clone();

@@ -2,16 +2,17 @@
 //! 預設只綁 127.0.0.1；要讓 LINE 連得到，由使用者自備 Cloudflare Tunnel／ngrok 指向這個埠。
 //! 設計：docs/superpowers/specs/2026-11-23-intake-line-design.md
 use crate::line_source::{self, GroupMsg, MAX_PER_REQUEST, SEGMENT_CHARS};
-use crate::line_channels::DEFAULT_CHANNEL;
+use crate::line_channels::{self, DEFAULT_CHANNEL};
 use crate::line_store;
 use crate::queue::Ingested;
 use crate::telegram_source::Candidate;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::Router;
 use sqlx::SqlitePool;
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -25,33 +26,54 @@ const MAX_BODY: usize = 1024 * 1024;
 
 type Candidates = Pin<Box<dyn Future<Output = Vec<Candidate>> + Send>>;
 
-pub struct LineState {
-    pub pool: SqlitePool,
+/// 一個頻道（LINE 官方帳號）的執行期憑證與 API。「未啟用」＝宿主不把它放進 `LineState::channels`。
+pub struct ChannelRuntime {
+    pub id: String,
     pub secret: String,
-    pub attach_root: std::path::PathBuf,
-    /// 查成員／群組名稱用的 Channel access token（沒有就只用簡短編號）。
+    /// 查成員／群組名稱與回覆用的 Channel access token（沒有就只用簡短編號）。
     pub token: Option<String>,
-    pub api_base: String,
     /// 送出用的 LINE API（沒設憑證時是永遠失敗的實作；見 `line_delivery::api_for`）。
     /// 政策不放在這裡：每次事件都從全域設定讀最新的，改設定不必重啟 webhook。
     pub api: Arc<dyn crate::line_delivery::LineApi>,
+}
+
+pub struct LineState {
+    pub pool: SqlitePool,
+    pub attach_root: std::path::PathBuf,
+    pub api_base: String,
+    /// 依頻道 id 索引（default 沿用舊路徑 `/line/webhook`）。
+    pub channels: HashMap<String, ChannelRuntime>,
     pub candidates: Box<dyn Fn() -> Candidates + Send + Sync>,
     pub on_change: Box<dyn Fn() + Send + Sync>,
 }
 
-async fn webhook(State(st): State<Arc<LineState>>, headers: HeaderMap, body: Bytes) -> StatusCode {
+async fn webhook_default(State(st): State<Arc<LineState>>, headers: HeaderMap, body: Bytes) -> StatusCode {
+    webhook(DEFAULT_CHANNEL, st, headers, body).await
+}
+
+async fn webhook_named(State(st): State<Arc<LineState>>, Path(channel): Path<String>, headers: HeaderMap, body: Bytes) -> StatusCode {
+    // 不合法的 id 與不存在的頻道一律 404，不洩漏差別。
+    if !line_channels::valid_id(&channel) {
+        return StatusCode::NOT_FOUND;
+    }
+    webhook(&channel, st, headers, body).await
+}
+
+async fn webhook(channel_id: &str, st: Arc<LineState>, headers: HeaderMap, body: Bytes) -> StatusCode {
+    let Some(ch) = st.channels.get(channel_id) else { return StatusCode::NOT_FOUND };
     // 簽章是唯一的入口驗證：沒過就連 body 都不看。
     let sig = headers.get("x-line-signature").and_then(|v| v.to_str().ok());
-    if !line_source::verify_signature(&st.secret, &body, sig) {
+    if ch.secret.is_empty() || !line_source::verify_signature(&ch.secret, &body, sig) {
         return StatusCode::UNAUTHORIZED;
     }
     let parsed = line_source::parse_webhook(&body);
     if parsed.messages.is_empty() && parsed.joined.is_empty() && parsed.postbacks.is_empty() {
         return StatusCode::OK;
     }
-    let cands = (st.candidates)().await;
+    // 只有接這個頻道的專案才是候選：別的頻道的白名單與專案不會被牽扯進來。
+    let cands: Vec<Candidate> = (st.candidates)().await.into_iter().filter(|c| line_channels::channel_of(&c.cfg) == channel_id).collect();
     // 回非 2xx 會讓 LINE 重送，所以資料庫暫時出錯時回 500 是對的；重送由去重擋下。
-    match handle(&st, &cands, parsed).await {
+    match handle(&st, ch, &cands, parsed).await {
         Ok(true) => (st.on_change)(),
         Ok(false) => {}
         Err(e) => {
@@ -63,17 +85,17 @@ async fn webhook(State(st): State<Arc<LineState>>, headers: HeaderMap, body: Byt
 }
 
 /// 逐則處理；有新題目或有變動（存了群組訊息）回 `true`。
-async fn handle(st: &LineState, cands: &[Candidate], parsed: line_source::Parsed) -> Result<bool, sqlx::Error> {
+async fn handle(st: &LineState, ch: &ChannelRuntime, cands: &[Candidate], parsed: line_source::Parsed) -> Result<bool, sqlx::Error> {
     let now = chrono::Utc::now().timestamp();
     let global = crate::config::load_global(&st.pool).await;
     let retention = global.line_retention_days;
     let policy = crate::line_delivery::Policy::from(&global);
     let mut changed = false;
     // 第二期：按鈕只有開關開啟（且有憑證）才處理；關閉時 postback 一律忽略。
-    let buttons_on = policy.ack_with_button && st.token.is_some();
+    let buttons_on = policy.ack_with_button && ch.token.is_some();
     if buttons_on {
         for pb in &parsed.postbacks {
-            let ctx = crate::line_delivery::Ctx { pool: &st.pool, channel: DEFAULT_CHANNEL, api: st.api.as_ref(), policy: &policy, usage_pct: None, now };
+            let ctx = crate::line_delivery::Ctx { pool: &st.pool, channel: &ch.id, api: ch.api.as_ref(), policy: &policy, usage_pct: None, now };
             match crate::line_delivery::on_postback(&ctx, pb).await {
                 Ok(true) => changed = true,
                 // 沒用到的 token（例如資料格式不對）才進池；白名單外的來源不記。
@@ -81,7 +103,7 @@ async fn handle(st: &LineState, cands: &[Candidate], parsed: line_source::Parsed
                     let id = pb.chat.as_deref().unwrap_or(&pb.user_id);
                     let key = line_source::sender_key(id);
                     if !id.is_empty() && line_source::is_whitelisted(&st.pool, cands, &key).await? {
-                        line_store::put_token(&st.pool, DEFAULT_CHANNEL, &key, &pb.reply_token, now).await?;
+                        line_store::put_token(&st.pool, &ch.id, &key, &pb.reply_token, now).await?;
                     }
                 }
                 Err(e) => log::warn!("intake: LINE 處理按鈕失敗：{e}"),
@@ -94,9 +116,9 @@ async fn handle(st: &LineState, cands: &[Candidate], parsed: line_source::Parsed
             if let Some(token) = ev.reply_token.as_deref() {
                 let key = line_source::sender_key(ev.chat.as_deref().unwrap_or(&ev.user_id));
                 if line_source::is_whitelisted(&st.pool, cands, &key).await? {
-                    if let Some(row) = line_store::outbox_waiting_for_chat(&st.pool, DEFAULT_CHANNEL, &key).await?.last() {
+                    if let Some(row) = line_store::outbox_waiting_for_chat(&st.pool, &ch.id, &key).await?.last() {
                         let pb = line_source::Postback { chat: ev.chat.clone(), user_id: ev.user_id.clone(), reply_token: token.to_string(), data: crate::line_delivery::button_data(&row.item_id), ts: ev.ts };
-                        let ctx = crate::line_delivery::Ctx { pool: &st.pool, channel: DEFAULT_CHANNEL, api: st.api.as_ref(), policy: &policy, usage_pct: None, now };
+                        let ctx = crate::line_delivery::Ctx { pool: &st.pool, channel: &ch.id, api: ch.api.as_ref(), policy: &policy, usage_pct: None, now };
                         match crate::line_delivery::on_postback(&ctx, &pb).await {
                             Ok(true) => {
                                 changed = true;
@@ -115,11 +137,11 @@ async fn handle(st: &LineState, cands: &[Candidate], parsed: line_source::Parsed
                 let key = line_source::sender_key(chat);
                 if !line_source::is_whitelisted(&st.pool, cands, &key).await? {
                     // 白名單外的群組：只記編號與名稱供使用者加入，不存任何訊息。
-                    note_unknown(st, chat, "group", now).await?;
+                    note_unknown(st, ch, chat, "group", now).await?;
                     continue;
                 }
-                let name = member_name(st, chat, &ev.user_id).await;
-                let group_name = chat_name(st, chat).await;
+                let name = member_name(st, ch, chat, &ev.user_id).await;
+                let group_name = chat_name(st, ch, chat).await;
                 token_chat = Some(key);
                 let m = GroupMsg { chat, user_id: &ev.user_id, name: &name, message_id: &ev.message_id, text: &ev.text, ts: ev.ts, mentioned: ev.mentioned };
                 line_source::route_group(&st.pool, cands, &m, &group_name, retention, now, global.line_skip_chitchat, &st.attach_root).await?
@@ -127,7 +149,7 @@ async fn handle(st: &LineState, cands: &[Candidate], parsed: line_source::Parsed
             None => {
                 let r = line_source::route(&st.pool, cands, &ev.user_id, &ev.message_id, &ev.text, global.line_skip_chitchat, &st.attach_root).await?;
                 if r == Ingested::Dropped("not_allowed") {
-                    note_unknown(st, &ev.user_id, "user", now).await?;
+                    note_unknown(st, ch, &ev.user_id, "user", now).await?;
                 } else {
                     token_chat = Some(line_source::sender_key(&ev.user_id));
                 }
@@ -138,19 +160,19 @@ async fn handle(st: &LineState, cands: &[Candidate], parsed: line_source::Parsed
         // 先路由、再記 token 並沖刷：同一則事件的 token 也能送出「剛好已有草稿」的回覆。
         // 沒設憑證就只記錄不沖刷（沖刷只會白白用掉 token 與重試次數）。
         if let (Some(chat), Some(token)) = (token_chat, ev.reply_token.as_deref()) {
-            let ctx = crate::line_delivery::Ctx { pool: &st.pool, channel: DEFAULT_CHANNEL, api: st.api.as_ref(), policy: &policy, usage_pct: None, now };
+            let ctx = crate::line_delivery::Ctx { pool: &st.pool, channel: &ch.id, api: ch.api.as_ref(), policy: &policy, usage_pct: None, now };
             // 新題目：用這個（最新鮮的）token 免費回「已收到」＋按鈕；用掉的 token 不進池。
             let mut spent = false;
-            if let (Ingested::Queued(item_id), true) = (&result, st.token.is_some()) {
+            if let (Ingested::Queued(item_id), true) = (&result, ch.token.is_some()) {
                 match crate::line_delivery::ack_if_needed(&ctx, item_id, &chat, token).await {
                     Ok(s) => spent = s,
                     Err(e) => log::warn!("intake: LINE 送出「已收到」失敗：{e}"),
                 }
             }
             if !spent {
-                line_store::put_token(&st.pool, DEFAULT_CHANNEL, &chat, token, now).await?;
+                line_store::put_token(&st.pool, &ch.id, &chat, token, now).await?;
             }
-            if st.token.is_some() {
+            if ch.token.is_some() {
                 match crate::line_delivery::flush_chat(&ctx, &chat).await {
                     Ok(sent) => changed |= !sent.is_empty(),
                     Err(e) => log::warn!("intake: LINE 沖刷待送回覆失敗：{e}"),
@@ -160,7 +182,7 @@ async fn handle(st: &LineState, cands: &[Candidate], parsed: line_source::Parsed
     }
     for chat in parsed.joined {
         if !line_source::is_whitelisted(&st.pool, cands, &line_source::sender_key(&chat)).await? {
-            note_unknown(st, &chat, "group", now).await?;
+            note_unknown(st, ch, &chat, "group", now).await?;
         }
     }
     // 保存期限到了就刪（保存天數 0＝不保存）。
@@ -170,9 +192,9 @@ async fn handle(st: &LineState, cands: &[Candidate], parsed: line_source::Parsed
 }
 
 /// 記下一個還沒加入白名單的來源（名稱取得失敗就只記編號）。
-async fn note_unknown(st: &LineState, id: &str, kind: &str, now: i64) -> Result<(), sqlx::Error> {
+async fn note_unknown(st: &LineState, ch: &ChannelRuntime, id: &str, kind: &str, now: i64) -> Result<(), sqlx::Error> {
     let id = id.to_lowercase();
-    let name = if kind == "group" { chat_name(st, &id).await } else { user_profile_name(st, &id).await };
+    let name = if kind == "group" { chat_name(st, ch, &id).await } else { user_profile_name(st, ch, &id).await };
     line_store::note_unknown(&st.pool, &id, kind, &name, now).await
 }
 
@@ -180,8 +202,8 @@ fn short_id(id: &str) -> String {
     format!("成員{}", &id[id.len().saturating_sub(4)..])
 }
 
-async fn get_json(st: &LineState, path: &str) -> Option<serde_json::Value> {
-    let token = st.token.as_deref()?;
+async fn get_json(st: &LineState, ch: &ChannelRuntime, path: &str) -> Option<serde_json::Value> {
+    let token = ch.token.as_deref()?;
     let res = reqwest::Client::new().get(format!("{}{path}", st.api_base)).bearer_auth(token).timeout(std::time::Duration::from_secs(3)).send().await.ok()?;
     if !res.status().is_success() {
         return None;
@@ -190,7 +212,7 @@ async fn get_json(st: &LineState, path: &str) -> Option<serde_json::Value> {
 }
 
 /// 群組成員的顯示名稱：先看快取，再問 LINE；都沒有就用簡短編號。
-async fn member_name(st: &LineState, chat: &str, user_id: &str) -> String {
+async fn member_name(st: &LineState, ch: &ChannelRuntime, chat: &str, user_id: &str) -> String {
     if user_id.is_empty() {
         return String::new();
     }
@@ -198,7 +220,7 @@ async fn member_name(st: &LineState, chat: &str, user_id: &str) -> String {
         return n;
     }
     let kind = if chat.starts_with(['R', 'r']) { "room" } else { "group" };
-    if let Some(n) = get_json(st, &format!("/v2/bot/{kind}/{chat}/member/{user_id}")).await.and_then(|v| v.get("displayName")?.as_str().map(str::to_string)) {
+    if let Some(n) = get_json(st, ch, &format!("/v2/bot/{kind}/{chat}/member/{user_id}")).await.and_then(|v| v.get("displayName")?.as_str().map(str::to_string)) {
         line_store::set_name(&st.pool, user_id, &n).await.ok();
         return line_store::get_name(&st.pool, user_id).await.ok().flatten().unwrap_or(n);
     }
@@ -206,11 +228,11 @@ async fn member_name(st: &LineState, chat: &str, user_id: &str) -> String {
 }
 
 /// 好友的顯示名稱（一對一）。
-async fn user_profile_name(st: &LineState, user_id: &str) -> String {
+async fn user_profile_name(st: &LineState, ch: &ChannelRuntime, user_id: &str) -> String {
     if let Ok(Some(n)) = line_store::get_name(&st.pool, user_id).await {
         return n;
     }
-    match get_json(st, &format!("/v2/bot/profile/{user_id}")).await.and_then(|v| v.get("displayName")?.as_str().map(str::to_string)) {
+    match get_json(st, ch, &format!("/v2/bot/profile/{user_id}")).await.and_then(|v| v.get("displayName")?.as_str().map(str::to_string)) {
         Some(n) => {
             line_store::set_name(&st.pool, user_id, &n).await.ok();
             n
@@ -220,14 +242,14 @@ async fn user_profile_name(st: &LineState, user_id: &str) -> String {
 }
 
 /// 群組名稱（聊天室沒有名稱）。查不到回空字串。
-async fn chat_name(st: &LineState, chat: &str) -> String {
+async fn chat_name(st: &LineState, ch: &ChannelRuntime, chat: &str) -> String {
     if chat.starts_with(['R', 'r']) {
         return String::new();
     }
     if let Ok(Some(n)) = line_store::get_name(&st.pool, chat).await {
         return n;
     }
-    match get_json(st, &format!("/v2/bot/group/{chat}/summary")).await.and_then(|v| v.get("groupName")?.as_str().map(str::to_string)) {
+    match get_json(st, ch, &format!("/v2/bot/group/{chat}/summary")).await.and_then(|v| v.get("groupName")?.as_str().map(str::to_string)) {
         Some(n) => {
             line_store::set_name(&st.pool, chat, &n).await.ok();
             n
@@ -237,7 +259,10 @@ async fn chat_name(st: &LineState, chat: &str) -> String {
 }
 
 pub fn router(st: Arc<LineState>) -> Router {
-    Router::new().route(WEBHOOK_PATH, post(webhook).layer(DefaultBodyLimit::max(MAX_BODY))).with_state(st)
+    Router::new()
+        .route(WEBHOOK_PATH, post(webhook_default).layer(DefaultBodyLimit::max(MAX_BODY)))
+        .route("/line/webhook/{channel}", post(webhook_named).layer(DefaultBodyLimit::max(MAX_BODY)))
+        .with_state(st)
 }
 
 /// 用 LINE push API 回覆。內容切段（每則不超過 `SEGMENT_CHARS`），每次請求最多 `MAX_PER_REQUEST` 則。
@@ -314,10 +339,8 @@ mod tests {
         let c = changes.clone();
         let st = Arc::new(LineState {
             pool: pool.clone(),
-            secret: SECRET.into(),
             attach_root: std::env::temp_dir().join("aiterm-line-test"),
-            api: crate::line_delivery::api_for(&api_base, token.as_deref()),
-            token,
+            channels: HashMap::from([(DEFAULT_CHANNEL.to_string(), ChannelRuntime { id: DEFAULT_CHANNEL.into(), secret: SECRET.into(), api: crate::line_delivery::api_for(&api_base, token.as_deref()), token })]),
             api_base,
             candidates: Box::new(|| Box::pin(async { vec![Candidate { id: String::new(), name: String::new(), cfg: Config { line_enabled: true, ..Config::default() } }] })),
             on_change: Box::new(move || {
@@ -546,6 +569,16 @@ mod tests {
         let api = crate::line_delivery::api_for(api_base, Some("tok"));
         let policy = crate::line_delivery::Policy::from(&crate::config::load_global(pool).await);
         let ctx = crate::line_delivery::Ctx { pool, channel: "default", api: api.as_ref(), policy: &policy, usage_pct: None, now: chrono::Utc::now().timestamp() };
+        assert_eq!(crate::line_delivery::enqueue(&ctx, id, chat, "答案").await.unwrap(), crate::line_delivery::Outcome::Queued);
+    }
+
+    /// 同 `queue_draft`，但指定頻道與 token（多頻道測試用）。
+    async fn queue_draft_on(pool: &SqlitePool, channel: &str, id: &str, chat: &str, api_base: &str, token: &str) {
+        store::insert_item(pool, store::NewItem { project_id: "", id: Some(id), source: "line", sender: chat, level: Level::External, subject: "s", body: "b", message_id: id, status: store::PENDING }).await.unwrap().unwrap();
+        sqlx::query("UPDATE intake_items SET status = ? WHERE id = ?").bind(store::DRAFT).bind(id).execute(pool).await.unwrap();
+        let api = crate::line_delivery::api_for(api_base, Some(token));
+        let policy = crate::line_delivery::Policy::from(&crate::config::load_global(pool).await);
+        let ctx = crate::line_delivery::Ctx { pool, channel, api: api.as_ref(), policy: &policy, usage_pct: None, now: chrono::Utc::now().timestamp() };
         assert_eq!(crate::line_delivery::enqueue(&ctx, id, chat, "答案").await.unwrap(), crate::line_delivery::Outcome::Queued);
     }
 
@@ -825,5 +858,160 @@ mod tests {
         enable_ack(&pool2).await;
         assert_eq!(signed(&r2, &text_event_with_token("m1", "查看回覆", "rt-q")).await, StatusCode::OK);
         assert_eq!(store::list_items(&pool2, "", None).await.unwrap().len(), 1);
+    }
+
+    // ───────── 多頻道 ─────────
+
+    fn runtime(id: &str, secret: &str, token: Option<&str>, api_base: &str) -> ChannelRuntime {
+        ChannelRuntime { id: id.into(), secret: secret.into(), token: token.map(str::to_string), api: crate::line_delivery::api_for(api_base, token) }
+    }
+    fn cand(id: &str, channel: &str) -> (String, String) {
+        (id.into(), channel.into())
+    }
+    fn to_candidate((id, channel): &(String, String)) -> Candidate {
+        Candidate { id: id.into(), name: id.into(), cfg: Config { line_enabled: true, line_channel: channel.into(), ..Config::default() } }
+    }
+    /// 自組多頻道 `LineState`：`channels` 全部放進 map，`cands` 是專案清單。
+    async fn multi_app(channels: Vec<ChannelRuntime>, cands: Vec<(String, String)>) -> (Router, SqlitePool) {
+        let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        store::init_schema(&pool).await.unwrap();
+        let st = Arc::new(LineState {
+            pool: pool.clone(),
+            attach_root: std::env::temp_dir().join("aiterm-line-test"),
+            api_base: String::new(),
+            channels: channels.into_iter().map(|c| (c.id.clone(), c)).collect(),
+            candidates: Box::new(move || {
+                let c: Vec<Candidate> = cands.iter().map(to_candidate).collect();
+                Box::pin(async move { c })
+            }),
+            on_change: Box::new(|| {}),
+        });
+        (router(st), pool)
+    }
+    async fn post_to(r: &Router, path: &str, body: &str, secret: &str) -> StatusCode {
+        let req = Request::post(path).header("content-type", "application/json").header("x-line-signature", sign(secret, body.as_bytes()));
+        r.clone().oneshot(req.body(Body::from(body.to_string())).unwrap()).await.unwrap().status()
+    }
+    async fn allow(pool: &SqlitePool, project: &str) {
+        store::upsert_sender(pool, project, &Sender { address: format!("line:{UID}"), level: Level::External, skip_auth: false }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_named_channel_path_verifies_with_that_channels_own_secret() {
+        let (r, pool) = multi_app(vec![runtime("default", SECRET, None, ""), runtime("acme", "acme-secret", None, "")], vec![cand("pd", ""), cand("pa", "acme")]).await;
+        allow(&pool, "pa").await;
+        let body = text_event("1", "電腦壞了");
+        assert_eq!(post_to(&r, "/line/webhook/acme", &body, SECRET).await, StatusCode::UNAUTHORIZED, "用 default 的 secret 簽 acme 的路徑");
+        assert!(store::list_items(&pool, "pa", None).await.unwrap().is_empty());
+        assert_eq!(post_to(&r, "/line/webhook/acme", &body, "acme-secret").await, StatusCode::OK);
+        assert_eq!(store::list_items(&pool, "pa", None).await.unwrap().len(), 1);
+        // 反過來：default 路徑不吃 acme 的 secret。
+        assert_eq!(post_to(&r, WEBHOOK_PATH, &body, "acme-secret").await, StatusCode::UNAUTHORIZED);
+        // 缺簽章 header 也是 401。
+        let req = Request::post("/line/webhook/acme").body(Body::from(body.clone())).unwrap();
+        assert_eq!(r.clone().oneshot(req).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn unknown_missing_and_invalid_channel_ids_are_404() {
+        let (r, _) = multi_app(vec![runtime("default", SECRET, None, "")], vec![cand("pd", "")]).await;
+        let body = text_event("1", "hi");
+        for p in ["/line/webhook/nosuch", "/line/webhook/ACME", "/line/webhook/..", "/line/webhook/a:b", "/line/webhook/default", "/line/webhook/-x"] {
+            assert_eq!(post_to(&r, p, &body, SECRET).await, StatusCode::NOT_FOUND, "{p}");
+        }
+        // 頻道存在但沒設 secret → 401。
+        let (r, _) = multi_app(vec![runtime("default", SECRET, None, ""), runtime("acme", "", None, "")], vec![]).await;
+        assert_eq!(post_to(&r, "/line/webhook/acme", &body, "").await, StatusCode::UNAUTHORIZED);
+        // GET 到具名路徑仍是 405。
+        let resp = r.oneshot(Request::get("/line/webhook/acme").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    #[tokio::test]
+    async fn each_channels_events_only_reach_the_projects_on_that_channel() {
+        // 同一個 userId 同時在兩個專案的白名單：各走各的頻道，不算 ambiguous_project。
+        let (r, pool) = multi_app(vec![runtime("default", SECRET, None, ""), runtime("acme", "acme-secret", None, "")], vec![cand("pd", ""), cand("pa", "acme")]).await;
+        allow(&pool, "pd").await;
+        allow(&pool, "pa").await;
+        assert_eq!(post_to(&r, "/line/webhook/acme", &text_event("a1", "給 acme"), "acme-secret").await, StatusCode::OK);
+        assert_eq!(post_to(&r, WEBHOOK_PATH, &text_event("d1", "給預設"), SECRET).await, StatusCode::OK);
+        let pa = store::list_items(&pool, "pa", None).await.unwrap();
+        let pd = store::list_items(&pool, "pd", None).await.unwrap();
+        assert_eq!((pa.len(), pa[0].body.as_str()), (1, "給 acme"));
+        assert_eq!((pd.len(), pd[0].body.as_str()), (1, "給預設"));
+        assert!(store::dropped_counts(&pool, "").await.unwrap().iter().all(|(k, _)| k != "ambiguous_project"));
+    }
+
+    #[tokio::test]
+    async fn two_projects_on_the_same_channel_with_overlapping_allowlists_stay_ambiguous() {
+        let (r, pool) = multi_app(vec![runtime("default", SECRET, None, ""), runtime("acme", "acme-secret", None, "")], vec![cand("pa1", "acme"), cand("pa2", "acme")]).await;
+        allow(&pool, "pa1").await;
+        allow(&pool, "pa2").await;
+        assert_eq!(post_to(&r, "/line/webhook/acme", &text_event("1", "誰的"), "acme-secret").await, StatusCode::OK);
+        assert!(store::list_items(&pool, "pa1", None).await.unwrap().is_empty());
+        assert!(store::list_items(&pool, "pa2", None).await.unwrap().is_empty());
+        assert_eq!(store::dropped_counts(&pool, "").await.unwrap(), vec![("ambiguous_project".to_string(), 1)]);
+    }
+
+    #[tokio::test]
+    async fn a_channels_events_never_flush_or_pool_another_channels_tokens_and_outbox() {
+        let server_d = MockServer::start().await;
+        let server_a = MockServer::start().await;
+        mount_reply_ok(&server_d).await;
+        mount_reply_ok(&server_a).await;
+        let (r, pool) = multi_app(
+            vec![runtime("default", SECRET, Some("tok-d"), &server_d.uri()), runtime("acme", "acme-secret", Some("tok-a"), &server_a.uri())],
+            vec![cand("pd", ""), cand("pa", "acme")],
+        )
+        .await;
+        allow(&pool, "pd").await;
+        allow(&pool, "pa").await;
+        // default 頻道有一筆等著送的回覆（用 default 的 api 排進 outbox）。
+        queue_draft_on(&pool, "default", "old", &ukey(), &server_d.uri(), "tok-d").await;
+        // acme 頻道的事件：不可沖刷 default 的 outbox，token 記在 acme 名下。
+        assert_eq!(post_to(&r, "/line/webhook/acme", &text_event_with_token("1", "問", "rt-a"), "acme-secret").await, StatusCode::OK);
+        assert_eq!(line_store::outbox_get(&pool, "old").await.unwrap().unwrap().state, "waiting");
+        assert!(reply_bodies(&server_d).await.is_empty() && reply_bodies(&server_a).await.is_empty());
+        let now = chrono::Utc::now().timestamp();
+        assert!(line_store::take_fresh_token(&pool, "default", &ukey(), now, 55).await.unwrap().is_none());
+        assert_eq!(line_store::take_fresh_token(&pool, "acme", &ukey(), now, 55).await.unwrap().as_deref(), Some("rt-a"));
+        // default 頻道的事件才會沖刷它自己的 outbox，且用 default 的 token 打到 default 的 LINE。
+        assert_eq!(post_to(&r, WEBHOOK_PATH, &text_event_with_token("2", "再問", "rt-d"), SECRET).await, StatusCode::OK);
+        assert_eq!(store::get_item(&pool, "old").await.unwrap().unwrap().status, store::DONE);
+        assert_eq!(reply_bodies(&server_d).await.len(), 1);
+        assert!(reply_bodies(&server_a).await.is_empty());
+        let reqs = server_d.received_requests().await.unwrap();
+        assert!(reqs.iter().all(|q| q.headers.get("authorization").unwrap() == "Bearer tok-d"));
+    }
+
+    #[tokio::test]
+    async fn acks_and_postbacks_use_the_channels_own_api() {
+        let server_d = MockServer::start().await;
+        let server_a = MockServer::start().await;
+        mount_reply_ok(&server_d).await;
+        mount_reply_ok(&server_a).await;
+        let (r, pool) = multi_app(
+            vec![runtime("default", SECRET, Some("tok-d"), &server_d.uri()), runtime("acme", "acme-secret", Some("tok-a"), &server_a.uri())],
+            vec![cand("pd", ""), cand("pa", "acme")],
+        )
+        .await;
+        allow(&pool, "pd").await;
+        allow(&pool, "pa").await;
+        enable_ack(&pool).await;
+        // 新題目的「已收到」走 acme 自己的 api 與 token。
+        assert_eq!(post_to(&r, "/line/webhook/acme", &text_event_with_token("1", "電腦壞了", "rt-a"), "acme-secret").await, StatusCode::OK);
+        assert_eq!(reply_bodies(&server_a).await.len(), 1);
+        assert!(reply_bodies(&server_d).await.is_empty());
+        assert!(line_store::ack_exists(&pool, "acme", &store::list_items(&pool, "pa", None).await.unwrap()[0].id).await.unwrap());
+        // postback：acme 頻道排隊的答案，用 acme 的 postback 取走，回覆打到 acme。
+        queue_draft_on(&pool, "acme", "old", &ukey(), &server_a.uri(), "tok-a").await;
+        assert_eq!(post_to(&r, "/line/webhook/acme", &postback_user("pt-1", "p=old"), "acme-secret").await, StatusCode::OK);
+        let b = reply_bodies(&server_a).await;
+        assert_eq!(b.len(), 2);
+        assert_eq!((b[1]["replyToken"].as_str(), reply_texts(&b[1])), (Some("pt-1"), vec!["答案".to_string()]));
+        assert!(reply_bodies(&server_d).await.is_empty());
+        for q in server_a.received_requests().await.unwrap() {
+            assert_eq!(q.headers.get("authorization").unwrap(), "Bearer tok-a");
+        }
     }
 }
