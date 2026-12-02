@@ -13,7 +13,12 @@ import {
   intakeDeleteSender,
   intakeDropped,
   intakeGetConfig,
+  intakeLineChannelAdd,
+  intakeLineChannelRemove,
+  intakeLineChannelRename,
+  intakeLineChannelSetEnabled,
   intakeLineClearCredentials,
+  intakeLineTestCredentials,
   intakeLineForgetUnknown,
   intakeLineUnknown,
   intakeLineSetCredentials,
@@ -53,6 +58,9 @@ import {
   type IntakeConfig,
   type IntakeLineStatus,
   type IntakeLineOutboxEntry,
+  type IntakeLineChannel,
+  type IntakeLineUsage,
+  type IntakeLineTopChat,
   type IntakeLineUnknown,
   type IntakeItem,
   type IntakeProject,
@@ -166,7 +174,7 @@ export function IntakeView() {
         loadOk();
         // 只有有待寄出草稿時才需要知道哪些在等 LINE 免費送達。
         if (v.some((i) => i.status === "draft")) {
-          intakeLineStatus().then((s) => setOutbox(s.outbox ?? [])).catch(() => setOutbox([]));
+          intakeLineStatus().then((s) => setOutbox((s.line_channels?.length ? s.line_channels.flatMap((c) => c.outbox ?? []) : s.outbox) ?? [])).catch(() => setOutbox([]));
         } else {
           setOutbox([]);
         }
@@ -1172,6 +1180,185 @@ function ServerAiCard({ canEdit, onError }: { canEdit: boolean; onError: (m: str
   );
 }
 
+/** 舊 server 沒有 line_channels：用頂層欄位（對應 default）補出一張 default 頻道卡。 */
+function channelsOf(s: IntakeLineStatus | null, defaultName: string): IntakeLineChannel[] {
+  if (!s) return [];
+  const list = s.line_channels ?? [];
+  if (list.some((c) => c.id === "default")) return list;
+  const def: IntakeLineChannel = {
+    id: "default", name: defaultName, enabled: true, has_secret: s.has_secret, has_token: s.has_token,
+    path: "/line/webhook", listening: s.listening, usage: s.usage, outbox: s.outbox ?? [], top_chats: s.top_chats ?? [], projects: [],
+  };
+  return [def, ...list];
+}
+
+function LineUsage({ usage, top, t }: { usage: IntakeLineUsage | undefined; top: IntakeLineTopChat[]; t: ReturnType<typeof useLocale>["t"] }) {
+  return (
+    <>
+      {usage && (
+        <div role="group" aria-label={t.intake_line_usage_title}>
+          <p className="intake__meta">
+            {usage.used === null
+              ? t.intake_line_usage_unknown
+              : usage.limited && usage.limit !== null
+                ? t.intake_line_usage_limited.replace("{used}", String(usage.used)).replace("{limit}", String(usage.limit)).replace("{pct}", String(Math.round(usage.pct ?? 0)))
+                : t.intake_line_usage_unlimited.replace("{used}", String(usage.used))}
+          </p>
+          {usage.warn && <p className="intake__meta intake__warn">{t.intake_line_usage_warn.replace("{pct}", String(Math.round(usage.pct ?? 0)))}</p>}
+          {usage.stop_group_push && <p className="intake__meta intake__warn">{t.intake_line_usage_stop.replace("{pct}", String(Math.round(usage.pct ?? 0)))}</p>}
+        </div>
+      )}
+      {top.length > 0 && (
+        <div>
+          <h5 className="intake__meta">{t.intake_line_top_title}</h5>
+          <ol>
+            {top.slice(0, 5).map((c) => (
+              <li key={c.chat} className="intake__meta">
+                {t.intake_line_top_row.replace("{name}", c.name || c.chat).replace("{reply}", String(c.reply)).replace("{push}", String(c.push)).replace("{cost}", String(c.est_cost))}
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
+    </>
+  );
+}
+
+function LineChannelCard({ ch, onChanged, onError }: { ch: IntakeLineChannel; onChanged: () => Promise<void>; onError: (m: string | null) => void }) {
+  const { t } = useLocale();
+  const isDefault = ch.id === "default";
+  const [secret, setSecret] = useState("");
+  const [token, setToken] = useState("");
+  const [armed, setArmed] = useState(false);
+  const [renaming, setRenaming] = useState(false);
+  const [newName, setNewName] = useState(ch.name);
+  const [copied, setCopied] = useState(false);
+  const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const run = async (fn: () => Promise<unknown>) => {
+    try {
+      await fn();
+      await onChanged();
+      onError(null);
+    } catch (e) {
+      onError(errText(e));
+    }
+  };
+  const channelArg = isDefault ? undefined : ch.id;
+  return (
+    <div className="intake__card" role="group" aria-label={ch.name}>
+      <h5 className="intake__card-title">
+        {renaming ? (
+          <>
+            <input aria-label={t.intake_line_channel_new_name} value={newName} onChange={(e) => setNewName(e.target.value)} />
+            <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" disabled={!newName.trim()}
+              onClick={() => void run(async () => { await intakeLineChannelRename(ch.id, newName.trim()); setRenaming(false); })}>
+              {t.intake_line_channel_rename_save}
+            </button>
+          </>
+        ) : (
+          <>
+            {ch.name}{" "}
+            <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => { setNewName(ch.name); setRenaming(true); }}>
+              {t.intake_line_channel_rename}
+            </button>
+          </>
+        )}
+      </h5>
+      <label className="intake__field">
+        <input type="checkbox" aria-label={t.intake_line_channel_enabled} checked={ch.enabled} onChange={(e) => void run(() => intakeLineChannelSetEnabled(ch.id, e.target.checked))} />
+        {t.intake_line_channel_enabled}
+      </label>
+      <p className="intake__meta">
+        <code>{ch.path}</code>{" "}
+        <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm"
+          onClick={() => { void navigator.clipboard.writeText(ch.path).then(() => setCopied(true)).catch(() => {}); }}>
+          {copied ? t.intake_line_channel_copied : t.intake_line_channel_copy}
+        </button>
+      </p>
+      <p className="intake__meta intake__hint">{t.intake_line_channel_path_note}</p>
+      <label className="intake__field">
+        {t.intake_line_secret}
+        <input type="password" autoComplete="off" value={secret} placeholder={ch.has_secret ? t.intake_line_saved : ""} onChange={(e) => setSecret(e.target.value)} />
+      </label>
+      <label className="intake__field">
+        {t.intake_line_token}
+        <input type="password" autoComplete="off" value={token} placeholder={ch.has_token ? t.intake_line_saved : ""} onChange={(e) => setToken(e.target.value)} />
+      </label>
+      <div className="intake__field intake__field--inline">
+        <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" disabled={!secret.trim() && !token.trim()}
+          onClick={() => void run(async () => {
+            if (channelArg) await intakeLineSetCredentials(secret, token, channelArg);
+            else await intakeLineSetCredentials(secret, token);
+            setSecret("");
+            setToken("");
+          })}>
+          {t.intake_line_save_creds}
+        </button>
+        {(ch.has_secret || ch.has_token) && (
+          <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm"
+            onClick={() => void run(() => (channelArg ? intakeLineClearCredentials(channelArg) : intakeLineClearCredentials()))}>
+            {t.intake_line_clear_creds}
+          </button>
+        )}
+        <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm"
+          onClick={() => {
+            setTestResult(null);
+            intakeLineTestCredentials(channelArg).then(setTestResult).catch((e) => setTestResult({ ok: false, message: errText(e) }));
+          }}>
+          {t.intake_line_test_creds}
+        </button>
+      </div>
+      {testResult && (testResult.ok
+        ? <p role="status" className="intake__meta">{testResult.message}</p>
+        : <p role="alert" className="intake__error">{testResult.message}</p>)}
+      <LineUsage usage={ch.usage} top={ch.top_chats ?? []} t={t} />
+      <p className="intake__meta">
+        {(ch.projects?.length ?? 0) > 0 ? t.intake_line_channel_projects.replace("{names}", ch.projects.join("、")) : t.intake_line_channel_no_projects}
+      </p>
+      {!isDefault && (
+        <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm"
+          onClick={() => {
+            if (!armed) { setArmed(true); return; }
+            void run(() => intakeLineChannelRemove(ch.id));
+          }}>
+          {armed ? t.intake_action_delete_confirm : t.intake_line_channel_delete}
+        </button>
+      )}
+    </div>
+  );
+}
+
+function LineChannelsSection({ channels, onChanged, onError }: { channels: IntakeLineChannel[]; onChanged: () => Promise<void>; onError: (m: string | null) => void }) {
+  const { t } = useLocale();
+  const [newId, setNewId] = useState("");
+  const [newName, setNewName] = useState("");
+  async function add() {
+    try {
+      await intakeLineChannelAdd(newId.trim(), newName.trim());
+      setNewId("");
+      setNewName("");
+      await onChanged();
+      onError(null);
+    } catch (e) {
+      onError(errText(e));
+    }
+  }
+  return (
+    <div>
+      <h4 className="intake__group-title">{t.intake_line_channels_title}</h4>
+      <div className="intake__field intake__field--inline">
+        <input aria-label={t.intake_line_channel_new_id} value={newId} maxLength={32} placeholder="shop" onChange={(e) => setNewId(e.target.value)} />
+        <input aria-label={t.intake_line_channel_new_name} value={newName} onChange={(e) => setNewName(e.target.value)} />
+        <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" disabled={!newId.trim() || !newName.trim()} onClick={() => void add()}>
+          {t.intake_line_channel_add}
+        </button>
+      </div>
+      <p className="intake__meta intake__hint">{t.intake_line_channel_hint_id}</p>
+      {channels.map((c) => <LineChannelCard key={c.id} ch={c} onChanged={onChanged} onError={onError} />)}
+    </div>
+  );
+}
+
 function SettingsPanel({ projectId, projectName, legacySettings, remote, onError, onProjectsChanged }: { projectId: string; projectName: string; legacySettings: boolean; remote: IntakeRemoteStatus; onError: (m: string | null) => void; onProjectsChanged: () => void }) {
   const { t } = useLocale();
   const navigate = useNavigate();
@@ -1188,8 +1375,6 @@ function SettingsPanel({ projectId, projectName, legacySettings, remote, onError
   const [unknownLabels, setUnknownLabels] = useState<Record<string, string>>({});
   const [editingAddr, setEditingAddr] = useState<string | null>(null);
   const [editLabel, setEditLabel] = useState("");
-  const [lineSecret, setLineSecret] = useState("");
-  const [lineToken, setLineToken] = useState("");
   const [accounts, setAccounts] = useState<MailAccount[]>([]);
   const [systems, setSystems] = useState<SystemConnection[]>([]);
   const [senders, setSenders] = useState<IntakeSender[]>([]);
@@ -1233,6 +1418,11 @@ function SettingsPanel({ projectId, projectName, legacySettings, remote, onError
     };
   }, [projectId, refKey]);
 
+  const lineChannels = channelsOf(lineStatus, t.intake_line_default_name);
+  const reloadLineStatus = async () => {
+    setLineStatus(await intakeLineStatus());
+  };
+
   if (!cfg) return null;
   const set = <K extends keyof IntakeConfig>(k: K, v: IntakeConfig[K]) => {
     setSaved(false);
@@ -1247,28 +1437,6 @@ function SettingsPanel({ projectId, projectName, legacySettings, remote, onError
       setSaved(true);
       setDirty(false);
       setHasOwn(true);
-      onError(null);
-    } catch (e) {
-      onError(errText(e));
-    }
-  }
-
-  async function saveLineCredentials() {
-    try {
-      await intakeLineSetCredentials(lineSecret, lineToken);
-      setLineSecret("");
-      setLineToken("");
-      setLineStatus(await intakeLineStatus());
-      onError(null);
-    } catch (e) {
-      onError(errText(e));
-    }
-  }
-
-  async function clearLineCredentials() {
-    try {
-      await intakeLineClearCredentials();
-      setLineStatus(await intakeLineStatus());
       onError(null);
     } catch (e) {
       onError(errText(e));
@@ -1559,25 +1727,17 @@ function SettingsPanel({ projectId, projectName, legacySettings, remote, onError
       {hint(t.intake_set_line_hint)}
       {group(t.intake_grp_connect, (
         <>
+      <LineChannelsSection channels={lineChannels} onChanged={reloadLineStatus} onError={onError} />
+      <span className="intake__meta intake__creds-note">{t.intake_line_creds_note}</span>
       <label className="intake__field">
-        {t.intake_line_secret}
-        <input type="password" autoComplete="off" value={lineSecret} placeholder={lineStatus?.has_secret ? t.intake_line_saved : ""} onChange={(e) => setLineSecret(e.target.value)} />
+        {t.intake_set_line_channel}
+        <select aria-label={t.intake_set_line_channel} value={cfg.line_channel ?? ""} onChange={(e) => set("line_channel", e.target.value === "default" ? "" : e.target.value)}>
+          {lineChannels.filter((c) => c.enabled || c.id === (cfg.line_channel || "default")).map((c) => (
+            <option key={c.id} value={c.id === "default" ? "" : c.id}>{c.name}</option>
+          ))}
+        </select>
       </label>
-      <label className="intake__field">
-        {t.intake_line_token}
-        <input type="password" autoComplete="off" value={lineToken} placeholder={lineStatus?.has_token ? t.intake_line_saved : ""} onChange={(e) => setLineToken(e.target.value)} />
-      </label>
-      <div className="intake__field intake__field--row">
-        <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" disabled={!lineSecret.trim() && !lineToken.trim()} onClick={saveLineCredentials}>
-          {t.intake_line_save_creds}
-        </button>
-        {(lineStatus?.has_secret || lineStatus?.has_token) && (
-          <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={clearLineCredentials}>
-            {t.intake_line_clear_creds}
-          </button>
-        )}
-        <span className="intake__meta intake__creds-note">{t.intake_line_creds_note}</span>
-      </div>
+      <p className="intake__meta intake__hint">{t.intake_set_line_channel_hint}</p>
       <label className="intake__field">
         {t.intake_set_line_port}
         <input
@@ -1627,31 +1787,6 @@ function SettingsPanel({ projectId, projectName, legacySettings, remote, onError
       ))}
       {group(t.intake_grp_line_cost, (
         <>
-      {lineStatus?.usage && (
-        <div role="group" aria-label={t.intake_line_usage_title}>
-          <p className="intake__meta">
-            {lineStatus.usage.used === null
-              ? t.intake_line_usage_unknown
-              : lineStatus.usage.limited && lineStatus.usage.limit !== null
-                ? t.intake_line_usage_limited.replace("{used}", String(lineStatus.usage.used)).replace("{limit}", String(lineStatus.usage.limit)).replace("{pct}", String(Math.round(lineStatus.usage.pct ?? 0)))
-                : t.intake_line_usage_unlimited.replace("{used}", String(lineStatus.usage.used))}
-          </p>
-          {lineStatus.usage.warn && <p className="intake__meta intake__warn">{t.intake_line_usage_warn.replace("{pct}", String(Math.round(lineStatus.usage.pct ?? 0)))}</p>}
-          {lineStatus.usage.stop_group_push && <p className="intake__meta intake__warn">{t.intake_line_usage_stop.replace("{pct}", String(Math.round(lineStatus.usage.pct ?? 0)))}</p>}
-        </div>
-      )}
-      {(lineStatus?.top_chats?.length ?? 0) > 0 && (
-        <div>
-          <h5 className="intake__meta">{t.intake_line_top_title}</h5>
-          <ol>
-            {lineStatus!.top_chats.slice(0, 5).map((c) => (
-              <li key={c.chat} className="intake__meta">
-                {t.intake_line_top_row.replace("{name}", c.name || c.chat).replace("{reply}", String(c.reply)).replace("{push}", String(c.push)).replace("{cost}", String(c.est_cost))}
-              </li>
-            ))}
-          </ol>
-        </div>
-      )}
       <label className="intake__field">
         {t.intake_line_push_after}
         <input type="number" aria-label={t.intake_line_push_after} min={0} value={Math.round(cfg.line_push_after_secs / 60)}

@@ -24,6 +24,11 @@ vi.mock("../../ipc/intake", async (orig) => ({
   intakeLineStatus: vi.fn(() => Promise.resolve({ has_secret: false, has_token: false, port: 8321, listening: false })),
   intakeLineSetCredentials: vi.fn(() => Promise.resolve()),
   intakeLineClearCredentials: vi.fn(() => Promise.resolve()),
+  intakeLineTestCredentials: vi.fn(() => Promise.resolve({ ok: true, message: "ok" })),
+  intakeLineChannelAdd: vi.fn(() => Promise.resolve()),
+  intakeLineChannelRename: vi.fn(() => Promise.resolve()),
+  intakeLineChannelSetEnabled: vi.fn(() => Promise.resolve()),
+  intakeLineChannelRemove: vi.fn(() => Promise.resolve()),
   intakeLineUnknown: vi.fn(() => Promise.resolve([])),
   intakeLineForgetUnknown: vi.fn(() => Promise.resolve(true)),
   intakeProjects: vi.fn(),
@@ -93,7 +98,7 @@ function cfgView(over: Partial<ipc.IntakeConfig> = {}, extra: Partial<ipc.Intake
       enabled: false, account_id: "", mode: "alias_or_tag", alias: "", tag: "[AITerm]", auth_server: "",
       internal_without_auth: false, dispatch_internal: "auto", dispatch_external: "manual",
       reply_internal_auto: true, reply_external_auto: false, rate_limit_per_hour: 10,
-      verify_command: "", verify_timeout_secs: 600, telegram_enabled: false, line_enabled: false, line_port: 8321, line_auto_open: true, line_test_mode: false, line_retention_days: 30, line_push_after_secs: 600, line_group_push_max_members: 15, line_warn_pct: 80, line_stop_group_push_pct: 95, line_daily_cap_per_chat: 30, line_ack_with_button: false, line_skip_chitchat: true, channel_handling: { email: "edit", telegram: "edit", line: "diagnose", web: "edit" }, reference_folders: { shared: [], internal: [] }, web_mode: "off", web_port: 8320, route: "board", system_id: "", ...over,
+      verify_command: "", verify_timeout_secs: 600, telegram_enabled: false, line_enabled: false, line_port: 8321, line_auto_open: true, line_test_mode: false, line_retention_days: 30, line_push_after_secs: 600, line_group_push_max_members: 15, line_warn_pct: 80, line_stop_group_push_pct: 95, line_daily_cap_per_chat: 30, line_ack_with_button: false, line_skip_chitchat: true, line_channel: "", channel_handling: { email: "edit", telegram: "edit", line: "diagnose", web: "edit" }, reference_folders: { shared: [], internal: [] }, web_mode: "off", web_port: 8320, route: "board", system_id: "", ...over,
     },
     saved: true,
     telegram_default: false,
@@ -873,6 +878,174 @@ describe("IntakeView", () => {
     await waitFor(() =>
       expect(ipc.intakeSetConfig).toHaveBeenCalledWith("p1", expect.objectContaining({ line_retention_days: 7, line_auto_open: false }), false),
     );
+  });
+
+  describe("LINE channels", () => {
+    const usage = { limited: true, limit: 200, used: 120, pct: 60, fetched_at: 1, warn: false, stop_group_push: false };
+    const chan = (over: Partial<ipc.IntakeLineChannel> = {}): ipc.IntakeLineChannel => ({
+      id: "default", name: "主帳號", enabled: true, has_secret: true, has_token: true, path: "/line/webhook", listening: true,
+      usage, outbox: [], top_chats: [], projects: [], ...over,
+    });
+    const shop = (over: Partial<ipc.IntakeLineChannel> = {}) =>
+      chan({ id: "shop", name: "分店帳號", path: "/line/webhook/shop", has_secret: false, has_token: false, usage: { ...usage, used: 33, limit: 500, pct: 7 }, projects: ["專案一"], ...over });
+    const status = (channels: ipc.IntakeLineChannel[] | undefined): ipc.IntakeLineStatus => ({
+      has_secret: true, has_token: true, port: 8321, listening: true, usage, outbox: [], top_chats: [], line_channels: channels,
+    });
+    async function open(channels: ipc.IntakeLineChannel[] | undefined, cfg: Partial<ipc.IntakeConfig> = {}) {
+      vi.mocked(ipc.intakeList).mockResolvedValue([]);
+      vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ line_enabled: true, ...cfg }));
+      vi.mocked(ipc.intakeLineStatus).mockResolvedValue(status(channels));
+      wrap();
+      fireEvent.click(await screen.findByText(t.intake_settings));
+      fireEvent.click(await screen.findByRole("tab", { name: new RegExp(t.intake_sec_line) }));
+    }
+    const card = async (name: string) => within(await screen.findByRole("group", { name }));
+
+    it("lists the default channel and custom channels as separate cards", async () => {
+      await open([chan(), shop()]);
+      expect(await screen.findByRole("group", { name: "主帳號" })).toBeInTheDocument();
+      expect(screen.getByRole("group", { name: "分店帳號" })).toBeInTheDocument();
+      expect((await card("分店帳號")).getByText(/專案一/)).toBeInTheDocument();
+    });
+
+    it("still shows the default card when an older server sends no line_channels", async () => {
+      await open(undefined);
+      expect(await screen.findByRole("group", { name: t.intake_line_default_name })).toBeInTheDocument();
+      expect(screen.getAllByRole("group", { name: t.intake_line_usage_title })).toHaveLength(1);
+    });
+
+    it("adds a channel with an id and a name", async () => {
+      await open([chan()]);
+      fireEvent.change(await screen.findByLabelText(t.intake_line_channel_new_id), { target: { value: "shop" } });
+      fireEvent.change(screen.getByLabelText(t.intake_line_channel_new_name), { target: { value: "分店帳號" } });
+      fireEvent.click(screen.getByRole("button", { name: t.intake_line_channel_add }));
+      await waitFor(() => expect(ipc.intakeLineChannelAdd).toHaveBeenCalledWith("shop", "分店帳號"));
+    });
+
+    it("deletes a channel after a second click", async () => {
+      await open([chan(), shop({ projects: [] })]);
+      const c = await card("分店帳號");
+      fireEvent.click(c.getByRole("button", { name: t.intake_line_channel_delete }));
+      expect(ipc.intakeLineChannelRemove).not.toHaveBeenCalled();
+      fireEvent.click(c.getByRole("button", { name: t.intake_action_delete_confirm }));
+      await waitFor(() => expect(ipc.intakeLineChannelRemove).toHaveBeenCalledWith("shop"));
+    });
+
+    it("shows the backend's refusal, including the project name, when deleting a channel in use", async () => {
+      vi.mocked(ipc.intakeLineChannelRemove).mockRejectedValue(new Error("頻道使用中，專案「專案一」正在使用"));
+      await open([chan(), shop()]);
+      const c = await card("分店帳號");
+      fireEvent.click(c.getByRole("button", { name: t.intake_line_channel_delete }));
+      fireEvent.click(c.getByRole("button", { name: t.intake_action_delete_confirm }));
+      expect(await screen.findByText(/頻道使用中，專案「專案一」正在使用/)).toBeInTheDocument();
+    });
+
+    it("never offers deleting the default channel", async () => {
+      await open([chan(), shop()]);
+      const d = await card("主帳號");
+      expect(d.queryByRole("button", { name: t.intake_line_channel_delete })).toBeNull();
+      expect((await card("分店帳號")).getByRole("button", { name: t.intake_line_channel_delete })).toBeInTheDocument();
+    });
+
+    it("toggles a channel on or off and renames it", async () => {
+      await open([chan(), shop()]);
+      const c = await card("分店帳號");
+      fireEvent.click(c.getByRole("checkbox", { name: t.intake_line_channel_enabled }));
+      await waitFor(() => expect(ipc.intakeLineChannelSetEnabled).toHaveBeenCalledWith("shop", false));
+      fireEvent.click(c.getByRole("button", { name: t.intake_line_channel_rename }));
+      fireEvent.change(c.getByLabelText(t.intake_line_channel_new_name), { target: { value: "新名字" } });
+      fireEvent.click(c.getByRole("button", { name: t.intake_line_channel_rename_save }));
+      await waitFor(() => expect(ipc.intakeLineChannelRename).toHaveBeenCalledWith("shop", "新名字"));
+    });
+
+    it("shows only the webhook path (no host) with a note, and copies it", async () => {
+      const writeText = vi.fn(() => Promise.resolve());
+      Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+      await open([chan(), shop()]);
+      const c = await card("分店帳號");
+      expect(c.getByText("/line/webhook/shop")).toBeInTheDocument();
+      expect(c.getByText(t.intake_line_channel_path_note)).toBeInTheDocument();
+      fireEvent.click(c.getByRole("button", { name: t.intake_line_channel_copy }));
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith("/line/webhook/shop"));
+    });
+
+    it("shows the credential test result: success as a status, failure as an alert", async () => {
+      vi.mocked(ipc.intakeLineTestCredentials).mockResolvedValueOnce({ ok: true, message: "連線正常" });
+      await open([chan(), shop({ has_secret: true, has_token: true })]);
+      const c = await card("分店帳號");
+      fireEvent.click(c.getByRole("button", { name: t.intake_line_test_creds }));
+      expect(await c.findByRole("status")).toHaveTextContent("連線正常");
+      expect(c.queryByRole("alert")).toBeNull();
+      vi.mocked(ipc.intakeLineTestCredentials).mockResolvedValueOnce({ ok: false, message: "token 無效" });
+      fireEvent.click(c.getByRole("button", { name: t.intake_line_test_creds }));
+      expect(await c.findByRole("alert")).toHaveTextContent("token 無效");
+      expect(c.queryByRole("status")).toBeNull();
+      expect(ipc.intakeLineTestCredentials).toHaveBeenLastCalledWith("shop");
+    });
+
+    it("saves credentials for the right channel: custom passes its id, default passes none", async () => {
+      await open([chan(), shop()]);
+      const c = await card("分店帳號");
+      fireEvent.change(c.getByLabelText(t.intake_line_secret), { target: { value: "s1" } });
+      fireEvent.change(c.getByLabelText(t.intake_line_token), { target: { value: "t1" } });
+      fireEvent.click(c.getByRole("button", { name: t.intake_line_save_creds }));
+      await waitFor(() => expect(ipc.intakeLineSetCredentials).toHaveBeenCalledWith("s1", "t1", "shop"));
+      const d = await card("主帳號");
+      fireEvent.change(d.getByLabelText(t.intake_line_secret), { target: { value: "s2" } });
+      fireEvent.click(d.getByRole("button", { name: t.intake_line_save_creds }));
+      await waitFor(() => expect(ipc.intakeLineSetCredentials).toHaveBeenLastCalledWith("s2", ""));
+    });
+
+    it("clears credentials for the right channel", async () => {
+      await open([chan(), shop({ has_secret: true })]);
+      const c = await card("分店帳號");
+      fireEvent.click(c.getByRole("button", { name: t.intake_line_clear_creds }));
+      await waitFor(() => expect(ipc.intakeLineClearCredentials).toHaveBeenCalledWith("shop"));
+    });
+
+    it("shows a separate usage line and top chats for every channel", async () => {
+      await open([
+        chan({ top_chats: [{ chat: "C1", name: "總部群", reply: 1, push: 2, est_cost: 3 }] }),
+        shop({ top_chats: [{ chat: "C9", name: "分店群", reply: 4, push: 5, est_cost: 6 }] }),
+      ]);
+      const d = await card("主帳號");
+      const s = await card("分店帳號");
+      expect(d.getByText("本月已用 120／上限 200（60%）")).toBeInTheDocument();
+      expect(s.getByText("本月已用 33／上限 500（7%）")).toBeInTheDocument();
+      expect(d.getByText(/總部群/)).toBeInTheDocument();
+      expect(d.queryByText(/分店群/)).toBeNull();
+      expect(s.getByText(/分店群/)).toBeInTheDocument();
+    });
+
+    it("never mentions LINE delivery of usage in the new strings", () => {
+      const keys = Object.keys(t).filter((k) => k.startsWith("intake_line_channel") || k === "intake_set_line_channel" || k === "intake_set_line_channel_hint");
+      expect(keys.length).toBeGreaterThan(5);
+      for (const k of keys) expect(String((t as unknown as Record<string, unknown>)[k])).not.toMatch(/用量|額度|費用/);
+    });
+
+    it("project dropdown lists enabled channels, defaults to default, and saves default as empty string", async () => {
+      await open([chan(), shop(), shop({ id: "off", name: "停用帳號", enabled: false })]);
+      const sel = (await screen.findByLabelText(t.intake_set_line_channel)) as HTMLSelectElement;
+      expect(sel.value).toBe("");
+      const labels = Array.from(sel.options).map((o) => o.textContent);
+      expect(labels).toEqual(["主帳號", "分店帳號"]);
+      fireEvent.change(sel, { target: { value: "shop" } });
+      fireEvent.click(screen.getByText(t.intake_set_save));
+      await waitFor(() => expect(ipc.intakeSetConfig).toHaveBeenLastCalledWith("p1", expect.objectContaining({ line_channel: "shop" }), false));
+      fireEvent.change(sel, { target: { value: "" } });
+      fireEvent.click(screen.getByText(t.intake_set_save));
+      await waitFor(() => expect(ipc.intakeSetConfig).toHaveBeenLastCalledWith("p1", expect.objectContaining({ line_channel: "" }), false));
+    });
+
+    it("merges every channel's outbox for the draft badge", async () => {
+      vi.mocked(ipc.intakeList).mockResolvedValue([item({ status: "draft", source: "line", reply_draft: "您好" })]);
+      vi.mocked(ipc.intakeLineStatus).mockResolvedValue(status([
+        chan(),
+        shop({ outbox: [{ item_id: "1", waited_secs: 330, state: "waiting", channel: "shop", note: "" }] }),
+      ]));
+      wrap();
+      expect((await screen.findAllByText("等待免費送達（已等 5 分）")).length).toBeGreaterThan(0);
+    });
   });
 
   describe("LINE cost saving", () => {

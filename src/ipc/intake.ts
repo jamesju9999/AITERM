@@ -109,6 +109,8 @@ export interface IntakeConfig {
   line_ack_with_button: boolean;
   /** 略過閒聊（謝謝、OK 等）不開題。 */
   line_skip_chitchat: boolean;
+  /** 這個專案接哪個 LINE 頻道（頻道 id；空字串＝default）。 */
+  line_channel: string;
   web_mode: "off" | "local" | "lan";
   web_port: number;
   /** 各管道的處理方式。 */
@@ -191,6 +193,26 @@ export interface IntakeLineStatus {
   outbox: IntakeLineOutboxEntry[];
   /** 花費最多的聊天室。 */
   top_chats: IntakeLineTopChat[];
+  /** 每個 LINE 頻道的狀態；舊 server 沒有這個欄位，前端要容錯。 */
+  line_channels?: IntakeLineChannel[];
+}
+/** 一個 LINE 官方帳號（頻道）的狀態；id 為 "default" 者是原本的單一帳號。 */
+export interface IntakeLineChannel {
+  id: string;
+  name: string;
+  enabled: boolean;
+  /** 憑證本身不會回傳，只告知有沒有存。 */
+  has_secret: boolean;
+  has_token: boolean;
+  /** webhook 路徑（不含網址）。 */
+  path: string;
+  listening: boolean;
+  /** 本月用量；只顯示在 AITerm 畫面，絕不送進 LINE 訊息。 */
+  usage: IntakeLineUsage;
+  outbox: IntakeLineOutboxEntry[];
+  top_chats: IntakeLineTopChat[];
+  /** 接這個頻道的專案名稱。 */
+  projects: string[];
 }
 export interface IntakeLineUsage {
   limited: boolean;
@@ -230,9 +252,19 @@ export const intakeCheckFolders = (projectId: string, paths: string[]) =>
   invoke<IntakeFolderCheck[]>("intake_check_folders", { projectId, paths });
 export const intakeLineStatus = () => invoke<IntakeLineStatus>("intake_line_status");
 /** 空字串＝不變。 */
-export const intakeLineSetCredentials = (channelSecret: string, accessToken: string) =>
-  invoke<void>("intake_line_set_credentials", { channelSecret, accessToken });
-export const intakeLineClearCredentials = () => invoke<void>("intake_line_clear_credentials");
+export const intakeLineSetCredentials = (channelSecret: string, accessToken: string, channel?: string) =>
+  invoke<void>("intake_line_set_credentials", channel ? { channelSecret, accessToken, channel } : { channelSecret, accessToken });
+export const intakeLineClearCredentials = (channel?: string) =>
+  invoke<void>("intake_line_clear_credentials", channel ? { channel } : undefined);
+export const intakeLineTestCredentials = (channel?: string) =>
+  invoke<{ ok: boolean; message: string }>("intake_line_test_credentials", channel ? { channel } : undefined);
+export const intakeLineChannels = () => invoke<IntakeLineChannel[]>("intake_line_channels");
+export const intakeLineChannelAdd = (id: string, name: string) => invoke<void>("intake_line_channel_add", { id, name });
+export const intakeLineChannelRename = (id: string, name: string) => invoke<void>("intake_line_channel_rename", { id, name });
+export const intakeLineChannelSetEnabled = (id: string, enabled: boolean) =>
+  invoke<void>("intake_line_channel_set_enabled", { id, enabled });
+/** 刪除使用中的頻道會被後端拒絕，錯誤訊息含專案名稱。 */
+export const intakeLineChannelRemove = (id: string) => invoke<void>("intake_line_channel_remove", { id });
 export const intakeSetConfig = (projectId: string, config: IntakeConfig, telegramDefault: boolean) =>
   invoke<void>("intake_set_config", { projectId, config, telegramDefault });
 export const intakeList = (projectId: string, status?: IntakeStatus) =>
