@@ -193,17 +193,12 @@ pub async fn put_token(pool: &SqlitePool, chat: &str, token: &str, now: i64) -> 
 
 /// 取該聊天室「最新、未用、年齡 ≤ ttl」的 token，並在同一個交易內標記已用。沒有就 None。
 pub async fn take_fresh_token(pool: &SqlitePool, chat: &str, now: i64, ttl: i64) -> Result<Option<String>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    let token: Option<String> = sqlx::query_scalar("SELECT token FROM line_tokens WHERE chat = ? AND used = 0 AND received_at >= ? ORDER BY received_at DESC, rowid DESC LIMIT 1")
+    // 單一語句：選取與標記在同一個寫入內完成，多連線下不會有兩個呼叫者拿到同一個 token。
+    sqlx::query_scalar("UPDATE line_tokens SET used = 1 WHERE rowid = (SELECT rowid FROM line_tokens WHERE chat = ? AND used = 0 AND received_at >= ? ORDER BY received_at DESC, rowid DESC LIMIT 1) RETURNING token")
         .bind(chat)
         .bind(now - ttl)
-        .fetch_optional(&mut *tx)
-        .await?;
-    if let Some(t) = &token {
-        sqlx::query("UPDATE line_tokens SET used = 1 WHERE chat = ? AND token = ?").bind(chat).bind(t).execute(&mut *tx).await?;
-    }
-    tx.commit().await?;
-    Ok(token)
+        .fetch_optional(pool)
+        .await
 }
 
 pub async fn mark_token_used(pool: &SqlitePool, chat: &str, token: &str) -> Result<(), sqlx::Error> {
@@ -458,6 +453,30 @@ mod tests {
         let (a, b) = tokio::join!(take_fresh_token(&p, "line:c1", 110, 55), take_fresh_token(&p, "line:c1", 110, 55));
         let got: Vec<_> = [a.unwrap(), b.unwrap()].into_iter().flatten().collect();
         assert_eq!(got, vec!["only".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn concurrent_takes_on_a_multi_connection_file_pool_hand_out_exactly_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("t.db")).create_if_missing(true);
+        let p = SqlitePoolOptions::new().max_connections(4).connect_with(opts).await.unwrap();
+        init(&p).await.unwrap();
+        for round in 0..20 {
+            let chat = format!("line:c{round}");
+            put_token(&p, &chat, "only", 100).await.unwrap();
+            let (r0, r1, r2, r3, r4, r5, r6, r7) = tokio::join!(
+                take_fresh_token(&p, &chat, 110, 55),
+                take_fresh_token(&p, &chat, 110, 55),
+                take_fresh_token(&p, &chat, 110, 55),
+                take_fresh_token(&p, &chat, 110, 55),
+                take_fresh_token(&p, &chat, 110, 55),
+                take_fresh_token(&p, &chat, 110, 55),
+                take_fresh_token(&p, &chat, 110, 55),
+                take_fresh_token(&p, &chat, 110, 55),
+            );
+            let got = [r0, r1, r2, r3, r4, r5, r6, r7].into_iter().map(|r| r.unwrap()).flatten().count();
+            assert_eq!(got, 1, "第 {round} 輪：同一個 token 只能交給一個呼叫者");
+        }
     }
 
     #[tokio::test]
