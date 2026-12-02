@@ -85,6 +85,22 @@ pub struct Incoming {
 pub struct Parsed {
     pub messages: Vec<Incoming>,
     pub joined: Vec<String>,
+    pub postbacks: Vec<Postback>,
+}
+
+/// 使用者點了【查看回覆】按鈕（postback 事件）。群組裡 `user_id` 可能是空字串。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Postback {
+    pub chat: Option<String>,
+    pub user_id: String,
+    pub reply_token: String,
+    pub data: String,
+    pub ts: i64,
+}
+
+#[derive(Deserialize)]
+struct PostbackBody {
+    data: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -99,6 +115,7 @@ struct Event {
     kind: String,
     source: Option<Source>,
     message: Option<Message>,
+    postback: Option<PostbackBody>,
     /// 毫秒。
     #[serde(default)]
     timestamp: i64,
@@ -155,6 +172,20 @@ pub fn parse_webhook(body: &[u8]) -> Parsed {
         if e.kind == "join" {
             if let Some(c) = chat {
                 out.joined.push(c);
+            }
+            continue;
+        }
+        if e.kind == "postback" {
+            let data = e.postback.and_then(|p| p.data).filter(|d| !d.is_empty());
+            let token = e.reply_token.filter(|t| !t.is_empty());
+            let (Some(data), Some(reply_token)) = (data, token) else { continue };
+            let ts = if e.timestamp > 0 { e.timestamp / 1000 } else { chrono::Utc::now().timestamp() };
+            let user_id = src.user_id.filter(|u| valid_user_id(u)).unwrap_or_default();
+            if in_chat {
+                let Some(chat) = chat else { continue };
+                out.postbacks.push(Postback { chat: Some(chat), user_id, reply_token, data, ts });
+            } else if src.kind == "user" && !user_id.is_empty() {
+                out.postbacks.push(Postback { chat: None, user_id, reply_token, data, ts });
             }
             continue;
         }
@@ -521,6 +552,45 @@ mod tests {
           "source":{"type":"user","userId":"U4af4980629abcdef0123456789abcdef"},
           "message":{"id":"1","type":"text","text":"x"}}]}"#;
         assert_eq!(parse_webhook(body).messages[0].reply_token, None);
+    }
+
+    const GID: &str = "Cb345e5d492c48c02a3eaa279924c52d2";
+
+    #[test]
+    fn parse_webhook_reads_postbacks_from_user_and_group() {
+        let body = br#"{"events":[
+          {"type":"postback","timestamp":1462629479859,
+           "source":{"type":"user","userId":"U4af4980629abcdef0123456789abcdef"},
+           "replyToken":"tok1","postback":{"data":"p=item1"}},
+          {"type":"postback","timestamp":1462629479860,
+           "source":{"type":"group","groupId":"Cb345e5d492c48c02a3eaa279924c52d2","userId":"U4af4980629abcdef0123456789abcdef"},
+           "replyToken":"tok2","postback":{"data":"p=item2","params":{"x":1}}},
+          {"type":"postback","timestamp":1462629479861,
+           "source":{"type":"group","groupId":"Cb345e5d492c48c02a3eaa279924c52d2"},
+           "replyToken":"tok3","postback":{"data":"p=item3"}}]}"#;
+        let p = parse_webhook(body);
+        assert!(p.messages.is_empty());
+        assert_eq!(p.postbacks.len(), 3);
+        assert_eq!(p.postbacks[0], Postback { chat: None, user_id: "U4af4980629abcdef0123456789abcdef".into(), reply_token: "tok1".into(), data: "p=item1".into(), ts: 1462629479 });
+        assert_eq!(p.postbacks[1].chat.as_deref(), Some(GID));
+        assert_eq!(p.postbacks[1].user_id, "U4af4980629abcdef0123456789abcdef");
+        assert_eq!(p.postbacks[2].chat.as_deref(), Some(GID));
+        assert_eq!(p.postbacks[2].user_id, "", "群組 postback 可以沒有 userId");
+        assert_eq!(p.postbacks[2].data, "p=item3");
+    }
+
+    #[test]
+    fn postbacks_without_data_or_reply_token_are_skipped() {
+        let body = br#"{"events":[
+          {"type":"postback","timestamp":1,"source":{"type":"user","userId":"U4af4980629abcdef0123456789abcdef"},
+           "replyToken":"t","postback":{}},
+          {"type":"postback","timestamp":1,"source":{"type":"user","userId":"U4af4980629abcdef0123456789abcdef"},
+           "replyToken":"t","postback":{"data":""}},
+          {"type":"postback","timestamp":1,"source":{"type":"user","userId":"U4af4980629abcdef0123456789abcdef"},
+           "replyToken":"","postback":{"data":"p=x"}},
+          {"type":"postback","timestamp":1,"source":{"type":"user","userId":"U4af4980629abcdef0123456789abcdef"},
+           "postback":{"data":"p=x"}}]}"#;
+        assert!(parse_webhook(body).postbacks.is_empty());
     }
 
     async fn pool() -> SqlitePool {

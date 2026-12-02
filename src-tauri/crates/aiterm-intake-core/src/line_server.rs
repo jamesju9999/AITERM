@@ -45,7 +45,7 @@ async fn webhook(State(st): State<Arc<LineState>>, headers: HeaderMap, body: Byt
         return StatusCode::UNAUTHORIZED;
     }
     let parsed = line_source::parse_webhook(&body);
-    if parsed.messages.is_empty() && parsed.joined.is_empty() {
+    if parsed.messages.is_empty() && parsed.joined.is_empty() && parsed.postbacks.is_empty() {
         return StatusCode::OK;
     }
     let cands = (st.candidates)().await;
