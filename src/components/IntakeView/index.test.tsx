@@ -93,7 +93,7 @@ function cfgView(over: Partial<ipc.IntakeConfig> = {}, extra: Partial<ipc.Intake
       enabled: false, account_id: "", mode: "alias_or_tag", alias: "", tag: "[AITerm]", auth_server: "",
       internal_without_auth: false, dispatch_internal: "auto", dispatch_external: "manual",
       reply_internal_auto: true, reply_external_auto: false, rate_limit_per_hour: 10,
-      verify_command: "", verify_timeout_secs: 600, telegram_enabled: false, line_enabled: false, line_port: 8321, line_auto_open: true, line_test_mode: false, line_retention_days: 30, channel_handling: { email: "edit", telegram: "edit", line: "diagnose", web: "edit" }, reference_folders: { shared: [], internal: [] }, web_mode: "off", web_port: 8320, route: "board", system_id: "", ...over,
+      verify_command: "", verify_timeout_secs: 600, telegram_enabled: false, line_enabled: false, line_port: 8321, line_auto_open: true, line_test_mode: false, line_retention_days: 30, line_push_after_secs: 600, line_group_push_max_members: 15, line_warn_pct: 80, line_stop_group_push_pct: 95, line_daily_cap_per_chat: 30, line_ack_with_button: true, line_skip_chitchat: true, channel_handling: { email: "edit", telegram: "edit", line: "diagnose", web: "edit" }, reference_folders: { shared: [], internal: [] }, web_mode: "off", web_port: 8320, route: "board", system_id: "", ...over,
     },
     saved: true,
     telegram_default: false,
@@ -765,7 +765,7 @@ describe("IntakeView", () => {
   it("the LINE tab saves credentials without ever showing them back, and warns about what is missing", async () => {
     vi.mocked(ipc.intakeList).mockResolvedValue([]);
     vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ line_enabled: true }));
-    vi.mocked(ipc.intakeLineStatus).mockResolvedValue({ has_secret: false, has_token: false, port: 8321, listening: false });
+    vi.mocked(ipc.intakeLineStatus).mockResolvedValue({ has_secret: false, has_token: false, port: 8321, listening: false, usage: { limited: false, limit: null, used: null, pct: null, fetched_at: 0, warn: false, stop_group_push: false }, outbox: [], top_chats: [] });
     wrap();
     fireEvent.click(await screen.findByText(t.intake_settings));
     const tab = await screen.findByRole("tab", { name: new RegExp(t.intake_sec_line) });
@@ -778,7 +778,7 @@ describe("IntakeView", () => {
     expect(screen.queryByRole("button", { name: t.intake_line_clear_creds })).toBeNull();
     fireEvent.change(screen.getByLabelText(t.intake_line_secret), { target: { value: "sec" } });
     fireEvent.change(screen.getByLabelText(t.intake_line_token), { target: { value: "tok" } });
-    vi.mocked(ipc.intakeLineStatus).mockResolvedValue({ has_secret: true, has_token: true, port: 8321, listening: true });
+    vi.mocked(ipc.intakeLineStatus).mockResolvedValue({ has_secret: true, has_token: true, port: 8321, listening: true, usage: { limited: false, limit: null, used: null, pct: null, fetched_at: 0, warn: false, stop_group_push: false }, outbox: [], top_chats: [] });
     fireEvent.click(save);
     await waitFor(() => expect(ipc.intakeLineSetCredentials).toHaveBeenCalledWith("sec", "tok"));
     // 儲存後輸入框清空、改以「已儲存」提示，憑證不會回填。
@@ -875,10 +875,114 @@ describe("IntakeView", () => {
     );
   });
 
+  describe("LINE cost saving", () => {
+    const baseUsage = { limited: true, limit: 200, used: 120, pct: 60, fetched_at: 1, warn: false, stop_group_push: false };
+    const lineStatus = (over: Partial<ipc.IntakeLineStatus> = {}): ipc.IntakeLineStatus => ({
+      has_secret: true, has_token: true, port: 8321, listening: true, usage: baseUsage, outbox: [], top_chats: [], ...over,
+    });
+    async function openLineTab() {
+      vi.mocked(ipc.intakeList).mockResolvedValue([]);
+      vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ line_enabled: true }));
+      wrap();
+      fireEvent.click(await screen.findByText(t.intake_settings));
+      fireEvent.click(await screen.findByRole("tab", { name: new RegExp(t.intake_sec_line) }));
+    }
+
+    it("shows used / limit / percent when the plan has a limit", async () => {
+      vi.mocked(ipc.intakeLineStatus).mockResolvedValue(lineStatus());
+      await openLineTab();
+      expect(await screen.findByText("本月已用 120／上限 200（60%）")).toBeInTheDocument();
+    });
+
+    it("shows only the used count when there is no limit", async () => {
+      vi.mocked(ipc.intakeLineStatus).mockResolvedValue(lineStatus({ usage: { ...baseUsage, limited: false, limit: null, pct: null } }));
+      await openLineTab();
+      expect(await screen.findByText("本月已用 120")).toBeInTheDocument();
+    });
+
+    it("says usage is unavailable when it could not be fetched", async () => {
+      vi.mocked(ipc.intakeLineStatus).mockResolvedValue(lineStatus({ usage: { ...baseUsage, used: null, pct: null } }));
+      await openLineTab();
+      expect(await screen.findByText(t.intake_line_usage_unknown)).toBeInTheDocument();
+    });
+
+    it("shows the warning and the group-push-stopped notice only when flagged", async () => {
+      vi.mocked(ipc.intakeLineStatus).mockResolvedValue(lineStatus({ usage: { ...baseUsage, used: 190, pct: 95, warn: true, stop_group_push: true } }));
+      await openLineTab();
+      expect(await screen.findByText("本月用量已達 95%，請留意。")).toHaveClass("intake__warn");
+      expect(screen.getByText("本月額度已達 95%，群組回覆改由人員處理")).toBeInTheDocument();
+    });
+
+    it("shows neither notice when below the thresholds", async () => {
+      vi.mocked(ipc.intakeLineStatus).mockResolvedValue(lineStatus());
+      await openLineTab();
+      await screen.findByText("本月已用 120／上限 200（60%）");
+      expect(screen.queryByText(/本月用量已達/)).toBeNull();
+      expect(screen.queryByText(/群組回覆改由人員處理/)).toBeNull();
+    });
+
+    it("lists the top five chats with reply, push and estimated cost", async () => {
+      const chats = Array.from({ length: 7 }, (_, i) => ({ chat: `C${i}`, name: `群${i}`, reply: i + 1, push: i, est_cost: 10 * (i + 1) }));
+      vi.mocked(ipc.intakeLineStatus).mockResolvedValue(lineStatus({ top_chats: chats }));
+      await openLineTab();
+      expect(await screen.findByText("群0：回覆 1 次、push 0 次、估計扣 10 則")).toBeInTheDocument();
+      expect(screen.getByText("群4：回覆 5 次、push 4 次、估計扣 50 則")).toBeInTheDocument();
+      expect(screen.queryByText(/^群5：/)).toBeNull();
+    });
+
+    it("converts push-after between minutes (shown) and seconds (saved), and saves the other new fields", async () => {
+      vi.mocked(ipc.intakeLineStatus).mockResolvedValue(lineStatus());
+      await openLineTab();
+      const mins = (await screen.findByLabelText(t.intake_line_push_after)) as HTMLInputElement;
+      expect(mins.value).toBe("10");
+      fireEvent.change(mins, { target: { value: "3" } });
+      fireEvent.change(screen.getByLabelText(t.intake_line_group_max), { target: { value: "8" } });
+      fireEvent.change(screen.getByLabelText(t.intake_line_warn_pct), { target: { value: "70" } });
+      fireEvent.change(screen.getByLabelText(t.intake_line_stop_pct), { target: { value: "90" } });
+      fireEvent.change(screen.getByLabelText(t.intake_line_daily_cap), { target: { value: "5" } });
+      fireEvent.click(screen.getByLabelText(t.intake_line_skip_chitchat));
+      expect(screen.getByLabelText(t.intake_line_ack_button)).toBeDisabled();
+      fireEvent.click(screen.getByText(t.intake_set_save));
+      await waitFor(() =>
+        expect(ipc.intakeSetConfig).toHaveBeenCalledWith("p1", expect.objectContaining({
+          line_push_after_secs: 180, line_group_push_max_members: 8, line_warn_pct: 70, line_stop_group_push_pct: 90, line_daily_cap_per_chat: 5, line_skip_chitchat: false,
+        }), false),
+      );
+    });
+
+    async function openDraft() {
+      vi.mocked(ipc.intakeList).mockResolvedValue([item({ status: "draft", source: "line", reply_draft: "您好" })]);
+      wrap();
+    }
+
+    it("marks a waiting draft with the minutes waited", async () => {
+      vi.mocked(ipc.intakeLineStatus).mockResolvedValue(lineStatus({ outbox: [{ item_id: "1", waited_secs: 330, state: "waiting", channel: "line", note: "" }] }));
+      await openDraft();
+      expect((await screen.findAllByText("等待免費送達（已等 5 分）")).length).toBeGreaterThan(0);
+    });
+
+    it("needs_staff shows the note and relabels the send button, which still sends", async () => {
+      vi.mocked(ipc.intakeLineStatus).mockResolvedValue(lineStatus({ outbox: [{ item_id: "1", waited_secs: 900, state: "needs_staff", channel: "line", note: "群組人數過多" }] }));
+      await openDraft();
+      fireEvent.click(await screen.findByText("壞掉了"));
+      expect((await screen.findAllByText("需人員處理：群組人數過多")).length).toBeGreaterThan(0);
+      expect(screen.queryByText(t.intake_action_send)).toBeNull();
+      fireEvent.click(await screen.findByText("立即用 push 送出（會扣額度）"));
+      await waitFor(() => expect(ipc.intakeSendReply).toHaveBeenCalledWith("1"));
+    });
+
+    it("keeps the normal send label for a draft that is not in the outbox", async () => {
+      vi.mocked(ipc.intakeLineStatus).mockResolvedValue(lineStatus());
+      await openDraft();
+      fireEvent.click(await screen.findByText("壞掉了"));
+      expect(await screen.findByText(t.intake_action_send)).toBeInTheDocument();
+    });
+  });
+
   it("does not blame the port while the settings are still unsaved", async () => {
     vi.mocked(ipc.intakeList).mockResolvedValue([]);
     vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ line_enabled: false }));
-    vi.mocked(ipc.intakeLineStatus).mockResolvedValue({ has_secret: true, has_token: true, port: 8321, listening: false });
+    vi.mocked(ipc.intakeLineStatus).mockResolvedValue({ has_secret: true, has_token: true, port: 8321, listening: false, usage: { limited: false, limit: null, used: null, pct: null, fetched_at: 0, warn: false, stop_group_push: false }, outbox: [], top_chats: [] });
     wrap();
     fireEvent.click(await screen.findByText(t.intake_settings));
     fireEvent.click(await screen.findByRole("tab", { name: new RegExp(t.intake_sec_line) }));
@@ -890,7 +994,7 @@ describe("IntakeView", () => {
   it("warns when LINE is on with a secret but the webhook server is not listening", async () => {
     vi.mocked(ipc.intakeList).mockResolvedValue([]);
     vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ line_enabled: true }));
-    vi.mocked(ipc.intakeLineStatus).mockResolvedValue({ has_secret: true, has_token: false, port: 8321, listening: false });
+    vi.mocked(ipc.intakeLineStatus).mockResolvedValue({ has_secret: true, has_token: false, port: 8321, listening: false, usage: { limited: false, limit: null, used: null, pct: null, fetched_at: 0, warn: false, stop_group_push: false }, outbox: [], top_chats: [] });
     wrap();
     fireEvent.click(await screen.findByText(t.intake_settings));
     fireEvent.click(await screen.findByRole("tab", { name: new RegExp(t.intake_sec_line) }));

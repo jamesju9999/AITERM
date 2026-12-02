@@ -95,6 +95,20 @@ export interface IntakeConfig {
   line_test_mode: boolean;
   /** LINE 群組訊息在本機保存幾天（所有專案共用；0＝不保存）。 */
   line_retention_days: number;
+  /** 免費回覆額度（replyToken）等多久還沒送出才改用 push（秒；0＝不等待）。 */
+  line_push_after_secs: number;
+  /** 群組人數超過這個數就不 push（0＝群組永不 push）。 */
+  line_group_push_max_members: number;
+  /** 本月用量到這個 % 時在畫面提醒。 */
+  line_warn_pct: number;
+  /** 本月用量到這個 % 時，群組不再 push、改由人員處理。 */
+  line_stop_group_push_pct: number;
+  /** 每個聊天室每日回覆上限（0＝不限）。 */
+  line_daily_cap_per_chat: number;
+  /** 第二期：先回「已收到」並附按鈕。 */
+  line_ack_with_button: boolean;
+  /** 略過閒聊（謝謝、OK 等）不開題。 */
+  line_skip_chitchat: boolean;
   web_mode: "off" | "local" | "lan";
   web_port: number;
   /** 各管道的處理方式。 */
@@ -171,6 +185,35 @@ export interface IntakeLineStatus {
   port: number;
   /** webhook 伺服器是否正在本機聽。 */
   listening: boolean;
+  /** 本月用量；只顯示在 AITerm 畫面，絕不送進 LINE 訊息。 */
+  usage: IntakeLineUsage;
+  /** 等待送達的回覆。 */
+  outbox: IntakeLineOutboxEntry[];
+  /** 花費最多的聊天室。 */
+  top_chats: IntakeLineTopChat[];
+}
+export interface IntakeLineUsage {
+  limited: boolean;
+  limit: number | null;
+  used: number | null;
+  pct: number | null;
+  fetched_at: number;
+  warn: boolean;
+  stop_group_push: boolean;
+}
+export interface IntakeLineOutboxEntry {
+  item_id: string;
+  waited_secs: number;
+  state: "waiting" | "needs_staff";
+  channel: string;
+  note: string;
+}
+export interface IntakeLineTopChat {
+  chat: string;
+  name: string;
+  reply: number;
+  push: number;
+  est_cost: number;
 }
 /** 最近出現、但還沒加入白名單的 LINE 來源。 */
 export interface IntakeLineUnknown {

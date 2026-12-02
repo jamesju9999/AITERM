@@ -52,6 +52,7 @@ import {
   type IntakeFolderCheck,
   type IntakeConfig,
   type IntakeLineStatus,
+  type IntakeLineOutboxEntry,
   type IntakeLineUnknown,
   type IntakeItem,
   type IntakeProject,
@@ -110,6 +111,7 @@ export function IntakeView() {
   const [loaded, setLoaded] = useState(false);
   const [choice, setChoice] = useState<string | null>(savedProject);
   const [items, setItems] = useState<IntakeItem[]>([]);
+  const [outbox, setOutbox] = useState<IntakeLineOutboxEntry[]>([]);
   const [filter, setFilter] = useState<IntakeStatus | "all">("all");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
@@ -162,6 +164,12 @@ export function IntakeView() {
       .then((v) => {
         setItems(v);
         loadOk();
+        // 只有有待寄出草稿時才需要知道哪些在等 LINE 免費送達。
+        if (v.some((i) => i.status === "draft")) {
+          intakeLineStatus().then((s) => setOutbox(s.outbox ?? [])).catch(() => setOutbox([]));
+        } else {
+          setOutbox([]);
+        }
       })
       .catch(loadFailed);
   }, [filter, projectId, loadProjects, loadFailed, loadOk]);
@@ -292,6 +300,9 @@ export function IntakeView() {
                       </span>
                       <time className="intake__time" dateTime={new Date(i.created_at * 1000).toISOString()}>{formatTime(i.created_at)}</time>
                     </span>
+                    {i.status === "draft" && outboxNote(outbox.find((o) => o.item_id === i.id), t) && (
+                      <span className="intake__meta intake__warn">{outboxNote(outbox.find((o) => o.item_id === i.id), t)}</span>
+                    )}
                     <span className="intake__subject">{i.subject || t.intake_no_subject}</span>
                     <span className="intake__sender">{t.intake_asker}：{i.sender_name ? `${i.sender_name} <${displayAddress(i.sender)}>` : displayAddress(i.sender)} · {i.sender_level === "internal" ? t.intake_level_internal : t.intake_level_external}</span>
                   </button>
@@ -301,7 +312,7 @@ export function IntakeView() {
             </ul>
             </div>
             <div className="intake__detail">
-              {selected ? <Detail key={selected.id} item={selected} run={run} projects={projects} remote={remote} /> : <p className="intake__empty">{t.intake_pick}</p>}
+              {selected ? <Detail key={selected.id} item={selected} run={run} projects={projects} remote={remote} outbox={outbox.find((o) => o.item_id === selected.id)} /> : <p className="intake__empty">{t.intake_pick}</p>}
             </div>
           </div>
         </>
@@ -527,7 +538,15 @@ function FlowBar({ item }: { item: IntakeItem }) {
   );
 }
 
-function Detail({ item, run, projects, remote }: { item: IntakeItem; run: (fn: () => Promise<unknown>) => Promise<void>; projects: IntakeProject[]; remote: IntakeRemoteStatus }) {
+/** 等待送達的回覆在畫面上的說明；不在 outbox 內就沒有。 */
+function outboxNote(o: IntakeLineOutboxEntry | undefined, t: ReturnType<typeof useLocale>["t"]): string | null {
+  if (!o) return null;
+  return o.state === "needs_staff"
+    ? t.intake_line_outbox_needs_staff.replace("{note}", o.note)
+    : t.intake_line_outbox_waiting.replace("{n}", String(Math.floor(o.waited_secs / 60)));
+}
+
+function Detail({ item, run, projects, remote, outbox }: { item: IntakeItem; run: (fn: () => Promise<unknown>) => Promise<void>; projects: IntakeProject[]; remote: IntakeRemoteStatus; outbox?: IntakeLineOutboxEntry }) {
   const { t } = useLocale();
   const [draft, setDraft] = useState(item.reply_draft ?? "");
   const [preview, setPreview] = useState(false);
@@ -563,6 +582,7 @@ function Detail({ item, run, projects, remote }: { item: IntakeItem; run: (fn: (
         </div>
       </header>
       {item.error && <div className="intake__banner">{item.error}</div>}
+      {item.status === "draft" && outboxNote(outbox, t) && <div className="intake__banner">{outboxNote(outbox, t)}</div>}
       {item.board_task_id && <div className="intake__meta">{item.route_kind?.startsWith("canvas") ? t.intake_on_canvas_note : t.intake_on_board_note}（{item.board_task_id.slice(0, 8)}）</div>}
       <Recipients item={item} />
 
@@ -669,7 +689,7 @@ function Detail({ item, run, projects, remote }: { item: IntakeItem; run: (fn: (
                 })
               }
             >
-              {t.intake_action_send}
+              {outbox?.state === "needs_staff" ? t.intake_action_send_push : t.intake_action_send}
             </button>
             <button className="aiterm-btn aiterm-btn--secondary" onClick={() => void run(() => intakeUpdateDraft(item.id, draft))}>
               {t.intake_action_save_draft}
@@ -1603,6 +1623,75 @@ function SettingsPanel({ projectId, projectName, legacySettings, remote, onError
       </label>
       {hint(t.intake_line_retention_hint)}
       <p className="intake__meta intake__hint">{t.intake_line_unknown_pointer}</p>
+        </>
+      ))}
+      {group(t.intake_grp_line_cost, (
+        <>
+      {lineStatus?.usage && (
+        <div role="group" aria-label={t.intake_line_usage_title}>
+          <p className="intake__meta">
+            {lineStatus.usage.used === null
+              ? t.intake_line_usage_unknown
+              : lineStatus.usage.limited && lineStatus.usage.limit !== null
+                ? t.intake_line_usage_limited.replace("{used}", String(lineStatus.usage.used)).replace("{limit}", String(lineStatus.usage.limit)).replace("{pct}", String(Math.round(lineStatus.usage.pct ?? 0)))
+                : t.intake_line_usage_unlimited.replace("{used}", String(lineStatus.usage.used))}
+          </p>
+          {lineStatus.usage.warn && <p className="intake__meta intake__warn">{t.intake_line_usage_warn.replace("{pct}", String(Math.round(lineStatus.usage.pct ?? 0)))}</p>}
+          {lineStatus.usage.stop_group_push && <p className="intake__meta intake__warn">{t.intake_line_usage_stop.replace("{pct}", String(Math.round(lineStatus.usage.pct ?? 0)))}</p>}
+        </div>
+      )}
+      {(lineStatus?.top_chats?.length ?? 0) > 0 && (
+        <div>
+          <h5 className="intake__meta">{t.intake_line_top_title}</h5>
+          <ol>
+            {lineStatus!.top_chats.slice(0, 5).map((c) => (
+              <li key={c.chat} className="intake__meta">
+                {t.intake_line_top_row.replace("{name}", c.name || c.chat).replace("{reply}", String(c.reply)).replace("{push}", String(c.push)).replace("{cost}", String(c.est_cost))}
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
+      <label className="intake__field">
+        {t.intake_line_push_after}
+        <input type="number" aria-label={t.intake_line_push_after} min={0} value={Math.round(cfg.line_push_after_secs / 60)}
+          onChange={(e) => set("line_push_after_secs", Math.max(0, Math.floor(Number(e.target.value)) || 0) * 60)} />
+      </label>
+      <p className="intake__meta intake__hint">{t.intake_line_push_after_hint}</p>
+      <label className="intake__field">
+        {t.intake_line_group_max}
+        <input type="number" aria-label={t.intake_line_group_max} min={0} value={cfg.line_group_push_max_members}
+          onChange={(e) => set("line_group_push_max_members", Math.max(0, Math.floor(Number(e.target.value)) || 0))} />
+      </label>
+      <p className="intake__meta intake__hint">{t.intake_line_group_max_hint}</p>
+      <label className="intake__field">
+        {t.intake_line_warn_pct}
+        <input type="number" aria-label={t.intake_line_warn_pct} min={0} max={100} value={cfg.line_warn_pct}
+          onChange={(e) => set("line_warn_pct", Math.min(100, Math.max(0, Math.floor(Number(e.target.value)) || 0)))} />
+      </label>
+      <p className="intake__meta intake__hint">{t.intake_line_warn_pct_hint}</p>
+      <label className="intake__field">
+        {t.intake_line_stop_pct}
+        <input type="number" aria-label={t.intake_line_stop_pct} min={0} max={100} value={cfg.line_stop_group_push_pct}
+          onChange={(e) => set("line_stop_group_push_pct", Math.min(100, Math.max(0, Math.floor(Number(e.target.value)) || 0)))} />
+      </label>
+      <p className="intake__meta intake__hint">{t.intake_line_stop_pct_hint}</p>
+      <label className="intake__field">
+        {t.intake_line_daily_cap}
+        <input type="number" aria-label={t.intake_line_daily_cap} min={0} value={cfg.line_daily_cap_per_chat}
+          onChange={(e) => set("line_daily_cap_per_chat", Math.max(0, Math.floor(Number(e.target.value)) || 0))} />
+      </label>
+      <p className="intake__meta intake__hint">{t.intake_line_daily_cap_hint}</p>
+      <label className="intake__field">
+        <input type="checkbox" checked={cfg.line_skip_chitchat} onChange={(e) => set("line_skip_chitchat", e.target.checked)} />
+        {t.intake_line_skip_chitchat}
+      </label>
+      <p className="intake__meta intake__hint">{t.intake_line_skip_chitchat_hint}</p>
+      <label className="intake__field">
+        <input type="checkbox" checked={cfg.line_ack_with_button} disabled onChange={() => {}} />
+        {t.intake_line_ack_button}
+      </label>
+      <p className="intake__meta intake__hint">{t.intake_line_ack_button_hint}</p>
         </>
       ))}
       {group(t.intake_grp_handling, handlingField("line", t.intake_sec_line))}
