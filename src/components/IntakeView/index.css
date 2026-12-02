@@ -327,3 +327,7 @@
 .intake__invite code { user-select: all; font-size: 13px; }
 .intake__invite-label { color: var(--text-secondary, #888); }
 .intake__detect { display: flex; flex-direction: column; gap: 6px; }
+
+/* LINE 頻道：說明文字靠左；輸入框的範例提示用較淡的灰，避免看起來像已輸入的內容 */
+.intake__line-channel-card .intake__meta, .intake__line-channel-card .intake__hint { margin-left: 0; text-align: left; }
+.intake__field input::placeholder { color: var(--text-secondary, #888); opacity: 0.6; }

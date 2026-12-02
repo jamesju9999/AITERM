@@ -1245,7 +1245,7 @@ function LineChannelCard({ ch, onChanged, onError }: { ch: IntakeLineChannel; on
   };
   const channelArg = isDefault ? undefined : ch.id;
   return (
-    <div className="intake__card" role="group" aria-label={ch.name}>
+    <div className="intake__card intake__line-channel-card" role="group" aria-label={ch.name}>
       <h5 className="intake__card-title">
         {renaming ? (
           <>
