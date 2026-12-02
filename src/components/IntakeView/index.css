@@ -331,3 +331,23 @@
 /* LINE 頻道：說明文字靠左；輸入框的範例提示用較淡的灰，避免看起來像已輸入的內容 */
 .intake__line-channel-card .intake__meta, .intake__line-channel-card .intake__hint { margin-left: 0; text-align: left; }
 .intake__field input::placeholder { color: var(--text-secondary, #888); opacity: 0.6; }
+
+/* LINE 頻道：新增面板、狀態標籤、三步驟 */
+.intake__lc-addrow { margin: 4px 0 8px; }
+.intake__lc-panel { border: 1px dashed var(--border, #333); background: transparent; margin-bottom: 10px; }
+.intake__lc-intro { margin-bottom: 8px; }
+.intake__lc-adv summary { cursor: pointer; font-size: 13px; color: var(--text-secondary, #888); margin: 4px 0; }
+.intake__line-channel-card.intake__lc-panel .intake__field { margin-left: 0; }
+.intake__lc-status { margin-left: 8px; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 500; border: 1px solid currentColor; }
+.intake__lc-status--ok { color: #4ade80; }
+.intake__lc-status--warn { color: #d97706; }
+.intake__lc-status--off { color: var(--text-secondary, #888); }
+.intake__lc-id { margin-left: 8px; font-size: 12px; font-weight: 400; color: var(--text-secondary, #888); }
+.intake__lc-steps { list-style: none; margin: 8px 0; padding: 0; display: flex; flex-direction: column; gap: 12px; }
+.intake__lc-step { display: flex; gap: 10px; align-items: flex-start; }
+.intake__lc-mark { flex: 0 0 20px; text-align: center; font-weight: 700; line-height: 20px; }
+.intake__lc-mark--done { color: #4ade80; }
+.intake__lc-mark--todo, .intake__lc-mark--arrow { color: var(--text-secondary, #888); }
+.intake__lc-step-body { flex: 1 1 auto; min-width: 0; }
+.intake__lc-step-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; margin-bottom: 4px; }
+.intake__lc-card--new { border-color: var(--accent, #a855f7); }

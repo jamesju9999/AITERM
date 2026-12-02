@@ -914,12 +914,101 @@ describe("IntakeView", () => {
       expect(screen.getAllByRole("group", { name: t.intake_line_usage_title })).toHaveLength(1);
     });
 
-    it("adds a channel with an id and a name", async () => {
-      await open([chan()]);
-      fireEvent.change(await screen.findByLabelText(t.intake_line_channel_new_id), { target: { value: "shop" } });
-      fireEvent.change(screen.getByLabelText(t.intake_line_channel_new_name), { target: { value: "分店帳號" } });
-      fireEvent.click(screen.getByRole("button", { name: t.intake_line_channel_add }));
-      await waitFor(() => expect(ipc.intakeLineChannelAdd).toHaveBeenCalledWith("shop", "分店帳號"));
+    describe("add-channel panel", () => {
+      const addBtn = () => screen.getByRole("button", { name: t.intake_line_channel_add_btn });
+      it("shows only the add button by default, and a labelled form after clicking it", async () => {
+        await open([chan()]);
+        await screen.findByRole("group", { name: "主帳號" });
+        expect(screen.queryByLabelText(t.intake_line_channel_new_name)).toBeNull();
+        fireEvent.click(addBtn());
+        expect(screen.getByLabelText(t.intake_line_channel_new_name)).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: t.intake_line_channel_create })).toBeDisabled();
+        fireEvent.click(screen.getByRole("button", { name: t.intake_line_channel_cancel }));
+        expect(screen.queryByLabelText(t.intake_line_channel_new_name)).toBeNull();
+        expect(ipc.intakeLineChannelAdd).not.toHaveBeenCalled();
+      });
+
+      it("previews the webhook path from the name and lets you type a custom id", async () => {
+        await open([chan()]);
+        fireEvent.click(await screen.findByRole("button", { name: t.intake_line_channel_add_btn }));
+        fireEvent.change(screen.getByLabelText(t.intake_line_channel_new_name), { target: { value: "Shop A" } });
+        expect(screen.getByText(t.intake_line_channel_path_preview.replace("{path}", "/line/webhook/shop-a"))).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: t.intake_line_channel_create })).toBeEnabled();
+        fireEvent.click(screen.getByText(t.intake_line_channel_advanced));
+        fireEvent.change(screen.getByLabelText(t.intake_line_channel_new_id), { target: { value: "mine" } });
+        expect(screen.getByText(t.intake_line_channel_path_preview.replace("{path}", "/line/webhook/mine"))).toBeInTheDocument();
+      });
+
+      it("creates with an auto-generated id, then closes the panel", async () => {
+        await open([chan()]);
+        fireEvent.click(await screen.findByRole("button", { name: t.intake_line_channel_add_btn }));
+        fireEvent.change(screen.getByLabelText(t.intake_line_channel_new_name), { target: { value: "Shop A" } });
+        fireEvent.click(screen.getByRole("button", { name: t.intake_line_channel_create }));
+        await waitFor(() => expect(ipc.intakeLineChannelAdd).toHaveBeenCalledWith("shop-a", "Shop A"));
+        await waitFor(() => expect(screen.queryByLabelText(t.intake_line_channel_new_name)).toBeNull());
+      });
+
+      it("creates with a custom id", async () => {
+        await open([chan()]);
+        fireEvent.click(await screen.findByRole("button", { name: t.intake_line_channel_add_btn }));
+        fireEvent.change(screen.getByLabelText(t.intake_line_channel_new_name), { target: { value: "分店帳號" } });
+        fireEvent.click(screen.getByText(t.intake_line_channel_advanced));
+        fireEvent.change(screen.getByLabelText(t.intake_line_channel_new_id), { target: { value: "shop" } });
+        fireEvent.click(screen.getByRole("button", { name: t.intake_line_channel_create }));
+        await waitFor(() => expect(ipc.intakeLineChannelAdd).toHaveBeenCalledWith("shop", "分店帳號"));
+      });
+
+      it("shows the refusal inside the panel and keeps it open", async () => {
+        vi.mocked(ipc.intakeLineChannelAdd).mockRejectedValueOnce(new Error("代號已存在"));
+        await open([chan()]);
+        fireEvent.click(await screen.findByRole("button", { name: t.intake_line_channel_add_btn }));
+        fireEvent.change(screen.getByLabelText(t.intake_line_channel_new_name), { target: { value: "Shop A" } });
+        fireEvent.click(screen.getByRole("button", { name: t.intake_line_channel_create }));
+        const panel = screen.getByRole("group", { name: t.intake_line_channel_add_btn });
+        expect(await within(panel).findByText(/代號已存在/)).toBeInTheDocument();
+        expect(screen.getByLabelText(t.intake_line_channel_new_name)).toBeInTheDocument();
+      });
+    });
+
+    describe("channel card steps and status", () => {
+      const mark = (c: ReturnType<typeof within>, step: string) => c.getByText(step).closest("li")!;
+      it("nothing done: credentials and project steps are todo, status is need-creds", async () => {
+        await open([chan(), shop({ projects: [] })]);
+        const c = await card("分店帳號");
+        expect(c.getByText(t.intake_line_channel_st_need_creds)).toBeInTheDocument();
+        expect(within(mark(c, t.intake_line_channel_step1_title)).getByLabelText(t.intake_line_channel_step_todo)).toBeInTheDocument();
+        expect(within(mark(c, t.intake_line_channel_step3_title)).getByLabelText(t.intake_line_channel_step_todo)).toBeInTheDocument();
+        expect(c.getByText(t.intake_line_channel_step3_empty)).toBeInTheDocument();
+      });
+      it("only credentials done: step 1 is done, step 3 still todo", async () => {
+        await open([chan(), shop({ has_secret: true, has_token: true, projects: [] })]);
+        const c = await card("分店帳號");
+        expect(c.getByText(t.intake_line_channel_st_ready)).toBeInTheDocument();
+        expect(within(mark(c, t.intake_line_channel_step1_title)).getByLabelText(t.intake_line_channel_step_done)).toBeInTheDocument();
+        expect(within(mark(c, t.intake_line_channel_step3_title)).getByLabelText(t.intake_line_channel_step_todo)).toBeInTheDocument();
+      });
+      it("only the secret saved is not enough for step 1", async () => {
+        await open([chan(), shop({ has_secret: true, has_token: false })]);
+        const c = await card("分店帳號");
+        expect(within(mark(c, t.intake_line_channel_step1_title)).getByLabelText(t.intake_line_channel_step_todo)).toBeInTheDocument();
+      });
+      it("everything done lists the projects; step 2 shows the path without a done mark", async () => {
+        await open([chan(), shop({ has_secret: true, has_token: true })]);
+        const c = await card("分店帳號");
+        expect(within(mark(c, t.intake_line_channel_step3_title)).getByLabelText(t.intake_line_channel_step_done)).toBeInTheDocument();
+        expect(c.getByText(/專案一/)).toBeInTheDocument();
+        expect(c.queryByText(t.intake_line_channel_step3_empty)).toBeNull();
+        const s2 = mark(c, t.intake_line_channel_step2_title);
+        expect(within(s2).getByText("/line/webhook/shop")).toBeInTheDocument();
+        expect(within(s2).queryByLabelText(t.intake_line_channel_step_done)).toBeNull();
+        expect(within(s2).queryByLabelText(t.intake_line_channel_step_todo)).toBeNull();
+      });
+      it("a disabled channel is labelled disabled", async () => {
+        await open([chan(), shop({ enabled: false, has_secret: true, has_token: true })]);
+        const c = await card("分店帳號");
+        expect(c.getByText(t.intake_line_channel_st_disabled)).toBeInTheDocument();
+        expect(c.queryByText(t.intake_line_channel_st_ready)).toBeNull();
+      });
     });
 
     it("deletes a channel after a second click", async () => {
