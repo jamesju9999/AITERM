@@ -31,6 +31,11 @@ pub async fn get_config(pool: &SqlitePool, project_id: &str) -> ConfigView {
     config.line_daily_cap_per_chat = global.line_daily_cap_per_chat;
     config.line_ack_with_button = global.line_ack_with_button;
     config.line_skip_chitchat = global.line_skip_chitchat;
+    config.teams_app_id = global.teams_app_id.clone();
+    config.teams_tenant_id = global.teams_tenant_id.clone();
+    config.teams_public_url = global.teams_public_url.clone();
+    config.teams_allowed_tenants = global.teams_allowed_tenants.clone();
+    config.teams_issuers = global.teams_issuers.clone();
     ConfigView {
         saved: config::exists(pool, project_id).await,
         telegram_default: !project_id.is_empty() && global.telegram_default_project == project_id,
@@ -82,6 +87,11 @@ pub async fn set_config(pool: &SqlitePool, project_id: &str, config: Config, tel
     global.line_daily_cap_per_chat = config.line_daily_cap_per_chat;
     global.line_ack_with_button = config.line_ack_with_button;
     global.line_skip_chitchat = config.line_skip_chitchat;
+    global.teams_app_id = config.teams_app_id.trim().to_string();
+    global.teams_tenant_id = config.teams_tenant_id.trim().to_string();
+    global.teams_public_url = config.teams_public_url.trim().to_string();
+    global.teams_allowed_tenants = config::clean_paths(&config.teams_allowed_tenants);
+    global.teams_issuers = config::clean_paths(&config.teams_issuers);
     if telegram_default && !project_id.is_empty() {
         global.telegram_default_project = project_id.to_string();
     } else if global.telegram_default_project == project_id {
@@ -177,6 +187,31 @@ mod tests {
         assert_eq!((c.line_ack_with_button, c.line_skip_chitchat), (true, false));
         let g = config::load_global(&p).await;
         assert_eq!((g.line_push_after_secs, g.line_daily_cap_per_chat, g.line_ack_with_button, g.line_skip_chitchat), (120, 12, true, false));
+    }
+
+    #[tokio::test]
+    async fn teams_global_fields_go_through_the_global_config_but_teams_enabled_stays_per_project() {
+        let p = pool().await;
+        let cfg = Config {
+            teams_enabled: true,
+            teams_app_id: "app-1".into(),
+            teams_tenant_id: "tid-1".into(),
+            teams_public_url: "https://bot.example.com".into(),
+            teams_allowed_tenants: vec!["tid-1".into(), "tid-2".into()],
+            teams_issuers: vec!["https://api.botframework.com".into(), "https://sts.windows.net/tid-1/".into()],
+            ..Config::default()
+        };
+        set_config(&p, "p1", cfg, false, &[("p1".into(), "甲".into())]).await.unwrap();
+        let g = config::load_global(&p).await;
+        assert_eq!((g.teams_app_id.as_str(), g.teams_tenant_id.as_str(), g.teams_public_url.as_str()), ("app-1", "tid-1", "https://bot.example.com"));
+        assert_eq!(g.teams_allowed_tenants, vec!["tid-1".to_string(), "tid-2".to_string()]);
+        assert_eq!(g.teams_issuers.len(), 2);
+        // 另一個專案讀到共用值，但 teams_enabled 是各專案自己的
+        let c = get_config(&p, "p2").await.config;
+        assert_eq!((c.teams_app_id.as_str(), c.teams_tenant_id.as_str(), c.teams_public_url.as_str()), ("app-1", "tid-1", "https://bot.example.com"));
+        assert_eq!((c.teams_allowed_tenants.len(), c.teams_issuers.len()), (2, 2));
+        assert!(!c.teams_enabled);
+        assert!(get_config(&p, "p1").await.config.teams_enabled);
     }
 
     #[tokio::test]

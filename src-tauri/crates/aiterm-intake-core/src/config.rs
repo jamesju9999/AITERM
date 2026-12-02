@@ -44,11 +44,13 @@ pub struct ChannelHandling {
     pub telegram: Handling,
     pub line: Handling,
     pub web: Handling,
+    /// Teams 機器人：與 LINE 一樣預設只診斷。
+    pub teams: Handling,
 }
 
 impl Default for ChannelHandling {
     fn default() -> Self {
-        Self { email: Handling::Edit, telegram: Handling::Edit, line: Handling::Diagnose, web: Handling::Edit }
+        Self { email: Handling::Edit, telegram: Handling::Edit, line: Handling::Diagnose, web: Handling::Edit, teams: Handling::Diagnose }
     }
 }
 
@@ -141,6 +143,17 @@ pub struct Config {
     pub line_ack_with_button: bool,
     /// 略過不需要回覆的閒聊。
     pub line_skip_chitchat: bool,
+    /// 是否接收 Teams 機器人來的問題（每專案）。
+    pub teams_enabled: bool,
+    /// 以下 Teams 欄位是全域設定的鏡像（存在 `GlobalConfig`，讀寫時由 `ops` 同步）。client secret 不在這裡，在祕密庫。
+    pub teams_app_id: String,
+    pub teams_tenant_id: String,
+    /// 使用者填的公開網址（畫面用它組出 messaging endpoint `…/teams/messages`）。
+    pub teams_public_url: String,
+    /// 允許的租戶；空＝只允許 `teams_tenant_id`。
+    pub teams_allowed_tenants: Vec<String>,
+    /// 允許的入站 JWT `iss`。單租戶 Bot 的真實 issuer 官方未列，需實機確認後可在此加入。
+    pub teams_issuers: Vec<String>,
     pub web_mode: WebMode,
     pub web_port: u16,
     /// 各管道的處理方式（只診斷／可改檔案）。
@@ -185,6 +198,12 @@ impl Default for Config {
             line_daily_cap_per_chat: 30,
             line_ack_with_button: false,
             line_skip_chitchat: true,
+            teams_enabled: false,
+            teams_app_id: String::new(),
+            teams_tenant_id: String::new(),
+            teams_public_url: String::new(),
+            teams_allowed_tenants: Vec::new(),
+            teams_issuers: default_teams_issuers(),
             web_mode: WebMode::Off,
             web_port: 8320,
             channel_handling: ChannelHandling::default(),
@@ -211,6 +230,7 @@ impl Config {
             "telegram" => h.telegram,
             "line" => h.line,
             "web" => h.web,
+            "teams" => h.teams,
             _ => Handling::Edit,
         }
     }
@@ -263,6 +283,19 @@ pub struct GlobalConfig {
     pub line_skip_chitchat: bool,
     /// 主人用 `/ask 問題` 而沒指定專案時，問題進哪個專案（空＝只有一個已啟用 Telegram 的專案時用它）。
     pub telegram_default_project: String,
+    /// Teams Bot 的 App ID、租戶 ID（client secret 在祕密庫，鍵 `teams_bot_secret`）。
+    pub teams_app_id: String,
+    pub teams_tenant_id: String,
+    /// 使用者填的公開網址，用來顯示 messaging endpoint。
+    pub teams_public_url: String,
+    /// 允許的租戶；空＝只允許 `teams_tenant_id`。
+    pub teams_allowed_tenants: Vec<String>,
+    /// 允許的入站 JWT `iss`；預設只有 `https://api.botframework.com`。
+    pub teams_issuers: Vec<String>,
+}
+
+pub fn default_teams_issuers() -> Vec<String> {
+    vec![crate::teams_auth::DEFAULT_ISSUER.to_string()]
 }
 
 impl Default for GlobalConfig {
@@ -279,6 +312,11 @@ impl Default for GlobalConfig {
             line_ack_with_button: false,
             line_skip_chitchat: true,
             telegram_default_project: String::new(),
+            teams_app_id: String::new(),
+            teams_tenant_id: String::new(),
+            teams_public_url: String::new(),
+            teams_allowed_tenants: Vec::new(),
+            teams_issuers: default_teams_issuers(),
         }
     }
 }
@@ -356,6 +394,37 @@ mod tests {
         let cc = Config { line_push_after_secs: 1, line_ack_with_button: true, line_skip_chitchat: false, ..Config::default() };
         let back: Config = serde_json::from_str(&serde_json::to_string(&cc).unwrap()).unwrap();
         assert_eq!((back.line_push_after_secs, back.line_ack_with_button, back.line_skip_chitchat), (1, true, false));
+    }
+
+    #[test]
+    fn old_settings_without_teams_fields_load_with_defaults_and_round_trip() {
+        let g: GlobalConfig = serde_json::from_str(r#"{"web_port":8320,"line_port":8321}"#).unwrap();
+        assert_eq!((g.teams_app_id.as_str(), g.teams_tenant_id.as_str(), g.teams_public_url.as_str()), ("", "", ""));
+        assert!(g.teams_allowed_tenants.is_empty());
+        assert_eq!(g.teams_issuers, vec!["https://api.botframework.com".to_string()]);
+        let c: Config = serde_json::from_str(r#"{"enabled":true,"line_enabled":true}"#).unwrap();
+        assert!(!c.teams_enabled);
+        assert_eq!(c.channel_handling.teams, Handling::Diagnose);
+        assert_eq!(c.handling("teams"), Handling::Diagnose, "Teams 預設只診斷（與 LINE 相同）");
+        let partial: Config = serde_json::from_str(r#"{"channel_handling":{"line":"edit"}}"#).unwrap();
+        assert_eq!(partial.handling("teams"), Handling::Diagnose, "舊的 channel_handling 沒有 teams 欄位仍可讀");
+
+        let custom = GlobalConfig {
+            teams_app_id: "app".into(),
+            teams_tenant_id: "tid".into(),
+            teams_public_url: "https://x.ngrok.app".into(),
+            teams_allowed_tenants: vec!["tid".into(), "tid2".into()],
+            teams_issuers: vec!["https://sts.windows.net/tid/".into()],
+            ..GlobalConfig::default()
+        };
+        let back: GlobalConfig = serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
+        assert_eq!(
+            (back.teams_app_id, back.teams_tenant_id, back.teams_public_url, back.teams_allowed_tenants, back.teams_issuers),
+            ("app".into(), "tid".into(), "https://x.ngrok.app".into(), vec!["tid".to_string(), "tid2".to_string()], vec!["https://sts.windows.net/tid/".to_string()])
+        );
+        let cc = Config { teams_enabled: true, channel_handling: ChannelHandling { teams: Handling::Edit, ..ChannelHandling::default() }, ..Config::default() };
+        let back: Config = serde_json::from_str(&serde_json::to_string(&cc).unwrap()).unwrap();
+        assert_eq!((back.teams_enabled, back.handling("teams")), (true, Handling::Edit));
     }
 
     #[test]
