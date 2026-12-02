@@ -31,6 +31,9 @@ pub struct LineState {
     /// 查成員／群組名稱用的 Channel access token（沒有就只用簡短編號）。
     pub token: Option<String>,
     pub api_base: String,
+    /// 送出用的 LINE API（沒設憑證時是永遠失敗的實作；見 `line_delivery::api_for`）。
+    /// 政策不放在這裡：每次事件都從全域設定讀最新的，改設定不必重啟 webhook。
+    pub api: Arc<dyn crate::line_delivery::LineApi>,
     pub candidates: Box<dyn Fn() -> Candidates + Send + Sync>,
     pub on_change: Box<dyn Fn() + Send + Sync>,
 }
@@ -61,9 +64,12 @@ async fn webhook(State(st): State<Arc<LineState>>, headers: HeaderMap, body: Byt
 /// 逐則處理；有新題目或有變動（存了群組訊息）回 `true`。
 async fn handle(st: &LineState, cands: &[Candidate], parsed: line_source::Parsed) -> Result<bool, sqlx::Error> {
     let now = chrono::Utc::now().timestamp();
-    let retention = crate::config::load_global(&st.pool).await.line_retention_days;
+    let global = crate::config::load_global(&st.pool).await;
+    let retention = global.line_retention_days;
+    let policy = crate::line_delivery::Policy::from(&global);
     let mut changed = false;
     for ev in parsed.messages {
+        let mut token_chat = None;
         let result = match &ev.chat {
             Some(chat) => {
                 let key = line_source::sender_key(chat);
@@ -74,6 +80,7 @@ async fn handle(st: &LineState, cands: &[Candidate], parsed: line_source::Parsed
                 }
                 let name = member_name(st, chat, &ev.user_id).await;
                 let group_name = chat_name(st, chat).await;
+                token_chat = Some(key);
                 let m = GroupMsg { chat, user_id: &ev.user_id, name: &name, message_id: &ev.message_id, text: &ev.text, ts: ev.ts, mentioned: ev.mentioned };
                 line_source::route_group(&st.pool, cands, &m, &group_name, retention, now, &st.attach_root).await?
             }
@@ -81,11 +88,25 @@ async fn handle(st: &LineState, cands: &[Candidate], parsed: line_source::Parsed
                 let r = line_source::route(&st.pool, cands, &ev.user_id, &ev.message_id, &ev.text, &st.attach_root).await?;
                 if r == Ingested::Dropped("not_allowed") {
                     note_unknown(st, &ev.user_id, "user", now).await?;
+                } else {
+                    token_chat = Some(line_source::sender_key(&ev.user_id));
                 }
                 r
             }
         };
         changed |= matches!(result, Ingested::Queued(_) | Ingested::Dropped("recorded"));
+        // 先路由、再記 token 並沖刷：同一則事件的 token 也能送出「剛好已有草稿」的回覆。
+        // 沒設憑證就只記錄不沖刷（沖刷只會白白用掉 token 與重試次數）。
+        if let (Some(chat), Some(token)) = (token_chat, ev.reply_token.as_deref()) {
+            line_store::put_token(&st.pool, &chat, token, now).await?;
+            if st.token.is_some() {
+                let ctx = crate::line_delivery::Ctx { pool: &st.pool, api: st.api.as_ref(), policy: &policy, usage_pct: None, now };
+                match crate::line_delivery::flush_chat(&ctx, &chat).await {
+                    Ok(sent) => changed |= !sent.is_empty(),
+                    Err(e) => log::warn!("intake: LINE 沖刷待送回覆失敗：{e}"),
+                }
+            }
+        }
     }
     for chat in parsed.joined {
         if !line_source::is_whitelisted(&st.pool, cands, &line_source::sender_key(&chat)).await? {
@@ -94,6 +115,7 @@ async fn handle(st: &LineState, cands: &[Candidate], parsed: line_source::Parsed
     }
     // 保存期限到了就刪（保存天數 0＝不保存）。
     line_store::purge_expired(&st.pool, retention, now).await?;
+    line_store::purge_tokens(&st.pool, now, 300).await?;
     Ok(changed)
 }
 
@@ -244,6 +266,7 @@ mod tests {
             pool: pool.clone(),
             secret: SECRET.into(),
             attach_root: std::env::temp_dir().join("aiterm-line-test"),
+            api: crate::line_delivery::api_for(&api_base, token.as_deref()),
             token,
             api_base,
             candidates: Box::new(|| Box::pin(async { vec![Candidate { id: String::new(), name: String::new(), cfg: Config { line_enabled: true, ..Config::default() } }] })),
@@ -456,5 +479,84 @@ mod tests {
         signed(&r, &group_text("1", "請看", false)).await;
         let m = line_store::get_by_msg_id(&pool, &gkey(), "1").await.unwrap().unwrap();
         assert_eq!(m.name, "成員222b");
+    }
+
+    // ───────── 省費：記錄 replyToken 並沖刷 ─────────
+
+    fn text_event_with_token(id: &str, text: &str, reply_token: &str) -> String {
+        format!(r#"{{"events":[{{"type":"message","replyToken":"{reply_token}","source":{{"type":"user","userId":"{UID}"}},"message":{{"type":"text","id":"{id}","text":"{text}"}}}}]}}"#)
+    }
+    fn ukey() -> String {
+        line_source::sender_key(UID)
+    }
+    /// 建一個待寄出的 LINE 草稿並用 enqueue 讓它進 outbox（沒有 token → Queued）。
+    async fn queue_draft(pool: &SqlitePool, id: &str, chat: &str, api_base: &str) {
+        store::insert_item(pool, store::NewItem { project_id: "", id: Some(id), source: "line", sender: chat, level: Level::External, subject: "s", body: "b", message_id: id, status: store::PENDING }).await.unwrap().unwrap();
+        sqlx::query("UPDATE intake_items SET status = ? WHERE id = ?").bind(store::DRAFT).bind(id).execute(pool).await.unwrap();
+        let api = crate::line_delivery::api_for(api_base, Some("tok"));
+        let policy = crate::line_delivery::Policy::from(&crate::config::load_global(pool).await);
+        let ctx = crate::line_delivery::Ctx { pool, api: api.as_ref(), policy: &policy, usage_pct: None, now: chrono::Utc::now().timestamp() };
+        assert_eq!(crate::line_delivery::enqueue(&ctx, id, chat, "答案").await.unwrap(), crate::line_delivery::Outcome::Queued);
+    }
+
+    #[tokio::test]
+    async fn a_webhook_with_a_reply_token_flushes_waiting_replies_for_free() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/v2/bot/message/reply")).and(header("authorization", "Bearer tok"))
+            .and(body_partial_json(serde_json::json!({ "replyToken": "rt-1", "messages": [{ "type": "text", "text": "答案" }] })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({}))).expect(1).mount(&server).await;
+        let (r, pool, changes) = app_with(Some("tok".into()), server.uri()).await;
+        queue_draft(&pool, "old", &ukey(), &server.uri()).await;
+        let body = text_event_with_token("1", "再問一個", "rt-1");
+        assert_eq!(signed(&r, &body).await, StatusCode::OK);
+        assert_eq!(store::get_item(&pool, "old").await.unwrap().unwrap().status, store::DONE);
+        assert!(line_store::outbox_get(&pool, "old").await.unwrap().is_none());
+        assert!(changes.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[tokio::test]
+    async fn tokens_are_recorded_for_allowlisted_chats_only() {
+        let (r, pool, _) = app().await;
+        // 白名單外的群組：不記 token。
+        assert_eq!(signed(&r, &group_text_with_token("1", "hi", "rt-out")).await, StatusCode::OK);
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM line_tokens").fetch_one(&pool).await.unwrap();
+        assert_eq!(n, 0);
+        // 白名單內的群組與一對一：記下。
+        allow_group(&pool).await;
+        assert_eq!(signed(&r, &group_text_with_token("2", "hi", "rt-grp")).await, StatusCode::OK);
+        assert_eq!(signed(&r, &text_event_with_token("3", "hi", "rt-dm")).await, StatusCode::OK);
+        let mut chats: Vec<String> = sqlx::query_scalar("SELECT chat FROM line_tokens").fetch_all(&pool).await.unwrap();
+        chats.sort();
+        let mut want = vec![ukey(), gkey()];
+        want.sort();
+        assert_eq!(chats, want);
+    }
+
+    #[tokio::test]
+    async fn a_stranger_dm_does_not_leave_a_token_and_bad_signatures_still_401() {
+        let (r, pool, _) = app().await;
+        let stranger = text_event_with_token("2", "hi", "rt-x").replace(UID, "Uffffffffffffffffffffffffffffffff");
+        assert_eq!(signed(&r, &stranger).await, StatusCode::OK);
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM line_tokens").fetch_one(&pool).await.unwrap();
+        assert_eq!(n, 0);
+        let body = text_event_with_token("1", "hi", "rt-y");
+        assert_eq!(post_hook(&r, &body, Some(&sign("wrong", body.as_bytes()))).await, StatusCode::UNAUTHORIZED);
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM line_tokens").fetch_one(&pool).await.unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
+    async fn without_credentials_the_webhook_still_answers_200_and_keeps_the_queue_intact() {
+        let (r, pool, _) = app().await; // token = None
+        queue_draft(&pool, "old", &ukey(), "http://127.0.0.1:1").await;
+        assert_eq!(signed(&r, &text_event_with_token("1", "hi", "rt-1")).await, StatusCode::OK);
+        assert_eq!(store::get_item(&pool, "old").await.unwrap().unwrap().status, store::DRAFT);
+        let row = line_store::outbox_get(&pool, "old").await.unwrap().unwrap();
+        assert_eq!((row.state.as_str(), row.tries), ("waiting", 0), "沒憑證不該消耗重試次數");
+    }
+
+    fn group_text_with_token(id: &str, text: &str, reply_token: &str) -> String {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        format!(r#"{{"events":[{{"type":"message","replyToken":"{reply_token}","timestamp":{now_ms},"source":{{"type":"group","groupId":"{GROUP}","userId":"{MEMBER}"}},"message":{{"type":"text","id":"{id}","text":"{text}"}}}}]}}"#)
     }
 }

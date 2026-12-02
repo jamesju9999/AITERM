@@ -135,12 +135,15 @@ pub async fn reload(st: &Arc<AppState>) {
         }
     };
     let (for_cands, for_change) = (st.clone(), st.clone());
+    let line_token = secret(st, LINE_TOKEN_ID);
+    let line_base = st.line_api_base.lock().clone();
     let state = Arc::new(LineState {
         pool: st.pools.intake.clone(),
         secret: secret_value,
         attach_root: st.data_dir.join("attachments"),
-        token: secret(st, LINE_TOKEN_ID),
-        api_base: st.line_api_base.lock().clone(),
+        api: aiterm_intake_core::line_delivery::api_for(&line_base, line_token.as_deref()),
+        token: line_token,
+        api_base: line_base,
         candidates: Box::new(move || {
             let st = for_cands.clone();
             Box::pin(async move { candidates(&st).await })

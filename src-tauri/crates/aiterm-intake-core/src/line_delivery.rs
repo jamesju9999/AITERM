@@ -80,6 +80,38 @@ pub enum PushDecision {
     NeedsStaff(String),
 }
 
+/// 沒設憑證時用的實作：所有呼叫都失敗（不 panic）。
+pub struct NoCredentialsApi;
+
+const NO_CREDENTIALS: &str = "尚未設定 LINE 的 Channel access token";
+
+#[async_trait::async_trait]
+impl LineApi for NoCredentialsApi {
+    async fn reply(&self, _token: &str, _texts: &[String]) -> Result<(), ReplyError> {
+        Err(ReplyError::Other(NO_CREDENTIALS.into()))
+    }
+    async fn push(&self, _to: &str, _texts: &[String]) -> Result<(), String> {
+        Err(NO_CREDENTIALS.into())
+    }
+    async fn member_count(&self, _chat_id: &str) -> Option<u32> {
+        None
+    }
+    async fn quota(&self) -> Option<Quota> {
+        None
+    }
+    async fn consumption(&self) -> Option<u64> {
+        None
+    }
+}
+
+/// 依憑證有無組出 API：有憑證用 HTTP，沒有就用永遠失敗的實作。
+pub fn api_for(base: &str, token: Option<&str>) -> std::sync::Arc<dyn LineApi> {
+    match token.filter(|t| !t.trim().is_empty()) {
+        Some(t) => std::sync::Arc::new(HttpLineApi { base: base.to_string(), token: t.to_string() }),
+        None => std::sync::Arc::new(NoCredentialsApi),
+    }
+}
+
 pub struct HttpLineApi {
     pub base: String,
     pub token: String,

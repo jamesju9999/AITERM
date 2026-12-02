@@ -58,11 +58,13 @@ pub async fn restart<R: Runtime>(app: &AppHandle<R>) {
         }
     };
     let (a_cands, a_change) = (app.clone(), app.clone());
+    let line_token = secret_of(app, LINE_TOKEN_ID);
     let st = Arc::new(LineState {
         pool: db.pool.clone(),
         secret,
         attach_root: attach::root(),
-        token: secret_of(app, LINE_TOKEN_ID),
+        api: aiterm_intake_core::line_delivery::api_for(API_BASE, line_token.as_deref()),
+        token: line_token,
         api_base: API_BASE.to_string(),
         candidates: Box::new(move || {
             let app = a_cands.clone();
