@@ -76,6 +76,8 @@ pub struct Incoming {
     pub ts: i64,
     /// 這則有 @ 到官方帳號。
     pub mentioned: bool,
+    /// 這個事件的 replyToken（可免費回覆一次，約 1 分鐘內有效）；沒有或空字串為 `None`。
+    pub reply_token: Option<String>,
 }
 
 /// 解析結果：文字訊息，以及機器人被拉進哪些群組／聊天室。
@@ -100,6 +102,8 @@ struct Event {
     /// 毫秒。
     #[serde(default)]
     timestamp: i64,
+    #[serde(rename = "replyToken", default)]
+    reply_token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -161,6 +165,7 @@ pub fn parse_webhook(body: &[u8]) -> Parsed {
         let Some(text) = msg.text else { continue };
         let ts = if e.timestamp > 0 { e.timestamp / 1000 } else { chrono::Utc::now().timestamp() };
         let mentioned = msg.mention.is_some_and(|m| m.mentionees.iter().any(|x| x.is_self));
+        let reply_token = e.reply_token.filter(|t| !t.is_empty());
         if in_chat {
             let Some(chat) = chat else { continue };
             // 群組裡的 userId 可能沒有；有的話要合法。
@@ -169,10 +174,10 @@ pub fn parse_webhook(body: &[u8]) -> Parsed {
                 Some(_) => continue,
                 None => String::new(),
             };
-            out.messages.push(Incoming { user_id, chat: Some(chat), message_id: msg.id, text, ts, mentioned });
+            out.messages.push(Incoming { user_id, chat: Some(chat), message_id: msg.id, text, ts, mentioned, reply_token });
         } else if src.kind == "user" {
             let Some(user_id) = src.user_id.filter(|u| valid_user_id(u)) else { continue };
-            out.messages.push(Incoming { user_id, chat: None, message_id: msg.id, text, ts, mentioned: false });
+            out.messages.push(Incoming { user_id, chat: None, message_id: msg.id, text, ts, mentioned: false, reply_token });
         }
     }
     out
@@ -475,6 +480,32 @@ mod tests {
     use sqlx::sqlite::SqlitePoolOptions;
 
     const UID: &str = "U0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn parse_webhook_keeps_the_reply_token_of_message_events() {
+        let body = br#"{"destination":"Uxxxxxxxxxx","events":[
+          {"type":"message","mode":"active","timestamp":1462629479859,
+           "source":{"type":"user","userId":"U4af4980629abcdef0123456789abcdef"},
+           "webhookEventId":"01FZ74A0TDDPYRVKNK77XKC3ZR","deliveryContext":{"isRedelivery":false},
+           "replyToken":"nHuyWiB7yP5Zw52FIkcQobQuGDXCTA",
+           "message":{"id":"444573844083572737","type":"text","text":"hi"}},
+          {"type":"message","timestamp":1462629479860,
+           "source":{"type":"group","groupId":"Cb345e5d492c48c02a3eaa279924c52d2","userId":"U4af4980629abcdef0123456789abcdef"},
+           "replyToken":"0f3779fba3b349968c5d07db31eab56f",
+           "message":{"id":"444573844083572738","type":"text","text":"group hi"}}]}"#;
+        let p = parse_webhook(body);
+        assert_eq!(p.messages.len(), 2);
+        assert_eq!(p.messages[0].reply_token.as_deref(), Some("nHuyWiB7yP5Zw52FIkcQobQuGDXCTA"));
+        assert_eq!(p.messages[1].reply_token.as_deref(), Some("0f3779fba3b349968c5d07db31eab56f"));
+    }
+
+    #[test]
+    fn a_missing_or_empty_reply_token_becomes_none() {
+        let body = br#"{"events":[{"type":"message","timestamp":1,"replyToken":"",
+          "source":{"type":"user","userId":"U4af4980629abcdef0123456789abcdef"},
+          "message":{"id":"1","type":"text","text":"x"}}]}"#;
+        assert_eq!(parse_webhook(body).messages[0].reply_token, None);
+    }
 
     async fn pool() -> SqlitePool {
         let p = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
