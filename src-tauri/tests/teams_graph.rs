@@ -1,4 +1,4 @@
-use aiterm_lib::teams::graph::{GraphClient, GraphError, MessageFilter};
+use aiterm_lib::teams::graph::{GraphClient, GraphError};
 use serde_json::json;
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -38,20 +38,69 @@ async fn follows_next_link_for_root_messages() {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": [msg("2")]})))
         .mount(&server).await;
     let g = GraphClient::new(&server.uri(), "tok");
-    let roots = g.list_root_messages("t", "c", MessageFilter::All).await.unwrap();
-    assert_eq!(roots.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["1", "2"]);
+    let mut pager = g.root_pager("t", "c");
+    let mut ids = vec![];
+    while let Some(p) = pager.next_page().await.unwrap() {
+        ids.extend(p.into_iter().map(|m| m.id));
+    }
+    assert_eq!(ids, vec!["1", "2"]);
 }
 
 #[tokio::test]
-async fn modified_since_sends_filter_and_orderby() {
+async fn root_pager_requests_top_and_expand_only() {
     let server = MockServer::start().await;
+    let next = format!("{}/page2", server.uri());
     Mock::given(method("GET")).and(path("/teams/t/channels/c/messages"))
-        .and(query_param("$filter", "lastModifiedDateTime gt 2026-11-01T00:00:00.000Z"))
-        .and(query_param("$orderby", "lastModifiedDateTime desc"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": []})))
+        .and(query_param("$top", "50")).and(query_param("$expand", "replies"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"value": [msg("1")], "@odata.nextLink": next})))
         .expect(1).mount(&server).await;
+    Mock::given(method("GET")).and(path("/page2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": [msg("2")]})))
+        .mount(&server).await;
     let g = GraphClient::new(&server.uri(), "tok");
-    g.list_root_messages("t", "c", MessageFilter::ModifiedSince("2026-11-01T00:00:00.000Z")).await.unwrap();
+    let mut pager = g.root_pager("t", "c");
+    while pager.next_page().await.unwrap().is_some() {}
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 2);
+    for r in &reqs {
+        let q = r.url.query().unwrap_or("");
+        assert!(!q.contains("filter") && !q.contains("orderby"), "不支援的參數：{q}");
+    }
+}
+
+#[tokio::test]
+async fn message_deserializes_inline_replies_and_overflow_link() {
+    let server = MockServer::start().await;
+    let mut m = msg("1");
+    let mut r1 = msg("r1");
+    r1["lastModifiedDateTime"] = json!("2026-11-02T10:00:00Z");
+    let mut r2 = msg("r2");
+    r2["lastModifiedDateTime"] = json!("2026-11-02T10:00:00.500Z");
+    m["replies"] = json!([r1, r2]);
+    m["replies@odata.nextLink"] = json!(format!("{}/more", server.uri()));
+    let parsed: aiterm_lib::teams::graph::GraphMessage = serde_json::from_value(m).unwrap();
+    assert_eq!(parsed.replies.len(), 2);
+    assert!(parsed.replies_next_link.is_some());
+    let want: chrono::DateTime<chrono::Utc> = "2026-11-02T10:00:00.500Z".parse().unwrap();
+    assert_eq!(parsed.chain_last_modified(), want);
+    // 無回覆時用自己的時間
+    let plain: aiterm_lib::teams::graph::GraphMessage = serde_json::from_value(msg("9")).unwrap();
+    assert!(plain.replies.is_empty() && plain.replies_next_link.is_none());
+    let own: chrono::DateTime<chrono::Utc> = "2026-11-01T10:00:00Z".parse().unwrap();
+    assert_eq!(plain.chain_last_modified(), own);
+}
+
+#[tokio::test]
+async fn fetch_remaining_replies_follows_pages_and_rejects_foreign_host() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET")).and(path("/more"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": [msg("r1"), msg("r2")]})))
+        .mount(&server).await;
+    let g = GraphClient::new(&server.uri(), "tok");
+    let got = g.fetch_remaining_replies(&format!("{}/more", server.uri())).await.unwrap();
+    assert_eq!(got.len(), 2);
+    assert!(g.fetch_remaining_replies("http://evil.example.invalid/x").await.is_err());
 }
 
 #[tokio::test]
@@ -153,7 +202,7 @@ async fn root_pager_yields_pages_in_order_then_none() {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": [msg("2")]})))
         .mount(&server).await;
     let g = GraphClient::new(&server.uri(), "tok");
-    let mut pager = g.root_pager("t", "c", MessageFilter::All);
+    let mut pager = g.root_pager("t", "c");
     let ids = |p: Vec<aiterm_lib::teams::graph::GraphMessage>| p.into_iter().map(|m| m.id).collect::<Vec<_>>();
     assert_eq!(ids(pager.next_page().await.unwrap().unwrap()), vec!["1"]);
     assert_eq!(ids(pager.next_page().await.unwrap().unwrap()), vec!["2"]);

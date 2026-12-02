@@ -5,20 +5,21 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 
 use crate::config::TeamsChannelSel;
-use crate::teams::graph::{GraphClient, GraphError, GraphMessage, MessageFilter};
+use crate::teams::graph::{GraphClient, GraphError, GraphMessage};
 use crate::teams::render::{render_thread, AttachmentOutcomes, ThreadCtx};
 use crate::teams::sanitize::sanitize_component;
 use crate::teams::state::ChannelState;
 
-pub const RESCAN_DAYS: i64 = 14;
+/// Graph 依「整條回覆鏈的最後修改時間」由新到舊排序；連續遇到這麼多條不比截止時間新的串，就確定已越過邊界。
+/// 留餘裕是因為我們算出的 chain 與 Graph 內部排序依據可能有細微出入。
+const STOP_AFTER_OLDER: usize = 20;
 
 #[derive(Debug, Clone)]
 pub struct ExportOptions {
     pub include_attachments: bool,
     /// true = 忽略游標，整個頻道重抓。
     pub full: bool,
-    pub rescan_days: i64,
-    /// 只在「完整同步或沒有游標」時生效：只抓最近 N 個月（以 30 天計）建立的討論串。None = 全部歷史。
+    /// 只在「完整同步或沒有游標」時生效：只抓最近 N 個月（以 30 天計）內有動靜的討論串。None = 全部歷史。
     pub since_months: Option<u32>,
 }
 
@@ -90,7 +91,11 @@ async fn process_thread(
 ) -> Result<ThreadOutcome, GraphError> {
     let ctx = ThreadCtx { team: &sel.team_name, channel: &sel.channel_name };
     let mut out = ThreadOutcome::default();
-    let replies = graph.list_replies(&sel.team_id, &sel.channel_id, &root.id).await?;
+    // 回覆已隨根訊息內嵌；超過上限時 Graph 會帶 replies@odata.nextLink，補抓其餘。
+    let mut replies = root.replies.clone();
+    if let Some(link) = root.replies_next_link.as_deref() {
+        replies.extend(graph.fetch_remaining_replies(link).await?);
+    }
 
     // 先用不含附件結果的渲染取得標題，決定檔名（含附件資料夾名稱）。
     let Some(probe) = render_thread(&ctx, root, &replies, &HashMap::new()) else { return Ok(out) };
@@ -167,65 +172,72 @@ pub async fn export_channel(
         .join(sanitize_component(&sel.channel_name, 60));
     std::fs::create_dir_all(&dir).map_err(io_err)?;
 
-    let fmt = |t: DateTime<Utc>| t.to_rfc3339_opts(SecondsFormat::Millis, true);
-    let since = if opts.full { None } else { state.last_synced.clone() };
-    // 依序處理的 pager；增量模式有兩個（修改過的＋近期建立的），以 id 去重。
-    let mut pagers = Vec::new();
-    match since.as_deref() {
-        Some(ts) => {
-            pagers.push(graph.root_pager(&sel.team_id, &sel.channel_id, MessageFilter::ModifiedSince(ts)));
-            // 回覆不一定會推進根訊息的 lastModifiedDateTime，所以近期建立的討論串一律重看。
-            let start = fmt(now - Duration::days(opts.rescan_days));
-            pagers.push(graph.root_pager(&sel.team_id, &sel.channel_id, MessageFilter::CreatedSince(&start)));
-        }
-        None => match opts.since_months {
-            Some(m) => {
-                let floor = fmt(now - Duration::days(30 * m as i64));
-                pagers.push(graph.root_pager(&sel.team_id, &sel.channel_id, MessageFilter::CreatedSince(&floor)));
-            }
-            None => pagers.push(graph.root_pager(&sel.team_id, &sel.channel_id, MessageFilter::All)),
-        },
-    }
+    // 截止時間：增量用游標；沒有游標則看 since_months；都沒有 = 全部歷史。
+    let prior_cursor: Option<DateTime<Utc>> = state.last_synced.as_deref().and_then(|s| {
+        DateTime::parse_from_rfc3339(s).map(|t| t.with_timezone(&Utc)).map_err(|e| log::warn!("Teams 游標無法解析「{s}」：{e}，改做完整同步")).ok()
+    });
+    let cutoff: Option<DateTime<Utc>> = match (opts.full, prior_cursor, opts.since_months) {
+        (false, Some(c), _) => Some(c),
+        (_, _, Some(m)) => Some(now - Duration::days(30 * m as i64)),
+        _ => None,
+    };
 
+    // Graph 的「列出頻道訊息」依回覆鏈最後修改時間由新到舊排序，且不支援 $filter／$orderby，
+    // 所以只能自己翻頁、遇到連續一批舊串就停。
+    let mut pager = graph.root_pager(&sel.team_id, &sel.channel_id);
     let mut report = ChannelReport::default();
-    let mut max_modified = state.last_synced.clone();
+    let mut max_chain: Option<DateTime<Utc>> = None;
     let mut seen_ids: HashSet<String> = HashSet::new();
     let (mut seen, mut done) = (0usize, 0usize);
+    let mut consecutive_old = 0usize;
 
     log::info!("Teams 匯出「{}／{}」開始（附件：{}）", sel.team_name, sel.channel_name, opts.include_attachments);
-    for mut pager in pagers {
-        while let Some(page) = pager.next_page().await? {
-            let roots: Vec<GraphMessage> = page
-                .into_iter()
-                .filter(|r| r.is_user_message() && seen_ids.insert(r.id.clone()))
-                .collect();
-            seen += roots.len();
-            for root in &roots {
-                let modified = root.last_modified_date_time.clone().unwrap_or_else(|| root.created_date_time.clone());
-                if max_modified.as_deref().map_or(true, |m| modified.as_str() > m) {
-                    max_modified = Some(modified);
-                }
+    while let Some(page) = pager.next_page().await? {
+        let mut roots: Vec<GraphMessage> = Vec::new();
+        for r in page {
+            if !r.is_user_message() || !seen_ids.insert(r.id.clone()) {
+                continue;
             }
-            // 先收成 Vec 再 buffer_unordered：直接 .map(閉包) 會讓 tauri 命令的 Send 推導失敗（FnOnce not general enough）。
-            let futs: Vec<_> = roots.iter().map(|root| process_thread(graph, &dir, sel, opts, root)).collect();
-            let mut results = futures_util::stream::iter(futs).buffer_unordered(THREAD_CONCURRENCY);
-            while let Some(res) = results.next().await {
-                let o = res?;
-                match o.written {
-                    Some(true) => report.threads_written += 1,
-                    Some(false) => report.threads_unchanged += 1,
-                    None => {}
-                }
-                report.attachments_saved += o.attachments_saved;
-                report.attachments_failed += o.attachments_failed;
-                report.files_permission_missing |= o.files_permission_missing;
-                done += 1;
-                on_progress(ExportProgress { threads_done: done, threads_seen: seen });
+            let chain = r.chain_last_modified();
+            if max_chain.map_or(true, |m| chain > m) {
+                max_chain = Some(chain);
             }
-            log::info!("Teams 匯出進度：已處理 {done}/{seen} 串（已寫 {}、沒變 {}）", report.threads_written, report.threads_unchanged);
+            if cutoff.is_some_and(|c| chain <= c) {
+                consecutive_old += 1;
+            } else {
+                consecutive_old = 0;
+                roots.push(r);
+            }
+        }
+        seen += roots.len();
+        // 先收成 Vec 再 buffer_unordered：直接 .map(閉包) 會讓 tauri 命令的 Send 推導失敗（FnOnce not general enough）。
+        let futs: Vec<_> = roots.iter().map(|root| process_thread(graph, &dir, sel, opts, root)).collect();
+        let mut results = futures_util::stream::iter(futs).buffer_unordered(THREAD_CONCURRENCY);
+        while let Some(res) = results.next().await {
+            let o = res?;
+            match o.written {
+                Some(true) => report.threads_written += 1,
+                Some(false) => report.threads_unchanged += 1,
+                None => {}
+            }
+            report.attachments_saved += o.attachments_saved;
+            report.attachments_failed += o.attachments_failed;
+            report.files_permission_missing |= o.files_permission_missing;
+            done += 1;
+            on_progress(ExportProgress { threads_done: done, threads_seen: seen });
+        }
+        log::info!("Teams 匯出進度：已處理 {done}/{seen} 串（已寫 {}、沒變 {}）", report.threads_written, report.threads_unchanged);
+        if consecutive_old >= STOP_AFTER_OLDER {
+            log::info!("Teams 匯出：連續 {consecutive_old} 串都比截止時間舊，停止翻頁");
+            break;
         }
     }
 
-    state.last_synced = max_modified;
+    // 游標只前進不後退；整個頻道成功後才更新。
+    if let Some(m) = max_chain {
+        if prior_cursor.map_or(true, |c| m > c) {
+            state.last_synced = Some(m.to_rfc3339_opts(SecondsFormat::Millis, true));
+        }
+    }
     Ok(report)
 }

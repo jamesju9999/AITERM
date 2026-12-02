@@ -133,6 +133,8 @@ mod tests {
             body: GraphBody { content_type: Some("html".into()), content: Some(html.into()) },
             attachments: vec![],
             web_url: Some("https://teams/x".into()),
+            replies: vec![],
+            replies_next_link: None,
         }
     }
 

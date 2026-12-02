@@ -8,7 +8,7 @@ use crate::config::{ConfigStore, TeamsConfig};
 use crate::db::knowledge_base as kb_db;
 use crate::secret::SecretStore;
 use crate::teams::auth::{self, Endpoints};
-use crate::teams::export::{export_channel, ChannelReport, ExportOptions, ExportProgress, RESCAN_DAYS};
+use crate::teams::export::{export_channel, ChannelReport, ExportOptions, ExportProgress};
 use crate::teams::graph::{GraphClient, GraphError, GRAPH_BASE};
 use crate::teams::state::SyncState;
 
@@ -173,7 +173,6 @@ pub async fn teams_sync(
     let opts = ExportOptions {
         include_attachments: cfg.include_attachments,
         full,
-        rescan_days: RESCAN_DAYS,
         since_months: cfg.since_months,
     };
 

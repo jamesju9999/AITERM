@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
@@ -92,9 +93,38 @@ pub struct GraphMessage {
     pub attachments: Vec<GraphAttachment>,
     #[serde(default)]
     pub web_url: Option<String>,
+    /// `$expand=replies` 內嵌的回覆（一次最多 200 筆）。
+    #[serde(default)]
+    pub replies: Vec<GraphMessage>,
+    /// 回覆超過內嵌上限時，Graph 帶的補抓連結。
+    #[serde(rename = "replies@odata.nextLink", default)]
+    pub replies_next_link: Option<String>,
+}
+
+fn parse_time(s: &str) -> DateTime<Utc> {
+    match DateTime::parse_from_rfc3339(s) {
+        Ok(t) => t.with_timezone(&Utc),
+        Err(e) => {
+            log::warn!("Teams／Graph 時間格式無法解析「{s}」：{e}");
+            DateTime::<Utc>::MIN_UTC
+        }
+    }
 }
 
 impl GraphMessage {
+    /// 自己的最後修改時間（缺則用建立時間）。
+    pub fn own_last_modified(&self) -> DateTime<Utc> {
+        parse_time(self.last_modified_date_time.as_deref().unwrap_or(&self.created_date_time))
+    }
+
+    /// 整條回覆鏈（根訊息＋內嵌回覆）的最後修改時間；與 Graph 的排序依據一致。
+    pub fn chain_last_modified(&self) -> DateTime<Utc> {
+        self.replies
+            .iter()
+            .map(|r| r.own_last_modified())
+            .fold(self.own_last_modified(), |a, b| a.max(b))
+    }
+
     pub fn is_user_message(&self) -> bool {
         matches!(self.message_type.as_deref(), None | Some("message"))
     }
@@ -116,13 +146,6 @@ struct Page<T> {
     value: Vec<T>,
     #[serde(rename = "@odata.nextLink", default)]
     next_link: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub enum MessageFilter<'a> {
-    All,
-    ModifiedSince(&'a str),
-    CreatedSince(&'a str),
 }
 
 pub struct GraphClient {
@@ -267,37 +290,21 @@ impl GraphClient {
         self.get_paged(format!("{}/teams/{team_id}/channels", self.base)).await
     }
 
-    fn root_messages_url(&self, team_id: &str, channel_id: &str, filter: MessageFilter<'_>) -> String {
-        let mut url = format!("{}/teams/{team_id}/channels/{channel_id}/messages?$top=50", self.base);
-        match filter {
-            MessageFilter::All => {}
-            MessageFilter::ModifiedSince(ts) => url.push_str(&format!(
-                "&$orderby=lastModifiedDateTime%20desc&$filter=lastModifiedDateTime%20gt%20{ts}"
-            )),
-            MessageFilter::CreatedSince(ts) => url.push_str(&format!(
-                "&$orderby=createdDateTime%20desc&$filter=createdDateTime%20gt%20{ts}"
-            )),
-        }
-        url
+    /// 「列出頻道訊息」只支援 `$top`（≤50）與 `$expand`；`$filter`／`$orderby`／`$select` 會被 Graph 以 400 拒絕。
+    /// 結果依「整條回覆鏈的最後修改時間」由新到舊排序。
+    fn root_messages_url(&self, team_id: &str, channel_id: &str) -> String {
+        format!("{}/teams/{team_id}/channels/{channel_id}/messages?$top=50&$expand=replies", self.base)
     }
 
-    /// 一次一頁地列出根訊息（讓呼叫端邊抓邊處理，不必等整個頻道抓完）。
-    pub fn root_pager(&self, team_id: &str, channel_id: &str, filter: MessageFilter<'_>) -> RootPager<'_> {
-        RootPager { graph: self, next: Some(self.root_messages_url(team_id, channel_id, filter)), total: 0 }
+    /// 一次一頁地列出根訊息（回覆已內嵌；讓呼叫端邊抓邊處理，不必等整個頻道抓完）。
+    pub fn root_pager(&self, team_id: &str, channel_id: &str) -> RootPager<'_> {
+        RootPager { graph: self, next: Some(self.root_messages_url(team_id, channel_id)), total: 0 }
     }
 
-    pub async fn list_root_messages(
-        &self,
-        team_id: &str,
-        channel_id: &str,
-        filter: MessageFilter<'_>,
-    ) -> Result<Vec<GraphMessage>, GraphError> {
-        let mut pager = self.root_pager(team_id, channel_id, filter);
-        let mut out = Vec::new();
-        while let Some(page) = pager.next_page().await? {
-            out.extend(page);
-        }
-        Ok(out)
+    /// 補抓內嵌回覆超過上限時，`replies@odata.nextLink` 指向的其餘回覆（含後續分頁）。
+    pub async fn fetch_remaining_replies(&self, next_link: &str) -> Result<Vec<GraphMessage>, GraphError> {
+        self.check_same_origin(next_link)?;
+        self.get_paged(next_link.to_string()).await
     }
 
     pub async fn list_replies(
