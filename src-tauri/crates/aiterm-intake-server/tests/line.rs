@@ -211,3 +211,30 @@ async fn a_group_reply_that_needs_staff_is_flagged_without_failing_the_request()
     assert_eq!(after.status, "draft");
     assert!(after.error.unwrap_or_default().contains("需人員處理"));
 }
+
+#[tokio::test]
+async fn the_status_shows_usage_waiting_replies_and_top_chats_without_leaking_credentials() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let line = MockServer::start().await;
+    Mock::given(method("GET")).and(path("/v2/bot/message/quota")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"type": "limited", "value": 200}))).mount(&line).await;
+    Mock::given(method("GET")).and(path("/v2/bot/message/quota/consumption")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"totalUsage": 190}))).mount(&line).await;
+    let srv = TestServer::start().await;
+    *srv.state().line_api_base.lock() = line.uri();
+    let admin = srv.paired("小華", Role::Admin).await;
+    let (id, sender) = line_draft(&srv, &admin).await; // 已設 access token（TOKEN）
+    admin.request(Method::PUT, "/v1/secrets/line_channel_secret", Some(json!({"value": "SECRET-VALUE-XYZ"}))).await.unwrap();
+    admin.request(Method::POST, &format!("/v1/items/{id}/reply"), None).await.unwrap(); // 沒有免費 token → 等待中
+    let day = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    aiterm_intake_core::line_store::usage_add(&srv.state().pools.intake, &day, &sender, "push", 2, 2).await.unwrap();
+
+    let raw = admin.request(Method::GET, "/v1/status", None).await.unwrap();
+    let text = raw.to_string();
+    assert!(!text.contains("SECRET-VALUE-XYZ") && !text.contains("TOKEN\""), "憑證不外傳：{text}");
+    let status: serde_json::Value = admin.get("/v1/status").await.unwrap();
+    assert_eq!((status["usage"]["pct"].as_u64(), status["usage"]["warn"].as_bool(), status["usage"]["stop_group_push"].as_bool()), (Some(95), Some(true), Some(true)));
+    assert_eq!(status["outbox"][0]["item_id"], id.as_str());
+    assert_eq!(status["outbox"][0]["state"], "waiting");
+    assert_eq!(status["top_chats"][0]["chat"], sender.as_str());
+    assert_eq!(status["top_chats"][0]["push"], 2);
+}

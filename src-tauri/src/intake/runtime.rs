@@ -480,7 +480,10 @@ async fn line_send(pool: &sqlx::SqlitePool, api_base: &str, token: String, sende
     let text = super::line_text::to_plain(&filter::redact(body));
     let policy = ld::Policy::from(&config::load_global(pool).await);
     let api = ld::HttpLineApi { base: api_base.to_string(), token };
-    let ctx = ld::Ctx { pool, api: &api, policy: &policy, usage_pct: None, now: chrono::Utc::now().timestamp() };
+    let now = chrono::Utc::now().timestamp();
+    // 用量只影響群組的 push 決定；私訊不必為此問 LINE。
+    let usage_pct = if super::line_source::is_chat_key(sender) { ld::refresh_usage(pool, &api, &policy, now, false).await.pct } else { None };
+    let ctx = ld::Ctx { pool, api: &api, policy: &policy, usage_pct, now };
     match ld::enqueue(&ctx, item_id, sender, &text).await? {
         Outcome::Delivered(_) | Outcome::Queued => {}
         Outcome::NeedsStaff(why) => store::set_error(pool, item_id, &format!("需人員處理：{why}")).await.map_err(|e| e.to_string())?,
@@ -494,7 +497,11 @@ async fn line_tick(pool: &sqlx::SqlitePool, api_base: &str, token: Option<String
     let Some(token) = token else { return false };
     let policy = ld::Policy::from(&config::load_global(pool).await);
     let api = ld::HttpLineApi { base: api_base.to_string(), token };
-    let ctx = ld::Ctx { pool, api: &api, policy: &policy, usage_pct: None, now: chrono::Utc::now().timestamp() };
+    let now = chrono::Utc::now().timestamp();
+    // 沒有等待中的回覆就不必問 LINE 用量（tick 要廉價）。
+    let waiting = !aiterm_intake_core::line_store::outbox_waiting(pool).await.unwrap_or_default().is_empty();
+    let usage_pct = if waiting { ld::refresh_usage(pool, &api, &policy, now, false).await.pct } else { None };
+    let ctx = ld::Ctx { pool, api: &api, policy: &policy, usage_pct, now };
     match ld::tick(&ctx).await {
         Ok(n) => n > 0,
         Err(e) => {

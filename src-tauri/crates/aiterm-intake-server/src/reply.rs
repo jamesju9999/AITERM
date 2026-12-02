@@ -50,7 +50,10 @@ pub async fn send(st: &AppState, item_id: &str) -> Result<(), String> {
     // Queued：項目維持草稿；NeedsStaff：記成錯誤但回 Ok，不讓自動寄出流程再標成「寄失敗」。
     let policy = line_delivery::Policy::from(&config::load_global(&st.pools.intake).await);
     let api = line_delivery::HttpLineApi { base, token };
-    let ctx = line_delivery::Ctx { pool: &st.pools.intake, api: &api, policy: &policy, usage_pct: None, now: chrono::Utc::now().timestamp() };
+    let now = chrono::Utc::now().timestamp();
+    // 用量只影響群組的 push 決定；私訊不必為此問 LINE。
+    let usage_pct = if line_source::is_chat_key(&item.sender) { line_delivery::refresh_usage(&st.pools.intake, &api, &policy, now, false).await.pct } else { None };
+    let ctx = line_delivery::Ctx { pool: &st.pools.intake, api: &api, policy: &policy, usage_pct, now };
     match line_delivery::enqueue(&ctx, item_id, &item.sender, &text).await? {
         line_delivery::Outcome::Delivered(_) | line_delivery::Outcome::Queued => {}
         line_delivery::Outcome::NeedsStaff(why) => store::set_error(&st.pools.intake, item_id, &format!("需人員處理：{why}")).await.map_err(|e| e.to_string())?,

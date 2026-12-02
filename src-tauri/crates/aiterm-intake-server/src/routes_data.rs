@@ -755,12 +755,21 @@ pub struct StatusView {
     pub email_error: Option<String>,
     pub ai_configured: bool,
     pub projects: usize,
+    /// LINE 本月用量、等待中的回覆、花費最多的聊天室（不含任何憑證）。
+    #[serde(flatten)]
+    pub line_delivery: aiterm_intake_core::line_delivery::DeliveryStatus,
 }
 
 async fn status(State(st): St) -> Response {
     let health = st.channels.email_health.lock().clone();
     let settings = crate::ai::load(&st.pools.intake).await;
+    let now = crate::db::now();
+    let line_token = st.secrets.get(aiterm_intake_core::line_server::LINE_TOKEN_ID);
+    let line_api = aiterm_intake_core::line_delivery::api_for(&st.line_api_base.lock().clone(), line_token.as_deref());
+    let line_policy = aiterm_intake_core::line_delivery::Policy::from(&config::load_global(&st.pools.intake).await);
+    let line_delivery = aiterm_intake_core::line_delivery::delivery_status(&st.pools.intake, line_api.as_ref(), &line_policy, now, &aiterm_intake_core::line_delivery::month_prefix(now)).await;
     Json(StatusView {
+        line_delivery,
         has_line_secret: st.secrets.get(aiterm_intake_core::line_server::LINE_SECRET_ID).is_some(),
         has_line_token: st.secrets.get(aiterm_intake_core::line_server::LINE_TOKEN_ID).is_some(),
         line_listening: crate::channels::line_listening(&st),

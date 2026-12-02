@@ -407,6 +407,154 @@ pub async fn tick(ctx: &Ctx<'_>) -> Result<usize, String> {
     Ok(changed)
 }
 
+// ───────── 用量與額度 ─────────
+
+const USAGE_CACHE_KEY: &str = "line_usage_cache";
+const USAGE_CACHE_SECS: i64 = 600;
+
+/// 本月額度用量。`limited=false`（不限額度的帳號）時 `pct` 為 `None`，兩個旗標都是 false。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UsageSnapshot {
+    pub limited: bool,
+    pub limit: Option<u64>,
+    pub used: Option<u64>,
+    pub pct: Option<u32>,
+    pub fetched_at: i64,
+    pub warn: bool,
+    pub stop_group_push: bool,
+}
+
+/// 四捨五入的百分比；`limit == 0` 回 0。
+pub fn pct_of(used: u64, limit: u64) -> u32 {
+    if limit == 0 {
+        return 0;
+    }
+    ((used as u128 * 100 + limit as u128 / 2) / limit as u128) as u32
+}
+
+/// 旗標依「目前」的政策算（快取只存原始數字，改了門檻立刻生效）。
+fn with_flags(mut s: UsageSnapshot, policy: &Policy) -> UsageSnapshot {
+    match (s.limited, s.pct) {
+        (true, Some(p)) => {
+            s.warn = p >= policy.warn_pct;
+            s.stop_group_push = p >= policy.stop_group_push_pct;
+        }
+        _ => {
+            s.warn = false;
+            s.stop_group_push = false;
+        }
+    }
+    s
+}
+
+/// 取本月額度用量，10 分鐘快取（`force` 略過快取）。API 失敗就回上一次的快取（`fetched_at` 不變）；從來沒成功過回預設值。
+pub async fn refresh_usage(pool: &SqlitePool, api: &dyn LineApi, policy: &Policy, now: i64, force: bool) -> UsageSnapshot {
+    let cached: Option<UsageSnapshot> = store::get_setting(pool, USAGE_CACHE_KEY).await.ok().flatten().and_then(|j| serde_json::from_str(&j).ok());
+    if let Some(c) = &cached {
+        if !force && now - c.fetched_at < USAGE_CACHE_SECS {
+            return with_flags(c.clone(), policy);
+        }
+    }
+    let fresh = async {
+        let q = api.quota().await?;
+        if !q.limited {
+            return Some(UsageSnapshot { limited: false, fetched_at: now, ..Default::default() });
+        }
+        let limit = q.value?;
+        let used = api.consumption().await?;
+        Some(UsageSnapshot { limited: true, limit: Some(limit), used: Some(used), pct: Some(pct_of(used, limit)), fetched_at: now, ..Default::default() })
+    }
+    .await;
+    match fresh {
+        Some(s) => {
+            if let Ok(j) = serde_json::to_string(&s) {
+                store::set_setting(pool, USAGE_CACHE_KEY, &j).await.ok();
+            }
+            with_flags(s, policy)
+        }
+        None => with_flags(cached.unwrap_or_default(), policy),
+    }
+}
+
+/// 某個聊天室本月的用量彙總。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChatUsage {
+    pub chat: String,
+    pub name: String,
+    /// 免費 reply 的則數。
+    pub reply: i64,
+    /// push 的則數。
+    pub push: i64,
+    pub est_cost: i64,
+}
+
+/// `month_prefix` 如 `2026-12`。依預估花費由高到低（同分比 push 則數、再依聊天室編號）。
+pub async fn usage_by_chat(pool: &SqlitePool, month_prefix: &str) -> Vec<ChatUsage> {
+    let rows: Vec<(String, i64, i64, i64)> = sqlx::query_as(
+        "SELECT chat,
+                COALESCE(SUM(CASE WHEN channel LIKE 'reply%' THEN messages ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN channel = 'push' THEN messages ELSE 0 END), 0),
+                COALESCE(SUM(est_cost), 0)
+         FROM line_usage WHERE day LIKE ? GROUP BY chat",
+    )
+    .bind(format!("{month_prefix}%"))
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    let mut out = vec![];
+    for (chat, reply, push, est_cost) in rows {
+        let id = chat.strip_prefix("line:").unwrap_or(&chat);
+        let name = match line_store::get_name(pool, id).await.ok().flatten() {
+            Some(n) => n,
+            None => match line_store::unknown_name(pool, id).await.ok().flatten().filter(|n| !n.is_empty()) {
+                Some(n) => n,
+                None => id.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect(),
+            },
+        };
+        out.push(ChatUsage { chat, name, reply, push, est_cost });
+    }
+    out.sort_by(|a, b| b.est_cost.cmp(&a.est_cost).then(b.push.cmp(&a.push)).then(a.chat.cmp(&b.chat)));
+    out
+}
+
+/// 畫面上「等待中」的一筆待送回覆。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OutboxView {
+    pub item_id: String,
+    pub waited_secs: i64,
+    pub state: String,
+    pub channel: String,
+    pub note: String,
+}
+
+/// LINE 狀態中跟送達有關的部分（兩個宿主的 `Status` 共用）。不含任何憑證。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct DeliveryStatus {
+    pub usage: UsageSnapshot,
+    pub outbox: Vec<OutboxView>,
+    /// 本月花費最多的前 5 個聊天室。
+    pub top_chats: Vec<ChatUsage>,
+}
+
+/// 本月 `YYYY-MM`（UTC，與 `line_usage` 的日界線一致）。
+pub fn month_prefix(now: i64) -> String {
+    chrono::DateTime::from_timestamp(now, 0).unwrap_or_default().format("%Y-%m").to_string()
+}
+
+pub async fn delivery_status(pool: &SqlitePool, api: &dyn LineApi, policy: &Policy, now: i64, month_prefix: &str) -> DeliveryStatus {
+    let usage = refresh_usage(pool, api, policy, now, false).await;
+    let outbox = line_store::outbox_all_open(pool)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| OutboxView { waited_secs: (now - r.created_at).max(0), item_id: r.item_id, state: r.state, channel: r.channel, note: r.note })
+        .collect();
+    let mut top_chats = usage_by_chat(pool, month_prefix).await;
+    top_chats.truncate(5);
+    DeliveryStatus { usage, outbox, top_chats }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -728,5 +876,154 @@ mod tests {
         enqueue(&ctx, "u1", USER, "答案").await.unwrap();
         let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM line_messages WHERE chat = ?").bind(USER).fetch_one(&p).await.unwrap();
         assert_eq!(n, 0);
+    }
+
+    // ───────── 用量與額度 ─────────
+
+    #[derive(Default)]
+    struct QuotaApi {
+        quota: Mutex<Option<Quota>>,
+        consumption: Mutex<Option<u64>>,
+        quota_calls: std::sync::atomic::AtomicUsize,
+    }
+    impl QuotaApi {
+        fn limited(limit: u64, used: u64) -> Self {
+            let a = QuotaApi::default();
+            *a.quota.lock() = Some(Quota { limited: true, value: Some(limit) });
+            *a.consumption.lock() = Some(used);
+            a
+        }
+        fn calls(&self) -> usize {
+            self.quota_calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+    #[async_trait::async_trait]
+    impl LineApi for QuotaApi {
+        async fn reply(&self, _: &str, _: &[String]) -> Result<(), ReplyError> {
+            Ok(())
+        }
+        async fn push(&self, _: &str, _: &[String]) -> Result<(), String> {
+            Ok(())
+        }
+        async fn member_count(&self, _: &str) -> Option<u32> {
+            None
+        }
+        async fn quota(&self) -> Option<Quota> {
+            self.quota_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.quota.lock().clone()
+        }
+        async fn consumption(&self) -> Option<u64> {
+            *self.consumption.lock()
+        }
+    }
+
+    #[test]
+    fn pct_of_rounds_and_tolerates_zero_limit() {
+        assert_eq!(pct_of(0, 0), 0);
+        assert_eq!(pct_of(5, 0), 0);
+        assert_eq!(pct_of(160, 200), 80);
+        assert_eq!(pct_of(1, 3), 33);
+        assert_eq!(pct_of(2, 3), 67);
+        assert_eq!(pct_of(250, 200), 125, "超用不截斷");
+    }
+
+    #[tokio::test]
+    async fn limited_quota_gives_pct_and_flags() {
+        let p = pool().await;
+        let pol = policy();
+        let snap = refresh_usage(&p, &QuotaApi::limited(200, 160), &pol, 1000, false).await;
+        assert_eq!((snap.limited, snap.limit, snap.used, snap.pct, snap.fetched_at), (true, Some(200), Some(160), Some(80), 1000));
+        assert!(snap.warn && !snap.stop_group_push);
+        let snap = refresh_usage(&p, &QuotaApi::limited(200, 190), &pol, 1000, true).await;
+        assert_eq!(snap.pct, Some(95));
+        assert!(snap.warn && snap.stop_group_push);
+        let snap = refresh_usage(&p, &QuotaApi::limited(200, 100), &pol, 1000, true).await;
+        assert!(!snap.warn && !snap.stop_group_push);
+    }
+
+    #[tokio::test]
+    async fn an_unlimited_account_has_no_pct_and_no_flags() {
+        let p = pool().await;
+        let api = QuotaApi::default();
+        *api.quota.lock() = Some(Quota { limited: false, value: None });
+        *api.consumption.lock() = Some(12345);
+        let snap = refresh_usage(&p, &api, &policy(), 1000, false).await;
+        assert_eq!((snap.limited, snap.limit, snap.pct, snap.warn, snap.stop_group_push), (false, None, None, false, false));
+    }
+
+    #[tokio::test]
+    async fn the_cache_spares_line_for_ten_minutes_and_force_asks_again() {
+        let p = pool().await;
+        let api = QuotaApi::limited(200, 100);
+        let pol = policy();
+        refresh_usage(&p, &api, &pol, 1000, false).await;
+        assert_eq!(api.calls(), 1);
+        *api.consumption.lock() = Some(150);
+        let again = refresh_usage(&p, &api, &pol, 1599, false).await;
+        assert_eq!((api.calls(), again.used, again.fetched_at), (1, Some(100), 1000), "10 分鐘內用快取");
+        let later = refresh_usage(&p, &api, &pol, 1600, false).await;
+        assert_eq!((api.calls(), later.used, later.fetched_at), (2, Some(150), 1600), "滿 10 分鐘重抓");
+        *api.consumption.lock() = Some(160);
+        let forced = refresh_usage(&p, &api, &pol, 1601, true).await;
+        assert_eq!((api.calls(), forced.used), (3, Some(160)));
+    }
+
+    #[tokio::test]
+    async fn an_api_failure_keeps_the_previous_snapshot_and_its_timestamp() {
+        let p = pool().await;
+        let pol = policy();
+        refresh_usage(&p, &QuotaApi::limited(200, 100), &pol, 1000, false).await;
+        let failing = QuotaApi::default(); // quota() -> None
+        let snap = refresh_usage(&p, &failing, &pol, 5000, true).await;
+        assert_eq!((snap.used, snap.limit, snap.fetched_at), (Some(100), Some(200), 1000));
+        // 一開始就失敗：回預設值。
+        let p2 = pool().await;
+        assert_eq!(refresh_usage(&p2, &failing, &pol, 5000, true).await, UsageSnapshot::default());
+        // 額度是 limited 但查不到已用量，同樣視為失敗。
+        let half = QuotaApi::default();
+        *half.quota.lock() = Some(Quota { limited: true, value: Some(200) });
+        assert_eq!(refresh_usage(&p2, &half, &pol, 5000, true).await, UsageSnapshot::default());
+    }
+
+    #[tokio::test]
+    async fn warn_flags_follow_the_current_policy_even_for_a_cached_snapshot() {
+        let p = pool().await;
+        refresh_usage(&p, &QuotaApi::limited(200, 160), &policy(), 1000, false).await;
+        let strict = Policy { warn_pct: 90, ..policy() };
+        let snap = refresh_usage(&p, &QuotaApi::default(), &strict, 1001, false).await;
+        assert_eq!((snap.pct, snap.warn), (Some(80), false));
+    }
+
+    #[tokio::test]
+    async fn usage_by_chat_sums_the_month_and_names_chats() {
+        let p = pool().await;
+        line_store::usage_add(&p, "2026-12-01", GROUP, "push", 2, 30).await.unwrap();
+        line_store::usage_add(&p, "2026-12-02", GROUP, "push", 1, 15).await.unwrap();
+        line_store::usage_add(&p, "2026-12-02", GROUP, "reply_pool", 4, 0).await.unwrap();
+        line_store::usage_add(&p, "2026-12-02", USER, "reply_pool", 3, 0).await.unwrap();
+        line_store::usage_add(&p, "2026-12-02", USER, "reply_button", 1, 0).await.unwrap();
+        line_store::usage_add(&p, "2026-11-30", USER, "push", 9, 9).await.unwrap(); // 上個月不算
+        line_store::set_name(&p, GROUP.strip_prefix("line:").unwrap(), "客服群").await.unwrap();
+        let v = usage_by_chat(&p, "2026-12").await;
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0], ChatUsage { chat: GROUP.into(), name: "客服群".into(), reply: 4, push: 3, est_cost: 45 });
+        assert_eq!(v[1], ChatUsage { chat: USER.into(), name: "cdef".into(), reply: 4, push: 0, est_cost: 0 });
+    }
+
+    #[tokio::test]
+    async fn the_status_view_lists_open_outbox_rows_with_usage() {
+        let p = pool().await;
+        let pol = policy();
+        draft(&p, "i1", USER).await;
+        let api = QuotaApi::limited(200, 100);
+        let ctx = Ctx { pool: &p, api: &api, policy: &pol, usage_pct: None, now: 1000 };
+        enqueue(&ctx, "i1", USER, "答案").await.unwrap();
+        let view = delivery_status(&p, &api, &pol, 1090, "2026-12").await;
+        assert_eq!(view.outbox, vec![OutboxView { item_id: "i1".into(), waited_secs: 90, state: "waiting".into(), channel: String::new(), note: String::new() }]);
+        assert_eq!(view.usage.pct, Some(50));
+        let json = serde_json::to_string(&view).unwrap();
+        // 序列化後的欄位名稱就是前端要讀的。
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(v["usage"]["pct"].is_number() && v["outbox"].is_array() && v["top_chats"].is_array());
     }
 }

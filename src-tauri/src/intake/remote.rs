@@ -563,11 +563,13 @@ struct ServerStatus {
     has_line_token: bool,
     line_listening: bool,
     line_port: u16,
+    #[serde(flatten)]
+    delivery: aiterm_intake_core::line_delivery::DeliveryStatus,
 }
 
 pub async fn line_status(api: &Api) -> Result<super::line_server::Status, ClientError> {
     let s: ServerStatus = api.get("/v1/status").await?;
-    Ok(super::line_server::Status { has_secret: s.has_line_secret, has_token: s.has_line_token, port: s.line_port, listening: s.line_listening })
+    Ok(super::line_server::Status { has_secret: s.has_line_secret, has_token: s.has_line_token, port: s.line_port, listening: s.line_listening, delivery: s.delivery })
 }
 
 pub async fn set_secret(api: &Api, id: &str, value: &str) -> Result<(), ClientError> {

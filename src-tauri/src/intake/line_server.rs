@@ -101,14 +101,24 @@ pub struct Status {
     pub has_token: bool,
     pub port: u16,
     pub listening: bool,
+    /// 本月用量、等待中的回覆、花費最多的聊天室（不含憑證）。
+    #[serde(flatten)]
+    pub delivery: aiterm_intake_core::line_delivery::DeliveryStatus,
 }
 
 pub async fn status<R: Runtime>(app: &AppHandle<R>) -> Status {
-    let port = match app.try_state::<super::IntakeDb>() {
-        Some(db) => super::config::load_global(&db.pool).await.line_port,
-        None => super::config::GlobalConfig::default().line_port,
+    use aiterm_intake_core::line_delivery as ld;
+    let (port, delivery) = match app.try_state::<super::IntakeDb>() {
+        Some(db) => {
+            let g = super::config::load_global(&db.pool).await;
+            let api = ld::api_for(API_BASE, secret_of(app, LINE_TOKEN_ID).as_deref());
+            let now = chrono::Utc::now().timestamp();
+            (g.line_port, ld::delivery_status(&db.pool, api.as_ref(), &ld::Policy::from(&g), now, &ld::month_prefix(now)).await)
+        }
+        None => (super::config::GlobalConfig::default().line_port, ld::DeliveryStatus::default()),
     };
     Status {
+        delivery,
         has_secret: secret_of(app, LINE_SECRET_ID).is_some(),
         has_token: secret_of(app, LINE_TOKEN_ID).is_some(),
         port,
