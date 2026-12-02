@@ -559,6 +559,7 @@ function Detail({ item, run, projects, remote, outbox }: { item: IntakeItem; run
   const { t } = useLocale();
   const [draft, setDraft] = useState(item.reply_draft ?? "");
   const [preview, setPreview] = useState(false);
+  const [pushArmed, setPushArmed] = useState(false);
   const [assignTo, setAssignTo] = useState("");
   const hasReply = (item.status === "draft" || item.status === "done") && item.reply_draft !== null;
   // 沒有任何可按的按鈕（例如已完成的題目）就不顯示底部操作列，回覆卡片可以一路貼到面板底部。
@@ -592,6 +593,7 @@ function Detail({ item, run, projects, remote, outbox }: { item: IntakeItem; run
       </header>
       {item.error && <div className="intake__banner">{item.error}</div>}
       {item.status === "draft" && outboxNote(outbox, t) && <div className="intake__banner">{outboxNote(outbox, t)}</div>}
+      {item.status === "draft" && outbox?.state === "waiting" && <div className="intake__meta">{t.intake_line_outbox_waiting_hint}</div>}
       {item.board_task_id && <div className="intake__meta">{item.route_kind?.startsWith("canvas") ? t.intake_on_canvas_note : t.intake_on_board_note}（{item.board_task_id.slice(0, 8)}）</div>}
       <Recipients item={item} />
 
@@ -700,6 +702,25 @@ function Detail({ item, run, projects, remote, outbox }: { item: IntakeItem; run
             >
               {outbox?.state === "needs_staff" ? t.intake_action_send_push : t.intake_action_send}
             </button>
+            {outbox?.state === "waiting" && (
+              <button
+                className="aiterm-btn aiterm-btn--secondary"
+                onBlur={() => setPushArmed(false)}
+                onClick={() => {
+                  if (!pushArmed) {
+                    setPushArmed(true);
+                    return;
+                  }
+                  setPushArmed(false);
+                  void run(async () => {
+                    await intakeUpdateDraft(item.id, draft);
+                    await intakeSendReply(item.id, true);
+                  });
+                }}
+              >
+                {pushArmed ? t.intake_action_send_push_confirm : t.intake_action_send_push}
+              </button>
+            )}
             <button className="aiterm-btn aiterm-btn--secondary" onClick={() => void run(() => intakeUpdateDraft(item.id, draft))}>
               {t.intake_action_save_draft}
             </button>

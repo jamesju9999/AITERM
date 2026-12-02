@@ -1228,6 +1228,22 @@ describe("IntakeView", () => {
       expect((await screen.findAllByText("等待免費送達（已等 5 分）")).length).toBeGreaterThan(0);
     });
 
+    it("a waiting draft keeps the normal send (no force) and offers a second, confirmed push-now button", async () => {
+      vi.mocked(ipc.intakeLineStatus).mockResolvedValue(lineStatus({ outbox: [{ item_id: "1", waited_secs: 60, state: "waiting", channel: "line", note: "" }] }));
+      await openDraft();
+      fireEvent.click(await screen.findByText("壞掉了"));
+      expect(await screen.findByText("不想等的話，可以按「立即用 push 送出」，或再傳一則 LINE 訊息讓回覆用新的免費通道送出。")).toBeInTheDocument();
+      expect(await screen.findByText(t.intake_action_send)).toBeInTheDocument();
+      vi.mocked(ipc.intakeSendReply).mockClear();
+      fireEvent.click(await screen.findByText("立即用 push 送出（會扣額度）"));
+      expect(ipc.intakeSendReply).not.toHaveBeenCalled(); // 先要二段確認
+      fireEvent.click(await screen.findByText(t.intake_action_send_push_confirm));
+      await waitFor(() => expect(ipc.intakeSendReply).toHaveBeenCalledWith("1", true));
+      vi.mocked(ipc.intakeSendReply).mockClear();
+      fireEvent.click(screen.getByText(t.intake_action_send));
+      await waitFor(() => expect(ipc.intakeSendReply).toHaveBeenCalledWith("1"));
+    });
+
     it("needs_staff shows the note and relabels the send button, which still sends", async () => {
       vi.mocked(ipc.intakeLineStatus).mockResolvedValue(lineStatus({ outbox: [{ item_id: "1", waited_secs: 900, state: "needs_staff", channel: "line", note: "群組人數過多" }] }));
       await openDraft();

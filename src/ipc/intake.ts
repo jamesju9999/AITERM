@@ -280,7 +280,8 @@ export const intakeApprove = (id: string) => invoke<boolean>("intake_approve", {
 export const intakeDelete = (id: string) => invoke<boolean>("intake_delete", { id });
 export const intakeReject = (id: string) => invoke<boolean>("intake_reject", { id });
 export const intakeUpdateDraft = (id: string, draft: string) => invoke<boolean>("intake_update_draft", { id, draft });
-export const intakeSendReply = (id: string) => invoke<void>("intake_send_reply", { id });
+/** force=true：人員明確要求立即用 push 送出（只對 LINE 等待中的回覆有意義）；沒帶就是一般寄出。 */
+export const intakeSendReply = (id: string, force?: boolean) => invoke<void>("intake_send_reply", force === true ? { id, force: true } : { id });
 export const intakeTabStart = (tabId: string, projectId: string) => invoke<void>("intake_tab_start", { tabId, projectId });
 /** 把分頁切換到專案的專案目錄；分頁沒閒置在提示字元、路徑無法安全送出或切換失敗時丟出原因。 */
 export const intakeTabCd = (tabId: string, projectId: string) => invoke<string>("intake_tab_cd", { tabId, projectId });
