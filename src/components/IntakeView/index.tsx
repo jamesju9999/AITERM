@@ -1817,8 +1817,8 @@ function SettingsPanel({ projectId, projectName, legacySettings, remote, onError
       {group(t.intake_grp_connect, (
         <>
       <LineChannelsSection channels={lineChannels} onChanged={reloadLineStatus} onError={onError} />
-      <span className="intake__meta intake__creds-note">{t.intake_line_creds_note}</span>
-      <label className="intake__field">
+      <span className="intake__meta intake__lc-creds-note">{t.intake_line_creds_note}</span>
+      <label className="intake__field intake__lc-project">
         {t.intake_set_line_channel}
         <select aria-label={t.intake_set_line_channel} value={cfg.line_channel ?? ""} onChange={(e) => set("line_channel", e.target.value === "default" ? "" : e.target.value)}>
           {lineChannels.filter((c) => c.enabled || c.id === (cfg.line_channel || "default")).map((c) => (

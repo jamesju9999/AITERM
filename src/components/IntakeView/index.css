@@ -334,7 +334,12 @@
 
 /* LINE 頻道：新增面板、狀態標籤、三步驟 */
 .intake__lc-addrow { margin: 4px 0 8px; }
-.intake__lc-panel { border: 1px dashed var(--border, #333); background: transparent; margin-bottom: 10px; }
+.intake__lc-panel { border: 1px dashed var(--border, #333); background: transparent; margin-bottom: 10px; padding: 14px 18px; }
+.intake__lc-panel .intake__field--inline { display: flex; align-items: center; gap: 8px; margin: 4px 0 0; }
+.intake__lc-panel .aiterm-btn--primary:disabled { opacity: 0.6; cursor: not-allowed; background: var(--bg-primary, #0a0b14); border: 1px solid var(--border, #2a2a2a); color: var(--text-secondary, #888); }
+.intake__settings .intake__lc-intro { margin-left: 0; }
+.intake__settings .intake__lc-creds-note { margin-left: 0; align-self: flex-start; }
+.intake__settings .intake__lc-project { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--border, #2a2a2a); }
 .intake__lc-intro { margin-bottom: 8px; }
 .intake__lc-adv summary { cursor: pointer; font-size: 13px; color: var(--text-secondary, #888); margin: 4px 0; }
 .intake__line-channel-card.intake__lc-panel .intake__field { margin-left: 0; }
