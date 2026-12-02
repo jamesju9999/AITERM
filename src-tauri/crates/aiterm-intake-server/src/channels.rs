@@ -169,9 +169,9 @@ async fn line_tick(st: &Arc<AppState>) -> bool {
     let api = ld::HttpLineApi { base: st.line_api_base.lock().clone(), token };
     let now = crate::db::now();
     // 沒有等待中的回覆就不必問 LINE 用量（tick 要廉價）。
-    let waiting = !aiterm_intake_core::line_store::outbox_waiting(&st.pools.intake).await.unwrap_or_default().is_empty();
-    let usage_pct = if waiting { ld::refresh_usage(&st.pools.intake, &api, &policy, now, false).await.pct } else { None };
-    let ctx = ld::Ctx { pool: &st.pools.intake, api: &api, policy: &policy, usage_pct, now };
+    let waiting = !aiterm_intake_core::line_store::outbox_waiting(&st.pools.intake, aiterm_intake_core::line_channels::DEFAULT_CHANNEL).await.unwrap_or_default().is_empty();
+    let usage_pct = if waiting { ld::refresh_usage(&st.pools.intake, aiterm_intake_core::line_channels::DEFAULT_CHANNEL, &api, &policy, now, false).await.pct } else { None };
+    let ctx = ld::Ctx { pool: &st.pools.intake, channel: aiterm_intake_core::line_channels::DEFAULT_CHANNEL, api: &api, policy: &policy, usage_pct, now };
     match ld::tick(&ctx).await {
         Ok(n) => n > 0,
         Err(e) => {

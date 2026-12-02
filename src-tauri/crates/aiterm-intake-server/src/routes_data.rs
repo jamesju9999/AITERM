@@ -767,7 +767,7 @@ async fn status(State(st): St) -> Response {
     let line_token = st.secrets.get(aiterm_intake_core::line_server::LINE_TOKEN_ID);
     let line_api = aiterm_intake_core::line_delivery::api_for(&st.line_api_base.lock().clone(), line_token.as_deref());
     let line_policy = aiterm_intake_core::line_delivery::Policy::from(&config::load_global(&st.pools.intake).await);
-    let line_delivery = aiterm_intake_core::line_delivery::delivery_status(&st.pools.intake, line_api.as_ref(), &line_policy, now, &aiterm_intake_core::line_delivery::month_prefix(now)).await;
+    let line_delivery = aiterm_intake_core::line_delivery::delivery_status(&st.pools.intake, aiterm_intake_core::line_channels::DEFAULT_CHANNEL, line_api.as_ref(), &line_policy, now, &aiterm_intake_core::line_delivery::month_prefix(now)).await;
     Json(StatusView {
         line_delivery,
         has_line_secret: st.secrets.get(aiterm_intake_core::line_server::LINE_SECRET_ID).is_some(),

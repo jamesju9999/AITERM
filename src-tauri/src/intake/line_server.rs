@@ -113,7 +113,7 @@ pub async fn status<R: Runtime>(app: &AppHandle<R>) -> Status {
             let g = super::config::load_global(&db.pool).await;
             let api = ld::api_for(API_BASE, secret_of(app, LINE_TOKEN_ID).as_deref());
             let now = chrono::Utc::now().timestamp();
-            (g.line_port, ld::delivery_status(&db.pool, api.as_ref(), &ld::Policy::from(&g), now, &ld::month_prefix(now)).await)
+            (g.line_port, ld::delivery_status(&db.pool, aiterm_intake_core::line_channels::DEFAULT_CHANNEL, api.as_ref(), &ld::Policy::from(&g), now, &ld::month_prefix(now)).await)
         }
         None => (super::config::GlobalConfig::default().line_port, ld::DeliveryStatus::default()),
     };

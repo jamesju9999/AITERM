@@ -482,8 +482,8 @@ async fn line_send(pool: &sqlx::SqlitePool, api_base: &str, token: String, sende
     let api = ld::HttpLineApi { base: api_base.to_string(), token };
     let now = chrono::Utc::now().timestamp();
     // 用量只影響群組的 push 決定；私訊不必為此問 LINE。
-    let usage_pct = if super::line_source::is_chat_key(sender) { ld::refresh_usage(pool, &api, &policy, now, false).await.pct } else { None };
-    let ctx = ld::Ctx { pool, api: &api, policy: &policy, usage_pct, now };
+    let usage_pct = if super::line_source::is_chat_key(sender) { ld::refresh_usage(pool, aiterm_intake_core::line_channels::DEFAULT_CHANNEL, &api, &policy, now, false).await.pct } else { None };
+    let ctx = ld::Ctx { pool, channel: aiterm_intake_core::line_channels::DEFAULT_CHANNEL, api: &api, policy: &policy, usage_pct, now };
     // 已在「需人員處理」的項目再按一次寄出＝人員決定立即用 push 送出（會扣額度）。
     if super::line_store::outbox_get(pool, item_id).await.map_err(|e| e.to_string())?.is_some_and(|r| r.state == "needs_staff") {
         return ld::force_push(&ctx, item_id).await;
@@ -503,9 +503,9 @@ async fn line_tick(pool: &sqlx::SqlitePool, api_base: &str, token: Option<String
     let api = ld::HttpLineApi { base: api_base.to_string(), token };
     let now = chrono::Utc::now().timestamp();
     // 沒有等待中的回覆就不必問 LINE 用量（tick 要廉價）。
-    let waiting = !aiterm_intake_core::line_store::outbox_waiting(pool).await.unwrap_or_default().is_empty();
-    let usage_pct = if waiting { ld::refresh_usage(pool, &api, &policy, now, false).await.pct } else { None };
-    let ctx = ld::Ctx { pool, api: &api, policy: &policy, usage_pct, now };
+    let waiting = !aiterm_intake_core::line_store::outbox_waiting(pool, aiterm_intake_core::line_channels::DEFAULT_CHANNEL).await.unwrap_or_default().is_empty();
+    let usage_pct = if waiting { ld::refresh_usage(pool, aiterm_intake_core::line_channels::DEFAULT_CHANNEL, &api, &policy, now, false).await.pct } else { None };
+    let ctx = ld::Ctx { pool, channel: aiterm_intake_core::line_channels::DEFAULT_CHANNEL, api: &api, policy: &policy, usage_pct, now };
     match ld::tick(&ctx).await {
         Ok(n) => n > 0,
         Err(e) => {
@@ -1032,7 +1032,7 @@ mod line_delivery_wiring_tests {
         assert!(super::super::line_store::outbox_get(&pool, "i1").await.unwrap().is_some());
         assert!(line.received_requests().await.unwrap().is_empty());
 
-        super::super::line_store::put_token(&pool, USER, "rt", chrono::Utc::now().timestamp()).await.unwrap();
+        super::super::line_store::put_token(&pool, "default", USER, "rt", chrono::Utc::now().timestamp()).await.unwrap();
         assert!(line_tick(&pool, &line.uri(), Some("tok".into())).await);
         assert_eq!(store::get_item(&pool, "i1").await.unwrap().unwrap().status, store::DONE);
         assert!(super::super::line_store::outbox_get(&pool, "i1").await.unwrap().is_none());

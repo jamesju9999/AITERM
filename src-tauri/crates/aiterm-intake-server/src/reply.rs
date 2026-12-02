@@ -52,8 +52,8 @@ pub async fn send(st: &AppState, item_id: &str) -> Result<(), String> {
     let api = line_delivery::HttpLineApi { base, token };
     let now = chrono::Utc::now().timestamp();
     // 用量只影響群組的 push 決定；私訊不必為此問 LINE。
-    let usage_pct = if line_source::is_chat_key(&item.sender) { line_delivery::refresh_usage(&st.pools.intake, &api, &policy, now, false).await.pct } else { None };
-    let ctx = line_delivery::Ctx { pool: &st.pools.intake, api: &api, policy: &policy, usage_pct, now };
+    let usage_pct = if line_source::is_chat_key(&item.sender) { line_delivery::refresh_usage(&st.pools.intake, aiterm_intake_core::line_channels::DEFAULT_CHANNEL, &api, &policy, now, false).await.pct } else { None };
+    let ctx = line_delivery::Ctx { pool: &st.pools.intake, channel: aiterm_intake_core::line_channels::DEFAULT_CHANNEL, api: &api, policy: &policy, usage_pct, now };
     // 已在「需人員處理」的項目再按一次寄出＝人員決定立即用 push 送出（會扣額度）。
     if aiterm_intake_core::line_store::outbox_get(&st.pools.intake, item_id).await.map_err(|e| e.to_string())?.is_some_and(|r| r.state == "needs_staff") {
         line_delivery::force_push(&ctx, item_id).await?;

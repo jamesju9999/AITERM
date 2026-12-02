@@ -227,6 +227,8 @@ use sqlx::SqlitePool;
 
 pub struct Ctx<'a> {
     pub pool: &'a SqlitePool,
+    /// LINE 頻道（官方帳號）id；預設頻道是 `line_channels::DEFAULT_CHANNEL`。
+    pub channel: &'a str,
     pub api: &'a dyn LineApi,
     pub policy: &'a Policy,
     pub usage_pct: Option<u32>,
@@ -286,7 +288,7 @@ async fn finalize(ctx: &Ctx<'_>, row: &OutboxRow, channel: Channel, messages: i6
         let new = line_store::NewMessage { chat: &row.chat, msg_id: &format!("ai-{}", row.item_id), user_id: "", name: "AI 助理", text: &row.text, ts: ctx.now, outgoing: true };
         line_store::insert_message(ctx.pool, &new).await.ok();
     }
-    line_store::usage_add(ctx.pool, &day_of(ctx.now), &row.chat, channel.as_str(), messages, est_cost).await.map_err(db)?;
+    line_store::usage_add(ctx.pool, ctx.channel, &day_of(ctx.now), &row.chat, channel.as_str(), messages, est_cost).await.map_err(db)?;
     line_store::outbox_delete(ctx.pool, &row.item_id).await.map_err(db)
 }
 
@@ -307,7 +309,7 @@ enum ReplySend {
 
 async fn send_reply(ctx: &Ctx<'_>, chat: &str, texts: &[String]) -> Result<ReplySend, String> {
     for _ in 0..5 {
-        let Some(token) = line_store::take_fresh_token(ctx.pool, chat, ctx.now, TOKEN_TTL_SECS).await.map_err(db)? else {
+        let Some(token) = line_store::take_fresh_token(ctx.pool, ctx.channel, chat, ctx.now, TOKEN_TTL_SECS).await.map_err(db)? else {
             return Ok(ReplySend::NoToken);
         };
         match ctx.api.reply(&token, texts).await {
@@ -321,7 +323,7 @@ async fn send_reply(ctx: &Ctx<'_>, chat: &str, texts: &[String]) -> Result<Reply
 
 /// 用免費 token 送出某聊天室 waiting 的項目。只送「整則能在一次 reply（≤5 物件）內送完」的項目。
 async fn deliver_free(ctx: &Ctx<'_>, chat: &str) -> Result<Vec<(String, Channel)>, String> {
-    let rows = line_store::outbox_waiting_for_chat(ctx.pool, chat).await.map_err(db)?;
+    let rows = line_store::outbox_waiting_for_chat(ctx.pool, ctx.channel, chat).await.map_err(db)?;
     let candidates: Vec<(OutboxRow, Vec<String>)> = rows.into_iter().map(|r| { let s = segments(&r.text); (r, s) }).filter(|(_, s)| !s.is_empty() && s.len() <= MAX_PER_REQUEST).collect();
     // 每一個都要先認領成功才納入；認領不到＝別人正在送，跳過。
     let mut items = Vec::with_capacity(candidates.len());
@@ -385,11 +387,11 @@ async fn push_row_claimed(ctx: &Ctx<'_>, row: &OutboxRow) -> Result<bool, String
     let to = line_source::reply_target(&row.chat).ok_or("無法判斷要回覆的 LINE 聊天室")?;
     let mut members = None;
     if is_group && ctx.policy.group_push_max_members > 0 && ctx.usage_pct.map_or(true, |p| p < ctx.policy.stop_group_push_pct) {
-        members = line_store::member_count_cached(ctx.pool, &row.chat, ctx.now, MEMBER_CACHE_TTL).await.map_err(db)?;
+        members = line_store::member_count_cached(ctx.pool, ctx.channel, &row.chat, ctx.now, MEMBER_CACHE_TTL).await.map_err(db)?;
         if members.is_none() {
             members = ctx.api.member_count(&to).await;
             if let Some(n) = members {
-                line_store::member_count_put(ctx.pool, &row.chat, n, ctx.now).await.map_err(db)?;
+                line_store::member_count_put(ctx.pool, ctx.channel, &row.chat, n, ctx.now).await.map_err(db)?;
             }
         }
     }
@@ -430,7 +432,7 @@ pub async fn enqueue(ctx: &Ctx<'_>, item_id: &str, chat: &str, text: &str) -> Re
     if cap > 0 && line_store::count_outgoing_today(ctx.pool, chat, day_start(ctx.now)).await.map_err(db)? >= cap {
         return Ok(Outcome::NeedsStaff(format!("今日已達回覆上限 {cap} 則")));
     }
-    let row = OutboxRow { item_id: item_id.into(), chat: chat.into(), text: text.into(), created_at: ctx.now, state: "waiting".into(), channel: String::new(), push_after: ctx.now + ctx.policy.push_after_secs as i64, ack_sent: 0, cost_estimate: 0, tries: 0, note: String::new() };
+    let row = OutboxRow { item_id: item_id.into(), chat: chat.into(), text: text.into(), created_at: ctx.now, state: "waiting".into(), channel: String::new(), push_after: ctx.now + ctx.policy.push_after_secs as i64, ack_sent: 0, cost_estimate: 0, tries: 0, note: String::new(), line_channel: ctx.channel.into() };
     line_store::outbox_put(ctx.pool, &row).await.map_err(db)?;
     let mut delivered = deliver_free(ctx, chat).await?;
     if !delivered.iter().any(|(id, _)| id == item_id) && ctx.policy.push_after_secs == 0 {
@@ -477,11 +479,11 @@ pub async fn force_push(ctx: &Ctx<'_>, item_id: &str) -> Result<(), String> {
 async fn force_push_claimed(ctx: &Ctx<'_>, row: &OutboxRow, to: &str, segs: &[String], is_group: bool) -> Result<(), String> {
     let mut members = None;
     if is_group {
-        members = line_store::member_count_cached(ctx.pool, &row.chat, ctx.now, MEMBER_CACHE_TTL).await.map_err(db)?;
+        members = line_store::member_count_cached(ctx.pool, ctx.channel, &row.chat, ctx.now, MEMBER_CACHE_TTL).await.map_err(db)?;
         if members.is_none() {
             members = ctx.api.member_count(to).await;
             if let Some(n) = members {
-                line_store::member_count_put(ctx.pool, &row.chat, n, ctx.now).await.map_err(db)?;
+                line_store::member_count_put(ctx.pool, ctx.channel, &row.chat, n, ctx.now).await.map_err(db)?;
             }
         }
     }
@@ -510,11 +512,11 @@ pub async fn ack_if_needed(ctx: &Ctx<'_>, item_id: &str, chat: &str, reply_token
     if !ctx.policy.ack_with_button {
         return Ok(false);
     }
-    if !line_store::ack_mark(ctx.pool, item_id, ctx.now).await.map_err(db)? {
+    if !line_store::ack_mark(ctx.pool, ctx.channel, item_id, ctx.now).await.map_err(db)? {
         return Ok(false);
     }
     // 即使它碰巧在池裡也先標成已用，避免被 `take_fresh_token` 重複取走。
-    line_store::mark_token_used(ctx.pool, chat, reply_token).await.map_err(db)?;
+    line_store::mark_token_used(ctx.pool, ctx.channel, chat, reply_token).await.map_err(db)?;
     if let Err(e) = ctx.api.reply_with_button(reply_token, ACK_TEXT, BUTTON_LABEL, &button_data(item_id)).await {
         log::debug!("intake: LINE 「已收到」按鈕送出失敗（不重試）：{e:?}");
     }
@@ -579,7 +581,7 @@ pub async fn on_postback(ctx: &Ctx<'_>, pb: &line_source::Postback) -> Result<bo
                     Ok(()) => {
                         let rest = OutboxRow { text: segs[take..].concat(), ..row.clone() };
                         line_store::outbox_put(ctx.pool, &rest).await.map_err(db)?;
-                        line_store::usage_add(ctx.pool, &day_of(ctx.now), &row.chat, Channel::ReplyButton.as_str(), take as i64, 0).await.map_err(db)?;
+                        line_store::usage_add(ctx.pool, ctx.channel, &day_of(ctx.now), &row.chat, Channel::ReplyButton.as_str(), take as i64, 0).await.map_err(db)?;
                     }
                     Err(e) => log_err("點按鈕回覆", Err(e)),
                 }
@@ -610,14 +612,14 @@ pub async fn tick(ctx: &Ctx<'_>) -> Result<usize, String> {
     line_store::outbox_reclaim_stale(ctx.pool, ctx.now, STALE_CLAIM_SECS).await.map_err(db)?;
     let mut changed = 0;
     let mut chats: Vec<String> = vec![];
-    for r in line_store::outbox_waiting(ctx.pool).await.map_err(db)? {
+    for r in line_store::outbox_waiting(ctx.pool, ctx.channel).await.map_err(db)? {
         if !chats.contains(&r.chat) {
             chats.push(r.chat);
         }
     }
     for chat in chats {
         changed += deliver_free(ctx, &chat).await?.len();
-        for r in line_store::outbox_waiting_for_chat(ctx.pool, &chat).await.map_err(db)? {
+        for r in line_store::outbox_waiting_for_chat(ctx.pool, ctx.channel, &chat).await.map_err(db)? {
             if push_row(ctx, &r).await? {
                 changed += 1;
             }
@@ -631,6 +633,11 @@ pub async fn tick(ctx: &Ctx<'_>) -> Result<usize, String> {
 
 const USAGE_CACHE_KEY: &str = "line_usage_cache";
 const USAGE_CACHE_SECS: i64 = 600;
+
+/// 用量快取鍵：預設頻道沿用舊鍵，其他頻道各一份。
+fn usage_cache_key(channel: &str) -> String {
+    if channel == crate::line_channels::DEFAULT_CHANNEL { USAGE_CACHE_KEY.to_string() } else { format!("{USAGE_CACHE_KEY}:{channel}") }
+}
 
 /// 本月額度用量。`limited=false`（不限額度的帳號）時 `pct` 為 `None`，兩個旗標都是 false。
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -668,8 +675,9 @@ fn with_flags(mut s: UsageSnapshot, policy: &Policy) -> UsageSnapshot {
 }
 
 /// 取本月額度用量，10 分鐘快取（`force` 略過快取）。API 失敗就回上一次的快取（`fetched_at` 不變）；從來沒成功過回預設值。
-pub async fn refresh_usage(pool: &SqlitePool, api: &dyn LineApi, policy: &Policy, now: i64, force: bool) -> UsageSnapshot {
-    let cached: Option<UsageSnapshot> = store::get_setting(pool, USAGE_CACHE_KEY).await.ok().flatten().and_then(|j| serde_json::from_str(&j).ok());
+pub async fn refresh_usage(pool: &SqlitePool, channel: &str, api: &dyn LineApi, policy: &Policy, now: i64, force: bool) -> UsageSnapshot {
+    let key = usage_cache_key(channel);
+    let cached: Option<UsageSnapshot> = store::get_setting(pool, &key).await.ok().flatten().and_then(|j| serde_json::from_str(&j).ok());
     if let Some(c) = &cached {
         if !force && now - c.fetched_at < USAGE_CACHE_SECS {
             return with_flags(c.clone(), policy);
@@ -688,7 +696,7 @@ pub async fn refresh_usage(pool: &SqlitePool, api: &dyn LineApi, policy: &Policy
     match fresh {
         Some(s) => {
             if let Ok(j) = serde_json::to_string(&s) {
-                store::set_setting(pool, USAGE_CACHE_KEY, &j).await.ok();
+                store::set_setting(pool, &key, &j).await.ok();
             }
             with_flags(s, policy)
         }
@@ -709,14 +717,15 @@ pub struct ChatUsage {
 }
 
 /// `month_prefix` 如 `2026-12`。依預估花費由高到低（同分比 push 則數、再依聊天室編號）。
-pub async fn usage_by_chat(pool: &SqlitePool, month_prefix: &str) -> Vec<ChatUsage> {
+pub async fn usage_by_chat(pool: &SqlitePool, channel: &str, month_prefix: &str) -> Vec<ChatUsage> {
     let rows: Vec<(String, i64, i64, i64)> = sqlx::query_as(
         "SELECT chat,
                 COALESCE(SUM(CASE WHEN channel LIKE 'reply%' THEN messages ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN channel = 'push' THEN messages ELSE 0 END), 0),
                 COALESCE(SUM(est_cost), 0)
-         FROM line_usage WHERE day LIKE ? GROUP BY chat",
+         FROM line_usage WHERE line_channel = ? AND day LIKE ? GROUP BY chat",
     )
+    .bind(channel)
     .bind(format!("{month_prefix}%"))
     .fetch_all(pool)
     .await
@@ -762,17 +771,27 @@ pub fn month_prefix(now: i64) -> String {
     chrono::DateTime::from_timestamp(now, 0).unwrap_or_default().format("%Y-%m").to_string()
 }
 
-pub async fn delivery_status(pool: &SqlitePool, api: &dyn LineApi, policy: &Policy, now: i64, month_prefix: &str) -> DeliveryStatus {
-    let usage = refresh_usage(pool, api, policy, now, false).await;
-    let outbox = line_store::outbox_all_open(pool)
+/// 某個頻道的送達狀態（用量、等待中、花費排行都只算這個頻道）。
+pub async fn delivery_status(pool: &SqlitePool, channel: &str, api: &dyn LineApi, policy: &Policy, now: i64, month_prefix: &str) -> DeliveryStatus {
+    let usage = refresh_usage(pool, channel, api, policy, now, false).await;
+    let outbox = line_store::outbox_all_open_for(pool, channel)
         .await
         .unwrap_or_default()
         .into_iter()
         .map(|r| OutboxView { waited_secs: (now - r.created_at).max(0), item_id: r.item_id, state: r.state, channel: r.channel, note: r.note })
         .collect();
-    let mut top_chats = usage_by_chat(pool, month_prefix).await;
+    let mut top_chats = usage_by_chat(pool, channel, month_prefix).await;
     top_chats.truncate(5);
     DeliveryStatus { usage, outbox, top_chats }
+}
+
+/// 每個頻道一份送達狀態：`channels` 是 (頻道 id, 該頻道的 API)，回傳順序同輸入。
+pub async fn delivery_status_for(pool: &SqlitePool, channels: &[(&str, &dyn LineApi)], policy: &Policy, now: i64, month_prefix: &str) -> Vec<(String, DeliveryStatus)> {
+    let mut out = Vec::with_capacity(channels.len());
+    for (id, api) in channels {
+        out.push((id.to_string(), delivery_status(pool, id, *api, policy, now, month_prefix).await));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -862,7 +881,7 @@ mod tests {
         store::get_item(p, id).await.unwrap().unwrap().status
     }
     fn row(created: i64, push_after: i64) -> OutboxRow {
-        OutboxRow { item_id: "i".into(), chat: USER.into(), text: "hi".into(), created_at: created, state: "waiting".into(), channel: String::new(), push_after, ack_sent: 0, cost_estimate: 0, tries: 0, note: String::new() }
+        OutboxRow { item_id: "i".into(), chat: USER.into(), text: "hi".into(), created_at: created, state: "waiting".into(), channel: String::new(), push_after, ack_sent: 0, cost_estimate: 0, tries: 0, note: String::new(), line_channel: "default".into() }
     }
 
     #[test]
@@ -885,8 +904,8 @@ mod tests {
     async fn fresh_token_delivers_for_free_and_is_consumed() {
         let (p, api, pol) = (pool().await, Fake::default(), policy());
         draft(&p, "i1", USER).await;
-        line_store::put_token(&p, USER, "t1", 1000).await.unwrap();
-        let ctx = Ctx { pool: &p, api: &api, policy: &pol, usage_pct: None, now: 1054 };
+        line_store::put_token(&p, "default", USER, "t1", 1000).await.unwrap();
+        let ctx = Ctx { pool: &p, channel: "default", api: &api, policy: &pol, usage_pct: None, now: 1054 };
         assert_eq!(enqueue(&ctx, "i1", USER, "答案").await.unwrap(), Outcome::Delivered(Channel::ReplyPool));
         assert_eq!(api.calls(), vec![Call::Reply("t1".into(), vec!["答案".into()])]);
         assert_eq!(status(&p, "i1").await, store::DONE);
@@ -895,7 +914,7 @@ mod tests {
         draft(&p, "i2", USER).await;
         assert_eq!(enqueue(&ctx, "i2", USER, "第二則").await.unwrap(), Outcome::Queued);
         assert_eq!(api.calls().len(), 1);
-        let usage = line_store::usage_since(&p, "0000").await.unwrap();
+        let usage = line_store::usage_since(&p, "default", "0000").await.unwrap();
         assert_eq!((usage[0].channel.as_str(), usage[0].messages), ("reply_pool", 1));
     }
 
@@ -903,8 +922,8 @@ mod tests {
     async fn expired_or_missing_token_queues_with_push_after() {
         let (p, api, pol) = (pool().await, Fake::default(), policy());
         draft(&p, "i1", USER).await;
-        line_store::put_token(&p, USER, "t1", 1000).await.unwrap();
-        let ctx = Ctx { pool: &p, api: &api, policy: &pol, usage_pct: None, now: 1056 };
+        line_store::put_token(&p, "default", USER, "t1", 1000).await.unwrap();
+        let ctx = Ctx { pool: &p, channel: "default", api: &api, policy: &pol, usage_pct: None, now: 1056 };
         assert_eq!(enqueue(&ctx, "i1", USER, "答案").await.unwrap(), Outcome::Queued);
         let r = line_store::outbox_get(&p, "i1").await.unwrap().unwrap();
         assert_eq!((r.state.as_str(), r.push_after, r.created_at), ("waiting", 1056 + 600, 1056));
@@ -916,10 +935,10 @@ mod tests {
     async fn invalid_token_moves_on_to_the_next_one() {
         let (p, api, pol) = (pool().await, Fake::default(), policy());
         draft(&p, "i1", USER).await;
-        line_store::put_token(&p, USER, "old", 1000).await.unwrap();
-        line_store::put_token(&p, USER, "new", 1010).await.unwrap();
+        line_store::put_token(&p, "default", USER, "old", 1000).await.unwrap();
+        line_store::put_token(&p, "default", USER, "new", 1010).await.unwrap();
         api.reply_results.lock().push_back(Err(ReplyError::InvalidToken));
-        let ctx = Ctx { pool: &p, api: &api, policy: &pol, usage_pct: None, now: 1020 };
+        let ctx = Ctx { pool: &p, channel: "default", api: &api, policy: &pol, usage_pct: None, now: 1020 };
         assert_eq!(enqueue(&ctx, "i1", USER, "答案").await.unwrap(), Outcome::Delivered(Channel::ReplyPool));
         let tokens: Vec<_> = api.calls().into_iter().map(|c| match c { Call::Reply(t, _) => t, _ => unreachable!() }).collect();
         assert_eq!(tokens, vec!["new", "old"]);
@@ -933,8 +952,8 @@ mod tests {
             api.reply_results.lock().push_back(Err(ReplyError::Other("HTTP 500".into())));
         }
         for n in 0..5i64 {
-            line_store::put_token(&p, USER, &format!("t{n}"), 1000 + n).await.unwrap();
-            let ctx = Ctx { pool: &p, api: &api, policy: &pol, usage_pct: None, now: 1010 + n };
+            line_store::put_token(&p, "default", USER, &format!("t{n}"), 1000 + n).await.unwrap();
+            let ctx = Ctx { pool: &p, channel: "default", api: &api, policy: &pol, usage_pct: None, now: 1010 + n };
             let out = if n == 0 { enqueue(&ctx, "i1", USER, "答案").await.unwrap() } else { flush_chat(&ctx, USER).await.unwrap(); Outcome::Queued };
             let _ = out;
             let r = line_store::outbox_get(&p, "i1").await.unwrap().unwrap();
@@ -948,9 +967,9 @@ mod tests {
     async fn flush_chat_sends_waiting_items_once_a_token_arrives() {
         let (p, api, pol) = (pool().await, Fake::default(), policy());
         draft(&p, "i1", USER).await;
-        let ctx = Ctx { pool: &p, api: &api, policy: &pol, usage_pct: None, now: 1000 };
+        let ctx = Ctx { pool: &p, channel: "default", api: &api, policy: &pol, usage_pct: None, now: 1000 };
         assert_eq!(enqueue(&ctx, "i1", USER, "答案").await.unwrap(), Outcome::Queued);
-        line_store::put_token(&p, USER, "t2", 1030).await.unwrap();
+        line_store::put_token(&p, "default", USER, "t2", 1030).await.unwrap();
         let ctx = Ctx { now: 1031, ..ctx };
         assert_eq!(flush_chat(&ctx, USER).await.unwrap(), vec!["i1".to_string()]);
         assert_eq!(status(&p, "i1").await, store::DONE);
@@ -962,7 +981,7 @@ mod tests {
     async fn tick_pushes_private_after_the_wait_and_records_usage() {
         let (p, api, pol) = (pool().await, Fake::default(), policy());
         draft(&p, "i1", USER).await;
-        let ctx = Ctx { pool: &p, api: &api, policy: &pol, usage_pct: None, now: 1000 };
+        let ctx = Ctx { pool: &p, channel: "default", api: &api, policy: &pol, usage_pct: None, now: 1000 };
         enqueue(&ctx, "i1", USER, "答案").await.unwrap();
         assert_eq!(tick(&Ctx { now: 1599, ..ctx }).await.unwrap(), 0);
         assert_eq!(api.pushes(), 0);
@@ -970,7 +989,7 @@ mod tests {
         assert_eq!(api.calls(), vec![Call::Push("U0123456789abcdef0123456789abcdef".into(), vec!["答案".into()])]);
         assert_eq!(status(&p, "i1").await, store::DONE);
         assert!(line_store::outbox_get(&p, "i1").await.unwrap().is_none());
-        let u = line_store::usage_since(&p, "0000").await.unwrap();
+        let u = line_store::usage_since(&p, "default", "0000").await.unwrap();
         assert_eq!((u[0].channel.as_str(), u[0].messages, u[0].est_cost), ("push", 1, 1));
     }
 
@@ -979,7 +998,7 @@ mod tests {
         let (p, api, pol) = (pool().await, Fake::default(), policy());
         *api.members.lock() = Some(20);
         draft(&p, "g1", GROUP).await;
-        let ctx = Ctx { pool: &p, api: &api, policy: &pol, usage_pct: None, now: 1000 };
+        let ctx = Ctx { pool: &p, channel: "default", api: &api, policy: &pol, usage_pct: None, now: 1000 };
         enqueue(&ctx, "g1", GROUP, "答案").await.unwrap();
         tick(&Ctx { now: 1700, ..ctx }).await.unwrap();
         assert_eq!(api.pushes(), 0);
@@ -987,7 +1006,7 @@ mod tests {
         assert_eq!(r.state, "needs_staff");
         assert!(r.note.contains("20"));
         // 人數有快取：再問不會再打 API
-        assert_eq!(line_store::member_count_cached(&p, GROUP, 1700, 3600).await.unwrap(), Some(20));
+        assert_eq!(line_store::member_count_cached(&p, "default", GROUP, 1700, 3600).await.unwrap(), Some(20));
     }
 
     #[tokio::test]
@@ -995,11 +1014,11 @@ mod tests {
         let (p, api, pol) = (pool().await, Fake::default(), policy());
         *api.members.lock() = Some(4);
         draft(&p, "g1", GROUP).await;
-        let ctx = Ctx { pool: &p, api: &api, policy: &pol, usage_pct: None, now: 1000 };
+        let ctx = Ctx { pool: &p, channel: "default", api: &api, policy: &pol, usage_pct: None, now: 1000 };
         enqueue(&ctx, "g1", GROUP, "答案").await.unwrap();
         tick(&Ctx { now: 1700, ..ctx }).await.unwrap();
         assert_eq!(api.pushes(), 1);
-        let u = line_store::usage_since(&p, "0000").await.unwrap();
+        let u = line_store::usage_since(&p, "default", "0000").await.unwrap();
         assert_eq!((u[0].channel.as_str(), u[0].messages, u[0].est_cost), ("push", 1, 4));
         let (name, mid, outgoing, uid): (String, String, i64, String) = sqlx::query_as("SELECT name, msg_id, outgoing, user_id FROM line_messages WHERE chat = ?").bind(GROUP).fetch_one(&p).await.unwrap();
         assert_eq!((name.as_str(), mid.as_str(), outgoing, uid.as_str()), ("AI 助理", "ai-g1", 1, ""));
@@ -1009,7 +1028,7 @@ mod tests {
     async fn push_429_needs_staff_and_other_errors_retry() {
         let (p, api, pol) = (pool().await, Fake::default(), policy());
         draft(&p, "i1", USER).await;
-        let ctx = Ctx { pool: &p, api: &api, policy: &pol, usage_pct: None, now: 1000 };
+        let ctx = Ctx { pool: &p, channel: "default", api: &api, policy: &pol, usage_pct: None, now: 1000 };
         enqueue(&ctx, "i1", USER, "答案").await.unwrap();
         *api.push_result.lock() = Some(Err("LINE 回覆失敗：HTTP 500".into()));
         tick(&Ctx { now: 1700, ..ctx }).await.unwrap();
@@ -1028,7 +1047,7 @@ mod tests {
         let (p, api, pol) = (pool().await, Fake::default(), policy());
         *api.members.lock() = Some(20);
         draft(&p, "g1", GROUP).await;
-        let ctx = Ctx { pool: &p, api: &api, policy: &pol, usage_pct: None, now: 1000 };
+        let ctx = Ctx { pool: &p, channel: "default", api: &api, policy: &pol, usage_pct: None, now: 1000 };
         enqueue(&ctx, "g1", GROUP, "答案").await.unwrap();
         tick(&Ctx { now: 1700, ..ctx }).await.unwrap();
         assert_eq!(line_store::outbox_get(&p, "g1").await.unwrap().unwrap().state, "needs_staff");
@@ -1037,7 +1056,7 @@ mod tests {
         assert_eq!(api.pushes(), 1);
         assert_eq!(status(&p, "g1").await, store::DONE);
         assert!(line_store::outbox_get(&p, "g1").await.unwrap().is_none());
-        let u = line_store::usage_since(&p, "0000").await.unwrap();
+        let u = line_store::usage_since(&p, "default", "0000").await.unwrap();
         assert_eq!((u[0].channel.as_str(), u[0].messages, u[0].est_cost), ("push", 1, 20));
     }
 
@@ -1045,13 +1064,13 @@ mod tests {
     async fn force_push_ignores_the_wait_and_the_usage_stop_and_unknown_members_cost_zero() {
         let (p, api, pol) = (pool().await, Fake::default(), policy());
         draft(&p, "g1", GROUP).await;
-        let ctx = Ctx { pool: &p, api: &api, policy: &pol, usage_pct: Some(99), now: 1000 };
+        let ctx = Ctx { pool: &p, channel: "default", api: &api, policy: &pol, usage_pct: Some(99), now: 1000 };
         enqueue(&ctx, "g1", GROUP, "答案").await.unwrap();
         // 還在等待時間內、用量超過停止門檻、查不到人數，仍可強制
         force_push(&Ctx { now: 1001, ..ctx }, "g1").await.unwrap();
         assert_eq!(api.pushes(), 1);
         assert_eq!(status(&p, "g1").await, store::DONE);
-        let u = line_store::usage_since(&p, "0000").await.unwrap();
+        let u = line_store::usage_since(&p, "default", "0000").await.unwrap();
         assert_eq!((u[0].messages, u[0].est_cost), (1, 0));
     }
 
@@ -1060,7 +1079,7 @@ mod tests {
         let (p, api, pol) = (pool().await, Fake::default(), policy());
         *api.members.lock() = Some(20);
         draft(&p, "g1", GROUP).await;
-        let ctx = Ctx { pool: &p, api: &api, policy: &pol, usage_pct: None, now: 1000 };
+        let ctx = Ctx { pool: &p, channel: "default", api: &api, policy: &pol, usage_pct: None, now: 1000 };
         enqueue(&ctx, "g1", GROUP, "答案").await.unwrap();
         tick(&Ctx { now: 1700, ..ctx }).await.unwrap();
         *api.push_result.lock() = Some(Err("LINE 回覆失敗：HTTP 429（LINE 官方帳號本月訊息額度已用完）".into()));
@@ -1074,7 +1093,7 @@ mod tests {
     #[tokio::test]
     async fn force_push_without_an_outbox_row_is_an_error() {
         let (p, api, pol) = (pool().await, Fake::default(), policy());
-        let ctx = Ctx { pool: &p, api: &api, policy: &pol, usage_pct: None, now: 1000 };
+        let ctx = Ctx { pool: &p, channel: "default", api: &api, policy: &pol, usage_pct: None, now: 1000 };
         assert_eq!(force_push(&ctx, "nope").await.unwrap_err(), "這題沒有等待送出的 LINE 回覆");
         assert_eq!(api.pushes(), 0);
     }
@@ -1084,7 +1103,7 @@ mod tests {
         let (p, api) = (pool().await, Fake::default());
         let pol = Policy { push_after_secs: 0, ..policy() };
         draft(&p, "i1", USER).await;
-        let ctx = Ctx { pool: &p, api: &api, policy: &pol, usage_pct: None, now: 1000 };
+        let ctx = Ctx { pool: &p, channel: "default", api: &api, policy: &pol, usage_pct: None, now: 1000 };
         assert_eq!(enqueue(&ctx, "i1", USER, "答案").await.unwrap(), Outcome::Delivered(Channel::Push));
         assert_eq!(api.pushes(), 1);
         assert_eq!(status(&p, "i1").await, store::DONE);
@@ -1095,10 +1114,10 @@ mod tests {
         let (p, api, pol) = (pool().await, Fake::default(), policy());
         draft(&p, "a", USER).await;
         draft(&p, "b", USER).await;
-        let ctx = Ctx { pool: &p, api: &api, policy: &pol, usage_pct: None, now: 1000 };
+        let ctx = Ctx { pool: &p, channel: "default", api: &api, policy: &pol, usage_pct: None, now: 1000 };
         enqueue(&ctx, "a", USER, "甲").await.unwrap();
         enqueue(&Ctx { now: 1001, ..ctx }, "b", USER, "乙").await.unwrap();
-        line_store::put_token(&p, USER, "t", 1010).await.unwrap();
+        line_store::put_token(&p, "default", USER, "t", 1010).await.unwrap();
         assert_eq!(flush_chat(&Ctx { now: 1011, ..ctx }, USER).await.unwrap().len(), 2);
         assert_eq!(api.calls(), vec![Call::Reply("t".into(), vec!["甲".into(), "乙".into()])]);
 
@@ -1107,11 +1126,11 @@ mod tests {
         let big = ["x".repeat(SEGMENT_CHARS - 10), "y".repeat(SEGMENT_CHARS - 10), "z".repeat(SEGMENT_CHARS - 10)].join("\n");
         draft(&p, "a", USER).await;
         draft(&p, "b", USER).await;
-        let ctx = Ctx { pool: &p, api: &api, policy: &pol, usage_pct: None, now: 1000 };
+        let ctx = Ctx { pool: &p, channel: "default", api: &api, policy: &pol, usage_pct: None, now: 1000 };
         enqueue(&ctx, "a", USER, &big).await.unwrap();
         enqueue(&Ctx { now: 1001, ..ctx }, "b", USER, &big).await.unwrap();
-        line_store::put_token(&p, USER, "t1", 1010).await.unwrap();
-        line_store::put_token(&p, USER, "t2", 1011).await.unwrap();
+        line_store::put_token(&p, "default", USER, "t1", 1010).await.unwrap();
+        line_store::put_token(&p, "default", USER, "t2", 1011).await.unwrap();
         assert_eq!(flush_chat(&Ctx { now: 1012, ..ctx }, USER).await.unwrap().len(), 2);
         let calls = api.calls();
         assert_eq!(calls.len(), 2);
@@ -1124,8 +1143,8 @@ mod tests {
         let (p, api, pol) = (pool().await, Fake::default(), policy());
         let huge = (0..6).map(|_| "x".repeat(SEGMENT_CHARS - 10)).collect::<Vec<_>>().join("\n");
         draft(&p, "i1", USER).await;
-        line_store::put_token(&p, USER, "t", 1000).await.unwrap();
-        let ctx = Ctx { pool: &p, api: &api, policy: &pol, usage_pct: None, now: 1001 };
+        line_store::put_token(&p, "default", USER, "t", 1000).await.unwrap();
+        let ctx = Ctx { pool: &p, channel: "default", api: &api, policy: &pol, usage_pct: None, now: 1001 };
         assert_eq!(enqueue(&ctx, "i1", USER, &huge).await.unwrap(), Outcome::Queued);
         assert!(api.calls().is_empty(), "不可只用 reply 送出一部分");
         tick(&Ctx { now: 1700, ..ctx }).await.unwrap();
@@ -1144,8 +1163,8 @@ mod tests {
             line_store::insert_message(&p, &line_store::NewMessage { chat: GROUP, msg_id: &format!("ai-{i}"), user_id: "", name: "AI 助理", text: "x", ts: now - 10, outgoing: true }).await.unwrap();
         }
         draft(&p, "g1", GROUP).await;
-        line_store::put_token(&p, GROUP, "t", now - 5).await.unwrap();
-        let ctx = Ctx { pool: &p, api: &api, policy: &pol, usage_pct: None, now };
+        line_store::put_token(&p, "default", GROUP, "t", now - 5).await.unwrap();
+        let ctx = Ctx { pool: &p, channel: "default", api: &api, policy: &pol, usage_pct: None, now };
         assert!(matches!(enqueue(&ctx, "g1", GROUP, "答案").await.unwrap(), Outcome::NeedsStaff(m) if m.contains('2')));
         assert!(api.calls().is_empty());
         assert!(line_store::outbox_get(&p, "g1").await.unwrap().is_none());
@@ -1155,14 +1174,14 @@ mod tests {
     async fn group_reply_records_the_outgoing_front_message() {
         let (p, api, pol) = (pool().await, Fake::default(), policy());
         draft(&p, "g1", GROUP).await;
-        line_store::put_token(&p, GROUP, "t", 1000).await.unwrap();
-        let ctx = Ctx { pool: &p, api: &api, policy: &pol, usage_pct: None, now: 1001 };
+        line_store::put_token(&p, "default", GROUP, "t", 1000).await.unwrap();
+        let ctx = Ctx { pool: &p, channel: "default", api: &api, policy: &pol, usage_pct: None, now: 1001 };
         enqueue(&ctx, "g1", GROUP, "答案").await.unwrap();
         let (name, mid, outgoing, text, ts): (String, String, i64, String, i64) = sqlx::query_as("SELECT name, msg_id, outgoing, text, ts FROM line_messages WHERE chat = ?").bind(GROUP).fetch_one(&p).await.unwrap();
         assert_eq!((name.as_str(), mid.as_str(), outgoing, text.as_str(), ts), ("AI 助理", "ai-g1", 1, "答案", 1001));
         // 私訊不記
         draft(&p, "u1", USER).await;
-        line_store::put_token(&p, USER, "t", 1000).await.unwrap();
+        line_store::put_token(&p, "default", USER, "t", 1000).await.unwrap();
         enqueue(&ctx, "u1", USER, "答案").await.unwrap();
         let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM line_messages WHERE chat = ?").bind(USER).fetch_one(&p).await.unwrap();
         assert_eq!(n, 0);
@@ -1227,13 +1246,13 @@ mod tests {
     async fn limited_quota_gives_pct_and_flags() {
         let p = pool().await;
         let pol = policy();
-        let snap = refresh_usage(&p, &QuotaApi::limited(200, 160), &pol, 1000, false).await;
+        let snap = refresh_usage(&p, "default", &QuotaApi::limited(200, 160), &pol, 1000, false).await;
         assert_eq!((snap.limited, snap.limit, snap.used, snap.pct, snap.fetched_at), (true, Some(200), Some(160), Some(80), 1000));
         assert!(snap.warn && !snap.stop_group_push);
-        let snap = refresh_usage(&p, &QuotaApi::limited(200, 190), &pol, 1000, true).await;
+        let snap = refresh_usage(&p, "default", &QuotaApi::limited(200, 190), &pol, 1000, true).await;
         assert_eq!(snap.pct, Some(95));
         assert!(snap.warn && snap.stop_group_push);
-        let snap = refresh_usage(&p, &QuotaApi::limited(200, 100), &pol, 1000, true).await;
+        let snap = refresh_usage(&p, "default", &QuotaApi::limited(200, 100), &pol, 1000, true).await;
         assert!(!snap.warn && !snap.stop_group_push);
     }
 
@@ -1243,7 +1262,7 @@ mod tests {
         let api = QuotaApi::default();
         *api.quota.lock() = Some(Quota { limited: false, value: None });
         *api.consumption.lock() = Some(12345);
-        let snap = refresh_usage(&p, &api, &policy(), 1000, false).await;
+        let snap = refresh_usage(&p, "default", &api, &policy(), 1000, false).await;
         assert_eq!((snap.limited, snap.limit, snap.pct, snap.warn, snap.stop_group_push), (false, None, None, false, false));
     }
 
@@ -1252,15 +1271,15 @@ mod tests {
         let p = pool().await;
         let api = QuotaApi::limited(200, 100);
         let pol = policy();
-        refresh_usage(&p, &api, &pol, 1000, false).await;
+        refresh_usage(&p, "default", &api, &pol, 1000, false).await;
         assert_eq!(api.calls(), 1);
         *api.consumption.lock() = Some(150);
-        let again = refresh_usage(&p, &api, &pol, 1599, false).await;
+        let again = refresh_usage(&p, "default", &api, &pol, 1599, false).await;
         assert_eq!((api.calls(), again.used, again.fetched_at), (1, Some(100), 1000), "10 分鐘內用快取");
-        let later = refresh_usage(&p, &api, &pol, 1600, false).await;
+        let later = refresh_usage(&p, "default", &api, &pol, 1600, false).await;
         assert_eq!((api.calls(), later.used, later.fetched_at), (2, Some(150), 1600), "滿 10 分鐘重抓");
         *api.consumption.lock() = Some(160);
-        let forced = refresh_usage(&p, &api, &pol, 1601, true).await;
+        let forced = refresh_usage(&p, "default", &api, &pol, 1601, true).await;
         assert_eq!((api.calls(), forced.used), (3, Some(160)));
     }
 
@@ -1268,39 +1287,39 @@ mod tests {
     async fn an_api_failure_keeps_the_previous_snapshot_and_its_timestamp() {
         let p = pool().await;
         let pol = policy();
-        refresh_usage(&p, &QuotaApi::limited(200, 100), &pol, 1000, false).await;
+        refresh_usage(&p, "default", &QuotaApi::limited(200, 100), &pol, 1000, false).await;
         let failing = QuotaApi::default(); // quota() -> None
-        let snap = refresh_usage(&p, &failing, &pol, 5000, true).await;
+        let snap = refresh_usage(&p, "default", &failing, &pol, 5000, true).await;
         assert_eq!((snap.used, snap.limit, snap.fetched_at), (Some(100), Some(200), 1000));
         // 一開始就失敗：回預設值。
         let p2 = pool().await;
-        assert_eq!(refresh_usage(&p2, &failing, &pol, 5000, true).await, UsageSnapshot::default());
+        assert_eq!(refresh_usage(&p2, "default", &failing, &pol, 5000, true).await, UsageSnapshot::default());
         // 額度是 limited 但查不到已用量，同樣視為失敗。
         let half = QuotaApi::default();
         *half.quota.lock() = Some(Quota { limited: true, value: Some(200) });
-        assert_eq!(refresh_usage(&p2, &half, &pol, 5000, true).await, UsageSnapshot::default());
+        assert_eq!(refresh_usage(&p2, "default", &half, &pol, 5000, true).await, UsageSnapshot::default());
     }
 
     #[tokio::test]
     async fn warn_flags_follow_the_current_policy_even_for_a_cached_snapshot() {
         let p = pool().await;
-        refresh_usage(&p, &QuotaApi::limited(200, 160), &policy(), 1000, false).await;
+        refresh_usage(&p, "default", &QuotaApi::limited(200, 160), &policy(), 1000, false).await;
         let strict = Policy { warn_pct: 90, ..policy() };
-        let snap = refresh_usage(&p, &QuotaApi::default(), &strict, 1001, false).await;
+        let snap = refresh_usage(&p, "default", &QuotaApi::default(), &strict, 1001, false).await;
         assert_eq!((snap.pct, snap.warn), (Some(80), false));
     }
 
     #[tokio::test]
     async fn usage_by_chat_sums_the_month_and_names_chats() {
         let p = pool().await;
-        line_store::usage_add(&p, "2026-12-01", GROUP, "push", 2, 30).await.unwrap();
-        line_store::usage_add(&p, "2026-12-02", GROUP, "push", 1, 15).await.unwrap();
-        line_store::usage_add(&p, "2026-12-02", GROUP, "reply_pool", 4, 0).await.unwrap();
-        line_store::usage_add(&p, "2026-12-02", USER, "reply_pool", 3, 0).await.unwrap();
-        line_store::usage_add(&p, "2026-12-02", USER, "reply_button", 1, 0).await.unwrap();
-        line_store::usage_add(&p, "2026-11-30", USER, "push", 9, 9).await.unwrap(); // 上個月不算
+        line_store::usage_add(&p, "default", "2026-12-01", GROUP, "push", 2, 30).await.unwrap();
+        line_store::usage_add(&p, "default", "2026-12-02", GROUP, "push", 1, 15).await.unwrap();
+        line_store::usage_add(&p, "default", "2026-12-02", GROUP, "reply_pool", 4, 0).await.unwrap();
+        line_store::usage_add(&p, "default", "2026-12-02", USER, "reply_pool", 3, 0).await.unwrap();
+        line_store::usage_add(&p, "default", "2026-12-02", USER, "reply_button", 1, 0).await.unwrap();
+        line_store::usage_add(&p, "default", "2026-11-30", USER, "push", 9, 9).await.unwrap(); // 上個月不算
         line_store::set_name(&p, GROUP.strip_prefix("line:").unwrap(), "客服群").await.unwrap();
-        let v = usage_by_chat(&p, "2026-12").await;
+        let v = usage_by_chat(&p, "default", "2026-12").await;
         assert_eq!(v.len(), 2);
         assert_eq!(v[0], ChatUsage { chat: GROUP.into(), name: "客服群".into(), reply: 4, push: 3, est_cost: 45 });
         assert_eq!(v[1], ChatUsage { chat: USER.into(), name: "cdef".into(), reply: 4, push: 0, est_cost: 0 });
@@ -1312,15 +1331,63 @@ mod tests {
         let pol = policy();
         draft(&p, "i1", USER).await;
         let api = QuotaApi::limited(200, 100);
-        let ctx = Ctx { pool: &p, api: &api, policy: &pol, usage_pct: None, now: 1000 };
+        let ctx = Ctx { pool: &p, channel: "default", api: &api, policy: &pol, usage_pct: None, now: 1000 };
         enqueue(&ctx, "i1", USER, "答案").await.unwrap();
-        let view = delivery_status(&p, &api, &pol, 1090, "2026-12").await;
+        let view = delivery_status(&p, "default", &api, &pol, 1090, "2026-12").await;
         assert_eq!(view.outbox, vec![OutboxView { item_id: "i1".into(), waited_secs: 90, state: "waiting".into(), channel: String::new(), note: String::new() }]);
         assert_eq!(view.usage.pct, Some(50));
         let json = serde_json::to_string(&view).unwrap();
         // 序列化後的欄位名稱就是前端要讀的。
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert!(v["usage"]["pct"].is_number() && v["outbox"].is_array() && v["top_chats"].is_array());
+    }
+
+    #[tokio::test]
+    async fn usage_cache_is_per_channel_and_default_keeps_the_legacy_key() {
+        let p = pool().await;
+        let pol = policy();
+        let a = refresh_usage(&p, "default", &QuotaApi::limited(200, 100), &pol, 1000, false).await;
+        let b = refresh_usage(&p, "acme", &QuotaApi::limited(1000, 900), &pol, 1000, false).await;
+        assert_eq!((a.pct, b.pct), (Some(50), Some(90)), "兩個頻道各自的額度");
+        // 各自快取：不強制更新時，換一個會回不同數字的 API 也讀到各自上次的值
+        let a2 = refresh_usage(&p, "default", &QuotaApi::limited(200, 10), &pol, 1001, false).await;
+        let b2 = refresh_usage(&p, "acme", &QuotaApi::limited(1000, 10), &pol, 1001, false).await;
+        assert_eq!((a2.pct, b2.pct), (Some(50), Some(90)));
+        assert!(store::get_setting(&p, "line_usage_cache").await.unwrap().is_some(), "default 沿用舊鍵");
+        assert!(store::get_setting(&p, "line_usage_cache:acme").await.unwrap().is_some());
+        assert!(store::get_setting(&p, "line_usage_cache:default").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_channel_only_uses_its_own_tokens_and_its_usage_is_counted_separately() {
+        let (p, api_a, api_b, pol) = (pool().await, Fake::default(), Fake::default(), policy());
+        draft(&p, "ia", USER).await;
+        draft(&p, "ib", USER).await;
+        // 同一個人（同 chat）在兩個頻道各有一個 token
+        line_store::put_token(&p, "a", USER, "tok-a", 1000).await.unwrap();
+        line_store::put_token(&p, "b", USER, "tok-b", 1000).await.unwrap();
+        let ctx_a = Ctx { pool: &p, channel: "a", api: &api_a, policy: &pol, usage_pct: None, now: 1010 };
+        let ctx_b = Ctx { pool: &p, channel: "b", api: &api_b, policy: &pol, usage_pct: None, now: 1010 };
+        assert_eq!(enqueue(&ctx_a, "ia", USER, "答 A").await.unwrap(), Outcome::Delivered(Channel::ReplyPool));
+        assert_eq!(api_a.calls(), vec![Call::Reply("tok-a".into(), vec!["答 A".into()])]);
+        // a 的 token 用完了，不會去拿 b 的
+        draft(&p, "ia2", USER).await;
+        assert_eq!(enqueue(&ctx_a, "ia2", USER, "答 A2").await.unwrap(), Outcome::Queued);
+        assert_eq!(api_a.calls().len(), 1);
+        assert!(api_b.calls().is_empty());
+        assert_eq!(enqueue(&ctx_b, "ib", USER, "答 B").await.unwrap(), Outcome::Delivered(Channel::ReplyPool));
+        assert_eq!(api_b.calls(), vec![Call::Reply("tok-b".into(), vec!["答 B".into()])]);
+        // 待送項目帶頻道，狀態與用量各算各的
+        let queued = line_store::outbox_get(&p, "ia2").await.unwrap().unwrap();
+        assert_eq!(queued.line_channel, "a");
+        let (sa, sb) = (delivery_status(&p, "a", &api_a, &pol, 1020, "0000").await, delivery_status(&p, "b", &api_b, &pol, 1020, "0000").await);
+        assert_eq!((sa.outbox.len(), sb.outbox.len()), (1, 0));
+        async fn by_ch(p: &SqlitePool, ch: &str) -> i64 {
+            line_store::usage_since(p, ch, "0000").await.unwrap().iter().map(|u| u.messages).sum()
+        }
+        assert_eq!((by_ch(&p, "a").await, by_ch(&p, "b").await, by_ch(&p, "default").await), (1, 1, 0));
+        let all = delivery_status_for(&p, &[("a", &api_a as &dyn LineApi), ("b", &api_b as &dyn LineApi)], &pol, 1020, "0000").await;
+        assert_eq!(all.iter().map(|(id, s)| (id.as_str(), s.outbox.len())).collect::<Vec<_>>(), vec![("a", 1), ("b", 0)]);
     }
 
     // ───────── 第二期：ack_if_needed ─────────
@@ -1333,12 +1400,12 @@ mod tests {
     async fn ack_is_sent_once_per_item_and_only_when_enabled() {
         let (p, api) = (pool().await, Fake::default());
         let off = Policy { ack_with_button: false, ..policy() };
-        let ctx = Ctx { pool: &p, api: &api, policy: &off, usage_pct: None, now: 1000 };
+        let ctx = Ctx { pool: &p, channel: "default", api: &api, policy: &off, usage_pct: None, now: 1000 };
         assert!(!ack_if_needed(&ctx, "i1", USER, "t1").await.unwrap(), "關閉時不用 token");
         assert!(api.calls().is_empty());
-        assert!(!line_store::ack_exists(&p, "i1").await.unwrap(), "關閉時不記錄");
+        assert!(!line_store::ack_exists(&p, "default", "i1").await.unwrap(), "關閉時不記錄");
         let on = policy();
-        let ctx = Ctx { pool: &p, api: &api, policy: &on, usage_pct: None, now: 1000 };
+        let ctx = Ctx { pool: &p, channel: "default", api: &api, policy: &on, usage_pct: None, now: 1000 };
         assert!(ack_if_needed(&ctx, "i1", USER, "t1").await.unwrap());
         assert_eq!(api.calls(), vec![button("t1", ACK_TEXT, "p=i1")]);
         assert!(!ack_if_needed(&ctx, "i1", USER, "t2").await.unwrap(), "同一題第二次不再送、token 沒用掉");
@@ -1352,7 +1419,7 @@ mod tests {
         let (p, api, pol) = (pool().await, Fake::default(), policy());
         api.reply_results.lock().push_back(Err(ReplyError::InvalidToken));
         api.reply_results.lock().push_back(Err(ReplyError::Other("boom".into())));
-        let ctx = Ctx { pool: &p, api: &api, policy: &pol, usage_pct: None, now: 1000 };
+        let ctx = Ctx { pool: &p, channel: "default", api: &api, policy: &pol, usage_pct: None, now: 1000 };
         assert!(ack_if_needed(&ctx, "i1", USER, "t1").await.unwrap());
         assert!(ack_if_needed(&ctx, "i2", USER, "t2").await.unwrap());
         assert!(!ack_if_needed(&ctx, "i1", USER, "t3").await.unwrap());
@@ -1362,10 +1429,10 @@ mod tests {
     #[tokio::test]
     async fn the_token_spent_on_an_ack_is_marked_used_in_the_pool() {
         let (p, api, pol) = (pool().await, Fake::default(), policy());
-        line_store::put_token(&p, USER, "t1", 1000).await.unwrap();
-        let ctx = Ctx { pool: &p, api: &api, policy: &pol, usage_pct: None, now: 1001 };
+        line_store::put_token(&p, "default", USER, "t1", 1000).await.unwrap();
+        let ctx = Ctx { pool: &p, channel: "default", api: &api, policy: &pol, usage_pct: None, now: 1001 };
         assert!(ack_if_needed(&ctx, "i1", USER, "t1").await.unwrap());
-        assert!(line_store::take_fresh_token(&p, USER, 1001, TOKEN_TTL_SECS).await.unwrap().is_none());
+        assert!(line_store::take_fresh_token(&p, "default", USER, 1001, TOKEN_TTL_SECS).await.unwrap().is_none());
     }
 
     // ───────── 第二期：on_postback ─────────
@@ -1383,11 +1450,11 @@ mod tests {
     async fn waiting(p: &SqlitePool, api: &Fake, id: &str, chat: &str, text: &str) {
         draft(p, id, chat).await;
         let pol = policy();
-        let ctx = Ctx { pool: p, api, policy: &pol, usage_pct: None, now: 1000 };
+        let ctx = Ctx { pool: p, channel: "default", api, policy: &pol, usage_pct: None, now: 1000 };
         assert_eq!(enqueue(&ctx, id, chat, text).await.unwrap(), Outcome::Queued);
     }
     fn ctx<'a>(p: &'a SqlitePool, api: &'a Fake, pol: &'a Policy) -> Ctx<'a> {
-        Ctx { pool: p, api, policy: pol, usage_pct: None, now: 1100 }
+        Ctx { pool: p, channel: "default", api, policy: pol, usage_pct: None, now: 1100 }
     }
 
     #[tokio::test]
@@ -1398,7 +1465,7 @@ mod tests {
         assert_eq!(api.calls(), vec![Call::Reply("pt".into(), vec!["答案".into()])]);
         assert_eq!(status(&p, "i1").await, store::DONE);
         assert!(line_store::outbox_get(&p, "i1").await.unwrap().is_none());
-        let usage = line_store::usage_since(&p, "0000").await.unwrap();
+        let usage = line_store::usage_since(&p, "default", "0000").await.unwrap();
         assert_eq!((usage[0].chat.as_str(), usage[0].channel.as_str(), usage[0].messages, usage[0].est_cost), (USER, "reply_button", 1, 0));
     }
 
@@ -1516,15 +1583,15 @@ mod tests {
         api.calls().iter().filter(|c| matches!(c, Call::Reply(_, t) if t == &vec!["答案".to_string()])).count()
     }
     async fn sent_usage(p: &SqlitePool) -> i64 {
-        line_store::usage_since(p, "0000").await.unwrap().iter().map(|u| u.messages).sum()
+        line_store::usage_since(p, "default", "0000").await.unwrap().iter().map(|u| u.messages).sum()
     }
 
     #[tokio::test]
     async fn two_concurrent_flushes_send_the_same_item_only_once() {
         let (p, api, pol) = (pool().await, Fake::default(), policy());
         waiting(&p, &api, "i1", USER, "答案").await;
-        line_store::put_token(&p, USER, "t1", 1100).await.unwrap();
-        line_store::put_token(&p, USER, "t2", 1101).await.unwrap();
+        line_store::put_token(&p, "default", USER, "t1", 1100).await.unwrap();
+        line_store::put_token(&p, "default", USER, "t2", 1101).await.unwrap();
         let c = ctx(&p, &api, &pol);
         let (a, b) = tokio::join!(flush_chat(&c, USER), flush_chat(&c, USER));
         let (a, b) = (a.unwrap(), b.unwrap());
@@ -1539,7 +1606,7 @@ mod tests {
     async fn a_flush_and_a_tick_running_together_send_only_once() {
         let (p, api, pol) = (pool().await, Fake::default(), policy());
         waiting(&p, &api, "i1", USER, "答案").await;
-        line_store::put_token(&p, USER, "t1", 1700).await.unwrap();
+        line_store::put_token(&p, "default", USER, "t1", 1700).await.unwrap();
         let c = Ctx { now: 1700, ..ctx(&p, &api, &pol) };
         let (a, b) = tokio::join!(flush_chat(&c, USER), tick(&c));
         a.unwrap();
@@ -1554,7 +1621,7 @@ mod tests {
     async fn a_postback_and_a_flush_running_together_deliver_the_answer_once() {
         let (p, api, pol) = (pool().await, Fake::default(), policy());
         waiting(&p, &api, "i1", USER, "答案").await;
-        line_store::put_token(&p, USER, "t1", 1100).await.unwrap();
+        line_store::put_token(&p, "default", USER, "t1", 1100).await.unwrap();
         let c = ctx(&p, &api, &pol);
         let pb = pb_user("pt", "p=i1");
         let (a, b) = tokio::join!(flush_chat(&c, USER), on_postback(&c, &pb));
@@ -1582,7 +1649,7 @@ mod tests {
     async fn a_failed_free_reply_puts_the_item_back_to_waiting_not_sending() {
         let (p, api, pol) = (pool().await, Fake::default(), policy());
         waiting(&p, &api, "i1", USER, "答案").await;
-        line_store::put_token(&p, USER, "t1", 1100).await.unwrap();
+        line_store::put_token(&p, "default", USER, "t1", 1100).await.unwrap();
         api.reply_results.lock().push_back(Err(ReplyError::Other("boom".into())));
         flush_chat(&ctx(&p, &api, &pol), USER).await.unwrap();
         let r = line_store::outbox_get(&p, "i1").await.unwrap().unwrap();
@@ -1630,7 +1697,7 @@ mod tests {
         let (p, api, pol) = (pool().await, Fake::default(), policy());
         waiting(&p, &api, "i1", USER, "答案").await;
         assert!(line_store::outbox_claim(&p, "i1", 1000, false).await.unwrap());
-        line_store::put_token(&p, USER, "t1", 1100).await.unwrap();
+        line_store::put_token(&p, "default", USER, "t1", 1100).await.unwrap();
         // 別人認領中：不送。
         tick(&ctx(&p, &api, &pol)).await.unwrap();
         assert!(api.calls().is_empty());

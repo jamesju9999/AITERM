@@ -2,6 +2,7 @@
 //! 預設只綁 127.0.0.1；要讓 LINE 連得到，由使用者自備 Cloudflare Tunnel／ngrok 指向這個埠。
 //! 設計：docs/superpowers/specs/2026-11-23-intake-line-design.md
 use crate::line_source::{self, GroupMsg, MAX_PER_REQUEST, SEGMENT_CHARS};
+use crate::line_channels::DEFAULT_CHANNEL;
 use crate::line_store;
 use crate::queue::Ingested;
 use crate::telegram_source::Candidate;
@@ -72,7 +73,7 @@ async fn handle(st: &LineState, cands: &[Candidate], parsed: line_source::Parsed
     let buttons_on = policy.ack_with_button && st.token.is_some();
     if buttons_on {
         for pb in &parsed.postbacks {
-            let ctx = crate::line_delivery::Ctx { pool: &st.pool, api: st.api.as_ref(), policy: &policy, usage_pct: None, now };
+            let ctx = crate::line_delivery::Ctx { pool: &st.pool, channel: DEFAULT_CHANNEL, api: st.api.as_ref(), policy: &policy, usage_pct: None, now };
             match crate::line_delivery::on_postback(&ctx, pb).await {
                 Ok(true) => changed = true,
                 // 沒用到的 token（例如資料格式不對）才進池；白名單外的來源不記。
@@ -80,7 +81,7 @@ async fn handle(st: &LineState, cands: &[Candidate], parsed: line_source::Parsed
                     let id = pb.chat.as_deref().unwrap_or(&pb.user_id);
                     let key = line_source::sender_key(id);
                     if !id.is_empty() && line_source::is_whitelisted(&st.pool, cands, &key).await? {
-                        line_store::put_token(&st.pool, &key, &pb.reply_token, now).await?;
+                        line_store::put_token(&st.pool, DEFAULT_CHANNEL, &key, &pb.reply_token, now).await?;
                     }
                 }
                 Err(e) => log::warn!("intake: LINE 處理按鈕失敗：{e}"),
@@ -93,9 +94,9 @@ async fn handle(st: &LineState, cands: &[Candidate], parsed: line_source::Parsed
             if let Some(token) = ev.reply_token.as_deref() {
                 let key = line_source::sender_key(ev.chat.as_deref().unwrap_or(&ev.user_id));
                 if line_source::is_whitelisted(&st.pool, cands, &key).await? {
-                    if let Some(row) = line_store::outbox_waiting_for_chat(&st.pool, &key).await?.last() {
+                    if let Some(row) = line_store::outbox_waiting_for_chat(&st.pool, DEFAULT_CHANNEL, &key).await?.last() {
                         let pb = line_source::Postback { chat: ev.chat.clone(), user_id: ev.user_id.clone(), reply_token: token.to_string(), data: crate::line_delivery::button_data(&row.item_id), ts: ev.ts };
-                        let ctx = crate::line_delivery::Ctx { pool: &st.pool, api: st.api.as_ref(), policy: &policy, usage_pct: None, now };
+                        let ctx = crate::line_delivery::Ctx { pool: &st.pool, channel: DEFAULT_CHANNEL, api: st.api.as_ref(), policy: &policy, usage_pct: None, now };
                         match crate::line_delivery::on_postback(&ctx, &pb).await {
                             Ok(true) => {
                                 changed = true;
@@ -137,7 +138,7 @@ async fn handle(st: &LineState, cands: &[Candidate], parsed: line_source::Parsed
         // 先路由、再記 token 並沖刷：同一則事件的 token 也能送出「剛好已有草稿」的回覆。
         // 沒設憑證就只記錄不沖刷（沖刷只會白白用掉 token 與重試次數）。
         if let (Some(chat), Some(token)) = (token_chat, ev.reply_token.as_deref()) {
-            let ctx = crate::line_delivery::Ctx { pool: &st.pool, api: st.api.as_ref(), policy: &policy, usage_pct: None, now };
+            let ctx = crate::line_delivery::Ctx { pool: &st.pool, channel: DEFAULT_CHANNEL, api: st.api.as_ref(), policy: &policy, usage_pct: None, now };
             // 新題目：用這個（最新鮮的）token 免費回「已收到」＋按鈕；用掉的 token 不進池。
             let mut spent = false;
             if let (Ingested::Queued(item_id), true) = (&result, st.token.is_some()) {
@@ -147,7 +148,7 @@ async fn handle(st: &LineState, cands: &[Candidate], parsed: line_source::Parsed
                 }
             }
             if !spent {
-                line_store::put_token(&st.pool, &chat, token, now).await?;
+                line_store::put_token(&st.pool, DEFAULT_CHANNEL, &chat, token, now).await?;
             }
             if st.token.is_some() {
                 match crate::line_delivery::flush_chat(&ctx, &chat).await {
@@ -544,7 +545,7 @@ mod tests {
         sqlx::query("UPDATE intake_items SET status = ? WHERE id = ?").bind(store::DRAFT).bind(id).execute(pool).await.unwrap();
         let api = crate::line_delivery::api_for(api_base, Some("tok"));
         let policy = crate::line_delivery::Policy::from(&crate::config::load_global(pool).await);
-        let ctx = crate::line_delivery::Ctx { pool, api: api.as_ref(), policy: &policy, usage_pct: None, now: chrono::Utc::now().timestamp() };
+        let ctx = crate::line_delivery::Ctx { pool, channel: "default", api: api.as_ref(), policy: &policy, usage_pct: None, now: chrono::Utc::now().timestamp() };
         assert_eq!(crate::line_delivery::enqueue(&ctx, id, chat, "答案").await.unwrap(), crate::line_delivery::Outcome::Queued);
     }
 
@@ -631,7 +632,7 @@ mod tests {
         assert_eq!(signed(&r, &text_event_with_token("1", "電腦壞了", "rt-1")).await, StatusCode::OK);
         assert_eq!(store::list_items(&pool, "", None).await.unwrap().len(), 1);
         assert!(reply_bodies(&server).await.is_empty());
-        assert_eq!(line_store::take_fresh_token(&pool, &ukey(), chrono::Utc::now().timestamp(), 55).await.unwrap().as_deref(), Some("rt-1"));
+        assert_eq!(line_store::take_fresh_token(&pool, "default", &ukey(), chrono::Utc::now().timestamp(), 55).await.unwrap().as_deref(), Some("rt-1"));
     }
 
     #[tokio::test]
@@ -650,12 +651,12 @@ mod tests {
         assert_eq!(m["text"], crate::line_delivery::ACK_TEXT);
         let a = &m["quickReply"]["items"][0]["action"];
         assert_eq!((a["type"].as_str(), a["label"].as_str(), a["data"].as_str()), (Some("postback"), Some("查看回覆"), Some(format!("p={}", items[0].id).as_str())));
-        assert!(line_store::ack_exists(&pool, &items[0].id).await.unwrap());
-        assert!(line_store::take_fresh_token(&pool, &ukey(), chrono::Utc::now().timestamp(), 55).await.unwrap().is_none(), "用掉的 token 不可再被取用");
+        assert!(line_store::ack_exists(&pool, "default", &items[0].id).await.unwrap());
+        assert!(line_store::take_fresh_token(&pool, "default", &ukey(), chrono::Utc::now().timestamp(), 55).await.unwrap().is_none(), "用掉的 token 不可再被取用");
         // LINE 重送同一則（新 token）：不是新題目，不再送 ack，token 照常入池。
         assert_eq!(signed(&r, &text_event_with_token("1", "電腦壞了", "rt-2")).await, StatusCode::OK);
         assert_eq!(reply_bodies(&server).await.len(), 1, "每題只送一次");
-        assert_eq!(line_store::take_fresh_token(&pool, &ukey(), chrono::Utc::now().timestamp(), 55).await.unwrap().as_deref(), Some("rt-2"));
+        assert_eq!(line_store::take_fresh_token(&pool, "default", &ukey(), chrono::Utc::now().timestamp(), 55).await.unwrap().as_deref(), Some("rt-2"));
     }
 
     #[tokio::test]
@@ -667,7 +668,7 @@ mod tests {
         assert_eq!(signed(&r, &text_event_with_token("1", "電腦壞了", "rt-1")).await, StatusCode::OK);
         assert_eq!(store::list_items(&pool, "", None).await.unwrap().len(), 1);
         assert_eq!(reply_bodies(&server).await.len(), 1);
-        assert!(line_store::take_fresh_token(&pool, &ukey(), chrono::Utc::now().timestamp(), 55).await.unwrap().is_none());
+        assert!(line_store::take_fresh_token(&pool, "default", &ukey(), chrono::Utc::now().timestamp(), 55).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -688,7 +689,7 @@ mod tests {
         assert_eq!(bodies.len(), 1);
         assert_eq!(bodies[0]["replyToken"], "rt-b");
         assert_eq!(bodies[0]["messages"][0]["quickReply"]["items"][0]["action"]["data"], format!("p={}", items[0].id));
-        assert_eq!(line_store::take_fresh_token(&pool, &gkey(), chrono::Utc::now().timestamp(), 55).await.unwrap().as_deref(), Some("rt-a"), "只有 rt-b 被用掉");
+        assert_eq!(line_store::take_fresh_token(&pool, "default", &gkey(), chrono::Utc::now().timestamp(), 55).await.unwrap().as_deref(), Some("rt-a"), "只有 rt-b 被用掉");
     }
 
     #[tokio::test]
@@ -698,7 +699,7 @@ mod tests {
         assert_eq!(signed(&r, &text_event_with_token("1", "電腦壞了", "rt-1")).await, StatusCode::OK);
         assert_eq!(store::list_items(&pool, "", None).await.unwrap().len(), 1);
         let items = store::list_items(&pool, "", None).await.unwrap();
-        assert!(!line_store::ack_exists(&pool, &items[0].id).await.unwrap());
+        assert!(!line_store::ack_exists(&pool, "default", &items[0].id).await.unwrap());
     }
 
     // ───────── 第二期：postback 與「查看回覆」文字指令 ─────────
@@ -729,7 +730,7 @@ mod tests {
         assert!(changes.load(Ordering::SeqCst) >= 1);
         // 沒有開出新題目、token 只用一次。
         assert_eq!(store::list_items(&pool, "", None).await.unwrap().len(), 1);
-        assert!(line_store::take_fresh_token(&pool, &ukey(), chrono::Utc::now().timestamp(), 55).await.unwrap().is_none());
+        assert!(line_store::take_fresh_token(&pool, "default", &ukey(), chrono::Utc::now().timestamp(), 55).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -765,7 +766,7 @@ mod tests {
         assert_eq!(line_store::outbox_get(&pool, "old").await.unwrap().unwrap().state, "waiting");
         assert_eq!(store::get_item(&pool, "old").await.unwrap().unwrap().status, store::DRAFT);
         // 沒用到的 token 照常進該群組的池。
-        assert_eq!(line_store::take_fresh_token(&pool, &gkey(), chrono::Utc::now().timestamp(), 55).await.unwrap().as_deref(), Some("pt-g"));
+        assert_eq!(line_store::take_fresh_token(&pool, "default", &gkey(), chrono::Utc::now().timestamp(), 55).await.unwrap().as_deref(), Some("pt-g"));
     }
 
     #[tokio::test]

@@ -168,7 +168,7 @@ async fn a_reply_without_a_free_token_waits_and_the_next_tick_sends_it_with_a_fr
     assert_eq!(status_of(&admin, &id).await, "draft", "排隊中，項目仍是草稿");
     assert!(aiterm_intake_core::line_store::outbox_get(&srv.state().pools.intake, &id).await.unwrap().is_some());
 
-    aiterm_intake_core::line_store::put_token(&srv.state().pools.intake, &sender, "rt-1", chrono::Utc::now().timestamp()).await.unwrap();
+    aiterm_intake_core::line_store::put_token(&srv.state().pools.intake, "default", &sender, "rt-1", chrono::Utc::now().timestamp()).await.unwrap();
     channels::tick_once(srv.state()).await;
     assert_eq!(status_of(&admin, &id).await, "done");
     assert!(aiterm_intake_core::line_store::outbox_get(&srv.state().pools.intake, &id).await.unwrap().is_none());
@@ -226,7 +226,7 @@ async fn the_status_shows_usage_waiting_replies_and_top_chats_without_leaking_cr
     admin.request(Method::PUT, "/v1/secrets/line_channel_secret", Some(json!({"value": "SECRET-VALUE-XYZ"}))).await.unwrap();
     admin.request(Method::POST, &format!("/v1/items/{id}/reply"), None).await.unwrap(); // 沒有免費 token → 等待中
     let day = chrono::Utc::now().format("%Y-%m-%d").to_string();
-    aiterm_intake_core::line_store::usage_add(&srv.state().pools.intake, &day, &sender, "push", 2, 2).await.unwrap();
+    aiterm_intake_core::line_store::usage_add(&srv.state().pools.intake, "default", &day, &sender, "push", 2, 2).await.unwrap();
 
     let raw = admin.request(Method::GET, "/v1/status", None).await.unwrap();
     let text = raw.to_string();
