@@ -87,9 +87,8 @@ pub async fn set_config(pool: &SqlitePool, project_id: &str, config: Config, tel
     global.line_daily_cap_per_chat = config.line_daily_cap_per_chat;
     global.line_ack_with_button = config.line_ack_with_button;
     global.line_skip_chitchat = config.line_skip_chitchat;
-    global.teams_app_id = config.teams_app_id.trim().to_string();
-    global.teams_tenant_id = config.teams_tenant_id.trim().to_string();
-    global.teams_public_url = config.teams_public_url.trim().to_string();
+    // Teams 的 App ID／租戶 ID／公開網址只由憑證 API（teams_server::set_credentials）寫入：
+    // 專案設定裡的是唯讀鏡像，畫面若帶著舊值送回來也不能把剛存的憑證蓋掉。
     global.teams_allowed_tenants = config::clean_paths(&config.teams_allowed_tenants);
     global.teams_issuers = config::clean_paths(&config.teams_issuers);
     if telegram_default && !project_id.is_empty() {
@@ -195,14 +194,15 @@ mod tests {
     #[tokio::test]
     async fn teams_global_fields_go_through_the_global_config_but_teams_enabled_stays_per_project() {
         let p = pool().await;
+        // App ID／租戶 ID／公開網址由「Teams 憑證」API 管（teams_server::set_credentials），專案設定只鏡像顯示。
+        let mut g = config::load_global(&p).await;
+        (g.teams_app_id, g.teams_tenant_id, g.teams_public_url) = ("app-1".into(), "tid-1".into(), "https://bot.example.com".into());
+        config::save_global(&p, &g).await.unwrap();
         let cfg = Config {
             teams_enabled: true,
-            teams_app_id: "app-1".into(),
-            teams_tenant_id: "tid-1".into(),
-            teams_public_url: "https://bot.example.com".into(),
             teams_allowed_tenants: vec!["tid-1".into(), "tid-2".into()],
             teams_issuers: vec!["https://api.botframework.com".into(), "https://sts.windows.net/tid-1/".into()],
-            ..Config::default()
+            ..get_config(&p, "p1").await.config
         };
         set_config(&p, "p1", cfg, false, &[("p1".into(), "甲".into())]).await.unwrap();
         let g = config::load_global(&p).await;
@@ -215,6 +215,20 @@ mod tests {
         assert_eq!((c.teams_allowed_tenants.len(), c.teams_issuers.len()), (2, 2));
         assert!(!c.teams_enabled);
         assert!(get_config(&p, "p1").await.config.teams_enabled);
+    }
+
+    /// 設定頁打開時讀到的專案設定（還沒有 Teams 憑證），在使用者另外存了憑證之後才按「儲存」：
+    /// 舊畫面帶著空的 App ID 送回來，不可把剛存的憑證清掉。
+    #[tokio::test]
+    async fn saving_a_stale_project_config_does_not_clear_the_teams_credentials() {
+        let p = pool().await;
+        let stale = get_config(&p, "p1").await.config;
+        let mut g = config::load_global(&p).await;
+        (g.teams_app_id, g.teams_tenant_id, g.teams_public_url) = ("app-1".into(), "tid-1".into(), "https://bot.example.com".into());
+        config::save_global(&p, &g).await.unwrap();
+        set_config(&p, "p1", Config { teams_enabled: true, ..stale }, false, &[]).await.unwrap();
+        let g = config::load_global(&p).await;
+        assert_eq!((g.teams_app_id.as_str(), g.teams_tenant_id.as_str(), g.teams_public_url.as_str()), ("app-1", "tid-1", "https://bot.example.com"));
     }
 
     #[tokio::test]

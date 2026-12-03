@@ -145,7 +145,8 @@ pub struct Config {
     pub line_skip_chitchat: bool,
     /// 是否接收 Teams 機器人來的問題（每專案）。
     pub teams_enabled: bool,
-    /// 以下 Teams 欄位是全域設定的鏡像（存在 `GlobalConfig`，讀寫時由 `ops` 同步）。client secret 不在這裡，在祕密庫。
+    /// 以下 Teams 欄位是全域設定的鏡像（存在 `GlobalConfig`）。App ID／租戶 ID／公開網址是唯讀鏡像，只由
+    /// `teams_server::set_credentials` 寫入；允許租戶與 issuer 由 `ops::set_config` 同步。client secret 不在這裡，在祕密庫。
     pub teams_app_id: String,
     pub teams_tenant_id: String,
     /// 使用者填的公開網址（畫面用它組出 messaging endpoint `…/teams/messages`）。
