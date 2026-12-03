@@ -689,6 +689,87 @@ pub async fn intake_teams_manifest(db: State<'_, IntakeDb>, name_short: String, 
     aiterm_intake_core::teams_manifest::build_package(&g.teams_app_id, &name_short, &name_full, &description)
 }
 
+// ───────── Teams 頻道 → 知識庫定期同步（核心：aiterm_intake_core::teams_sync）─────────
+// 本機走 `super::teams_sync`（鑰匙圈＋App data 的 teams-kb）；連 server 時操作 server 的同步（管理員才能改）。
+
+use aiterm_intake_core::teams_sync as tsync;
+
+fn sync_host(app: &AppHandle) -> Result<tsync::Host, String> {
+    super::teams_sync::host(app)
+}
+
+#[tauri::command]
+pub async fn intake_teams_sync_status(app: AppHandle, rs: State<'_, Arc<RemoteState>>) -> Result<tsync::SyncStatus, String> {
+    remote_or!(rs, api => api.teams_sync_status());
+    Ok(tsync::status(&sync_host(&app)?, super::teams_sync::now()).await)
+}
+
+/// 存租用戶／client id／是否要附件權限。租用戶或 client id 改了會登出。
+#[tauri::command]
+pub async fn intake_teams_sync_set_config(app: AppHandle, config: tsync::SyncConfig, rs: State<'_, Arc<RemoteState>>) -> Result<tsync::SyncConfig, String> {
+    remote_or!(rs, api => api.teams_sync_set_config(&config));
+    tsync::save_config(&sync_host(&app)?, config).await.map_err(super::teams_sync::err)
+}
+
+/// 開始裝置代碼登入：回傳代碼與網址（device_code 不外傳），背景輪詢；進度看 `intake_teams_sync_login_status`。
+#[tauri::command]
+pub async fn intake_teams_sync_login_start(app: AppHandle, rs: State<'_, Arc<RemoteState>>) -> Result<tsync::DeviceStart, String> {
+    remote_or!(rs, api => api.teams_sync_login_start());
+    tsync::start_login(&sync_host(&app)?).await.map_err(super::teams_sync::err)
+}
+
+#[tauri::command]
+pub async fn intake_teams_sync_login_status(app: AppHandle, rs: State<'_, Arc<RemoteState>>) -> Result<tsync::LoginStatus, String> {
+    remote_or!(rs, api => api.teams_sync_login_status());
+    Ok(tsync::login_status(&sync_host(&app)?, super::teams_sync::now()).await)
+}
+
+#[tauri::command]
+pub async fn intake_teams_sync_logout(app: AppHandle, rs: State<'_, Arc<RemoteState>>) -> Result<(), String> {
+    remote_or!(rs, api => api.teams_sync_logout());
+    tsync::logout(&sync_host(&app)?).await.map_err(super::teams_sync::err)
+}
+
+#[tauri::command]
+pub async fn intake_teams_sync_channels(app: AppHandle, rs: State<'_, Arc<RemoteState>>) -> Result<Vec<tsync::TeamChoice>, String> {
+    remote_or!(rs, api => api.teams_sync_channels());
+    tsync::list_channels(&sync_host(&app)?).await.map_err(super::teams_sync::err)
+}
+
+#[tauri::command]
+pub async fn intake_teams_sync_sources(app: AppHandle, rs: State<'_, Arc<RemoteState>>) -> Result<Vec<tsync::SourceView>, String> {
+    remote_or!(rs, api => api.teams_sync_sources());
+    Ok(tsync::status(&sync_host(&app)?, super::teams_sync::now()).await.sources)
+}
+
+/// 新增（`id` 空）或更新來源；間隔 0＝預設 6 小時，低於 15 分鐘拒絕。
+#[tauri::command]
+pub async fn intake_teams_sync_put_source(app: AppHandle, source: tsync::Source, rs: State<'_, Arc<RemoteState>>) -> Result<tsync::Source, String> {
+    remote_or!(rs, api => api.teams_sync_put_source(&source));
+    tsync::upsert_source(&sync_host(&app)?, source).await.map_err(super::teams_sync::err)
+}
+
+/// 刪來源設定與執行紀錄；已輸出的 Markdown 保留。
+#[tauri::command]
+pub async fn intake_teams_sync_delete_source(app: AppHandle, id: String, rs: State<'_, Arc<RemoteState>>) -> Result<(), String> {
+    remote_or!(rs, api => api.teams_sync_delete_source(&id));
+    tsync::delete_source(&sync_host(&app)?, &id).await.map_err(super::teams_sync::err)
+}
+
+/// 立即同步（背景執行，結果看狀態）。同資料夾正在同步或未登入時回錯誤。
+#[tauri::command]
+pub async fn intake_teams_sync_run(app: AppHandle, id: String, rs: State<'_, Arc<RemoteState>>) -> Result<(), String> {
+    remote_or!(rs, api => api.teams_sync_run(&id));
+    tsync::spawn_run(&sync_host(&app)?, &id).await.map_err(super::teams_sync::err)
+}
+
+/// 把來源的輸出資料夾加進專案的參考資料夾（`internal`＝僅內部那組）。
+#[tauri::command]
+pub async fn intake_teams_sync_attach(app: AppHandle, id: String, project_id: String, internal: bool, rs: State<'_, Arc<RemoteState>>) -> Result<tsync::AttachResult, String> {
+    remote_or!(rs, api => api.teams_sync_attach(&id, &project_id, internal));
+    super::teams_sync::attach(&app, &id, &tsync::AttachRequest { project_id, internal }).await
+}
+
 // ───────── 連到 server（Client 模式）─────────
 
 #[tauri::command]

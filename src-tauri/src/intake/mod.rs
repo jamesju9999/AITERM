@@ -32,6 +32,7 @@ pub use aiterm_intake_core::telegram_source;
 pub use aiterm_intake_core::store;
 pub mod tabcd;
 pub mod teams;
+pub mod teams_sync;
 pub use aiterm_intake_core::verify;
 pub mod web;
 

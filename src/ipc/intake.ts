@@ -325,6 +325,98 @@ export const intakeTeamsForgetUnknown = (address: string) => invoke<boolean>("in
 /** Teams 應用程式安裝包（zip）。 */
 export const intakeTeamsManifest = async (nameShort: string, nameFull: string, description: string) =>
   new Uint8Array(await invoke<number[]>("intake_teams_manifest", { nameShort, nameFull, description }));
+// ───────── Teams 頻道 → 知識庫定期同步（型別對應 aiterm_intake_core::teams_sync）─────────
+// 本機：refresh token 存系統鑰匙圈、輸出在 App data 的 teams-kb；連 server 時操作 server 的同步（管理員才能改）。
+
+/** 登入用的 Azure 應用程式註冊（公用用戶端）。 */
+export interface IntakeTeamsSyncConfig {
+  tenant: string;
+  client_id: string;
+  /** 登入時一併要 Files.Read.All（下載附件／圖片）；改了要重新登入才生效。 */
+  include_files: boolean;
+}
+export interface IntakeTeamsSyncSource {
+  /** 新增時留空，由後端產生。 */
+  id: string;
+  team_id: string;
+  team_name: string;
+  channel_id: string;
+  channel_name: string;
+  /** 輸出子資料夾名（單一層）。 */
+  folder: string;
+  /** 0＝預設 360；最少 15。 */
+  interval_minutes: number;
+  enabled: boolean;
+  include_attachments: boolean;
+}
+export interface IntakeTeamsSyncRun {
+  last_run_at: number | null;
+  /** ok／error／transient／needs_login */
+  last_result: string | null;
+  last_success_at: number | null;
+  threads_written: number;
+  threads_unchanged: number;
+  attachments_saved: number;
+  attachments_failed: number;
+  files_permission_missing: boolean;
+  error: string | null;
+  hint: string | null;
+  consecutive_failures: number;
+}
+export type IntakeTeamsSyncSourceView = IntakeTeamsSyncSource &
+  IntakeTeamsSyncRun & {
+    /** 輸出資料夾的絕對路徑（連 server 時是 server 上的路徑）。 */
+    path: string;
+    /** 下次排程（Unix 秒）；停用或未登入時為 null。 */
+    next_run_at: number | null;
+    running: boolean;
+  };
+export type IntakeTeamsSyncLoginState = "pending" | "signed_in" | "needs_login" | "declined" | "expired" | "error";
+export interface IntakeTeamsSyncLoginStatus {
+  state: IntakeTeamsSyncLoginState;
+  user_code: string | null;
+  verification_uri: string | null;
+  /** 代碼到期（Unix 秒）。 */
+  expires_at: number | null;
+  message: string | null;
+  error: string | null;
+  error_codes: number[];
+  hint: string | null;
+  at: number | null;
+}
+export interface IntakeTeamsSyncDeviceStart {
+  user_code: string;
+  verification_uri: string;
+  expires_in: number;
+  interval: number;
+  message: string;
+}
+export interface IntakeTeamsSyncStatus {
+  config: IntakeTeamsSyncConfig;
+  login: IntakeTeamsSyncLoginStatus;
+  /** 輸出根目錄（絕對路徑）。 */
+  root: string;
+  sources: IntakeTeamsSyncSourceView[];
+}
+export interface IntakeTeamsSyncTeam {
+  team_id: string;
+  team_name: string;
+  channels: { channel_id: string; channel_name: string }[];
+}
+export const intakeTeamsSyncStatus = () => invoke<IntakeTeamsSyncStatus>("intake_teams_sync_status");
+export const intakeTeamsSyncSetConfig = (config: IntakeTeamsSyncConfig) =>
+  invoke<IntakeTeamsSyncConfig>("intake_teams_sync_set_config", { config });
+export const intakeTeamsSyncLoginStart = () => invoke<IntakeTeamsSyncDeviceStart>("intake_teams_sync_login_start");
+export const intakeTeamsSyncLoginStatus = () => invoke<IntakeTeamsSyncLoginStatus>("intake_teams_sync_login_status");
+export const intakeTeamsSyncLogout = () => invoke<void>("intake_teams_sync_logout");
+export const intakeTeamsSyncChannels = () => invoke<IntakeTeamsSyncTeam[]>("intake_teams_sync_channels");
+export const intakeTeamsSyncSources = () => invoke<IntakeTeamsSyncSourceView[]>("intake_teams_sync_sources");
+export const intakeTeamsSyncPutSource = (source: IntakeTeamsSyncSource) =>
+  invoke<IntakeTeamsSyncSource>("intake_teams_sync_put_source", { source });
+export const intakeTeamsSyncDeleteSource = (id: string) => invoke<void>("intake_teams_sync_delete_source", { id });
+export const intakeTeamsSyncRun = (id: string) => invoke<void>("intake_teams_sync_run", { id });
+export const intakeTeamsSyncAttach = (id: string, projectId: string, internal: boolean) =>
+  invoke<{ path: string; added: boolean }>("intake_teams_sync_attach", { id, projectId, internal });
 export const intakeSetConfig = (projectId: string, config: IntakeConfig, telegramDefault: boolean) =>
   invoke<void>("intake_set_config", { projectId, config, telegramDefault });
 export const intakeList = (projectId: string, status?: IntakeStatus) =>

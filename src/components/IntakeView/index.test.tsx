@@ -34,6 +34,8 @@ vi.mock("../../ipc/intake", async (orig) => ({
   intakeTeamsStatus: vi.fn(() => Promise.resolve({ configured: false, has_secret: false, app_id: "", tenant_id: "", public_url: "", endpoint_url: "", port: 8321, listening: false, last_inbound_at: null, last_reject_reason: null, last_reject_at: null, reject_count: 0 })),
   intakeTeamsUnknown: vi.fn(() => Promise.resolve([])),
   intakeTeamsForgetUnknown: vi.fn(() => Promise.resolve(true)),
+  intakeTeamsSyncStatus: vi.fn(() => Promise.resolve({ config: { tenant: "", client_id: "", include_files: false }, login: { state: "needs_login", user_code: null, verification_uri: null, expires_at: null, message: null, error: null, error_codes: [], hint: null, at: null }, root: "/data/teams-kb", sources: [] })),
+  intakeTeamsSyncAttach: vi.fn(),
   intakeProjects: vi.fn(),
   intakeAdoptLegacy: vi.fn(() => Promise.resolve()),
   intakeAssign: vi.fn(() => Promise.resolve(true)),
@@ -1341,6 +1343,36 @@ describe("IntakeView", () => {
             teams_allowed_tenants: ["tid-1", "tid-2"],
             teams_issuers: ["https://api.botframework.com", "https://sts.windows.net/tid-1/"],
           }),
+          false,
+        ),
+      );
+    });
+
+    it("the Teams sync card sits next to the bot card, and a folder it attaches to this project survives the next Save", async () => {
+      vi.mocked(ipc.intakeTeamsSyncStatus).mockResolvedValueOnce({
+        config: { tenant: "x", client_id: "c", include_files: false },
+        login: { state: "signed_in", user_code: null, verification_uri: null, expires_at: null, message: null, error: null, error_codes: [], hint: null, at: null },
+        root: "/data/teams-kb",
+        sources: [{
+          id: "s1", team_id: "t1", team_name: "研發", channel_id: "c1", channel_name: "一般", folder: "kb", interval_minutes: 360, enabled: true, include_attachments: false,
+          last_run_at: null, last_result: null, last_success_at: null, threads_written: 0, threads_unchanged: 0, attachments_saved: 0, attachments_failed: 0,
+          files_permission_missing: false, error: null, hint: null, consecutive_failures: 0, path: "/data/teams-kb/kb", next_run_at: null, running: false,
+        }],
+      });
+      vi.mocked(ipc.intakeTeamsSyncAttach).mockResolvedValue({ path: "/data/teams-kb/kb", added: true });
+      await openTeamsTab();
+      expect(await screen.findByRole("group", { name: t.intake_teams_title })).toBeInTheDocument();
+      const card = await screen.findByRole("group", { name: "研發／一般" });
+      const attach = within(card).getByRole("group", { name: t.intake_tsync_attach_title });
+      await waitFor(() => expect(within(attach).getByLabelText(t.intake_tsync_attach_project)).toHaveValue("p1"));
+      fireEvent.click(within(attach).getByRole("button", { name: t.intake_tsync_attach_btn }));
+      await waitFor(() => expect(ipc.intakeTeamsSyncAttach).toHaveBeenCalledWith("s1", "p1", false));
+      await within(card).findByText(/已加入/);
+      fireEvent.click(screen.getByText(t.intake_set_save));
+      await waitFor(() =>
+        expect(ipc.intakeSetConfig).toHaveBeenCalledWith(
+          "p1",
+          expect.objectContaining({ reference_folders: expect.objectContaining({ shared: expect.arrayContaining(["/data/teams-kb/kb"]) }) }),
           false,
         ),
       );

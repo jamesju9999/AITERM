@@ -64,6 +64,8 @@ pub fn install<R: Runtime>(app: &AppHandle<R>, activity: &Arc<ClaudeActivity>) {
 
     app.manage(Arc::new(super::web::WebServer::default()));
     app.manage(Arc::new(super::line_server::LineServer::default()));
+    // Teams 頻道 → 知識庫的定期同步（與 server 同一份核心；連 server 時本機排程暫停）。
+    super::teams_sync::install(app);
     // 先還原上次連到 server 的狀態，再決定本機的收訊要不要開（連到 server 時本機不收）。
     let h = app.clone();
     tauri::async_runtime::spawn(async move {

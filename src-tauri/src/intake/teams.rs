@@ -7,8 +7,8 @@ use aiterm_intake_core::telegram_source::Candidate;
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, Runtime};
 
-/// 把系統鑰匙圈接到 core 的 `Secrets` 介面。
-struct Keyring(Arc<crate::secret::SecretStore>);
+/// 把系統鑰匙圈接到 core 的 `Secrets` 介面（Teams 同步的 refresh token 也用這個）。
+pub(crate) struct Keyring(pub(crate) Arc<crate::secret::SecretStore>);
 
 impl aiterm_intake_core::host::Secrets for Keyring {
     fn get(&self, id: &str) -> Option<String> {

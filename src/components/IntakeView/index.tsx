@@ -85,6 +85,7 @@ import { ServerProjectsCard } from "./ServerProjectsCard";
 import { ServerMembersCard } from "./ServerMembersCard";
 import { TelegramDetect } from "./TelegramDetect";
 import { TeamsBotCard } from "./TeamsBotCard";
+import { TeamsSyncCard } from "./TeamsSyncCard";
 import { displayAddress, validAddress } from "../../lib/intakeAddress";
 import { flowSteps } from "../../lib/intakeFlow";
 import "./index.css";
@@ -2001,6 +2002,13 @@ function SettingsPanel({ projectId, projectName, legacySettings, remote, onError
         <p className="intake__meta intake__hint">{t.intake_teams_advanced_hint}</p>
       </details>
       {group(t.intake_grp_handling, handlingField("teams", t.intake_sec_teams))}
+      <TeamsSyncCard canEdit={!readOnly} remote={remote.connected} currentProjectId={projectId} onError={onError}
+        onAttached={(pid, internal, path) => {
+          // 後端已把路徑存進該專案；畫面上的設定也要跟著有，之後按「儲存設定」才不會把它蓋掉。
+          if (pid !== projectId) return;
+          const ch = internal ? "internal" : "shared";
+          setCfg((c) => (c && !c.reference_folders[ch].includes(path) ? { ...c, reference_folders: { ...c.reference_folders, [ch]: [...c.reference_folders[ch], path] } } : c));
+        }} />
           </>
         )}
         {chanTab === "web" && (
