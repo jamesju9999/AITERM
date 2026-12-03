@@ -136,6 +136,10 @@ pub async fn tick<R: Runtime>(app: &AppHandle<R>) {
     if line_triage(app, &db.pool).await {
         touched = true;
     }
+    // Teams：過期的去重紀錄與已刪項目的回覆位址。
+    if let Err(e) = aiterm_intake_core::teams_store::housekeeping(&db.pool, chrono::Utc::now().timestamp()).await {
+        log::warn!("intake: Teams 資料清理失敗：{e}");
+    }
     if line_tick(&db.pool, super::line_server::API_BASE, &super::line_server::tokens(app, &db.pool).await).await {
         touched = true;
     }
@@ -563,6 +567,12 @@ async fn send_reply_impl<R: Runtime>(app: &AppHandle<R>, item_id: &str, force: b
             .ok_or("尚未設定 Telegram 機器人")?;
         crate::telegram::send_to_chat(&token, chat, &filter::redact(&body), reply_to).await?;
         store::mark_sent(&db.pool, item_id).await.map_err(|e| e.to_string())?;
+        changed(app);
+        return Ok(());
+    }
+    if item.source == "teams" {
+        // Teams 回覆免費：不經 LINE 送達階梯、不記用量；失敗時項目維持草稿，原因由呼叫端寫進錯誤欄位。
+        super::teams::send(app, &db.pool, item_id, &body).await?;
         changed(app);
         return Ok(());
     }

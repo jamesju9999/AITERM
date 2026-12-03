@@ -7,10 +7,32 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, Runtime};
 
-#[derive(Default)]
+/// LINE 與 Teams 共用的本機 webhook 監聽（同一埠 `line_port`）。
 pub struct LineServer {
     handle: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     listening: AtomicBool,
+    /// 監聽在跑而且有專案接 Teams（`/teams/messages` 有掛上）。
+    teams_on: AtomicBool,
+    /// Teams 入站統計（最近入站、最近驗證失敗原因）；監聽重啟後仍保留。
+    pub teams_stats: Arc<aiterm_intake_core::teams_server::TeamsStats>,
+    /// Teams 入站驗章金鑰（Bot Framework openid metadata，24 小時快取；測試換成固定金鑰）。
+    pub teams_keys: Mutex<Arc<dyn aiterm_intake_core::teams_auth::KeySource>>,
+    /// Teams 出站取 token 的登入端點（測試指向假的 server）。
+    pub teams_login_base: Mutex<String>,
+}
+
+impl Default for LineServer {
+    fn default() -> Self {
+        use aiterm_intake_core::teams_auth::{system_clock, HttpKeySource, OPENID_METADATA_URL};
+        Self {
+            handle: Mutex::new(None),
+            listening: AtomicBool::new(false),
+            teams_on: AtomicBool::new(false),
+            teams_stats: Default::default(),
+            teams_keys: Mutex::new(Arc::new(HttpKeySource::new(OPENID_METADATA_URL, system_clock()))),
+            teams_login_base: Mutex::new(aiterm_intake_core::teams_api::LOGIN_BASE.to_string()),
+        }
+    }
 }
 
 impl LineServer {
@@ -20,10 +42,16 @@ impl LineServer {
             h.abort();
         }
         self.listening.store(false, Ordering::SeqCst);
+        self.teams_on.store(false, Ordering::SeqCst);
     }
 
+    /// LINE 的 webhook 在聽。
     pub fn listening(&self) -> bool {
         self.listening.load(Ordering::SeqCst)
+    }
+
+    pub fn teams_listening(&self) -> bool {
+        self.teams_on.load(Ordering::SeqCst)
     }
 }
 
@@ -50,6 +78,7 @@ pub async fn restart<R: Runtime>(app: &AppHandle<R>) {
         h.abort();
     }
     server.listening.store(false, Ordering::SeqCst);
+    server.teams_on.store(false, Ordering::SeqCst);
     let Some(db) = app.try_state::<super::IntakeDb>() else { return };
     let mut runtimes = std::collections::HashMap::new();
     for c in lc::list(&db.pool).await {
@@ -60,11 +89,19 @@ pub async fn restart<R: Runtime>(app: &AppHandle<R>) {
         let token = secret_of(app, &lc::token_id(&c.id));
         runtimes.insert(c.id.clone(), ChannelRuntime { id: c.id, secret, api: aiterm_intake_core::line_delivery::api_for(API_BASE, token.as_deref()), token });
     }
-    let any_enabled = super::all_configs(app, &db.pool).await.into_iter().any(|(_, _, c)| c.line_enabled && runtimes.contains_key(lc::channel_of(&c)));
-    if !any_enabled {
+    // LINE 與 Teams 共用同一個監聽（同一埠，使用者既有的隧道不必改）：任何一個要用就開。
+    let configs: Vec<super::config::Config> = super::all_configs(app, &db.pool).await.into_iter().map(|(_, _, c)| c).collect();
+    let global = super::config::load_global(&db.pool).await;
+    let line_wanted = configs.iter().any(|c| c.line_enabled && runtimes.contains_key(lc::channel_of(c)));
+    let teams_wanted = aiterm_intake_core::teams_server::wanted(&global, &configs.iter().collect::<Vec<_>>());
+    if !line_wanted && !teams_wanted {
         return;
     }
-    let port = super::config::load_global(&db.pool).await.line_port;
+    if !line_wanted {
+        // 只為 Teams 開：LINE 路徑一律 404（與沒開監聽時一樣不收）。
+        runtimes.clear();
+    }
+    let port = global.line_port;
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => l,
@@ -91,14 +128,20 @@ pub async fn restart<R: Runtime>(app: &AppHandle<R>) {
             let _ = a_change.emit(super::CHANGED_EVENT, ());
         }),
     });
+    let mut routes = router(st);
+    if teams_wanted {
+        routes = routes.merge(aiterm_intake_core::teams_server::router(super::teams::state(app, &db.pool, &server)));
+    }
     let flag: Arc<LineServer> = server.inner().clone();
     let task = tauri::async_runtime::spawn(async move {
-        if let Err(e) = axum::serve(listener, router(st)).await {
-            log::warn!("intake line: 伺服器結束：{e}");
+        if let Err(e) = axum::serve(listener, routes).await {
+            log::warn!("intake line/teams: 伺服器結束：{e}");
         }
         flag.listening.store(false, Ordering::SeqCst);
+        flag.teams_on.store(false, Ordering::SeqCst);
     });
-    server.listening.store(true, Ordering::SeqCst);
+    server.listening.store(line_wanted, Ordering::SeqCst);
+    server.teams_on.store(teams_wanted, Ordering::SeqCst);
     *server.handle.lock() = Some(task);
 }
 

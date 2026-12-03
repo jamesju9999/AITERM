@@ -1,0 +1,195 @@
+//! Teams 機器人的 AITERM 外殼：從系統鑰匙圈取 client secret、組 webhook 狀態、寄出回覆。
+//! 流程都在 aiterm-intake-core 的 `teams_server`；監聽與 LINE 共用（見 `line_server::restart`）。
+use super::line_server::LineServer;
+use aiterm_intake_core::teams_api::TEAMS_SECRET_ID;
+use aiterm_intake_core::teams_server::{self, Credentials, TeamsState, TeamsStatus, TestResult};
+use aiterm_intake_core::telegram_source::Candidate;
+use std::sync::Arc;
+use tauri::{AppHandle, Manager, Runtime};
+
+/// 把系統鑰匙圈接到 core 的 `Secrets` 介面。
+struct Keyring(Arc<crate::secret::SecretStore>);
+
+impl aiterm_intake_core::host::Secrets for Keyring {
+    fn get(&self, id: &str) -> Option<String> {
+        self.0.get(id).ok().flatten()
+    }
+    fn set(&self, id: &str, value: &str) -> Result<(), String> {
+        self.0.set(id, value).map_err(|e| e.to_string())
+    }
+    fn delete(&self, id: &str) -> Result<(), String> {
+        self.0.delete(id).map_err(|e| e.to_string())
+    }
+}
+
+fn keyring<R: Runtime>(app: &AppHandle<R>) -> Result<Keyring, String> {
+    Ok(Keyring(app.try_state::<Arc<crate::secret::SecretStore>>().ok_or("密鑰庫尚未就緒")?.inner().clone()))
+}
+
+/// 鑰匙圈裡的 client secret（空白視為沒有）。
+pub fn secret<R: Runtime>(app: &AppHandle<R>) -> Option<String> {
+    app.try_state::<Arc<crate::secret::SecretStore>>()?.get(TEAMS_SECRET_ID).ok().flatten().filter(|s| !s.trim().is_empty())
+}
+
+fn login_base<R: Runtime>(app: &AppHandle<R>) -> String {
+    app.try_state::<Arc<LineServer>>().map(|s| s.teams_login_base.lock().clone()).unwrap_or_else(|| aiterm_intake_core::teams_api::LOGIN_BASE.to_string())
+}
+
+/// webhook 用的狀態（候選專案每次重讀，改設定不必重啟）。
+pub fn state<R: Runtime>(app: &AppHandle<R>, pool: &sqlx::SqlitePool, server: &LineServer) -> Arc<TeamsState> {
+    let (a_cands, a_change) = (app.clone(), app.clone());
+    Arc::new(TeamsState {
+        pool: pool.clone(),
+        attach_root: super::attach::root(),
+        keys: server.teams_keys.lock().clone(),
+        stats: server.teams_stats.clone(),
+        clock: aiterm_intake_core::teams_auth::system_clock(),
+        candidates: Box::new(move || {
+            let app = a_cands.clone();
+            Box::pin(async move {
+                let Some(db) = app.try_state::<super::IntakeDb>() else { return Vec::new() };
+                super::all_configs(&app, &db.pool).await.into_iter().map(|(id, name, cfg)| Candidate { id, name, cfg }).collect()
+            })
+        }),
+        on_change: Box::new(move || {
+            use tauri::Emitter;
+            let _ = a_change.emit(super::CHANGED_EVENT, ());
+        }),
+    })
+}
+
+/// 寄出一題 Teams 項目的回覆。`secret` 由呼叫端從鑰匙圈取（測試直接給）。
+pub async fn send_for_item(pool: &sqlx::SqlitePool, secret: Option<&str>, login_base: &str, item_id: &str, body: &str) -> Result<(), String> {
+    let g = super::config::load_global(pool).await;
+    let api = teams_server::api_for(&g, secret, login_base);
+    teams_server::send_item_reply(pool, api.as_ref(), item_id, body).await
+}
+
+pub async fn send<R: Runtime>(app: &AppHandle<R>, pool: &sqlx::SqlitePool, item_id: &str, body: &str) -> Result<(), String> {
+    send_for_item(pool, secret(app).as_deref(), &login_base(app), item_id, body).await
+}
+
+pub async fn status<R: Runtime>(app: &AppHandle<R>) -> TeamsStatus {
+    let Some(db) = app.try_state::<super::IntakeDb>() else { return TeamsStatus::default() };
+    let g = super::config::load_global(&db.pool).await;
+    let server = app.try_state::<Arc<LineServer>>();
+    let listening = server.as_ref().is_some_and(|s| s.teams_listening());
+    let stats = server.map(|s| s.teams_stats.snapshot()).unwrap_or_default();
+    teams_server::status(&g, secret(app).is_some(), listening, stats)
+}
+
+pub async fn set_credentials<R: Runtime>(app: &AppHandle<R>, c: &Credentials) -> Result<(), String> {
+    let db = app.try_state::<super::IntakeDb>().ok_or("intake 未就緒")?;
+    teams_server::set_credentials(&db.pool, &keyring(app)?, c).await?;
+    super::line_server::restart(app).await;
+    Ok(())
+}
+
+pub async fn clear_credentials<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    let db = app.try_state::<super::IntakeDb>().ok_or("intake 未就緒")?;
+    teams_server::clear_credentials(&db.pool, &keyring(app)?).await?;
+    super::line_server::restart(app).await;
+    Ok(())
+}
+
+pub async fn test_credentials<R: Runtime>(app: &AppHandle<R>) -> TestResult {
+    let Some(db) = app.try_state::<super::IntakeDb>() else { return TestResult { ok: false, message: "intake 未就緒".into() } };
+    let g = super::config::load_global(&db.pool).await;
+    teams_server::test_credentials(teams_server::api_for(&g, secret(app).as_deref(), &login_base(app)).as_ref()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::intake::rules::Level;
+    use crate::intake::store::{self, insert_item, NewItem};
+    use aiterm_intake_core::teams_source::ConvRef;
+    use serde_json::json;
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn pool_with_draft(ms: &MockServer) -> sqlx::SqlitePool {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        store::init_schema(&pool).await.unwrap();
+        let mut g = super::super::config::load_global(&pool).await;
+        (g.teams_app_id, g.teams_tenant_id) = ("app-1".into(), "tid-1".into());
+        super::super::config::save_global(&pool, &g).await.unwrap();
+        insert_item(&pool, NewItem { project_id: "", id: Some("t1"), source: "teams", sender: "teams:aad-1", level: Level::External, subject: "s", body: "b", message_id: "teams:a:1:m1", status: store::PENDING }).await.unwrap().unwrap();
+        sqlx::query("UPDATE intake_items SET status = ? WHERE id = ?").bind(store::DRAFT).bind("t1").execute(&pool).await.unwrap();
+        let conv = ConvRef { service_url: ms.uri(), conversation_id: "a:1".into(), channel_id: None, reply_chain_id: None, activity_id: "m1".into(), tenant: "tid-1".into() };
+        aiterm_intake_core::teams_store::put_conv(&pool, "t1", &conv).await.unwrap();
+        pool
+    }
+
+    #[tokio::test]
+    async fn a_teams_reply_is_posted_to_the_connector_and_completes_the_item() {
+        let ms = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/tid-1/oauth2/v2.0/token")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"access_token": "T", "expires_in": 3600}))).mount(&ms).await;
+        Mock::given(method("POST")).and(path("/v3/conversations/a%3A1/activities")).and(body_partial_json(json!({"text": "答案", "textFormat": "markdown"}))).respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": "r"}))).expect(1).mount(&ms).await;
+        let pool = pool_with_draft(&ms).await;
+        send_for_item(&pool, Some("sec"), &ms.uri(), "t1", "答案").await.unwrap();
+        assert_eq!(store::get_item(&pool, "t1").await.unwrap().unwrap().status, store::DONE);
+    }
+
+    /// Agent 做完：內部寄件者預設自動寄出，走 Teams（測試環境沒有鑰匙圈 → 「尚未設定 Teams」），
+    /// 外部寄件者預設不自動寄出（照 reply_external_auto），保持草稿、沒有錯誤。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn automatic_sending_follows_the_level_rules_and_goes_through_teams() {
+        let app = tauri::test::mock_app();
+        let h = app.handle().clone();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        store::init_schema(&pool).await.unwrap();
+        h.manage(super::super::IntakeDb { pool: pool.clone() });
+        for (id, level) in [("int", Level::Internal), ("ext", Level::External)] {
+            insert_item(&pool, NewItem { project_id: "", id: Some(id), source: "teams", sender: "teams:aad-1", level, subject: "s", body: "b", message_id: id, status: store::PENDING }).await.unwrap().unwrap();
+            sqlx::query("UPDATE intake_items SET status = ? WHERE id = ?").bind(store::RUNNING).bind(id).execute(&pool).await.unwrap();
+            super::super::runtime::complete(&h, "tab", id, Some("答案".into())).await;
+        }
+        let int = store::get_item(&pool, "int").await.unwrap().unwrap();
+        assert_eq!(int.status, store::DRAFT);
+        let err = int.error.unwrap_or_default();
+        assert!(err.starts_with("自動寄出失敗") && err.contains("Teams"), "內部自動寄出要走 Teams：{err}");
+        let ext = store::get_item(&pool, "ext").await.unwrap().unwrap();
+        assert_eq!((ext.status.as_str(), ext.error), (store::DRAFT, None), "外部預設不自動寄出");
+    }
+
+    /// 有專案接 Teams、設了 App ID：LINE 的監聽（line_port）開起來並掛上 `/teams/messages`（沒簽章 401）；
+    /// 關掉 Teams 後監聽不為 Teams 開。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_teams_endpoint_is_served_on_the_line_port_only_when_a_project_uses_teams() {
+        let app = tauri::test::mock_app();
+        let h = app.handle().clone();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        store::init_schema(&pool).await.unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut g = super::super::config::load_global(&pool).await;
+        (g.teams_app_id, g.line_port) = ("app-1".into(), port);
+        super::super::config::save_global(&pool, &g).await.unwrap();
+        super::super::config::save(&pool, "", &super::super::config::Config { teams_enabled: true, ..Default::default() }).await.unwrap();
+        h.manage(super::super::IntakeDb { pool: pool.clone() });
+        h.manage(Arc::new(LineServer::default()));
+        super::super::line_server::restart(&h).await;
+        let server = h.state::<Arc<LineServer>>().inner().clone();
+        assert!(server.teams_listening() && !server.listening(), "只為 Teams 開；LINE 沒啟用");
+        let st = reqwest::Client::new().post(format!("http://127.0.0.1:{port}/teams/messages")).body(r#"{"type":"message","serviceUrl":"https://smba.trafficmanager.net/amer/"}"#).send().await.unwrap().status().as_u16();
+        assert_eq!(st, 401, "Teams 路徑掛在 line_port，沒簽章被拒");
+        let line = reqwest::Client::new().post(format!("http://127.0.0.1:{port}/line/webhook")).body("{}").send().await.unwrap().status().as_u16();
+        assert_eq!(line, 404, "LINE 沒啟用時 LINE 路徑不收");
+        assert!(status(&h).await.listening);
+
+        super::super::config::save(&pool, "", &super::super::config::Config::default()).await.unwrap();
+        super::super::line_server::restart(&h).await;
+        assert!(!server.teams_listening());
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn without_a_secret_nothing_is_sent_and_the_draft_stays() {
+        let ms = MockServer::start().await;
+        let pool = pool_with_draft(&ms).await;
+        let e = send_for_item(&pool, None, &ms.uri(), "t1", "答案").await.unwrap_err();
+        assert!(e.contains("尚未設定"), "{e}");
+        assert!(ms.received_requests().await.unwrap().is_empty());
+        assert_eq!(store::get_item(&pool, "t1").await.unwrap().unwrap().status, store::DRAFT);
+    }
+}
