@@ -34,7 +34,12 @@
 - 單則上限 100 KB（官方建議 ≤80 KB，UTF-16 計）；`textFormat`：`markdown`（預設基本子集）、`extendedmarkdown`（官方推薦，逐則設定）、`xml`、`plain`。Typing：`{"type":"typing"}`。
 
 ## manifest 與安裝
-- 根層必要：`manifestVersion`、`version`、`id`(GUID)、`developer{name≤32,websiteUrl,privacyUrl,termsOfUseUrl}`、`name{short≤30,full≤100}`、`description{short≤80,full≤4000}`、`icons{outline 32x32,color 192x192}`、`accentColor`。`bots[]`：`botId`、`scopes`（`personal`／`team`／`groupChat`）。最新 schema 1.31；下限官方未規定（我們用 1.16，**未查證**，若 Teams 拒絕要調整）。
+- 根層必要：`manifestVersion`、`version`、`id`(GUID)、`developer{name≤32,websiteUrl,privacyUrl,termsOfUseUrl}`、`name{short≤30,full≤100}`、`description{short≤80,full≤4000}`、`icons{outline 32x32,color 192x192}`、`accentColor`。`bots[]`：`botId`、`scopes`（`personal`／`team`／`groupChat`）。最新 schema 1.31。**實機（2026-12-03）：manifest 1.16 被 Teams 桌面版拒收**（對話框只寫「無法解析應用程式清單」，展開才看到真因：要求 `supportsChannelFeatures=tier1`）。該欄位是**頂層**屬性，從 **1.25** 起才有；改用 1.25＋`"supportsChannelFeatures":"tier1"` 後上傳成功。Developer Portal 匯入 1.16 的 zip 只當發佈警告（仍可匯入），但 Teams 用戶端直接上傳會當成錯誤——兩邊嚴格度不同，要以用戶端為準。zip 的壓縮方式（Stored vs Deflate）尚未單獨驗證：成功的 C 版是系統 `zip` 的 Deflate，程式輸出的 Stored 版（D）待驗。
+
+## 實機驗證紀錄（2026-12-03，私訊情境）
+- 已驗證：Azure Bot（F0、單租戶、新建 App）＋Microsoft Teams 通道＋訊息端點 `https://aiterm.ngrok.app/teams/messages`（ngrok 固定網域可用）→ 真實 Teams 私訊打進來，入站 JWT（單租戶）驗證通過、200；未知寄件者記錄（`from.aadObjectId`、顯示名稱）；去重；加入白名單後開題、AI 處理 done、回覆位址已存；使用者確認回覆送回 Teams。
+- Teams 管理的 Developer Portal 註冊單租戶 Bot 實測失敗兩次（「The dependent service could not complete the request」），並在租戶留下孤兒 Entra 應用程式；改走 Azure Bot（需 Azure 訂用帳戶，F0 免費）才成功。
+- 尚未驗證：頻道 @Bot、群組聊天、replyChains 落點、403／413 實際格式、重送行為、裝置代碼登入與頻道匯出。
 - 上傳自訂應用程式需租戶允許（Teams 管理中心 Setup Policies → Upload custom apps；最長 24 小時生效），否則交管理員。
 - 無 RSC：頻道與群組只收到被 @ 的訊息；私有頻道 Bot 不能發訊息。
 

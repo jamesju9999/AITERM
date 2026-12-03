@@ -21,4 +21,4 @@
 - 祕密檔改為先寫暫存檔再改名（原子寫入）。
 
 ## 未實機驗證清單
-單租戶入站 JWT 的 `iss`、頻道訊息 `aadObjectId`、replyChains 與 activities 落點、ngrok 是否被 Teams 接受、manifest 1.16 是否被接受、裝置代碼登入（同意畫面、refresh token、被組織政策擋下的實際錯誤）、`slow_down`、真實鑰匙圈三平台、設定畫面實際排版。
+（已實機驗證：私訊收訊→白名單→開題→AI→回覆、單租戶入站 JWT、ngrok 固定網域、manifest 1.25＋tier1。）尚未驗證：頻道 @Bot、群組、頻道 `aadObjectId`、replyChains 與 activities 落點、程式輸出的 Stored 格式 zip 是否被 Teams 接受、裝置代碼登入（同意畫面、refresh token、被組織政策擋下的實際錯誤）、`slow_down`、真實鑰匙圈三平台、設定畫面實際排版。
