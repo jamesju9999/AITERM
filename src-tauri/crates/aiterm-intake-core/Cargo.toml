@@ -30,6 +30,9 @@ pulldown-cmark = { version = "0.12", default-features = false, features = ["html
 parking_lot = "0.12"
 
 axum = { version = "0.8", features = ["ws"] }
+# Teams 應用程式安裝包（manifest.json＋兩個圖示的 zip）。兩者都已在相依樹裡；zip 只用不壓縮（stored），不必開壓縮功能。
+zip = { version = "8", default-features = false }
+png = "0.17"
 
 [features]
 # 給宿主（桌面、server）的整合測試用：以測試專用 RSA 金鑰簽 Teams 入站 JWT。正式建置不要開。

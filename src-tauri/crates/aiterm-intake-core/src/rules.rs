@@ -79,7 +79,7 @@ pub fn normalize(addr: &str) -> String {
 }
 
 /// 8-4-4-4-12 的十六進位 GUID。
-fn is_guid(s: &str) -> bool {
+pub(crate) fn is_guid(s: &str) -> bool {
     let parts: Vec<&str> = s.split('-').collect();
     parts.iter().map(|p| p.len()).eq([8, 4, 4, 4, 12]) && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_hexdigit()))
 }
