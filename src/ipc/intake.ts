@@ -29,6 +29,8 @@ export interface IntakeChannelHandling {
   telegram: IntakeHandling;
   line: IntakeHandling;
   web: IntakeHandling;
+  /** Teams 機器人來的題目（預設只診斷）；舊版後端沒有這個欄位。 */
+  teams?: IntakeHandling;
 }
 export type IntakeRoute = "terminal" | "board" | "canvas" | "system";
 
@@ -111,6 +113,16 @@ export interface IntakeConfig {
   line_skip_chitchat: boolean;
   /** 這個專案接哪個 LINE 頻道（頻道 id；空字串＝default）。 */
   line_channel: string;
+  /** 是否接收 Teams 機器人來的問題（每專案）。舊版後端沒有以下 Teams 欄位。 */
+  teams_enabled?: boolean;
+  /** 以下是全域 Teams 設定的唯讀鏡像：App ID／租戶 ID／公開網址只能用 intakeTeamsSetCredentials 改，儲存專案設定不會改到它們。 */
+  teams_app_id?: string;
+  teams_tenant_id?: string;
+  teams_public_url?: string;
+  /** 允許的租戶（空＝只允許自己的租戶）；隨專案設定一起儲存（全域共用）。 */
+  teams_allowed_tenants?: string[];
+  /** 允許的入站 JWT issuer（預設 https://api.botframework.com）；隨專案設定一起儲存（全域共用）。 */
+  teams_issuers?: string[];
   web_mode: "off" | "local" | "lan";
   web_port: number;
   /** 各管道的處理方式。 */
@@ -265,6 +277,54 @@ export const intakeLineChannelSetEnabled = (id: string, enabled: boolean) =>
   invoke<void>("intake_line_channel_set_enabled", { id, enabled });
 /** 刪除使用中的頻道會被後端拒絕，錯誤訊息含專案名稱。 */
 export const intakeLineChannelRemove = (id: string) => invoke<void>("intake_line_channel_remove", { id });
+/** Teams 機器人狀態。client secret 本身不會回傳，只有 has_secret。 */
+export interface IntakeTeamsStatus {
+  /** App ID、租戶 ID、client secret 都有。 */
+  configured: boolean;
+  has_secret: boolean;
+  app_id: string;
+  tenant_id: string;
+  public_url: string;
+  /** 要貼到 Bot「訊息端點」的完整網址（<公開網址>/teams/messages）；沒填公開網址時是空字串。 */
+  endpoint_url: string;
+  /** 本機監聽的埠（與 LINE 共用）。 */
+  port: number;
+  /** webhook 正在聽，而且有專案接 Teams。 */
+  listening: boolean;
+  /** 最近一次通過驗證的入站時間（Unix 秒）；重啟後歸零。 */
+  last_inbound_at: number | null;
+  /** 最近一次被拒的原因（不含 token）與時間。 */
+  last_reject_reason: string | null;
+  last_reject_at: number | null;
+  reject_count: number;
+}
+/** 最近傳訊、但還沒加入白名單的 Teams 使用者；加入白名單用 intakeUpsertSender 帶 address。 */
+export interface IntakeTeamsUnknown {
+  /** `teams:<aadObjectId>` */
+  address: string;
+  name: string;
+  last_text: string;
+  last_at: number;
+}
+export interface IntakeTeamsCredentials {
+  appId: string;
+  tenantId: string;
+  /** 空字串＝不變（畫面不回填已存的 secret）。 */
+  secret: string;
+  /** 公開網址（https://…）；畫面用它組出訊息端點。 */
+  publicUrl: string;
+}
+export const intakeTeamsStatus = () => invoke<IntakeTeamsStatus>("intake_teams_status");
+export const intakeTeamsSetCredentials = (c: IntakeTeamsCredentials) =>
+  invoke<void>("intake_teams_set_credentials", { appId: c.appId, tenantId: c.tenantId, secret: c.secret, publicUrl: c.publicUrl });
+export const intakeTeamsClearCredentials = () => invoke<void>("intake_teams_clear_credentials");
+/** 只取 token 測試憑證，不送訊息。 */
+export const intakeTeamsTest = () => invoke<{ ok: boolean; message: string }>("intake_teams_test");
+export const intakeTeamsUnknown = () => invoke<IntakeTeamsUnknown[]>("intake_teams_unknown");
+export const intakeTeamsForgetUnknown = (address: string) => invoke<boolean>("intake_teams_forget_unknown", { address });
+/** Teams 應用程式安裝包（zip）。 */
+export const intakeTeamsManifest = async (nameShort: string, nameFull: string, description: string) =>
+  new Uint8Array(await invoke<number[]>("intake_teams_manifest", { nameShort, nameFull, description }));
 export const intakeSetConfig = (projectId: string, config: IntakeConfig, telegramDefault: boolean) =>
   invoke<void>("intake_set_config", { projectId, config, telegramDefault });
 export const intakeList = (projectId: string, status?: IntakeStatus) =>
