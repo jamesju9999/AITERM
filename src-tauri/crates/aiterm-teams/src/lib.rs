@@ -2,6 +2,7 @@
 //! 流程與取捨見 docs/superpowers/specs/2026-11-30-teams-knowledge-source-design.md
 //! 與 docs/superpowers/specs/2026-12-02-teams-bot-and-server-sync-design.md（子專案 B）。
 pub mod auth;
+pub mod device;
 pub mod export;
 pub mod graph;
 pub mod html;
