@@ -278,15 +278,26 @@ pub fn pty_read_file(path: String) -> Result<FileContent, String> {
 /// Overwrite (or create) a text file with the given UTF-8 content.
 #[tauri::command]
 pub fn write_text_file(path: String, content: String) -> Result<(), String> {
+    write_bytes_to(&path, content.as_bytes())
+}
+
+/// Overwrite (or create) a binary file, e.g. a zip the user picked a location
+/// for in a save dialog (the Teams app package).
+#[tauri::command]
+pub fn write_binary_file(path: String, bytes: Vec<u8>) -> Result<(), String> {
+    write_bytes_to(&path, &bytes)
+}
+
+fn write_bytes_to(path: &str, bytes: &[u8]) -> Result<(), String> {
     // Expand ~ to home directory
     let expanded = if path.starts_with("~/") {
         if let Some(home) = dirs::home_dir() {
             home.join(&path[2..])
         } else {
-            std::path::PathBuf::from(&path)
+            std::path::PathBuf::from(path)
         }
     } else {
-        std::path::PathBuf::from(&path)
+        std::path::PathBuf::from(path)
     };
 
     // Create parent directories if needed
@@ -294,7 +305,7 @@ pub fn write_text_file(path: String, content: String) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
 
-    std::fs::write(&expanded, content.as_bytes()).map_err(|e| e.to_string())
+    std::fs::write(&expanded, bytes).map_err(|e| e.to_string())
 }
 
 const MAX_PASTED_FILE_BYTES: usize = MAX_FILE_BYTES as usize;
@@ -412,6 +423,21 @@ pub fn list_drives() -> Vec<DriveInfo> {
     #[cfg(not(windows))]
     {
         Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod write_binary_tests {
+    #[test]
+    fn writes_exact_bytes_creating_parent_dirs_and_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("sub").join("pkg.zip");
+        let path = p.to_string_lossy().to_string();
+        // 含 0x00 與非 UTF-8 位元組：文字版寫檔做不到的。
+        super::write_binary_file(path.clone(), vec![0x50, 0x4b, 0x03, 0x04, 0x00, 0xff]).unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), vec![0x50, 0x4b, 0x03, 0x04, 0x00, 0xff]);
+        super::write_binary_file(path, vec![1]).unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), vec![1]);
     }
 }
 

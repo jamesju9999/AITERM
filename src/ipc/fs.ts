@@ -36,3 +36,7 @@ export const readFile = (path: string): Promise<FileContent> =>
 /** Write a text file. Creates or overwrites. */
 export const writeTextFile = (path: string, content: string): Promise<void> =>
   invoke<void>("write_text_file", { path, content });
+
+/** Write a binary file (e.g. a zip the user picked a location for). Creates or overwrites. */
+export const writeBinaryFile = (path: string, bytes: Uint8Array): Promise<void> =>
+  invoke<void>("write_binary_file", { path, bytes: Array.from(bytes) });
