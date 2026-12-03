@@ -160,6 +160,7 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         set_setting(pool, "project_split_migrated", "1").await?;
     }
     crate::line_store::init(pool).await?;
+    crate::teams_store::init(pool).await?;
     Ok(())
 }
 
@@ -319,6 +320,7 @@ pub async fn delete_item(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Erro
         return Ok(false);
     }
     sqlx::query("DELETE FROM intake_attachments WHERE item_id = ?").bind(id).execute(pool).await?;
+    crate::teams_store::delete_conv(pool, id).await?;
     Ok(true)
 }
 

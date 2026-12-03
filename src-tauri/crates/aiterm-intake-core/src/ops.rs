@@ -134,8 +134,11 @@ pub async fn upsert_sender(pool: &SqlitePool, project_id: &str, sender: SenderDt
     // 有給備註就存；沒給時，LINE 群組／使用者若已知道名稱（LINE 查得到或「最近出現」記過），就用那個名稱，免得清單上只剩一串編號。
     let mut label = sender.label;
     if label.trim().is_empty() && store::sender_label(pool, project_id, &address).await.map_err(e)?.is_none() {
-        if let Some(id) = rules::normalize(&address).strip_prefix("line:") {
+        let key = rules::normalize(&address);
+        if let Some(id) = key.strip_prefix("line:") {
             label = line_store::get_name(pool, id).await.map_err(e)?.or(line_store::unknown_name(pool, id).await.map_err(e)?).unwrap_or_default();
+        } else if key.starts_with("teams:") {
+            label = crate::teams_store::unknown_name(pool, &key).await.map_err(e)?.unwrap_or_default();
         }
     }
     if !label.trim().is_empty() {
@@ -240,5 +243,14 @@ mod tests {
         upsert_sender(&p, "p1", s).await.unwrap();
         let got = store::list_senders(&p, "p1").await.unwrap();
         assert_eq!(rules::normalize(&got[0].address), crate::teams_source::address_for("0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"));
+    }
+
+    /// 從「未知寄件者」加入白名單時，沒給備註就用 Teams 顯示名稱，清單上才不會只剩一串編號。
+    #[tokio::test]
+    async fn adding_a_known_teams_stranger_takes_their_display_name_as_the_label() {
+        let p = pool().await;
+        crate::teams_store::note_unknown(&p, "teams:aad-9", "王小明", "你好", 1).await.unwrap();
+        upsert_sender(&p, "p1", SenderDto { address: "teams:AAD-9".into(), level: Level::External, skip_auth: false, label: String::new() }).await.unwrap();
+        assert_eq!(list_senders(&p, "p1").await.unwrap()[0].label, "王小明");
     }
 }

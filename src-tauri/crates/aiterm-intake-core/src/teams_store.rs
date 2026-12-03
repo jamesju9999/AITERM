@@ -30,6 +30,19 @@ pub async fn purge_seen(pool: &SqlitePool, now: i64, keep_secs: i64) -> Result<u
     Ok(sqlx::query("DELETE FROM teams_seen WHERE seen_at < ?").bind(now - keep_secs).execute(pool).await?.rows_affected())
 }
 
+/// 定時清理（宿主的定時作業呼叫）：過期的去重紀錄，以及項目已不存在的回覆位址。
+pub async fn housekeeping(pool: &SqlitePool, now: i64) -> Result<(), sqlx::Error> {
+    purge_seen(pool, now, SEEN_KEEP_SECS).await?;
+    sqlx::query("DELETE FROM teams_conv WHERE item_id NOT IN (SELECT id FROM intake_items)").execute(pool).await?;
+    Ok(())
+}
+
+/// 項目刪除時一併刪掉它的回覆位址。
+pub async fn delete_conv(pool: &SqlitePool, item_id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM teams_conv WHERE item_id = ?").bind(item_id).execute(pool).await?;
+    Ok(())
+}
+
 pub async fn put_conv(pool: &SqlitePool, item_id: &str, conv: &ConvRef) -> Result<(), sqlx::Error> {
     let json = serde_json::to_string(conv).unwrap_or_default();
     sqlx::query("INSERT INTO teams_conv (item_id, conv) VALUES (?, ?) ON CONFLICT(item_id) DO UPDATE SET conv = excluded.conv").bind(item_id).bind(json).execute(pool).await?;
@@ -72,6 +85,12 @@ pub async fn note_unknown(pool: &SqlitePool, address: &str, name: &str, text: &s
 /// 最近出現的在前。
 pub async fn list_unknown(pool: &SqlitePool) -> Result<Vec<TeamsUnknown>, sqlx::Error> {
     sqlx::query_as("SELECT address, name, last_text, last_at FROM teams_unknown ORDER BY last_at DESC, address").fetch_all(pool).await
+}
+
+/// 未知寄件者記下的顯示名稱（空白視為沒有）。
+pub async fn unknown_name(pool: &SqlitePool, address: &str) -> Result<Option<String>, sqlx::Error> {
+    let n: Option<String> = sqlx::query_scalar("SELECT name FROM teams_unknown WHERE address = ?").bind(address).fetch_optional(pool).await?;
+    Ok(n.filter(|n| !n.trim().is_empty()))
 }
 
 pub async fn forget_unknown(pool: &SqlitePool, address: &str) -> Result<bool, sqlx::Error> {
@@ -146,6 +165,53 @@ mod tests {
         assert!(forget_unknown(&p, "teams:a").await.unwrap());
         assert!(!forget_unknown(&p, "teams:a").await.unwrap());
         assert_eq!(list_unknown(&p).await.unwrap().len(), 1);
+    }
+
+    async fn full_pool() -> SqlitePool {
+        let p = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        crate::store::init_schema(&p).await.unwrap();
+        p
+    }
+    async fn item(p: &SqlitePool, id: &str) {
+        use crate::store::{insert_item, NewItem, DRAFT};
+        insert_item(p, NewItem { project_id: "", id: Some(id), source: "teams", sender: "teams:a", level: crate::rules::Level::External, subject: "s", body: "b", message_id: &format!("teams:{id}"), status: DRAFT }).await.unwrap().unwrap();
+    }
+
+    /// 問題收集的資料庫一初始化就有 Teams 的表（宿主不必另外呼叫）。
+    #[tokio::test]
+    async fn the_intake_schema_includes_the_teams_tables() {
+        let p = full_pool().await;
+        assert!(mark_seen(&p, "x", 1).await.unwrap());
+        put_conv(&p, "i", &conv()).await.unwrap();
+        note_unknown(&p, "teams:a", "A", "hi", 1).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deleting_an_item_also_deletes_its_teams_reply_address() {
+        let p = full_pool().await;
+        item(&p, "i1").await;
+        item(&p, "i2").await;
+        put_conv(&p, "i1", &conv()).await.unwrap();
+        put_conv(&p, "i2", &conv()).await.unwrap();
+        assert!(crate::store::delete_item(&p, "i1").await.unwrap());
+        assert_eq!(get_conv(&p, "i1").await.unwrap(), None);
+        assert_eq!(get_conv(&p, "i2").await.unwrap(), Some(conv()), "別的項目不受影響");
+    }
+
+    /// 定時清理：過期的去重紀錄，以及項目已不存在的回覆位址。
+    #[tokio::test]
+    async fn housekeeping_purges_old_seen_records_and_orphaned_reply_addresses() {
+        let p = full_pool().await;
+        item(&p, "alive").await;
+        put_conv(&p, "alive", &conv()).await.unwrap();
+        put_conv(&p, "gone", &conv()).await.unwrap();
+        mark_seen(&p, "old", 1_000).await.unwrap();
+        mark_seen(&p, "new", 1_000 + SEEN_KEEP_SECS).await.unwrap();
+        housekeeping(&p, 1_000 + SEEN_KEEP_SECS + 1).await.unwrap();
+        assert_eq!(get_conv(&p, "gone").await.unwrap(), None);
+        assert_eq!(get_conv(&p, "alive").await.unwrap(), Some(conv()));
+        assert!(mark_seen(&p, "old", 1).await.unwrap(), "過期的去重紀錄已清");
+        assert!(!mark_seen(&p, "new", 1).await.unwrap());
     }
 
     /// 既有資料庫（已有問題收集與 LINE 的表與資料）：init 建立 Teams 的表、不動其他表，可重複執行。
