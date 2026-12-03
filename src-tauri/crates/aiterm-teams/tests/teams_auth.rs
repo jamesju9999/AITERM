@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use aiterm_lib::teams::auth::{auth_url, exchange, refresh, scopes, wait_for_callback, Endpoints};
+use aiterm_teams::auth::{auth_url, exchange, refresh, scopes, wait_for_callback, Endpoints};
 use aiterm_ai_oauth::Pkce;
 use serde_json::json;
 use tokio::io::AsyncWriteExt;

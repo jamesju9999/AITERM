@@ -269,6 +269,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "aiterm-teams"
+version = "0.1.0"
+dependencies = [
+ "aiterm-ai-oauth",
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "futures-util",
+ "log",
+ "once_cell",
+ "regex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "url",
+ "wiremock",
+]
+
+[[package]]
 name = "alloc-no-stdlib"
 version = "2.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -410,6 +432,7 @@ dependencies = [
  "aiterm-intake-core",
  "aiterm-intake-server",
  "aiterm-systems",
+ "aiterm-teams",
  "anydoc",
  "anyhow",
  "argon2",

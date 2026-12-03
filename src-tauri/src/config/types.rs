@@ -678,13 +678,8 @@ pub struct TeamsConfig {
     pub channels: Vec<TeamsChannelSel>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct TeamsChannelSel {
-    pub team_id: String,
-    pub team_name: String,
-    pub channel_id: String,
-    pub channel_name: String,
-}
+/// 型別本體在共用的 `aiterm-teams`（server 也用），欄位與序列化格式不變。
+pub use aiterm_teams::ChannelSel as TeamsChannelSel;
 
 /// A saved mail account (IMAP/SMTP). Password lives in Keychain under "mail:{id}".
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,0 +1,27 @@
+[package]
+name = "aiterm-teams"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "AITerm 的 Teams 頻道匯出核心（Graph 讀取、增量游標、Markdown 輸出、Microsoft 登入協定）：桌面版與 server 共用，不依賴 Tauri"
+
+[dependencies]
+aiterm-ai-oauth = { path = "../aiterm-ai-oauth" }
+async-trait = "0.1"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+futures-util = "0.3"
+log = "0.4"
+once_cell = "1"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "1"
+tokio = { version = "1", features = ["net", "io-util", "time"] }
+url = "2"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
+wiremock = "0.6"

@@ -1,7 +1,7 @@
-use aiterm_lib::config::TeamsChannelSel;
-use aiterm_lib::teams::export::{export_channel, ExportOptions};
-use aiterm_lib::teams::graph::GraphClient;
-use aiterm_lib::teams::state::ChannelState;
+use aiterm_teams::ChannelSel as TeamsChannelSel;
+use aiterm_teams::export::{export_channel, ExportOptions};
+use aiterm_teams::graph::GraphClient;
+use aiterm_teams::state::ChannelState;
 use serde_json::json;
 use tempfile::tempdir;
 use wiremock::matchers::{method, path};
@@ -227,7 +227,7 @@ async fn same_named_attachments_in_one_thread_get_distinct_files() {
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use aiterm_lib::teams::export::ExportProgress;
+use aiterm_teams::export::ExportProgress;
 use wiremock::matchers::query_param;
 
 fn root_at(id: &str, modified: &str) -> serde_json::Value {

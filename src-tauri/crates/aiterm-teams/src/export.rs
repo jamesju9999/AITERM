@@ -4,11 +4,11 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 
-use crate::config::TeamsChannelSel;
-use crate::teams::graph::{GraphClient, GraphError, GraphMessage};
-use crate::teams::render::{render_thread, AttachmentOutcomes, ThreadCtx};
-use crate::teams::sanitize::sanitize_component;
-use crate::teams::state::ChannelState;
+use crate::ChannelSel;
+use crate::graph::{GraphClient, GraphError, GraphMessage};
+use crate::render::{render_thread, AttachmentOutcomes, ThreadCtx};
+use crate::sanitize::sanitize_component;
+use crate::state::ChannelState;
 
 /// Graph 依「整條回覆鏈的最後修改時間」由新到舊排序；連續遇到這麼多條不比截止時間新的串，就確定已越過邊界。
 /// 留餘裕是因為我們算出的 chain 與 Graph 內部排序依據可能有細微出入。
@@ -85,7 +85,7 @@ struct ThreadOutcome {
 async fn process_thread(
     graph: &GraphClient,
     dir: &Path,
-    sel: &TeamsChannelSel,
+    sel: &ChannelSel,
     opts: &ExportOptions,
     root: &GraphMessage,
 ) -> Result<ThreadOutcome, GraphError> {
@@ -158,7 +158,7 @@ async fn process_thread(
 pub async fn export_channel(
     graph: &GraphClient,
     root_dir: &Path,
-    sel: &TeamsChannelSel,
+    sel: &ChannelSel,
     state: &mut ChannelState,
     opts: &ExportOptions,
     now: DateTime<Utc>,

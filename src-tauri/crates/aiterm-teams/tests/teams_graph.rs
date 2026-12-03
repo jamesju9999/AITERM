@@ -1,4 +1,4 @@
-use aiterm_lib::teams::graph::{GraphClient, GraphError};
+use aiterm_teams::graph::{GraphClient, GraphError};
 use serde_json::json;
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -79,13 +79,13 @@ async fn message_deserializes_inline_replies_and_overflow_link() {
     r2["lastModifiedDateTime"] = json!("2026-11-02T10:00:00.500Z");
     m["replies"] = json!([r1, r2]);
     m["replies@odata.nextLink"] = json!(format!("{}/more", server.uri()));
-    let parsed: aiterm_lib::teams::graph::GraphMessage = serde_json::from_value(m).unwrap();
+    let parsed: aiterm_teams::graph::GraphMessage = serde_json::from_value(m).unwrap();
     assert_eq!(parsed.replies.len(), 2);
     assert!(parsed.replies_next_link.is_some());
     let want: chrono::DateTime<chrono::Utc> = "2026-11-02T10:00:00.500Z".parse().unwrap();
     assert_eq!(parsed.chain_last_modified(), want);
     // 無回覆時用自己的時間
-    let plain: aiterm_lib::teams::graph::GraphMessage = serde_json::from_value(msg("9")).unwrap();
+    let plain: aiterm_teams::graph::GraphMessage = serde_json::from_value(msg("9")).unwrap();
     assert!(plain.replies.is_empty() && plain.replies_next_link.is_none());
     let own: chrono::DateTime<chrono::Utc> = "2026-11-01T10:00:00Z".parse().unwrap();
     assert_eq!(plain.chain_last_modified(), own);
@@ -203,7 +203,7 @@ async fn root_pager_yields_pages_in_order_then_none() {
         .mount(&server).await;
     let g = GraphClient::new(&server.uri(), "tok");
     let mut pager = g.root_pager("t", "c");
-    let ids = |p: Vec<aiterm_lib::teams::graph::GraphMessage>| p.into_iter().map(|m| m.id).collect::<Vec<_>>();
+    let ids = |p: Vec<aiterm_teams::graph::GraphMessage>| p.into_iter().map(|m| m.id).collect::<Vec<_>>();
     assert_eq!(ids(pager.next_page().await.unwrap().unwrap()), vec!["1"]);
     assert_eq!(ids(pager.next_page().await.unwrap().unwrap()), vec!["2"]);
     assert!(pager.next_page().await.unwrap().is_none());

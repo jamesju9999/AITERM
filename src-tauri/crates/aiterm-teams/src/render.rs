@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 
-use crate::teams::graph::GraphMessage;
-use crate::teams::html::html_to_text;
+use crate::graph::GraphMessage;
+use crate::html::html_to_text;
 
 pub struct ThreadCtx<'a> {
     pub team: &'a str,
@@ -115,7 +115,7 @@ pub fn render_thread(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::teams::graph::{GraphAttachment, GraphBody, GraphFrom, GraphIdentity, GraphMessage};
+    use crate::graph::{GraphAttachment, GraphBody, GraphFrom, GraphIdentity, GraphMessage};
     use std::collections::HashMap;
 
     fn m(id: &str, created: &str, author: &str, html: &str) -> GraphMessage {
