@@ -3,13 +3,105 @@
 //! 規格：docs/superpowers/specs/2026-12-02-teams-bot-and-server-sync-design.md（子專案 A）
 use crate::queue::{self, Ingested};
 use crate::rules::{self, Level};
+use crate::teams_auth::{Clock, KeySource};
+use crate::teams_inbound::{self, InboundOutcome, TeamsSettings};
 use crate::teams_source::TeamsInbound;
 use crate::telegram_source::{subject_of, Candidate};
-use crate::{store, teams_store};
+use crate::{config, store, teams_store};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::routing::post;
+use axum::Router;
+use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
-use std::path::Path;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
 
 pub const WEBHOOK_PATH: &str = "/teams/messages";
+/// Teams 的 activity 很小（附件是網址）；1 MB 綽綽有餘，也擋掉灌爆。
+const MAX_BODY: usize = 1024 * 1024;
+
+type Candidates = Pin<Box<dyn Future<Output = Vec<Candidate>> + Send>>;
+
+/// 入站統計（只在記憶體；重啟歸零）：給狀態畫面顯示「最近入站」與「最近驗證失敗原因」。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatsView {
+    /// 最近一次通過驗證的入站時間（Unix 秒）。
+    pub last_inbound_at: Option<i64>,
+    /// 最近一次被拒的原因（不含 token）與時間。
+    pub last_reject_reason: Option<String>,
+    pub last_reject_at: Option<i64>,
+    pub reject_count: u64,
+}
+
+#[derive(Default)]
+pub struct TeamsStats(parking_lot::Mutex<StatsView>);
+
+impl TeamsStats {
+    pub fn snapshot(&self) -> StatsView {
+        self.0.lock().clone()
+    }
+    fn inbound(&self, now: i64) {
+        self.0.lock().last_inbound_at = Some(now);
+    }
+    fn reject(&self, reason: String, now: i64) {
+        let mut s = self.0.lock();
+        s.last_reject_reason = Some(reason);
+        s.last_reject_at = Some(now);
+        s.reject_count += 1;
+    }
+}
+
+pub struct TeamsState {
+    pub pool: SqlitePool,
+    pub attach_root: PathBuf,
+    /// 驗章金鑰（正式：`HttpKeySource::new(OPENID_METADATA_URL, …)`；測試注入固定金鑰）。
+    pub keys: Arc<dyn KeySource>,
+    /// 宿主持有同一份，監聽重啟後統計仍在。
+    pub stats: Arc<TeamsStats>,
+    pub clock: Clock,
+    pub candidates: Box<dyn Fn() -> Candidates + Send + Sync>,
+    pub on_change: Box<dyn Fn() + Send + Sync>,
+}
+
+/// `POST /teams/messages`：驗證、去重後**立即**回 200，建立項目在背景做（Teams 要求 25 秒內回應）。
+/// 被拒時回 `Rejection::http_status()`，原因寫日誌（`handle_inbound` 已寫）並記進統計。
+async fn webhook(State(st): State<Arc<TeamsState>>, headers: HeaderMap, body: Bytes) -> StatusCode {
+    let now = (st.clock)();
+    let settings = TeamsSettings::from(&config::load_global(&st.pool).await);
+    let auth = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+    match teams_inbound::handle_inbound(&st.pool, auth, &body, &settings, st.keys.as_ref(), now).await {
+        Ok(outcome) => {
+            st.stats.inbound(now);
+            if let InboundOutcome::Accepted(m) = outcome {
+                tokio::spawn(ingest(st.clone(), m, now));
+            }
+            StatusCode::OK
+        }
+        Err(r) => {
+            st.stats.reject(r.reason(), now);
+            StatusCode::from_u16(r.http_status()).unwrap_or(StatusCode::UNAUTHORIZED)
+        }
+    }
+}
+
+/// 宿主把這個 router 併進 LINE webhook 的同一個監聽（同一埠）。
+pub fn router(st: Arc<TeamsState>) -> Router {
+    Router::new().route(WEBHOOK_PATH, post(webhook).layer(DefaultBodyLimit::max(MAX_BODY))).with_state(st)
+}
+
+/// 背景建立項目；有新題或未知寄件者清單有變動就通知畫面。
+async fn ingest(st: Arc<TeamsState>, m: TeamsInbound, now: i64) {
+    let cands = (st.candidates)().await;
+    match route(&st.pool, &cands, &m, &st.attach_root, now).await {
+        Ok(Ingested::Queued(_)) | Ok(Ingested::Dropped("not_allowed")) => (st.on_change)(),
+        Ok(other) => log::debug!("Teams 訊息未開題：{other:?}"),
+        Err(e) => log::warn!("Teams 訊息建立項目失敗：{e}"),
+    }
+}
 
 /// 決定 Teams 訊息屬於哪個專案再入列：`teams:<aad>` 在哪個（已啟用 Teams 的）專案白名單就進哪個。
 /// 不在任何白名單：記到「未知寄件者」（只有有啟用專案時才記），不開題也不回覆（不洩漏 Bot 在聽）。
@@ -186,5 +278,170 @@ mod tests {
         allow(&p, "p1", Level::Internal).await;
         assert!(matches!(go(&p, &[cand("p1", true)], &msg("1700000000000", TeamsKind::Channel)).await, Ingested::Queued(_)));
         assert!(matches!(go(&p, &[cand("p1", true)], &msg("1700000000000", TeamsKind::Personal)).await, Ingested::Queued(_)), "activity id 只在對話內唯一");
+    }
+}
+
+#[cfg(test)]
+mod webhook_tests {
+    use super::*;
+    use crate::config::{Config, GlobalConfig};
+    use crate::rules::Sender;
+    use crate::teams_auth::testkit::{jwk, sign, KEY_A, KEY_B};
+    use crate::teams_auth::{StaticKeys, DEFAULT_ISSUER};
+    use axum::body::Body;
+    use axum::http::Request;
+    use serde_json::json;
+    use sqlx::sqlite::SqlitePoolOptions;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tower::ServiceExt;
+
+    const APP: &str = "app-1";
+    const SVC: &str = "https://smba.trafficmanager.net/amer/";
+    const AAD: &str = "aad-1";
+    const NOW: i64 = 1_800_000_000;
+
+    struct Fx {
+        r: Router,
+        pool: SqlitePool,
+        stats: Arc<TeamsStats>,
+        changes: Arc<AtomicUsize>,
+        /// 背景開題要等這個放行（用來證明 200 不等開題）。
+        gate: Arc<tokio::sync::Semaphore>,
+    }
+
+    async fn fx(app_id: &str) -> Fx {
+        let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        store::init_schema(&pool).await.unwrap();
+        config::save_global(&pool, &GlobalConfig { teams_app_id: app_id.into(), teams_tenant_id: "tid-1".into(), ..GlobalConfig::default() }).await.unwrap();
+        store::upsert_sender(&pool, "p1", &Sender { address: format!("teams:{AAD}"), level: Level::Internal, skip_auth: false }).await.unwrap();
+        let changes = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let stats = Arc::new(TeamsStats::default());
+        let (c, g) = (changes.clone(), gate.clone());
+        let st = Arc::new(TeamsState {
+            pool: pool.clone(),
+            attach_root: std::env::temp_dir().join("aiterm-teams-test"),
+            keys: Arc::new(StaticKeys(vec![jwk(KEY_A, "k")])),
+            stats: stats.clone(),
+            clock: Arc::new(|| NOW),
+            candidates: Box::new(move || {
+                let g = g.clone();
+                Box::pin(async move {
+                    g.acquire().await.unwrap().forget();
+                    vec![Candidate { id: "p1".into(), name: "甲".into(), cfg: Config { teams_enabled: true, ..Config::default() } }]
+                })
+            }),
+            on_change: Box::new(move || {
+                c.fetch_add(1, Ordering::SeqCst);
+            }),
+        });
+        Fx { r: router(st), pool, stats, changes, gate }
+    }
+
+    fn bearer(key: &str) -> String {
+        let t = sign(key, &json!({"alg":"RS256","kid":"k"}), &json!({"iss": DEFAULT_ISSUER, "aud": APP, "exp": NOW + 600, "nbf": NOW - 5, "serviceurl": SVC}));
+        format!("Bearer {t}")
+    }
+    fn activity(id: &str, from: &str, tenant: &str) -> String {
+        json!({
+            "type": "message", "id": id, "serviceUrl": SVC, "channelId": "msteams",
+            "from": { "id": "29:x", "name": "王小明", "aadObjectId": from },
+            "conversation": { "conversationType": "personal", "id": "a:1xyz", "tenantId": tenant },
+            "recipient": { "id": format!("28:{APP}"), "name": "Bot" },
+            "text": "VPN 連不上",
+            "channelData": { "tenant": { "id": tenant } }
+        })
+        .to_string()
+    }
+    async fn post(r: &Router, auth: Option<&str>, body: &str) -> StatusCode {
+        let mut req = Request::post(WEBHOOK_PATH).header("content-type", "application/json");
+        if let Some(a) = auth {
+            req = req.header("authorization", a);
+        }
+        r.clone().oneshot(req.body(Body::from(body.to_string())).unwrap()).await.unwrap().status()
+    }
+    async fn wait_items(p: &SqlitePool, n: usize) -> Vec<store::IntakeItem> {
+        for _ in 0..200 {
+            let v = store::list_items(p, "p1", None).await.unwrap();
+            if v.len() >= n {
+                return v;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        store::list_items(p, "p1", None).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_verified_message_gets_200_before_the_item_is_created_then_the_item_appears() {
+        let f = fx(APP).await;
+        let status = tokio::time::timeout(std::time::Duration::from_secs(3), post(&f.r, Some(&bearer(KEY_A)), &activity("m1", AAD, "tid-1"))).await.expect("開題被卡住時仍要立即回應");
+        assert_eq!(status, StatusCode::OK);
+        assert!(store::list_items(&f.pool, "p1", None).await.unwrap().is_empty(), "開題在背景，還沒放行");
+        f.gate.add_permits(10);
+        let items = wait_items(&f.pool, 1).await;
+        assert_eq!(items.len(), 1);
+        assert_eq!((items[0].source.as_str(), items[0].body.as_str()), ("teams", "VPN 連不上"));
+        assert_eq!(f.changes.load(Ordering::SeqCst), 1);
+        assert_eq!(f.stats.snapshot().last_inbound_at, Some(NOW));
+        assert_eq!(f.stats.snapshot().reject_count, 0);
+    }
+
+    #[tokio::test]
+    async fn a_redelivery_gets_200_and_opens_nothing_new() {
+        let f = fx(APP).await;
+        f.gate.add_permits(10);
+        assert_eq!(post(&f.r, Some(&bearer(KEY_A)), &activity("m1", AAD, "tid-1")).await, StatusCode::OK);
+        assert_eq!(wait_items(&f.pool, 1).await.len(), 1);
+        assert_eq!(post(&f.r, Some(&bearer(KEY_A)), &activity("m1", AAD, "tid-1")).await, StatusCode::OK);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(store::list_items(&f.pool, "p1", None).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_forged_or_unsigned_request_is_401_counted_with_its_reason_and_opens_nothing() {
+        let f = fx(APP).await;
+        f.gate.add_permits(10);
+        assert_eq!(post(&f.r, Some(&bearer(KEY_B)), &activity("m1", AAD, "tid-1")).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(post(&f.r, None, &activity("m2", AAD, "tid-1")).await, StatusCode::UNAUTHORIZED);
+        let s = f.stats.snapshot();
+        assert_eq!((s.reject_count, s.last_reject_at, s.last_inbound_at), (2, Some(NOW), None));
+        let reason = s.last_reject_reason.unwrap();
+        assert!(reason.contains("Authorization") || reason.contains("缺"), "原因要說得出來：{reason}");
+        assert!(!reason.contains("Bearer ") && !reason.contains("eyJ"), "原因不可含 token");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(store::list_items(&f.pool, "p1", None).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn another_tenant_is_refused_and_opens_nothing() {
+        let f = fx(APP).await;
+        f.gate.add_permits(10);
+        assert_eq!(post(&f.r, Some(&bearer(KEY_A)), &activity("m1", AAD, "evil-tenant")).await, StatusCode::FORBIDDEN);
+        assert!(f.stats.snapshot().last_reject_reason.unwrap().contains("evil-tenant"));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(store::list_items(&f.pool, "p1", None).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn without_an_app_id_the_endpoint_is_unavailable_and_bad_bodies_are_400() {
+        let f = fx("").await;
+        assert_eq!(post(&f.r, Some(&bearer(KEY_A)), &activity("m1", AAD, "tid-1")).await, StatusCode::SERVICE_UNAVAILABLE);
+        let f = fx(APP).await;
+        assert_eq!(post(&f.r, Some(&bearer(KEY_A)), "not json").await, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_stranger_gets_200_is_listed_as_unknown_and_nothing_is_sent_back() {
+        let f = fx(APP).await;
+        f.gate.add_permits(10);
+        assert_eq!(post(&f.r, Some(&bearer(KEY_A)), &activity("m1", "stranger", "tid-1")).await, StatusCode::OK);
+        for _ in 0..200 {
+            if !teams_store::list_unknown(&f.pool).await.unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(teams_store::list_unknown(&f.pool).await.unwrap()[0].address, "teams:stranger");
+        assert!(store::list_items(&f.pool, "p1", None).await.unwrap().is_empty());
     }
 }

@@ -31,6 +31,10 @@ parking_lot = "0.12"
 
 axum = { version = "0.8", features = ["ws"] }
 
+[features]
+# 給宿主（桌面、server）的整合測試用：以測試專用 RSA 金鑰簽 Teams 入站 JWT。正式建置不要開。
+testkit = []
+
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3"

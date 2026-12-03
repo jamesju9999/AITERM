@@ -276,8 +276,9 @@ impl KeySource for HttpKeySource {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod testkit {
+#[cfg(any(test, feature = "testkit"))]
+#[doc(hidden)]
+pub mod testkit {
     //! 測試用：以固定的測試專用 RSA 金鑰（tests/fixtures，openssl 產生，非祕密）簽 JWT。
     use super::*;
     use ring::signature::{RsaKeyPair, RsaPublicKeyComponents, RSA_PKCS1_SHA256};
