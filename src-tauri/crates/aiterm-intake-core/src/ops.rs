@@ -127,7 +127,7 @@ pub async fn list_senders(pool: &SqlitePool, project_id: &str) -> Result<Vec<Sen
 
 pub async fn upsert_sender(pool: &SqlitePool, project_id: &str, sender: SenderDto) -> Result<(), String> {
     if !rules::valid_address(&sender.address) {
-        return Err("請輸入有效的電子郵件地址，、Telegram 聊天室 tg:<chat_id>，或 LINE userId（U 開頭共 33 字元）".into());
+        return Err("請輸入有效的電子郵件地址、Telegram 聊天室 tg:<chat_id>、LINE userId（U 開頭共 33 字元），或 Teams 使用者 teams:<物件識別碼>".into());
     }
     let address = sender.address.clone();
     store::upsert_sender(pool, project_id, &Sender { address: sender.address, level: sender.level, skip_auth: sender.skip_auth }).await.map_err(e)?;
@@ -231,5 +231,14 @@ mod tests {
         let ok = SenderDto { address: "bob@corp.com".into(), level: Level::Internal, skip_auth: false, label: "小明".into() };
         upsert_sender(&p, "p1", ok.clone()).await.unwrap();
         assert_eq!(list_senders(&p, "p1").await.unwrap(), vec![ok]);
+    }
+
+    #[tokio::test]
+    async fn a_teams_sender_can_be_allowlisted_and_matches_the_inbound_address() {
+        let p = pool().await;
+        let s = SenderDto { address: "teams:0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0".into(), level: Level::Internal, skip_auth: false, label: String::new() };
+        upsert_sender(&p, "p1", s).await.unwrap();
+        let got = store::list_senders(&p, "p1").await.unwrap();
+        assert_eq!(rules::normalize(&got[0].address), crate::teams_source::address_for("0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"));
     }
 }

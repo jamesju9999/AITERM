@@ -71,14 +71,32 @@ pub fn normalize(addr: &str) -> String {
     if crate::line_source::valid_line_id(&a) {
         return format!("line:{a}");
     }
+    // 直接貼 Entra 的物件識別碼（GUID）就當作 `teams:<aadObjectId>`。
+    if is_guid(&a) {
+        return format!("teams:{a}");
+    }
     a
 }
 
-/// 白名單可以放電子郵件地址、Telegram 聊天室 `tg:<chat_id>`，或 LINE 使用者 `line:<userId>`。
+/// 8-4-4-4-12 的十六進位 GUID。
+fn is_guid(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('-').collect();
+    parts.iter().map(|p| p.len()).eq([8, 4, 4, 4, 12]) && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// Teams 寄件者代號：`aadObjectId`（GUID），或沒有時退回的 `from.id`（例如 `29:1abc…`）。
+fn valid_teams_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 200 && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
+}
+
+/// 白名單可以放電子郵件地址、Telegram 聊天室 `tg:<chat_id>`、LINE 使用者 `line:<userId>`，或 Teams 使用者 `teams:<aadObjectId>`。
 pub fn valid_address(addr: &str) -> bool {
     let a = normalize(addr);
     if let Some(id) = a.strip_prefix("line:") {
         return crate::line_source::valid_line_id(id);
+    }
+    if let Some(id) = a.strip_prefix("teams:") {
+        return valid_teams_id(id);
     }
     if let Some(id) = a.strip_prefix("tg:") {
         return id.parse::<i64>().is_ok();
@@ -259,6 +277,25 @@ mod tests {
         assert!(valid_address(bare));
         for not_ids in ["Ub345e5d492c48c02a3eaa279924c52d", "Xb345e5d492c48c02a3eaa279924c52d2", "bob@corp.com", "tg:123"] {
             assert!(!normalize(not_ids).starts_with("line:"), "{not_ids}");
+        }
+    }
+
+    #[test]
+    fn teams_addresses_are_accepted_lowercased_and_a_bare_aad_object_id_is_taken_as_teams() {
+        let aad = "0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0";
+        assert_eq!(normalize(&format!("teams:{aad}")), format!("teams:{}", aad.to_lowercase()));
+        assert_eq!(normalize(&format!("TEAMS:{aad}")), normalize(&format!("teams:{}", aad.to_lowercase())), "前綴與內容都不分大小寫");
+        assert_eq!(normalize(aad), format!("teams:{}", aad.to_lowercase()), "直接貼 Entra 的物件識別碼");
+        assert_eq!(normalize(aad), crate::teams_source::address_for(aad), "與入站產生的位址一致");
+        assert!(valid_address(&format!("teams:{aad}")));
+        assert!(valid_address(aad));
+        // 沒有 aadObjectId 時入站退回 from.id（例如 29:1abc…）
+        assert!(valid_address("teams:29:1AbCdEf-ghij_KL"));
+        for bad in ["teams:", "teams: ", "teams:a b", "teams:<x>", &format!("teams:{}", "a".repeat(201))] {
+            assert!(!valid_address(bad), "{bad}");
+        }
+        for not_aad in ["0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F", "0F1E2D3C4B5A69788796A5B4C3D2E1F0", "zF1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0"] {
+            assert!(!normalize(not_aad).starts_with("teams:"), "{not_aad}");
         }
     }
 
