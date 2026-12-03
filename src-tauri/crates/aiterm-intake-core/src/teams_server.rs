@@ -1,8 +1,11 @@
 //! Teams 機器人的宿主共用層：入站 webhook（`POST /teams/messages`）→ 建立問題項目，以及寄出回覆。
 //! 桌面與 server 只負責「依設定啟停監聽、從祕密庫取 client secret、通知畫面」；流程都在這裡。
 //! 規格：docs/superpowers/specs/2026-12-02-teams-bot-and-server-sync-design.md（子專案 A）
+use crate::config::{Config, GlobalConfig};
+use crate::host::Secrets;
 use crate::queue::{self, Ingested};
 use crate::rules::{self, Level};
+use crate::teams_api::{HttpTeamsApi, NoCredentialsApi, TeamsApi, TEAMS_SECRET_ID};
 use crate::teams_auth::{Clock, KeySource};
 use crate::teams_inbound::{self, InboundOutcome, TeamsSettings};
 use crate::teams_source::TeamsInbound;
@@ -91,6 +94,122 @@ async fn webhook(State(st): State<Arc<TeamsState>>, headers: HeaderMap, body: By
 /// 宿主把這個 router 併進 LINE webhook 的同一個監聽（同一埠）。
 pub fn router(st: Arc<TeamsState>) -> Router {
     Router::new().route(WEBHOOK_PATH, post(webhook).layer(DefaultBodyLimit::max(MAX_BODY))).with_state(st)
+}
+
+// ───────── 回覆、憑證、狀態（桌面命令與 server 路由共用）─────────
+
+/// 依全域設定與祕密庫的 client secret 組出 API（三個值缺一就是永遠回 `NotConfigured` 的實作）。
+/// `login_base` 正式用 [`crate::teams_api::LOGIN_BASE`]；測試指向假的登入端點。
+pub fn api_for(g: &GlobalConfig, secret: Option<&str>, login_base: &str) -> Arc<dyn TeamsApi> {
+    match secret.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) if !g.teams_app_id.trim().is_empty() && !g.teams_tenant_id.trim().is_empty() => Arc::new(HttpTeamsApi::new(&g.teams_app_id, &g.teams_tenant_id, s).with_login_base(login_base)),
+        _ => Arc::new(NoCredentialsApi),
+    }
+}
+
+/// 寄出一題 Teams 項目的回覆：用開題時存的回覆位址送（Markdown），成功才標成已寄出。
+/// 失敗回 `Err`（項目維持草稿，宿主把原因寫進項目的錯誤欄位，人員可再按寄出重試）；這裡不重試、不重複送。
+/// 不經 LINE 的送達階梯、不記 LINE 用量；送出的內容只有回覆本身（遮蔽祕密後），不附任何用量或額度資訊。
+pub async fn send_item_reply(pool: &SqlitePool, api: &dyn TeamsApi, item_id: &str, body: &str) -> Result<(), String> {
+    let conv = teams_store::get_conv(pool, item_id).await.map_err(|e| e.to_string())?.ok_or("找不到這題的 Teams 對話位址（資料已刪除或是舊資料），無法回覆")?;
+    let text = crate::filter::redact(body);
+    api.send_reply(&conv, &text).await.map_err(|e| e.to_string())?;
+    store::mark_sent(pool, item_id).await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Credentials {
+    pub app_id: String,
+    pub tenant_id: String,
+    /// 空字串＝不變（畫面不回填已存的 secret）。
+    #[serde(default)]
+    pub secret: String,
+    #[serde(default)]
+    pub public_url: String,
+}
+
+/// 存憑證：App ID／租戶 ID／公開網址進全域設定，client secret 進祕密庫（鍵 `teams_bot_secret`）。
+pub async fn set_credentials(pool: &SqlitePool, secrets: &dyn Secrets, c: &Credentials) -> Result<(), String> {
+    let (app_id, tenant_id, public_url) = (c.app_id.trim(), c.tenant_id.trim(), c.public_url.trim().trim_end_matches('/'));
+    if app_id.is_empty() || tenant_id.is_empty() {
+        return Err("請填入 Bot 的 App ID 與租戶 ID".into());
+    }
+    if !public_url.is_empty() && !public_url.starts_with("https://") {
+        return Err("公開網址必須是 https:// 開頭（Teams 只送到 HTTPS）".into());
+    }
+    let secret = c.secret.trim();
+    if !secret.is_empty() {
+        secrets.set(TEAMS_SECRET_ID, secret)?;
+    }
+    let mut g = config::load_global(pool).await;
+    g.teams_app_id = app_id.to_string();
+    g.teams_tenant_id = tenant_id.to_string();
+    g.teams_public_url = public_url.to_string();
+    config::save_global(pool, &g).await.map_err(|e| e.to_string())
+}
+
+/// 清除憑證：刪 client secret、清掉 App ID 與租戶 ID（公開網址、租戶允許清單與 issuer 保留）。
+pub async fn clear_credentials(pool: &SqlitePool, secrets: &dyn Secrets) -> Result<(), String> {
+    secrets.delete(TEAMS_SECRET_ID)?;
+    let mut g = config::load_global(pool).await;
+    g.teams_app_id.clear();
+    g.teams_tenant_id.clear();
+    config::save_global(pool, &g).await.map_err(|e| e.to_string())
+}
+
+/// 「測試憑證」的結果（不含 token）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestResult {
+    pub ok: bool,
+    pub message: String,
+}
+
+/// 用 client credentials 取一次 token（不送訊息）。
+pub async fn test_credentials(api: &dyn TeamsApi) -> TestResult {
+    match api.test_credentials().await {
+        Ok(()) => TestResult { ok: true, message: "憑證有效".into() },
+        Err(e) => TestResult { ok: false, message: e.to_string() },
+    }
+}
+
+/// 設定頁要的狀態。不含 client secret（只有 `has_secret`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamsStatus {
+    /// App ID、租戶 ID、client secret 都有。
+    pub configured: bool,
+    pub has_secret: bool,
+    pub app_id: String,
+    pub tenant_id: String,
+    pub public_url: String,
+    /// 要貼到 Bot「訊息端點」的完整網址（`<公開網址>/teams/messages`）；沒填公開網址時是空字串。
+    pub endpoint_url: String,
+    /// 本機監聽的埠（與 LINE 共用）。
+    pub port: u16,
+    /// webhook 正在聽，而且有專案接 Teams。
+    pub listening: bool,
+    #[serde(flatten)]
+    pub stats: StatsView,
+}
+
+pub fn status(g: &GlobalConfig, has_secret: bool, listening: bool, stats: StatsView) -> TeamsStatus {
+    let public_url = g.teams_public_url.trim().trim_end_matches('/').to_string();
+    TeamsStatus {
+        configured: !g.teams_app_id.trim().is_empty() && !g.teams_tenant_id.trim().is_empty() && has_secret,
+        has_secret,
+        app_id: g.teams_app_id.trim().to_string(),
+        tenant_id: g.teams_tenant_id.trim().to_string(),
+        endpoint_url: if public_url.is_empty() { String::new() } else { format!("{public_url}{WEBHOOK_PATH}") },
+        public_url,
+        port: g.line_port,
+        listening,
+        stats,
+    }
+}
+
+/// 監聽要不要為 Teams 開：有專案接 Teams，且設了 App ID（入站驗證只需要 App ID；回覆才需要 secret）。
+pub fn wanted(g: &GlobalConfig, configs: &[&Config]) -> bool {
+    !g.teams_app_id.trim().is_empty() && configs.iter().any(|c| c.teams_enabled)
 }
 
 /// 背景建立項目；有新題或未知寄件者清單有變動就通知畫面。
@@ -443,5 +562,166 @@ mod webhook_tests {
         }
         assert_eq!(teams_store::list_unknown(&f.pool).await.unwrap()[0].address, "teams:stranger");
         assert!(store::list_items(&f.pool, "p1", None).await.unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+    use crate::store::{insert_item, NewItem, DRAFT};
+    use crate::teams_api::TeamsSendError;
+    use crate::teams_source::ConvRef;
+    use sqlx::sqlite::SqlitePoolOptions;
+    use std::collections::HashMap;
+
+    /// 記下送了什麼；回傳預先設定的結果。
+    struct FakeApi {
+        result: Result<(), TeamsSendError>,
+        sent: parking_lot::Mutex<Vec<(ConvRef, String)>>,
+    }
+    impl FakeApi {
+        fn new(result: Result<(), TeamsSendError>) -> Self {
+            Self { result, sent: Default::default() }
+        }
+    }
+    #[async_trait::async_trait]
+    impl TeamsApi for FakeApi {
+        async fn send_reply(&self, conv: &ConvRef, text: &str) -> Result<(), TeamsSendError> {
+            self.sent.lock().push((conv.clone(), text.to_string()));
+            self.result.clone()
+        }
+        async fn test_credentials(&self) -> Result<(), TeamsSendError> {
+            self.result.clone()
+        }
+    }
+
+    #[derive(Default)]
+    struct MemSecrets(parking_lot::Mutex<HashMap<String, String>>);
+    impl Secrets for MemSecrets {
+        fn get(&self, id: &str) -> Option<String> {
+            self.0.lock().get(id).cloned()
+        }
+        fn set(&self, id: &str, value: &str) -> Result<(), String> {
+            self.0.lock().insert(id.into(), value.into());
+            Ok(())
+        }
+        fn delete(&self, id: &str) -> Result<(), String> {
+            self.0.lock().remove(id);
+            Ok(())
+        }
+    }
+
+    fn conv() -> ConvRef {
+        ConvRef { service_url: "https://smba.trafficmanager.net/amer/".into(), conversation_id: "a:1xyz".into(), channel_id: None, reply_chain_id: None, activity_id: "m1".into(), tenant: "tid-1".into() }
+    }
+    async fn pool_with_draft(with_conv: bool) -> SqlitePool {
+        let p = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        store::init_schema(&p).await.unwrap();
+        insert_item(&p, NewItem { project_id: "p1", id: Some("i1"), source: "teams", sender: "teams:aad-1", level: Level::Internal, subject: "s", body: "b", message_id: "teams:a:1xyz:m1", status: DRAFT }).await.unwrap().unwrap();
+        if with_conv {
+            teams_store::put_conv(&p, "i1", &conv()).await.unwrap();
+        }
+        p
+    }
+
+    #[tokio::test]
+    async fn a_reply_goes_to_the_saved_conversation_as_is_and_completes_the_item() {
+        let p = pool_with_draft(true).await;
+        let api = FakeApi::new(Ok(()));
+        send_item_reply(&p, &api, "i1", "請重開 **VPN**\n\n然後再試一次").await.unwrap();
+        let sent = api.sent.lock().clone();
+        assert_eq!(sent, vec![(conv(), "請重開 **VPN**\n\n然後再試一次".to_string())], "原樣以 Markdown 送出，不附加任何東西（包括用量）");
+        assert_eq!(store::get_item(&p, "i1").await.unwrap().unwrap().status, store::DONE);
+    }
+
+    #[tokio::test]
+    async fn secrets_in_the_reply_are_redacted_before_sending() {
+        let p = pool_with_draft(true).await;
+        let api = FakeApi::new(Ok(()));
+        send_item_reply(&p, &api, "i1", "金鑰是 sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789").await.unwrap();
+        assert!(!api.sent.lock()[0].1.contains("abcdefghijklmnopqrstuvwxyz0123456789"));
+    }
+
+    #[tokio::test]
+    async fn a_blocked_or_too_large_reply_keeps_the_draft_and_says_why_without_retrying() {
+        for (err, needle) in [(TeamsSendError::Blocked("ConversationBlockedByUser".into()), "封鎖"), (TeamsSendError::TooLarge, "太大"), (TeamsSendError::Auth("invalid_client".into()), "驗證失敗")] {
+            let p = pool_with_draft(true).await;
+            let api = FakeApi::new(Err(err));
+            let e = send_item_reply(&p, &api, "i1", "答案").await.unwrap_err();
+            assert!(e.contains(needle), "{e}");
+            assert_eq!(api.sent.lock().len(), 1, "只送一次");
+            assert_eq!(store::get_item(&p, "i1").await.unwrap().unwrap().status, store::DRAFT, "可再按寄出重試");
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_saved_conversation_or_credentials_nothing_is_sent() {
+        let p = pool_with_draft(false).await;
+        let api = FakeApi::new(Ok(()));
+        let e = send_item_reply(&p, &api, "i1", "答案").await.unwrap_err();
+        assert!(e.contains("對話位址"), "{e}");
+        assert!(api.sent.lock().is_empty());
+        assert_eq!(store::get_item(&p, "i1").await.unwrap().unwrap().status, store::DRAFT);
+
+        let p = pool_with_draft(true).await;
+        let none = api_for(&GlobalConfig { teams_app_id: "app".into(), teams_tenant_id: "tid".into(), ..GlobalConfig::default() }, None, "http://127.0.0.1:1");
+        let e = send_item_reply(&p, none.as_ref(), "i1", "答案").await.unwrap_err();
+        assert!(e.contains("尚未設定"), "{e}");
+        assert_eq!(store::get_item(&p, "i1").await.unwrap().unwrap().status, store::DRAFT);
+    }
+
+    #[tokio::test]
+    async fn credentials_go_to_the_global_config_and_the_secret_store_and_can_be_cleared() {
+        let p = pool_with_draft(false).await;
+        let s = MemSecrets::default();
+        let c = Credentials { app_id: " app-1 ".into(), tenant_id: "tid-1".into(), secret: " sec ".into(), public_url: "https://bot.example.com/".into() };
+        set_credentials(&p, &s, &c).await.unwrap();
+        let g = config::load_global(&p).await;
+        assert_eq!((g.teams_app_id.as_str(), g.teams_tenant_id.as_str(), g.teams_public_url.as_str()), ("app-1", "tid-1", "https://bot.example.com"));
+        assert_eq!(s.get(TEAMS_SECRET_ID).as_deref(), Some("sec"));
+        assert!(!serde_json::to_string(&g).unwrap().contains("sec\""), "secret 不進設定 JSON");
+        // 空 secret＝不變
+        set_credentials(&p, &s, &Credentials { secret: String::new(), app_id: "app-2".into(), ..c.clone() }).await.unwrap();
+        assert_eq!((s.get(TEAMS_SECRET_ID).as_deref(), config::load_global(&p).await.teams_app_id.as_str()), (Some("sec"), "app-2"));
+        // 缺必要欄位、公開網址不是 https 都拒絕
+        assert!(set_credentials(&p, &s, &Credentials { app_id: " ".into(), ..c.clone() }).await.is_err());
+        assert!(set_credentials(&p, &s, &Credentials { tenant_id: "".into(), ..c.clone() }).await.is_err());
+        assert!(set_credentials(&p, &s, &Credentials { public_url: "http://bot.example.com".into(), ..c.clone() }).await.is_err());
+        clear_credentials(&p, &s).await.unwrap();
+        let g = config::load_global(&p).await;
+        assert_eq!((g.teams_app_id.as_str(), g.teams_tenant_id.as_str(), s.get(TEAMS_SECRET_ID)), ("", "", None));
+        assert_eq!(g.teams_public_url, "https://bot.example.com", "公開網址保留");
+    }
+
+    #[tokio::test]
+    async fn testing_credentials_reports_ok_or_the_reason() {
+        assert_eq!(test_credentials(&FakeApi::new(Ok(()))).await, TestResult { ok: true, message: "憑證有效".into() });
+        let r = test_credentials(&FakeApi::new(Err(TeamsSendError::Auth("AADSTS7000215".into())))).await;
+        assert!(!r.ok && r.message.contains("AADSTS7000215"), "{r:?}");
+        let r = test_credentials(&NoCredentialsApi).await;
+        assert!(!r.ok && r.message.contains("尚未設定"), "{r:?}");
+    }
+
+    #[test]
+    fn status_builds_the_endpoint_url_and_never_carries_the_secret() {
+        let g = GlobalConfig { teams_app_id: "app-1".into(), teams_tenant_id: "tid-1".into(), teams_public_url: "https://bot.example.com/".into(), line_port: 8321, ..GlobalConfig::default() };
+        let st = status(&g, true, true, StatsView { reject_count: 2, last_reject_reason: Some("aud 不符".into()), ..StatsView::default() });
+        assert!(st.configured && st.listening);
+        assert_eq!((st.endpoint_url.as_str(), st.port, st.app_id.as_str()), ("https://bot.example.com/teams/messages", 8321, "app-1"));
+        let v = serde_json::to_value(&st).unwrap();
+        assert_eq!((v["reject_count"].as_u64(), v["last_reject_reason"].as_str()), (Some(2), Some("aud 不符")), "統計攤平在最上層");
+        assert!(v.as_object().unwrap().keys().all(|k| !k.contains("secret") || k == "has_secret"));
+        assert!(!status(&g, false, true, StatsView::default()).configured, "沒 secret 不算設定完成");
+        assert_eq!(status(&GlobalConfig::default(), false, false, StatsView::default()).endpoint_url, "", "沒填公開網址");
+    }
+
+    #[test]
+    fn the_listener_is_wanted_for_teams_only_with_an_app_id_and_a_project_using_teams() {
+        let g = GlobalConfig { teams_app_id: "app-1".into(), ..GlobalConfig::default() };
+        let on = Config { teams_enabled: true, ..Config::default() };
+        let off = Config::default();
+        assert!(wanted(&g, &[&off, &on]));
+        assert!(!wanted(&g, &[&off]));
+        assert!(!wanted(&GlobalConfig::default(), &[&on]));
     }
 }
