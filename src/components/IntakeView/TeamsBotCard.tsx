@@ -1,0 +1,247 @@
+import { useCallback, useEffect, useState } from "react";
+import { save } from "@tauri-apps/plugin-dialog";
+import { useLocale } from "../../contexts/LocaleContext";
+import {
+  intakeTeamsClearCredentials,
+  intakeTeamsManifest,
+  intakeTeamsSetCredentials,
+  intakeTeamsStatus,
+  intakeTeamsTest,
+  type IntakeTeamsStatus,
+} from "../../ipc/intake";
+import { writeBinaryFile } from "../../ipc/fs";
+import { openUrl } from "../../ipc/shell";
+
+// 官方入口：Developer Portal 的 Bot 管理頁，以及 Teams Bot 的官方文件。
+const PORTAL_URL = "https://dev.teams.microsoft.com/bots";
+const DOCS_URL = "https://learn.microsoft.com/microsoftteams/platform/bots/what-are-bots";
+
+const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const when = (secs: number) => new Date(secs * 1000).toLocaleString();
+
+/** 公開網址組出的訊息端點；不是 https 或空白時回空字串（與後端 teams_server::status 同規則）。 */
+function teamsEndpoint(publicUrl: string): string {
+  const base = publicUrl.trim().replace(/\/+$/, "");
+  return base.startsWith("https://") && base.length > "https://".length ? `${base}/teams/messages` : "";
+}
+
+/**
+ * Teams 機器人的全域設定卡（三個步驟）。本機與連 server 時共用：IPC 命令在桌面端自己分流到 server，
+ * 所以這裡只需要知道「能不能改」（server 的成員是唯讀，只有管理員能改）。
+ */
+export function TeamsBotCard({ canEdit, onError }: { canEdit: boolean; onError: (m: string | null) => void }) {
+  const { t } = useLocale();
+  const [st, setSt] = useState<IntakeTeamsStatus | null>(null);
+  const [appId, setAppId] = useState("");
+  const [tenantId, setTenantId] = useState("");
+  const [secret, setSecret] = useState("");
+  const [publicUrl, setPublicUrl] = useState("");
+  const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [testing, setTesting] = useState(false);
+  const [copied, setCopied] = useState<"endpoint" | "admin" | null>(null);
+  const [pkgName, setPkgName] = useState(t.intake_teams_pkg_default_name);
+  const [pkgDesc, setPkgDesc] = useState(t.intake_teams_pkg_default_desc);
+  const [pkgSaved, setPkgSaved] = useState<string | null>(null);
+
+  // 輸入框以後端存的值為準（secret 例外：永遠不回填）。
+  const apply = useCallback((s: IntakeTeamsStatus) => {
+    setSt(s);
+    setAppId(s.app_id);
+    setTenantId(s.tenant_id);
+    setPublicUrl(s.public_url);
+  }, []);
+  const reload = async () => apply(await intakeTeamsStatus());
+
+  useEffect(() => {
+    let live = true;
+    intakeTeamsStatus()
+      .then((s) => live && apply(s))
+      .catch((e) => live && onError(errText(e)));
+    return () => {
+      live = false;
+    };
+  }, [apply, onError]);
+
+  const run = async (fn: () => Promise<unknown>) => {
+    try {
+      await fn();
+      await reload();
+      onError(null);
+    } catch (e) {
+      onError(errText(e));
+    }
+  };
+
+  const urlBad = publicUrl.trim() !== "" && !teamsEndpoint(publicUrl);
+  const endpoint = teamsEndpoint(publicUrl);
+  const urlUnsaved = !!st && publicUrl.trim().replace(/\/+$/, "") !== st.public_url;
+  const canSave = canEdit && !!appId.trim() && !!tenantId.trim() && (!!secret.trim() || !!st?.has_secret) && !urlBad;
+
+  const copy = (text: string, which: "endpoint" | "admin") => {
+    void navigator.clipboard.writeText(text).then(() => setCopied(which)).catch(() => {});
+  };
+
+  async function test() {
+    setTesting(true);
+    setTestResult(null);
+    try {
+      setTestResult(await intakeTeamsTest());
+    } catch (e) {
+      setTestResult({ ok: false, message: errText(e) });
+    } finally {
+      setTesting(false);
+    }
+  }
+
+  async function buildPackage() {
+    setPkgSaved(null);
+    try {
+      const name = pkgName.trim() || t.intake_teams_pkg_default_name;
+      const bytes = await intakeTeamsManifest(name, name, pkgDesc.trim() || t.intake_teams_pkg_default_desc);
+      // 連 server 時 zip 由 server 產生後傳回本機，一樣存到使用者選的本機位置。
+      const path = await save({ defaultPath: "aiterm-teams-app.zip", filters: [{ name: "Zip", extensions: ["zip"] }] });
+      if (!path) return;
+      await writeBinaryFile(path, bytes);
+      setPkgSaved(path);
+      onError(null);
+    } catch (e) {
+      onError(errText(e));
+    }
+  }
+
+  return (
+    <div className="intake__card intake__line-channel-card" role="group" aria-label={t.intake_teams_title}>
+      <h5 className="intake__card-title">{t.intake_teams_title}</h5>
+      <p className="intake__meta intake__hint">{t.intake_teams_intro}</p>
+      {!canEdit && <p className="intake__meta intake__readonly" role="note">{t.intake_teams_readonly}</p>}
+      <ol className="intake__lc-steps">
+        <li className="intake__lc-step">
+          <span className="intake__lc-mark intake__lc-mark--arrow" aria-hidden="true">1</span>
+          <div className="intake__lc-step-body">
+            <div className="intake__lc-step-head"><strong>{t.intake_teams_step1_title}</strong></div>
+            <p className="intake__meta intake__hint">{t.intake_teams_step1_body}</p>
+            <div className="intake__field intake__field--inline">
+              <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => void openUrl(PORTAL_URL).catch(() => {})}>
+                {t.intake_teams_open_portal}
+              </button>
+              <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => void openUrl(DOCS_URL).catch(() => {})}>
+                {t.intake_teams_open_docs}
+              </button>
+            </div>
+          </div>
+        </li>
+        <li className="intake__lc-step">
+          <span className="intake__lc-mark intake__lc-mark--arrow" aria-hidden="true">2</span>
+          <div className="intake__lc-step-body">
+            <div className="intake__lc-step-head"><strong>{t.intake_teams_step2_title}</strong></div>
+            <label className="intake__field">
+              {t.intake_teams_app_id}
+              <input value={appId} disabled={!canEdit} autoComplete="off" onChange={(e) => setAppId(e.target.value)} />
+            </label>
+            <label className="intake__field">
+              {t.intake_teams_tenant_id}
+              <input value={tenantId} disabled={!canEdit} autoComplete="off" onChange={(e) => setTenantId(e.target.value)} />
+            </label>
+            <label className="intake__field">
+              {t.intake_teams_secret}
+              <input type="password" autoComplete="off" value={secret} disabled={!canEdit}
+                placeholder={st?.has_secret ? t.intake_teams_secret_set : ""} onChange={(e) => setSecret(e.target.value)} />
+            </label>
+            {st?.has_secret && <p className="intake__meta">{t.intake_teams_secret_status_set}</p>}
+            <label className="intake__field">
+              {t.intake_teams_public_url}
+              <input value={publicUrl} disabled={!canEdit} placeholder={t.intake_teams_public_url_ph} onChange={(e) => setPublicUrl(e.target.value)} />
+            </label>
+            {urlBad && <p className="intake__error">{t.intake_teams_url_https}</p>}
+            <div className="intake__field intake__field--inline">
+              <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" disabled={!canSave}
+                onClick={() => void run(async () => {
+                  await intakeTeamsSetCredentials({ appId: appId.trim(), tenantId: tenantId.trim(), secret: secret.trim(), publicUrl: publicUrl.trim() });
+                  setSecret("");
+                  setTestResult(null);
+                })}>
+                {t.intake_teams_save}
+              </button>
+              {(st?.has_secret || !!st?.app_id) && (
+                <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" disabled={!canEdit}
+                  onClick={() => void run(async () => {
+                    await intakeTeamsClearCredentials();
+                    setTestResult(null);
+                  })}>
+                  {t.intake_teams_clear}
+                </button>
+              )}
+              <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" disabled={!canEdit || !st?.configured || testing}
+                onClick={() => void test()}>
+                {t.intake_teams_test}
+              </button>
+            </div>
+            <p className="intake__meta intake__hint">{t.intake_teams_test_note}</p>
+            {testResult && (testResult.ok
+              ? <p role="status" aria-label={t.intake_teams_test} className="intake__meta">{t.intake_teams_test_ok}：{testResult.message}</p>
+              : <p role="alert" className="intake__error">{t.intake_teams_test_fail}：{testResult.message}</p>)}
+            <div className="intake__lc-step-head"><strong>{t.intake_teams_endpoint}</strong></div>
+            {endpoint ? (
+              <p className="intake__meta">
+                <code>{endpoint}</code>{" "}
+                <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => copy(endpoint, "endpoint")}>
+                  {copied === "endpoint" ? t.intake_teams_copied : t.intake_teams_copy}
+                </button>
+                {urlUnsaved && <span className="intake__warn"> {t.intake_teams_endpoint_unsaved}</span>}
+              </p>
+            ) : (
+              <p className="intake__meta">{t.intake_teams_endpoint_none}</p>
+            )}
+            <p className="intake__meta intake__hint">{t.intake_teams_endpoint_hint.replace("{port}", String(st?.port ?? ""))}</p>
+            {st && (
+              <div role="group" aria-label={t.intake_teams_status_title} className="intake__meta">
+                <strong>{t.intake_teams_status_title}</strong>
+                <p className={st.listening ? "intake__meta" : "intake__meta intake__warn"}>{st.listening ? t.intake_teams_listening : t.intake_teams_not_listening}</p>
+                <p className="intake__meta">{st.last_inbound_at ? t.intake_teams_last_inbound.replace("{time}", when(st.last_inbound_at)) : t.intake_teams_no_inbound}</p>
+                {st.last_reject_reason && (
+                  <p className="intake__meta intake__warn">
+                    {t.intake_teams_last_reject
+                      .replace("{reason}", st.last_reject_reason)
+                      .replace("{time}", st.last_reject_at ? when(st.last_reject_at) : "—")
+                      .replace("{n}", String(st.reject_count))}
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+        </li>
+        <li className="intake__lc-step">
+          <span className="intake__lc-mark intake__lc-mark--arrow" aria-hidden="true">3</span>
+          <div className="intake__lc-step-body">
+            <div className="intake__lc-step-head"><strong>{t.intake_teams_step3_title}</strong></div>
+            <label className="intake__field">
+              {t.intake_teams_pkg_name}
+              <input value={pkgName} maxLength={30} disabled={!canEdit} onChange={(e) => setPkgName(e.target.value)} />
+            </label>
+            <label className="intake__field">
+              {t.intake_teams_pkg_desc}
+              <input value={pkgDesc} maxLength={80} disabled={!canEdit} onChange={(e) => setPkgDesc(e.target.value)} />
+            </label>
+            <div className="intake__field intake__field--inline">
+              <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" disabled={!canEdit || !st?.app_id} onClick={() => void buildPackage()}>
+                {t.intake_teams_pkg_btn}
+              </button>
+            </div>
+            {!st?.app_id && <p className="intake__meta intake__hint">{t.intake_teams_pkg_need_app}</p>}
+            {pkgSaved && <p role="status" className="intake__meta">{t.intake_teams_pkg_saved.replace("{path}", pkgSaved)}</p>}
+            <p className="intake__meta">{t.intake_teams_install_self}</p>
+            <p className="intake__meta">{t.intake_teams_install_admin}</p>
+            <details className="intake__more">
+              <summary>{t.intake_teams_admin_note_label}</summary>
+              <p className="intake__meta intake__hint">{t.intake_teams_admin_note}</p>
+              <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => copy(t.intake_teams_admin_note, "admin")}>
+                {copied === "admin" ? t.intake_teams_copied : t.intake_teams_copy_admin}
+              </button>
+            </details>
+            <p className="intake__meta intake__hint">{t.intake_teams_after_install}</p>
+          </div>
+        </li>
+      </ol>
+    </div>
+  );
+}

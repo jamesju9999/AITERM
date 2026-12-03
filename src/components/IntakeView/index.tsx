@@ -49,8 +49,11 @@ import {
   intakeSenders,
   intakeSetSenderLabel,
   intakeSetConfig,
+  intakeTeamsForgetUnknown,
+  intakeTeamsUnknown,
   intakeUpdateDraft,
   intakeUpsertSender,
+  type IntakeTeamsUnknown,
   type IntakeAttachment,
   type IntakeChannelHandling,
   type IntakeRefFolders,
@@ -81,6 +84,7 @@ import { useLocale } from "../../contexts/LocaleContext";
 import { ServerProjectsCard } from "./ServerProjectsCard";
 import { ServerMembersCard } from "./ServerMembersCard";
 import { TelegramDetect } from "./TelegramDetect";
+import { TeamsBotCard } from "./TeamsBotCard";
 import { displayAddress, validAddress } from "../../lib/intakeAddress";
 import { flowSteps } from "../../lib/intakeFlow";
 import "./index.css";
@@ -103,6 +107,7 @@ function channelName(source: string, t: ReturnType<typeof useLocale>["t"]): stri
     case "email": return t.intake_sec_mailbox;
     case "telegram": return t.intake_sec_telegram;
     case "line": return t.intake_sec_line;
+    case "teams": return t.intake_sec_teams;
     case "web": return t.intake_sec_web;
     default: return source;
   }
@@ -1476,10 +1481,11 @@ function SettingsPanel({ projectId, projectName, legacySettings, remote, onError
   const readOnly = remote.connected && remote.role !== "admin";
   const [cfg, setCfg] = useState<IntakeConfig | null>(null);
   const [hasOwn, setHasOwn] = useState(true);
-  const [chanTab, setChanTab] = useState<"mail" | "telegram" | "line" | "web">("mail");
+  const [chanTab, setChanTab] = useState<"mail" | "telegram" | "line" | "teams" | "web">("mail");
   const [tgDefault, setTgDefault] = useState(false);
   const [lineStatus, setLineStatus] = useState<IntakeLineStatus | null>(null);
   const [lineUnknown, setLineUnknown] = useState<IntakeLineUnknown[]>([]);
+  const [teamsUnknown, setTeamsUnknown] = useState<IntakeTeamsUnknown[]>([]);
   const [refChecks, setRefChecks] = useState<Record<string, IntakeFolderCheck>>({});
   const [newRefs, setNewRefs] = useState<Record<string, string>>({});
   const [unknownLabels, setUnknownLabels] = useState<Record<string, string>>({});
@@ -1509,6 +1515,7 @@ function SettingsPanel({ projectId, projectName, legacySettings, remote, onError
       .catch((e) => onError(errText(e)));
     intakeLineStatus().then(setLineStatus).catch(() => {});
     intakeLineUnknown().then(setLineUnknown).catch(() => {});
+    intakeTeamsUnknown().then(setTeamsUnknown).catch(() => {});
     mailListAccounts().then(setAccounts).catch(() => {});
     systemsList().then(setSystems).catch(() => {});
     loadSenders();
@@ -1542,7 +1549,12 @@ function SettingsPanel({ projectId, projectName, legacySettings, remote, onError
 
   async function save() {
     try {
-      await intakeSetConfig(projectId, cfg!, tgDefault);
+      // Teams 進階清單在編輯時保留原始行（才打得出換行），存檔前去掉空白行；空清單＝後端用預設。
+      const cleanLines = (v: string[] | undefined) => (v === undefined ? undefined : v.map((s) => s.trim()).filter(Boolean));
+      const out: IntakeConfig = { ...cfg! };
+      if (out.teams_allowed_tenants !== undefined) out.teams_allowed_tenants = cleanLines(out.teams_allowed_tenants);
+      if (out.teams_issuers !== undefined) out.teams_issuers = cleanLines(out.teams_issuers);
+      await intakeSetConfig(projectId, out, tgDefault);
       intakeLineStatus().then(setLineStatus).catch(() => {});
       setSaved(true);
       setDirty(false);
@@ -1577,6 +1589,27 @@ function SettingsPanel({ projectId, projectName, legacySettings, remote, onError
     }
   }
 
+  async function addTeamsUnknown(u: IntakeTeamsUnknown, level: Level) {
+    try {
+      await intakeUpsertSender(projectId, { address: u.address, level, skip_auth: false, label: u.name.trim() });
+      await intakeTeamsForgetUnknown(u.address);
+      setTeamsUnknown(await intakeTeamsUnknown());
+      onError(null);
+      loadSenders();
+    } catch (e) {
+      onError(errText(e));
+    }
+  }
+
+  async function ignoreTeamsUnknown(u: IntakeTeamsUnknown) {
+    try {
+      await intakeTeamsForgetUnknown(u.address);
+      setTeamsUnknown(await intakeTeamsUnknown());
+    } catch (e) {
+      onError(errText(e));
+    }
+  }
+
   async function ignoreLineUnknown(u: IntakeLineUnknown) {
     try {
       await intakeLineForgetUnknown(u.id);
@@ -1605,22 +1638,26 @@ function SettingsPanel({ projectId, projectName, legacySettings, remote, onError
     </details>
   );
 
-  const handlingField = (ch: keyof IntakeChannelHandling, label: string) => (
-    <>
-      <label className="intake__field">
-        {t.intake_handling}
-        <select
-          aria-label={`${label} ${t.intake_handling}`}
-          value={cfg.channel_handling[ch]}
-          onChange={(e) => set("channel_handling", { ...cfg.channel_handling, [ch]: e.target.value as IntakeChannelHandling[typeof ch] })}
-        >
-          <option value="diagnose">{t.intake_handling_diagnose}</option>
-          <option value="edit">{t.intake_handling_edit}</option>
-        </select>
-      </label>
-      {hint(cfg.channel_handling[ch] === "diagnose" ? t.intake_handling_diagnose_hint : t.intake_handling_edit_hint)}
-    </>
-  );
+  const handlingField = (ch: keyof IntakeChannelHandling, label: string) => {
+    // 舊版後端沒有 teams 欄位：與後端預設相同，視為只診斷。
+    const value = cfg.channel_handling[ch] ?? "diagnose";
+    return (
+      <>
+        <label className="intake__field">
+          {t.intake_handling}
+          <select
+            aria-label={`${label} ${t.intake_handling}`}
+            value={value}
+            onChange={(e) => set("channel_handling", { ...cfg.channel_handling, [ch]: e.target.value as IntakeChannelHandling[typeof ch] })}
+          >
+            <option value="diagnose">{t.intake_handling_diagnose}</option>
+            <option value="edit">{t.intake_handling_edit}</option>
+          </select>
+        </label>
+        {hint(value === "diagnose" ? t.intake_handling_diagnose_hint : t.intake_handling_edit_hint)}
+      </>
+    );
+  };
 
   const addRef = (ch: keyof IntakeRefFolders, raw: string) => {
     const p = raw.trim();
@@ -1747,6 +1784,7 @@ function SettingsPanel({ projectId, projectName, legacySettings, remote, onError
             ["mail", t.intake_sec_mailbox, cfg.account_id ? t.intake_tab_set : t.intake_tab_unset, !!cfg.account_id],
             ["telegram", t.intake_sec_telegram, cfg.telegram_enabled ? t.intake_tab_on : t.intake_tab_off, cfg.telegram_enabled],
             ["line", t.intake_sec_line, cfg.line_enabled ? t.intake_tab_on : t.intake_tab_off, cfg.line_enabled],
+            ["teams", t.intake_sec_teams, cfg.teams_enabled ? t.intake_tab_on : t.intake_tab_off, !!cfg.teams_enabled],
             ["web", t.intake_sec_web, cfg.web_mode !== "off" ? t.intake_tab_on : t.intake_tab_off, cfg.web_mode !== "off"],
           ] as const).map(([key, label, status, on]) => (
             <button
@@ -1940,6 +1978,29 @@ function SettingsPanel({ projectId, projectName, legacySettings, remote, onError
         </>
       ))}
       {group(t.intake_grp_handling, handlingField("line", t.intake_sec_line))}
+          </>
+        )}
+        {chanTab === "teams" && (
+          <>
+      <label className="intake__field">
+        <input type="checkbox" aria-label={t.intake_set_teams} checked={!!cfg.teams_enabled} onChange={(e) => set("teams_enabled", e.target.checked)} />
+        {t.intake_set_teams}
+      </label>
+      {hint(t.intake_set_teams_hint)}
+      {group(t.intake_grp_connect, <TeamsBotCard canEdit={!readOnly} onError={onError} />)}
+      <details className="intake__more">
+        <summary>{t.intake_teams_advanced}</summary>
+        <label className="intake__field">
+          {t.intake_teams_allowed_tenants}
+          <textarea rows={2} value={(cfg.teams_allowed_tenants ?? []).join("\n")} onChange={(e) => set("teams_allowed_tenants", e.target.value.split("\n"))} />
+        </label>
+        <label className="intake__field">
+          {t.intake_teams_issuers}
+          <textarea rows={2} value={(cfg.teams_issuers ?? []).join("\n")} onChange={(e) => set("teams_issuers", e.target.value.split("\n"))} />
+        </label>
+        <p className="intake__meta intake__hint">{t.intake_teams_advanced_hint}</p>
+      </details>
+      {group(t.intake_grp_handling, handlingField("teams", t.intake_sec_teams))}
           </>
         )}
         {chanTab === "web" && (
@@ -2179,6 +2240,38 @@ function SettingsPanel({ projectId, projectName, legacySettings, remote, onError
                       {t.intake_line_add_external}
                     </button>
                     <button className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" aria-label={`${t.intake_line_ignore} ${label}`} onClick={() => void ignoreLineUnknown(u)}>
+                      {t.intake_line_ignore}
+                    </button>
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
+      {teamsUnknown.length > 0 && (
+        <div className="intake__unknown" aria-label={t.intake_teams_unknown}>
+          <h4 className="intake__card-title">{t.intake_teams_unknown}</h4>
+          <p className="intake__meta intake__hint">{t.intake_teams_unknown_hint}</p>
+          <ul className="intake__unknown-list">
+            {teamsUnknown.map((u) => {
+              const label = u.name || u.address;
+              return (
+                <li key={u.address} className="intake__unknown-row">
+                  <span className="intake__unknown-kind">{t.intake_sec_teams}</span>
+                  <span className="intake__unknown-main">
+                    <strong>{u.name || t.intake_teams_unnamed}</strong>
+                    <code>{u.address}</code>
+                    {u.last_text && <span className="intake__meta">{u.last_text}</span>}
+                  </span>
+                  <span className="intake__unknown-actions">
+                    <button className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" aria-label={`${t.intake_line_add_internal} ${label}`} onClick={() => void addTeamsUnknown(u, "internal")}>
+                      {t.intake_line_add_internal}
+                    </button>
+                    <button className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" aria-label={`${t.intake_line_add_external} ${label}`} onClick={() => void addTeamsUnknown(u, "external")}>
+                      {t.intake_line_add_external}
+                    </button>
+                    <button className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" aria-label={`${t.intake_line_ignore} ${label}`} onClick={() => void ignoreTeamsUnknown(u)}>
                       {t.intake_line_ignore}
                     </button>
                   </span>

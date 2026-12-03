@@ -31,6 +31,9 @@ vi.mock("../../ipc/intake", async (orig) => ({
   intakeLineChannelRemove: vi.fn(() => Promise.resolve()),
   intakeLineUnknown: vi.fn(() => Promise.resolve([])),
   intakeLineForgetUnknown: vi.fn(() => Promise.resolve(true)),
+  intakeTeamsStatus: vi.fn(() => Promise.resolve({ configured: false, has_secret: false, app_id: "", tenant_id: "", public_url: "", endpoint_url: "", port: 8321, listening: false, last_inbound_at: null, last_reject_reason: null, last_reject_at: null, reject_count: 0 })),
+  intakeTeamsUnknown: vi.fn(() => Promise.resolve([])),
+  intakeTeamsForgetUnknown: vi.fn(() => Promise.resolve(true)),
   intakeProjects: vi.fn(),
   intakeAdoptLegacy: vi.fn(() => Promise.resolve()),
   intakeAssign: vi.fn(() => Promise.resolve(true)),
@@ -1303,6 +1306,90 @@ describe("IntakeView", () => {
     expect(screen.queryByText(t.intake_account_disabled_warn)).toBeNull();
   });
 
+  describe("Teams", () => {
+    async function openTeamsTab(over: Partial<ipc.IntakeConfig> = {}) {
+      vi.mocked(ipc.intakeList).mockResolvedValue([]);
+      vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ enabled: true, ...over }));
+      wrap();
+      fireEvent.click(await screen.findByText(t.intake_settings));
+      const tab = await screen.findByRole("tab", { name: new RegExp(t.intake_sec_teams) });
+      fireEvent.click(tab);
+      return tab;
+    }
+
+    it("has its own channel tab with the bot card, and saving the project carries teams_enabled, the handling choice and the advanced lists", async () => {
+      const tab = await openTeamsTab();
+      expect(tab).toHaveTextContent(t.intake_tab_off);
+      expect(await screen.findByRole("group", { name: t.intake_teams_title })).toBeInTheDocument();
+      const box = screen.getByLabelText(t.intake_set_teams) as HTMLInputElement;
+      expect(box.checked).toBe(false);
+      fireEvent.click(box);
+      expect(tab).toHaveTextContent(t.intake_tab_on);
+      // 處理模式：舊後端沒有 teams 欄位時預設只診斷，可改成可改檔案。
+      const sel = screen.getByLabelText(`${t.intake_sec_teams} ${t.intake_handling}`) as HTMLSelectElement;
+      expect(sel.value).toBe("diagnose");
+      fireEvent.change(sel, { target: { value: "edit" } });
+      fireEvent.change(screen.getByLabelText(t.intake_teams_allowed_tenants), { target: { value: "tid-1\ntid-2" } });
+      fireEvent.change(screen.getByLabelText(t.intake_teams_issuers), { target: { value: "https://api.botframework.com\nhttps://sts.windows.net/tid-1/" } });
+      fireEvent.click(screen.getByText(t.intake_set_save));
+      await waitFor(() =>
+        expect(ipc.intakeSetConfig).toHaveBeenCalledWith(
+          "p1",
+          expect.objectContaining({
+            teams_enabled: true,
+            channel_handling: expect.objectContaining({ teams: "edit", line: "diagnose" }),
+            teams_allowed_tenants: ["tid-1", "tid-2"],
+            teams_issuers: ["https://api.botframework.com", "https://sts.windows.net/tid-1/"],
+          }),
+          false,
+        ),
+      );
+    });
+
+    it("unticking saves teams_enabled false and blank advanced lists save as empty (use defaults)", async () => {
+      await openTeamsTab({ teams_enabled: true, teams_allowed_tenants: ["tid-9"], teams_issuers: ["https://api.botframework.com"] });
+      const box = (await screen.findByLabelText(t.intake_set_teams)) as HTMLInputElement;
+      expect(box.checked).toBe(true);
+      expect(screen.getByLabelText(t.intake_teams_allowed_tenants)).toHaveValue("tid-9");
+      fireEvent.click(box);
+      fireEvent.change(screen.getByLabelText(t.intake_teams_allowed_tenants), { target: { value: "  \n" } });
+      fireEvent.change(screen.getByLabelText(t.intake_teams_issuers), { target: { value: "" } });
+      fireEvent.click(screen.getByText(t.intake_set_save));
+      await waitFor(() =>
+        expect(ipc.intakeSetConfig).toHaveBeenCalledWith("p1", expect.objectContaining({ teams_enabled: false, teams_allowed_tenants: [], teams_issuers: [] }), false),
+      );
+    });
+
+    it("lists Teams senders not yet on the allowlist by display name, adds them to this project in one click, or ignores them", async () => {
+      const unknown = [
+        { address: "teams:00000000-0000-0000-0000-0000000000aa", name: "王小明", last_text: "請問報表怎麼匯出", last_at: 1 },
+        { address: "teams:00000000-0000-0000-0000-0000000000bb", name: "", last_text: "hi", last_at: 2 },
+      ];
+      vi.mocked(ipc.intakeTeamsUnknown).mockResolvedValueOnce(unknown).mockResolvedValue([unknown[1]]);
+      vi.mocked(ipc.intakeList).mockResolvedValue([]);
+      vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ teams_enabled: true }));
+      wrap();
+      fireEvent.click(await screen.findByText(t.intake_settings));
+      // 在白名單區塊，不必切到 Teams 分頁。
+      const list = await screen.findByLabelText(t.intake_teams_unknown);
+      expect(within(list).getByText("王小明")).toBeInTheDocument();
+      expect(within(list).getByText("請問報表怎麼匯出")).toBeInTheDocument();
+      expect(within(list).getByText(t.intake_teams_unnamed)).toBeInTheDocument();
+      fireEvent.click(within(list).getByRole("button", { name: `${t.intake_line_add_internal} 王小明` }));
+      await waitFor(() =>
+        expect(ipc.intakeUpsertSender).toHaveBeenCalledWith("p1", { address: "teams:00000000-0000-0000-0000-0000000000aa", level: "internal", skip_auth: false, label: "王小明" }),
+      );
+      await waitFor(() => expect(ipc.intakeTeamsForgetUnknown).toHaveBeenCalledWith("teams:00000000-0000-0000-0000-0000000000aa"));
+      await waitFor(() => expect(screen.queryByText("王小明")).toBeNull());
+      vi.mocked(ipc.intakeUpsertSender).mockClear();
+      vi.mocked(ipc.intakeTeamsUnknown).mockResolvedValue([]);
+      fireEvent.click(screen.getByRole("button", { name: new RegExp(`^${t.intake_line_ignore} teams:`) }));
+      await waitFor(() => expect(ipc.intakeTeamsForgetUnknown).toHaveBeenCalledWith("teams:00000000-0000-0000-0000-0000000000bb"));
+      expect(ipc.intakeUpsertSender, "忽略不會加入白名單").not.toHaveBeenCalled();
+      await waitFor(() => expect(screen.queryByLabelText(t.intake_teams_unknown)).toBeNull());
+    });
+  });
+
   it("accepts telegram chat ids in the allowlist but rejects malformed addresses", () => {
     for (const ok of ["a@b.co", "tg:123", "TG:-100123"]) expect(validAddress(ok), ok).toBe(true);
     for (const bad of ["", "tg:", "tg:abc", "a@b", "a b@c.de", "@c.de"]) expect(validAddress(bad), bad).toBe(false);
@@ -1342,6 +1429,21 @@ describe("IntakeView", () => {
       // 控制項被停用是因為包在 disabled 的 fieldset 裡，`.disabled` 屬性看不到，要用 :disabled 判斷。
       expect(screen.getByRole("button", { name: t.intake_set_save }).matches(":disabled")).toBe(true);
       expect(screen.getByLabelText(t.intake_set_enabled).matches(":disabled")).toBe(true);
+    });
+
+    it("the Teams tab works against the server: a member sees the bot status read-only, an admin can edit", async () => {
+      vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("member"));
+      await openSettings();
+      fireEvent.click(screen.getByRole("tab", { name: new RegExp(t.intake_sec_teams) }));
+      expect(await screen.findByText(t.intake_teams_readonly)).toBeInTheDocument();
+      expect(screen.getByLabelText(t.intake_teams_app_id)).toBeDisabled();
+      expect(ipc.intakeTeamsStatus).toHaveBeenCalled();
+      cleanup();
+      vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
+      await openSettings();
+      fireEvent.click(screen.getByRole("tab", { name: new RegExp(t.intake_sec_teams) }));
+      expect(await screen.findByLabelText(t.intake_teams_app_id)).not.toBeDisabled();
+      expect(screen.queryByText(t.intake_teams_readonly)).toBeNull();
     });
 
     it("lets an administrator edit, and replaces the local folder picker with a server-path hint", async () => {

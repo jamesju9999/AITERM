@@ -1,0 +1,215 @@
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { TeamsBotCard } from "./TeamsBotCard";
+import { LocaleProvider } from "../../contexts/LocaleContext";
+import { translations } from "../../lib/i18n";
+import type { IntakeTeamsStatus } from "../../ipc/intake";
+
+const saveDialog = vi.fn();
+vi.mock("@tauri-apps/plugin-dialog", () => ({ save: (...a: unknown[]) => saveDialog(...a) }));
+const writeBinaryFile = vi.fn((..._a: unknown[]) => Promise.resolve());
+vi.mock("../../ipc/fs", () => ({ writeBinaryFile: (...a: unknown[]) => writeBinaryFile(...a) }));
+const openUrl = vi.fn((..._a: unknown[]) => Promise.resolve());
+vi.mock("../../ipc/shell", () => ({ openUrl: (...a: unknown[]) => openUrl(...a) }));
+vi.mock("../../ipc/intake", async (orig) => ({
+  ...(await orig<typeof import("../../ipc/intake")>()),
+  intakeTeamsStatus: vi.fn(),
+  intakeTeamsSetCredentials: vi.fn(() => Promise.resolve()),
+  intakeTeamsClearCredentials: vi.fn(() => Promise.resolve()),
+  intakeTeamsTest: vi.fn(),
+  intakeTeamsManifest: vi.fn(),
+}));
+import * as ipc from "../../ipc/intake";
+
+const t = translations["zh-TW"];
+const wrap = (canEdit = true) => render(<LocaleProvider><TeamsBotCard canEdit={canEdit} onError={vi.fn()} /></LocaleProvider>);
+
+function status(over: Partial<IntakeTeamsStatus> = {}): IntakeTeamsStatus {
+  return {
+    configured: false, has_secret: false, app_id: "", tenant_id: "", public_url: "", endpoint_url: "", port: 8321,
+    listening: false, last_inbound_at: null, last_reject_reason: null, last_reject_at: null, reject_count: 0, ...over,
+  };
+}
+const SAVED = status({
+  configured: true, has_secret: true, app_id: "app-1", tenant_id: "tid-1", public_url: "https://bot.example.com",
+  endpoint_url: "https://bot.example.com/teams/messages", listening: true,
+});
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(status());
+});
+
+describe("TeamsBotCard", () => {
+  it("shows the three numbered steps with the registration guidance and official links", async () => {
+    wrap();
+    expect(await screen.findByText(t.intake_teams_step1_title)).toBeInTheDocument();
+    expect(screen.getByText(t.intake_teams_step2_title)).toBeInTheDocument();
+    expect(screen.getByText(t.intake_teams_step3_title)).toBeInTheDocument();
+    // 步驟一的說明要提到「不需 Azure 訂用帳戶」與「單一租用戶」。
+    expect(t.intake_teams_step1_body).toMatch(/Azure/);
+    expect(t.intake_teams_step1_body).toMatch(/Single Tenant/);
+    expect(screen.getByText(t.intake_teams_step1_body)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: t.intake_teams_open_portal }));
+    expect(openUrl).toHaveBeenCalledWith(expect.stringMatching(/^https:\/\/dev\.teams\.microsoft\.com/));
+    fireEvent.click(screen.getByRole("button", { name: t.intake_teams_open_docs }));
+    expect(openUrl).toHaveBeenLastCalledWith(expect.stringMatching(/^https:\/\/learn\.microsoft\.com\//));
+    // 安裝說明要講到可能需要租戶管理員。
+    expect(screen.getByText(t.intake_teams_install_admin)).toBeInTheDocument();
+  });
+
+  it("never fills the saved secret back in; shows it is set and offers to clear", async () => {
+    vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
+    wrap();
+    const secret = (await screen.findByLabelText(t.intake_teams_secret)) as HTMLInputElement;
+    await waitFor(() => expect(screen.getByLabelText(t.intake_teams_app_id)).toHaveValue("app-1"));
+    expect(secret.value).toBe("");
+    expect(secret.type).toBe("password");
+    expect(secret).toHaveAttribute("placeholder", t.intake_teams_secret_set);
+    expect(screen.getByText(t.intake_teams_secret_status_set)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: t.intake_teams_clear }));
+    await waitFor(() => expect(ipc.intakeTeamsClearCredentials).toHaveBeenCalled());
+  });
+
+  it("saves the typed credentials and clears the secret box afterwards", async () => {
+    wrap();
+    fireEvent.change(await screen.findByLabelText(t.intake_teams_app_id), { target: { value: " app-1 " } });
+    fireEvent.change(screen.getByLabelText(t.intake_teams_tenant_id), { target: { value: "tid-1" } });
+    expect(screen.getByRole("button", { name: t.intake_teams_save }), "還沒有 secret 時不能存").toBeDisabled();
+    fireEvent.change(screen.getByLabelText(t.intake_teams_secret), { target: { value: "s3cret" } });
+    fireEvent.change(screen.getByLabelText(t.intake_teams_public_url), { target: { value: "https://bot.example.com/" } });
+    expect(screen.queryByRole("button", { name: t.intake_teams_clear }), "沒有已存的憑證時不顯示清除").toBeNull();
+    vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
+    fireEvent.click(screen.getByRole("button", { name: t.intake_teams_save }));
+    await waitFor(() =>
+      expect(ipc.intakeTeamsSetCredentials).toHaveBeenCalledWith({ appId: "app-1", tenantId: "tid-1", secret: "s3cret", publicUrl: "https://bot.example.com/" }),
+    );
+    await waitFor(() => expect(screen.getByLabelText(t.intake_teams_secret)).toHaveValue(""));
+  });
+
+  it("refuses a public URL that is not https and does not show an endpoint for it", async () => {
+    wrap();
+    fireEvent.change(await screen.findByLabelText(t.intake_teams_app_id), { target: { value: "app-1" } });
+    fireEvent.change(screen.getByLabelText(t.intake_teams_tenant_id), { target: { value: "tid-1" } });
+    fireEvent.change(screen.getByLabelText(t.intake_teams_secret), { target: { value: "s" } });
+    fireEvent.change(screen.getByLabelText(t.intake_teams_public_url), { target: { value: "http://bot.example.com" } });
+    expect(screen.getByText(t.intake_teams_url_https)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: t.intake_teams_save })).toBeDisabled();
+    expect(screen.queryByText(/\/teams\/messages/)).toBeNull();
+  });
+
+  it("shows the computed messaging endpoint and copies it", async () => {
+    const writeText = vi.fn(() => Promise.resolve());
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    wrap();
+    expect(await screen.findByText(t.intake_teams_endpoint_none)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(t.intake_teams_public_url), { target: { value: "https://bot.example.com//" } });
+    expect(screen.getByText("https://bot.example.com/teams/messages")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: t.intake_teams_copy }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("https://bot.example.com/teams/messages"));
+    expect(await screen.findByRole("button", { name: t.intake_teams_copied })).toBeInTheDocument();
+  });
+
+  it("test connection: success shows the backend message as status, failure as an alert; nothing claims success otherwise", async () => {
+    vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
+    vi.mocked(ipc.intakeTeamsTest).mockResolvedValueOnce({ ok: true, message: "憑證有效" });
+    wrap();
+    const btn = await screen.findByRole("button", { name: t.intake_teams_test });
+    await waitFor(() => expect(btn).not.toBeDisabled());
+    expect(screen.queryByText(new RegExp(t.intake_teams_test_ok))).toBeNull();
+    fireEvent.click(btn);
+    const ok = await screen.findByRole("status", { name: t.intake_teams_test });
+    expect(ok.textContent).toContain(t.intake_teams_test_ok);
+    expect(ok.textContent).toContain("憑證有效");
+
+    vi.mocked(ipc.intakeTeamsTest).mockResolvedValueOnce({ ok: false, message: "AADSTS7000215: Invalid client secret" });
+    fireEvent.click(btn);
+    const bad = await screen.findByRole("alert");
+    expect(bad.textContent).toContain("AADSTS7000215");
+    expect(bad.textContent).toContain(t.intake_teams_test_fail);
+    expect(screen.queryByText(new RegExp(t.intake_teams_test_ok))).toBeNull();
+
+    // 呼叫本身失敗（例如 server 斷線）也是失敗，不是成功。
+    vi.mocked(ipc.intakeTeamsTest).mockRejectedValueOnce("server 連不上");
+    fireEvent.click(btn);
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("server 連不上"));
+  });
+
+  it("test connection is unavailable until credentials are saved", async () => {
+    wrap();
+    expect(await screen.findByRole("button", { name: t.intake_teams_test })).toBeDisabled();
+  });
+
+  it("shows listening state, last inbound time and the last rejection with its count", async () => {
+    vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue({ ...SAVED, last_inbound_at: 1_700_000_000, last_reject_reason: "iss 不在允許清單：https://sts.windows.net/x/", last_reject_at: 1_700_000_100, reject_count: 3 });
+    wrap();
+    const box = await screen.findByRole("group", { name: t.intake_teams_status_title });
+    expect(within(box).getByText(t.intake_teams_listening)).toBeInTheDocument();
+    expect(box.textContent).toContain(new Date(1_700_000_000 * 1000).toLocaleString());
+    expect(box.textContent).toContain("iss 不在允許清單");
+    expect(box.textContent).toContain("3");
+  });
+
+  it("says when it is not listening and nothing has arrived yet", async () => {
+    vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue({ ...SAVED, listening: false });
+    wrap();
+    const box = await screen.findByRole("group", { name: t.intake_teams_status_title });
+    expect(within(box).getByText(t.intake_teams_not_listening)).toBeInTheDocument();
+    expect(within(box).getByText(t.intake_teams_no_inbound)).toBeInTheDocument();
+  });
+
+  it("builds the app package and saves it as a zip where the user chooses", async () => {
+    vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
+    const zip = new Uint8Array([0x50, 0x4b, 3, 4]);
+    vi.mocked(ipc.intakeTeamsManifest).mockResolvedValue(zip);
+    saveDialog.mockResolvedValue("/Users/me/Downloads/aiterm-teams.zip");
+    wrap();
+    const btn = await screen.findByRole("button", { name: t.intake_teams_pkg_btn });
+    await waitFor(() => expect(btn).not.toBeDisabled());
+    fireEvent.change(screen.getByLabelText(t.intake_teams_pkg_name), { target: { value: "客服小幫手" } });
+    fireEvent.click(btn);
+    await waitFor(() => expect(ipc.intakeTeamsManifest).toHaveBeenCalledWith("客服小幫手", "客服小幫手", t.intake_teams_pkg_default_desc));
+    expect(saveDialog).toHaveBeenCalledWith(expect.objectContaining({ filters: [expect.objectContaining({ extensions: ["zip"] })] }));
+    await waitFor(() => expect(writeBinaryFile).toHaveBeenCalledWith("/Users/me/Downloads/aiterm-teams.zip", zip));
+    expect(await screen.findByText(new RegExp("aiterm-teams\\.zip"))).toBeInTheDocument();
+  });
+
+  it("does not write anything when the save dialog is cancelled", async () => {
+    vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
+    vi.mocked(ipc.intakeTeamsManifest).mockResolvedValue(new Uint8Array([1]));
+    saveDialog.mockResolvedValue(null);
+    wrap();
+    const btn = await screen.findByRole("button", { name: t.intake_teams_pkg_btn });
+    await waitFor(() => expect(btn).not.toBeDisabled());
+    fireEvent.click(btn);
+    await waitFor(() => expect(saveDialog).toHaveBeenCalled());
+    expect(writeBinaryFile).not.toHaveBeenCalled();
+  });
+
+  it("cannot build the package before an App ID is saved", async () => {
+    wrap();
+    expect(await screen.findByRole("button", { name: t.intake_teams_pkg_btn })).toBeDisabled();
+  });
+
+  it("is read-only for a server member: credentials cannot be edited and it says why", async () => {
+    vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
+    wrap(false);
+    expect(await screen.findByText(t.intake_teams_readonly)).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByLabelText(t.intake_teams_app_id)).toHaveValue("app-1"));
+    for (const l of [t.intake_teams_app_id, t.intake_teams_tenant_id, t.intake_teams_secret, t.intake_teams_public_url]) {
+      expect(screen.getByLabelText(l)).toBeDisabled();
+    }
+    for (const b of [t.intake_teams_save, t.intake_teams_clear, t.intake_teams_test, t.intake_teams_pkg_btn]) {
+      expect(screen.getByRole("button", { name: b })).toBeDisabled();
+    }
+    // 狀態仍然看得到。
+    expect(screen.getByText("https://bot.example.com/teams/messages")).toBeInTheDocument();
+  });
+
+  it("an administrator sees no read-only notice", async () => {
+    vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
+    wrap(true);
+    await screen.findByText(t.intake_teams_step1_title);
+    expect(screen.queryByText(t.intake_teams_readonly)).toBeNull();
+  });
+});
