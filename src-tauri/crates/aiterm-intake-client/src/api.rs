@@ -17,6 +17,11 @@ pub struct Api {
     http: reqwest::Client,
 }
 
+/// 網址參數／路徑段的百分比編碼。
+fn enc(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
 fn map_send_error(e: reqwest::Error) -> ClientError {
     let chain = format!("{e:?}");
     if chain.contains("fingerprint mismatch") {
@@ -111,6 +116,38 @@ impl Api {
     pub async fn line_channel_test(&self, id: &str) -> Result<(bool, String), ClientError> {
         let v = self.request(reqwest::Method::POST, &format!("/v1/line/channels/{id}/test"), None).await?;
         Ok((v["ok"].as_bool().unwrap_or(false), v["message"].as_str().unwrap_or_default().to_string()))
+    }
+
+    /// Teams 機器人的狀態（不含 client secret）。
+    pub async fn teams_status(&self) -> Result<aiterm_intake_core::teams_server::TeamsStatus, ClientError> {
+        self.get("/v1/teams/status").await
+    }
+
+    /// 存 Teams 憑證；`secret` 空字串＝不變。
+    pub async fn teams_set_credentials(&self, c: &aiterm_intake_core::teams_server::Credentials) -> Result<(), ClientError> {
+        self.request(reqwest::Method::PUT, "/v1/teams/credentials", Some(serde_json::to_value(c).unwrap_or_default())).await.map(|_| ())
+    }
+
+    pub async fn teams_clear_credentials(&self) -> Result<(), ClientError> {
+        self.request(reqwest::Method::DELETE, "/v1/teams/credentials", None).await.map(|_| ())
+    }
+
+    /// 只取 token 測試憑證，不送訊息。
+    pub async fn teams_test(&self) -> Result<aiterm_intake_core::teams_server::TestResult, ClientError> {
+        self.typed(reqwest::Method::POST, "/v1/teams/test", None).await
+    }
+
+    pub async fn teams_unknown(&self) -> Result<Vec<aiterm_intake_core::teams_store::TeamsUnknown>, ClientError> {
+        self.get("/v1/teams/unknown").await
+    }
+
+    pub async fn teams_forget_unknown(&self, address: &str) -> Result<bool, ClientError> {
+        self.typed(reqwest::Method::DELETE, &format!("/v1/teams/unknown/{}", enc(address)), None).await
+    }
+
+    /// Teams 應用程式安裝包（zip 位元組）。
+    pub async fn teams_manifest(&self, name_short: &str, name_full: &str, description: &str) -> Result<Vec<u8>, ClientError> {
+        self.download(&format!("/v1/teams/manifest?name_short={}&name_full={}&description={}", enc(name_short), enc(name_full), enc(description))).await
     }
 
     /// 確認 server 的協定版本與此版本相容。

@@ -1,6 +1,6 @@
 //! Teams 管道的資料：去重、回覆位址、未知寄件者。純資料層，不碰網路與 Tauri。
 use crate::teams_source::ConvRef;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
 /// 去重紀錄保留多久（Teams 重送行為官方無明文，7 天足夠）。
@@ -55,7 +55,7 @@ pub async fn get_conv(pool: &SqlitePool, item_id: &str) -> Result<Option<ConvRef
     Ok(s.and_then(|s| serde_json::from_str(&s).ok()))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
 pub struct TeamsUnknown {
     pub address: String,
     pub name: String,

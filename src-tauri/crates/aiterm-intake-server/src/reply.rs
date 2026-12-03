@@ -1,4 +1,4 @@
-//! 寄出草稿。Server 支援 LINE、網頁表單、Email（用信件回覆）與 Telegram。
+//! 寄出草稿。Server 支援 LINE、Teams、網頁表單、Email（用信件回覆）與 Telegram。
 use crate::state::AppState;
 use aiterm_intake_core::host::{Notifier, Secrets};
 use aiterm_intake_core::{config, filter, line_delivery, line_source, line_text, store};
@@ -41,6 +41,15 @@ pub async fn send_with(st: &AppState, item_id: &str, force: bool) -> Result<(), 
         let orig_id = if item.message_id.starts_with("nomid:") { "" } else { item.message_id.as_str() };
         crate::mail::send_thread_reply(st, &item.sender, &item.subject, orig_id, &also_to, &cc, &filter::redact(&body)).await?;
         store::mark_sent(&st.pools.intake, item_id).await.map_err(|e| e.to_string())?;
+        st.events.changed();
+        return Ok(());
+    }
+    if item.source == "teams" {
+        // Teams 回覆免費：不經 LINE 送達階梯、不記用量；失敗時項目維持草稿，原因由呼叫端寫進錯誤欄位。
+        let g = config::load_global(&st.pools.intake).await;
+        let secret = aiterm_intake_core::teams_api::teams_secret(st.secrets.as_ref());
+        let api = aiterm_intake_core::teams_server::api_for(&g, secret.as_deref(), &st.teams_login_base.lock().clone());
+        aiterm_intake_core::teams_server::send_item_reply(&st.pools.intake, api.as_ref(), item_id, &body).await?;
         st.events.changed();
         return Ok(());
     }

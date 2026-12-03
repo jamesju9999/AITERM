@@ -3,7 +3,7 @@
 use crate::state::AppState;
 use aiterm_intake_core::host::{Notifier, Secrets};
 use aiterm_intake_core::line_server::{self, ChannelRuntime, LineState};
-use aiterm_intake_core::{line_channels, line_delivery};
+use aiterm_intake_core::{line_channels, line_delivery, teams_server};
 use aiterm_intake_core::telegram_source::Candidate;
 use aiterm_intake_core::web;
 use aiterm_intake_core::{config, pipeline};
@@ -19,6 +19,8 @@ pub const TICK_EVERY: Duration = Duration::from_secs(30);
 pub struct Channels {
     line: Mutex<Option<tokio::task::JoinHandle<()>>>,
     line_on: AtomicBool,
+    /// 監聽在跑而且有專案接 Teams（`/teams/messages` 有掛上）。
+    teams_on: AtomicBool,
     ticker: Mutex<Option<tokio::task::JoinHandle<()>>>,
     web: Mutex<Option<tokio::task::JoinHandle<()>>>,
     email: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -40,6 +42,10 @@ pub fn web_listening(st: &AppState) -> bool {
 
 pub fn line_listening(st: &AppState) -> bool {
     st.channels.line_on.load(Ordering::SeqCst)
+}
+
+pub fn teams_listening(st: &AppState) -> bool {
+    st.channels.teams_on.load(Ordering::SeqCst)
 }
 
 /// 每個專案目前的設定（歸屬判斷用）。
@@ -122,6 +128,7 @@ pub async fn reload(st: &Arc<AppState>) {
         h.abort();
     }
     st.channels.line_on.store(false, Ordering::SeqCst);
+    st.channels.teams_on.store(false, Ordering::SeqCst);
     let cands = candidates(st).await;
     let line_base = st.line_api_base.lock().clone();
     let mut runtimes = std::collections::HashMap::new();
@@ -133,10 +140,18 @@ pub async fn reload(st: &Arc<AppState>) {
         let token = secret(st, &line_channels::token_id(&c.id));
         runtimes.insert(c.id.clone(), ChannelRuntime { id: c.id, secret: secret_value, api: line_delivery::api_for(&line_base, token.as_deref()), token });
     }
-    if !cands.iter().any(|c| c.cfg.line_enabled && runtimes.contains_key(line_channels::channel_of(&c.cfg))) {
+    // LINE 與 Teams 共用同一個監聽（同一埠，使用者既有的隧道不必改）：任何一個要用就開。
+    let global = config::load_global(&st.pools.intake).await;
+    let line_wanted = cands.iter().any(|c| c.cfg.line_enabled && runtimes.contains_key(line_channels::channel_of(&c.cfg)));
+    let teams_wanted = teams_server::wanted(&global, &cands.iter().map(|c| &c.cfg).collect::<Vec<_>>());
+    if !line_wanted && !teams_wanted {
         return;
     }
-    let port = config::load_global(&st.pools.intake).await.line_port;
+    if !line_wanted {
+        // 只為 Teams 開：LINE 路徑一律 404（與沒開監聽時一樣不收）。
+        runtimes.clear();
+    }
+    let port = global.line_port;
     let addr = std::net::SocketAddr::from((st.channel_bind, port));
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => l,
@@ -157,14 +172,33 @@ pub async fn reload(st: &Arc<AppState>) {
         }),
         on_change: Box::new(move || for_change.events.changed()),
     });
+    let mut app = line_server::router(state);
+    if teams_wanted {
+        let (for_cands, for_change) = (st.clone(), st.clone());
+        let teams = Arc::new(teams_server::TeamsState {
+            pool: st.pools.intake.clone(),
+            attach_root: st.data_dir.join("attachments"),
+            keys: st.teams_keys.lock().clone(),
+            stats: st.teams_stats.clone(),
+            clock: aiterm_intake_core::teams_auth::system_clock(),
+            candidates: Box::new(move || {
+                let st = for_cands.clone();
+                Box::pin(async move { candidates(&st).await })
+            }),
+            on_change: Box::new(move || for_change.events.changed()),
+        });
+        app = app.merge(teams_server::router(teams));
+    }
     let flag = st.clone();
     let task = tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, line_server::router(state)).await {
-            log::warn!("LINE webhook 結束：{e}");
+        if let Err(e) = axum::serve(listener, app).await {
+            log::warn!("LINE／Teams webhook 結束：{e}");
         }
         flag.channels.line_on.store(false, Ordering::SeqCst);
+        flag.channels.teams_on.store(false, Ordering::SeqCst);
     });
-    st.channels.line_on.store(true, Ordering::SeqCst);
+    st.channels.line_on.store(line_wanted, Ordering::SeqCst);
+    st.channels.teams_on.store(teams_wanted, Ordering::SeqCst);
     *st.channels.line.lock() = Some(task);
 }
 
@@ -207,6 +241,10 @@ pub async fn tick_once(st: &Arc<AppState>) -> bool {
     }
     if line_tick(st).await {
         st.events.changed();
+    }
+    // Teams：過期的去重紀錄與已刪項目的回覆位址。
+    if let Err(e) = aiterm_intake_core::teams_store::housekeeping(&st.pools.intake, crate::db::now()).await {
+        log::warn!("Teams 資料清理失敗：{e}");
     }
     refresh_projects(st).await;
     let cands = candidates(st).await;
@@ -265,5 +303,6 @@ pub fn stop(st: &AppState) {
         h.abort();
     }
     st.channels.line_on.store(false, Ordering::SeqCst);
+    st.channels.teams_on.store(false, Ordering::SeqCst);
     st.channels.web_on.store(false, Ordering::SeqCst);
 }

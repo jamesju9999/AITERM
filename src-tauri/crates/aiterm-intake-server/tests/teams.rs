@@ -1,0 +1,243 @@
+//! Server 的 Teams 機器人端到端測試：憑證與設定走 API、webhook 走真的 HTTP（與 LINE 同一埠）、
+//! 驗章用測試金鑰、出站打假的登入端點與假的 Connector（wiremock）。真實 Teams 的行為未驗證。
+use aiterm_intake_core::api::Role;
+use aiterm_intake_core::config::Config;
+use aiterm_intake_core::store::IntakeItem;
+use aiterm_intake_core::teams_auth::testkit::{jwk, sign, KEY_A, KEY_B};
+use aiterm_intake_core::teams_auth::{StaticKeys, DEFAULT_ISSUER};
+use aiterm_intake_core::teams_server::{Credentials, TeamsStatus};
+use aiterm_intake_server::testkit::TestServer;
+use reqwest::Method;
+use serde_json::json;
+use std::sync::Arc;
+use wiremock::matchers::{body_partial_json, method, path, path_regex};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const APP: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
+const TENANT: &str = "tid-1";
+const AAD: &str = "aad-1";
+const BOT_SECRET: &str = "BOT-SECRET-do-not-leak";
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+fn bearer(key: &str, service_url: &str) -> String {
+    let now = chrono::Utc::now().timestamp();
+    let t = sign(key, &json!({"alg":"RS256","kid":"k"}), &json!({"iss": DEFAULT_ISSUER, "aud": APP, "exp": now + 600, "nbf": now - 5, "serviceurl": service_url}));
+    format!("Bearer {t}")
+}
+
+fn activity(id: &str, from: &str, service_url: &str) -> String {
+    json!({
+        "type": "message", "id": id, "serviceUrl": service_url, "channelId": "msteams",
+        "from": { "id": "29:x", "name": "王小明", "aadObjectId": from },
+        "conversation": { "conversationType": "personal", "id": "a:1xyz", "tenantId": TENANT },
+        "recipient": { "id": format!("28:{APP}"), "name": "Bot" },
+        "text": "VPN 連不上",
+        "channelData": { "tenant": { "id": TENANT } }
+    })
+    .to_string()
+}
+
+async fn post_teams(port: u16, auth: Option<&str>, body: &str) -> u16 {
+    let mut req = reqwest::Client::new().post(format!("http://127.0.0.1:{port}/teams/messages")).header("content-type", "application/json").body(body.to_string());
+    if let Some(a) = auth {
+        req = req.header("authorization", a);
+    }
+    req.send().await.unwrap().status().as_u16()
+}
+
+struct Fx {
+    srv: TestServer,
+    admin: aiterm_intake_client::api::Api,
+    pid: String,
+    port: u16,
+    /// 假的登入端點與 Connector（serviceUrl 指向它）。
+    ms: MockServer,
+}
+
+/// 起一台設好 Teams 的 server：測試金鑰、假登入端點、憑證、專案接 Teams、白名單有 AAD。
+async fn teams_server(level: &str) -> Fx {
+    let srv = TestServer::start().await;
+    let ms = MockServer::start().await;
+    *srv.state().teams_keys.lock() = Arc::new(StaticKeys(vec![jwk(KEY_A, "k")]));
+    *srv.state().teams_login_base.lock() = ms.uri();
+    let admin = srv.paired("小華", Role::Admin).await;
+    let pid = srv.project("範例科技").await;
+    let port = free_port();
+    admin.teams_set_credentials(&Credentials { app_id: APP.into(), tenant_id: TENANT.into(), secret: BOT_SECRET.into(), public_url: "https://bot.example.com".into() }).await.unwrap();
+    let mut cfg: Config = serde_json::from_value(admin.request(Method::GET, &format!("/v1/projects/{pid}/config"), None).await.unwrap()["config"].clone()).unwrap();
+    cfg.teams_enabled = true;
+    cfg.line_port = port;
+    admin.request(Method::PUT, &format!("/v1/projects/{pid}/config"), Some(json!({"config": cfg, "telegram_default": false}))).await.unwrap();
+    admin.request(Method::PUT, &format!("/v1/projects/{pid}/senders"), Some(json!({"address": format!("teams:{AAD}"), "level": level, "skip_auth": false, "label": ""}))).await.unwrap();
+    Fx { srv, admin, pid, port, ms }
+}
+
+async fn wait_items(api: &aiterm_intake_client::api::Api, pid: &str, n: usize) -> Vec<IntakeItem> {
+    for _ in 0..200 {
+        let v: Vec<IntakeItem> = api.get(&format!("/v1/projects/{pid}/items")).await.unwrap();
+        if v.len() >= n {
+            return v;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    api.get(&format!("/v1/projects/{pid}/items")).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_verified_teams_message_opens_an_item_and_the_status_tells_what_happened() {
+    let f = teams_server("internal").await;
+    let svc = f.ms.uri();
+    let st: TeamsStatus = f.admin.teams_status().await.unwrap();
+    assert!(st.listening && st.configured && st.has_secret, "{st:?}");
+    assert_eq!((st.endpoint_url.as_str(), st.port, st.app_id.as_str()), ("https://bot.example.com/teams/messages", f.port, APP));
+
+    assert_eq!(post_teams(f.port, None, &activity("m1", AAD, &svc)).await, 401);
+    assert_eq!(post_teams(f.port, Some(&bearer(KEY_B, &svc)), &activity("m1", AAD, &svc)).await, 401);
+    assert_eq!(post_teams(f.port, Some(&bearer(KEY_A, &svc)), &activity("m1", AAD, &svc)).await, 200);
+
+    let member = f.srv.paired("小明", Role::Member).await;
+    let items = wait_items(&member, &f.pid, 1).await;
+    assert_eq!(items.len(), 1, "成員也看得到");
+    assert_eq!((items[0].source.as_str(), items[0].sender.as_str(), items[0].body.as_str()), ("teams", "teams:aad-1", "VPN 連不上"));
+
+    let st: TeamsStatus = member.teams_status().await.unwrap();
+    assert!(st.stats.last_inbound_at.is_some());
+    assert_eq!(st.stats.reject_count, 2);
+    assert!(st.stats.last_reject_reason.is_some());
+    let raw = member.request(Method::GET, "/v1/teams/status", None).await.unwrap().to_string();
+    assert!(!raw.contains(BOT_SECRET), "狀態不可含 secret");
+    // 重送同一則：200、不重複開題
+    assert_eq!(post_teams(f.port, Some(&bearer(KEY_A, &svc)), &activity("m1", AAD, &svc)).await, 200);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(wait_items(&member, &f.pid, 1).await.len(), 1);
+}
+
+/// LINE 與 Teams 同一個埠：使用者既有的 ngrok 隧道不必改。
+#[tokio::test]
+async fn line_and_teams_share_one_port() {
+    let f = teams_server("internal").await;
+    f.admin.request(Method::PUT, "/v1/secrets/line_channel_secret", Some(json!({"value": "s3cret"}))).await.unwrap();
+    let mut cfg: Config = serde_json::from_value(f.admin.request(Method::GET, &format!("/v1/projects/{}/config", f.pid), None).await.unwrap()["config"].clone()).unwrap();
+    cfg.line_enabled = true;
+    f.admin.request(Method::PUT, &format!("/v1/projects/{}/config", f.pid), Some(json!({"config": cfg, "telegram_default": false}))).await.unwrap();
+    let line = reqwest::Client::new().post(format!("http://127.0.0.1:{}/line/webhook", f.port)).body("{}").send().await.unwrap().status().as_u16();
+    assert_eq!(line, 401, "LINE 路徑在同一埠（沒簽章被拒）");
+    let svc = f.ms.uri();
+    assert_eq!(post_teams(f.port, Some(&bearer(KEY_A, &svc)), &activity("m1", AAD, &svc)).await, 200, "Teams 路徑也在同一埠");
+    let status: serde_json::Value = f.admin.get("/v1/status").await.unwrap();
+    assert_eq!(status["line_listening"], true);
+}
+
+/// 沒有專案接 Teams：監聽不為 Teams 開（Teams 路徑不在）。
+#[tokio::test]
+async fn without_a_project_using_teams_the_endpoint_is_not_served() {
+    let f = teams_server("internal").await;
+    let mut cfg: Config = serde_json::from_value(f.admin.request(Method::GET, &format!("/v1/projects/{}/config", f.pid), None).await.unwrap()["config"].clone()).unwrap();
+    cfg.teams_enabled = false;
+    f.admin.request(Method::PUT, &format!("/v1/projects/{}/config", f.pid), Some(json!({"config": cfg, "telegram_default": false}))).await.unwrap();
+    assert!(!f.admin.teams_status().await.unwrap().listening);
+    let r = reqwest::Client::new().post(format!("http://127.0.0.1:{}/teams/messages", f.port)).body("{}").send().await;
+    assert!(r.is_err(), "沒有任何管道時不監聽");
+}
+
+async fn draft_from_teams(f: &Fx) -> IntakeItem {
+    let svc = f.ms.uri();
+    assert_eq!(post_teams(f.port, Some(&bearer(KEY_A, &svc)), &activity("m1", AAD, &svc)).await, 200);
+    let it = wait_items(&f.admin, &f.pid, 1).await.remove(0);
+    sqlx::query("UPDATE intake_items SET status = 'draft', reply_draft = ? WHERE id = ?").bind("請重開 **VPN**").bind(&it.id).execute(&f.srv.state().pools.intake).await.unwrap();
+    it
+}
+
+async fn mock_token(ms: &MockServer) {
+    Mock::given(method("POST")).and(path(format!("/{TENANT}/oauth2/v2.0/token"))).respond_with(ResponseTemplate::new(200).set_body_json(json!({"access_token": "TOKEN-x", "expires_in": 3600}))).mount(ms).await;
+}
+
+#[tokio::test]
+async fn sending_a_reply_posts_markdown_to_the_saved_conversation_and_completes_the_item() {
+    let f = teams_server("external").await;
+    mock_token(&f.ms).await;
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/v3/conversations/a%3A1xyz/activities$"))
+        .and(body_partial_json(json!({"type": "message", "text": "請重開 **VPN**", "textFormat": "markdown"})))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": "r1"})))
+        .expect(1)
+        .mount(&f.ms)
+        .await;
+    let it = draft_from_teams(&f).await;
+    f.admin.request(Method::POST, &format!("/v1/items/{}/reply", it.id), None).await.unwrap();
+    let got: IntakeItem = f.admin.get(&format!("/v1/items/{}", it.id)).await.unwrap();
+    assert_eq!(got.status, "done");
+    // 不經 LINE 送達階梯
+    let outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM line_outbox").fetch_one(&f.srv.state().pools.intake).await.unwrap();
+    let usage: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM line_usage").fetch_one(&f.srv.state().pools.intake).await.unwrap();
+    assert_eq!((outbox, usage), (0, 0), "不進 LINE outbox、不記 LINE 用量");
+}
+
+#[tokio::test]
+async fn a_blocked_reply_keeps_the_draft_with_the_reason_and_is_sent_once() {
+    let f = teams_server("external").await;
+    mock_token(&f.ms).await;
+    Mock::given(method("POST")).and(path_regex(r"^/v3/conversations/.*/activities$")).respond_with(ResponseTemplate::new(403).set_body_json(json!({"error": {"code": "ConversationBlockedByUser"}}))).expect(1).mount(&f.ms).await;
+    let it = draft_from_teams(&f).await;
+    let e = f.admin.request(Method::POST, &format!("/v1/items/{}/reply", it.id), None).await.unwrap_err();
+    assert!(e.to_string().contains("封鎖"), "{e}");
+    let got: IntakeItem = f.admin.get(&format!("/v1/items/{}", it.id)).await.unwrap();
+    assert_eq!(got.status, "draft", "可再按寄出重試");
+    assert!(got.error.unwrap_or_default().contains("封鎖"));
+}
+
+#[tokio::test]
+async fn without_a_secret_a_reply_says_teams_is_not_configured() {
+    let f = teams_server("external").await;
+    let it = draft_from_teams(&f).await;
+    f.admin.teams_clear_credentials().await.unwrap();
+    let e = f.admin.request(Method::POST, &format!("/v1/items/{}/reply", it.id), None).await.unwrap_err();
+    assert!(e.to_string().contains("尚未設定"), "{e}");
+    assert!(aiterm_intake_core::host::Secrets::get(f.srv.state().secrets.as_ref(), "teams_bot_secret").is_none(), "secret 已刪");
+}
+
+#[tokio::test]
+async fn testing_credentials_only_fetches_a_token() {
+    let f = teams_server("internal").await;
+    mock_token(&f.ms).await;
+    let r = f.admin.teams_test().await.unwrap();
+    assert!(r.ok, "{r:?}");
+    let reqs = f.ms.received_requests().await.unwrap();
+    assert!(reqs.iter().all(|r| r.url.path().ends_with("/oauth2/v2.0/token")), "不送任何訊息");
+}
+
+#[tokio::test]
+async fn strangers_are_listed_for_review_and_only_admins_manage_credentials() {
+    let f = teams_server("internal").await;
+    let svc = f.ms.uri();
+    assert_eq!(post_teams(f.port, Some(&bearer(KEY_A, &svc)), &activity("m1", "stranger-9", &svc)).await, 200);
+    let member = f.srv.paired("小明", Role::Member).await;
+    let mut unknown = Vec::new();
+    for _ in 0..100 {
+        unknown = member.teams_unknown().await.unwrap();
+        if !unknown.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!((unknown[0].address.as_str(), unknown[0].name.as_str()), ("teams:stranger-9", "王小明"));
+    assert!(member.teams_forget_unknown("teams:stranger-9").await.is_err(), "成員不能刪");
+    assert!(member.teams_set_credentials(&Credentials { app_id: "x".into(), tenant_id: "y".into(), ..Default::default() }).await.is_err());
+    assert!(member.teams_clear_credentials().await.is_err());
+    assert!(f.admin.teams_forget_unknown("teams:stranger-9").await.unwrap());
+    assert!(member.teams_unknown().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_install_package_can_be_downloaded_by_members() {
+    let f = teams_server("internal").await;
+    let member = f.srv.paired("小明", Role::Member).await;
+    let zip = member.teams_manifest("客服小幫手", "", "問問題").await.unwrap();
+    assert_eq!(&zip[..2], b"PK");
+    let text = String::from_utf8_lossy(&zip);
+    assert!(text.contains(APP) && text.contains("客服小幫手"), "manifest 用設定的 App ID 與名稱（stored zip 可直接看到內容）");
+    assert!(!text.contains(BOT_SECRET));
+}
