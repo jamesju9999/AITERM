@@ -1,8 +1,8 @@
 //! Teams 應用程式安裝包：`manifest.json`＋`outline.png`（32x32 透明底白框）＋`color.png`（192x192 純色）的 zip。
 //! 自架 Bot 要有這個包才能被使用者在 Teams 找到（自己上傳或交給管理員）。圖示由程式產生，不依賴外部檔案。
-//! 欄位與長度限制見 docs/superpowers/specs/teams-bot-protocol-notes.md「manifest 與安裝」；manifestVersion 1.16 未經實機確認。
+//! 欄位與長度限制見 docs/superpowers/specs/teams-bot-protocol-notes.md「manifest 與安裝」；manifestVersion 1.25＋頂層 `supportsChannelFeatures: "tier1"` 已於 2026-12-03 實機上傳成功（1.16 被 Teams 桌面版拒絕）。
 
-pub const MANIFEST_VERSION: &str = "1.16";
+pub const MANIFEST_VERSION: &str = "1.25";
 pub const ACCENT_COLOR: &str = "#4F6BED";
 pub const NAME_SHORT_MAX: usize = 30;
 pub const NAME_FULL_MAX: usize = 100;
@@ -37,6 +37,7 @@ pub fn build_package(app_id: &str, name_short: &str, name_full: &str, descriptio
         "description": { "short": cut(&desc, DESCRIPTION_SHORT_MAX), "full": cut(&desc, DESCRIPTION_FULL_MAX) },
         "icons": { "outline": "outline.png", "color": "color.png" },
         "accentColor": ACCENT_COLOR,
+        "supportsChannelFeatures": "tier1",
         "bots": [{ "botId": id, "scopes": ["personal", "team", "groupChat"], "supportsFiles": false, "isNotificationOnly": false }],
         "permissions": ["identity", "messageTeamMembers"],
         "validDomains": []
@@ -120,6 +121,18 @@ mod tests {
     fn the_package_has_the_manifest_and_both_icons_at_the_root() {
         let files = unzip(&build_package(APP, "客服小幫手", "範例科技客服小幫手", "問問題").unwrap());
         assert_eq!(files.keys().cloned().collect::<Vec<_>>(), vec!["color.png", "manifest.json", "outline.png"]);
+    }
+
+    /// 2026-12-03 實機：Teams 桌面版對 manifest 1.16 回「無法解析應用程式清單」，
+    /// 真正的訊息是要求宣告 `supportsChannelFeatures=tier1`；該欄位從 1.25 起才有（頂層）。1.25＋tier1 實機上傳成功。
+    #[test]
+    fn the_manifest_is_the_version_teams_accepted_and_declares_channel_features() {
+        assert_eq!(MANIFEST_VERSION, "1.25");
+        let m = manifest(&build_package(APP, "客服小幫手", "範例科技客服小幫手", "問問題").unwrap());
+        assert_eq!(m["manifestVersion"], "1.25");
+        assert!(m["$schema"].as_str().unwrap().contains("/v1.25/"));
+        assert_eq!(m["supportsChannelFeatures"], "tier1", "頂層欄位，不在 bots[] 裡");
+        assert!(m["bots"][0].get("supportsChannelFeatures").is_none());
     }
 
     #[test]
