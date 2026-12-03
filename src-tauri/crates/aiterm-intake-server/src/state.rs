@@ -78,6 +78,10 @@ pub struct AppState {
     /// 系統連線的執行階段（每張卡、每個系統一個瀏覽器）。
     pub sys: crate::syscore::SysState,
     pub db_pools: tokio::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<dyn aiterm_db::adapter::DbAdapter>>>,
+    /// Teams 頻道 → 共用知識庫的同步（登入背景工作、正在跑的來源、可注入的端點）。與 Teams 機器人無關。
+    pub teams_sync: Arc<aiterm_intake_core::teams_sync::Runtime>,
+    /// Teams 同步的排程掃描迴圈。
+    pub teams_sync_task: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl AppState {
@@ -91,6 +95,6 @@ impl AppState {
 
     pub fn new(pools: Pools, secrets: Arc<FileSecrets>, fingerprint: String, data_dir: PathBuf) -> Arc<Self> {
         let ai = Arc::new(crate::ai::ServerAi::new(pools.intake.clone(), secrets.clone()));
-        Arc::new(Self { pools, secrets, ai, channels: Default::default(), channel_bind: std::net::Ipv4Addr::LOCALHOST.into(), events: Broadcast::new(), fingerprint, data_dir, backoff: AuthBackoff::new(), version: env!("CARGO_PKG_VERSION").to_string(), line_api_base: parking_lot::Mutex::new(aiterm_intake_core::line_server::API_BASE.to_string()), telegram_api_base: parking_lot::Mutex::new(crate::telegram::API_BASE.to_string()), teams_stats: Default::default(), teams_keys: parking_lot::Mutex::new(Arc::new(aiterm_intake_core::teams_auth::HttpKeySource::new(aiterm_intake_core::teams_auth::OPENID_METADATA_URL, aiterm_intake_core::teams_auth::system_clock()))), teams_login_base: parking_lot::Mutex::new(aiterm_intake_core::teams_api::LOGIN_BASE.to_string()), mail_tap: parking_lot::Mutex::new(None), runner: Default::default(), orchestrator_task: parking_lot::Mutex::new(None), scheduler_task: parking_lot::Mutex::new(None), mcp: Default::default(), sys: Default::default(), db_pools: Default::default() })
+        Arc::new(Self { pools, secrets, ai, channels: Default::default(), channel_bind: std::net::Ipv4Addr::LOCALHOST.into(), events: Broadcast::new(), fingerprint, data_dir, backoff: AuthBackoff::new(), version: env!("CARGO_PKG_VERSION").to_string(), line_api_base: parking_lot::Mutex::new(aiterm_intake_core::line_server::API_BASE.to_string()), telegram_api_base: parking_lot::Mutex::new(crate::telegram::API_BASE.to_string()), teams_stats: Default::default(), teams_keys: parking_lot::Mutex::new(Arc::new(aiterm_intake_core::teams_auth::HttpKeySource::new(aiterm_intake_core::teams_auth::OPENID_METADATA_URL, aiterm_intake_core::teams_auth::system_clock()))), teams_login_base: parking_lot::Mutex::new(aiterm_intake_core::teams_api::LOGIN_BASE.to_string()), mail_tap: parking_lot::Mutex::new(None), runner: Default::default(), orchestrator_task: parking_lot::Mutex::new(None), scheduler_task: parking_lot::Mutex::new(None), mcp: Default::default(), sys: Default::default(), db_pools: Default::default(), teams_sync: Default::default(), teams_sync_task: parking_lot::Mutex::new(None) })
     }
 }

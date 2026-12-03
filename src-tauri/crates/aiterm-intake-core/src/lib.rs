@@ -38,3 +38,4 @@ pub mod teams_store;
 pub mod teams_inbound;
 pub mod teams_server;
 pub mod teams_manifest;
+pub mod teams_sync;

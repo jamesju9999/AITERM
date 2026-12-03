@@ -53,13 +53,17 @@ impl FileSecrets {
     }
 
     fn write_map(&self, m: &BTreeMap<String, String>) -> Result<(), String> {
+        // 原子寫入：先寫同資料夾的暫存檔（先設好權限）再改名蓋過去，寫到一半當機也不會留下半個檔
+        // （例如 Teams 同步每次換新 refresh token 都會覆寫）。
         let json = serde_json::to_string(m).map_err(|e| e.to_string())?;
-        std::fs::write(&self.path, json).map_err(|e| e.to_string())?;
+        let tmp = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600)).ok();
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).ok();
         }
+        std::fs::rename(&tmp, &self.path).map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -129,6 +133,22 @@ mod tests {
         assert_eq!(FileSecrets::open(dir.path()).unwrap().get("a").as_deref(), Some("1"), "金鑰不可被覆蓋");
         std::fs::write(dir.path().join("secrets.key"), [9u8; 32]).unwrap();
         assert_eq!(FileSecrets::open(dir.path()).unwrap().get("a"), None, "換了金鑰就解不開");
+    }
+
+    #[test]
+    fn writes_replace_the_file_whole_and_leave_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = FileSecrets::open(dir.path()).unwrap();
+        s.set("a", "1").unwrap();
+        s.set("b", "2").unwrap();
+        assert!(!dir.path().join("secrets.json.tmp").exists());
+        assert_eq!((s.get("a").as_deref(), s.get("b").as_deref()), (Some("1"), Some("2")));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.path().join("secrets.json")).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 
     #[cfg(unix)]

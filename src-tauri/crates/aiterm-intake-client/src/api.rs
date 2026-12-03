@@ -151,6 +151,61 @@ impl Api {
     }
 
     /// 確認 server 的協定版本與此版本相容。
+    // ---- Teams 頻道 → 共用知識庫同步（`/v1/teams-sync/*`）。成員可讀，其餘管理員專屬（成員得 `Forbidden`）。
+
+    /// 設定、登入狀態、各來源的最後結果與下次排程。
+    pub async fn teams_sync_status(&self) -> Result<aiterm_intake_core::teams_sync::SyncStatus, ClientError> {
+        self.get("/v1/teams-sync/status").await
+    }
+
+    /// 存租用戶／client id／是否要附件權限。租用戶或 client id 改了會登出。
+    pub async fn teams_sync_set_config(&self, c: &aiterm_intake_core::teams_sync::SyncConfig) -> Result<aiterm_intake_core::teams_sync::SyncConfig, ClientError> {
+        self.typed(reqwest::Method::PUT, "/v1/teams-sync/config", Some(serde_json::to_value(c).unwrap_or_default())).await
+    }
+
+    /// 開始裝置代碼登入：回傳要給使用者輸入的代碼與網址；server 在背景輪詢，進度看 `teams_sync_login_status`。
+    pub async fn teams_sync_login_start(&self) -> Result<aiterm_intake_core::teams_sync::DeviceStart, ClientError> {
+        self.typed(reqwest::Method::POST, "/v1/teams-sync/login/start", None).await
+    }
+
+    pub async fn teams_sync_login_status(&self) -> Result<aiterm_intake_core::teams_sync::LoginStatus, ClientError> {
+        self.get("/v1/teams-sync/login/status").await
+    }
+
+    /// 登出並刪除 server 上的 refresh token（來源與游標保留）。
+    pub async fn teams_sync_logout(&self) -> Result<(), ClientError> {
+        self.request(reqwest::Method::DELETE, "/v1/teams-sync/login", None).await.map(|_| ())
+    }
+
+    /// 登入者可選的團隊與頻道。
+    pub async fn teams_sync_channels(&self) -> Result<Vec<aiterm_intake_core::teams_sync::TeamChoice>, ClientError> {
+        self.get("/v1/teams-sync/channels").await
+    }
+
+    pub async fn teams_sync_sources(&self) -> Result<Vec<aiterm_intake_core::teams_sync::SourceView>, ClientError> {
+        self.get("/v1/teams-sync/sources").await
+    }
+
+    /// 新增（`id` 空）或更新來源，回傳存下的來源（含產生的 id）。
+    pub async fn teams_sync_put_source(&self, s: &aiterm_intake_core::teams_sync::Source) -> Result<aiterm_intake_core::teams_sync::Source, ClientError> {
+        self.typed(reqwest::Method::PUT, "/v1/teams-sync/sources", Some(serde_json::to_value(s).unwrap_or_default())).await
+    }
+
+    pub async fn teams_sync_delete_source(&self, id: &str) -> Result<(), ClientError> {
+        self.request(reqwest::Method::DELETE, &format!("/v1/teams-sync/sources/{}", enc(id)), None).await.map(|_| ())
+    }
+
+    /// 立即同步（背景執行）。正在同步或未登入時回 `Server(說明)`。
+    pub async fn teams_sync_run(&self, id: &str) -> Result<(), ClientError> {
+        self.request(reqwest::Method::POST, &format!("/v1/teams-sync/sources/{}/run", enc(id)), None).await.map(|_| ())
+    }
+
+    /// 把來源的輸出資料夾加進專案的參考資料夾（`internal`＝僅內部那組）。
+    pub async fn teams_sync_attach(&self, id: &str, project_id: &str, internal: bool) -> Result<aiterm_intake_core::teams_sync::AttachResult, ClientError> {
+        let body = serde_json::to_value(aiterm_intake_core::teams_sync::AttachRequest { project_id: project_id.to_string(), internal }).unwrap_or_default();
+        self.typed(reqwest::Method::POST, &format!("/v1/teams-sync/sources/{}/attach", enc(id)), Some(body)).await
+    }
+
     pub async fn check_version(&self) -> Result<Hello, ClientError> {
         let hello: Hello = self.get("/v1/hello").await?;
         if hello.protocol != PROTOCOL {
