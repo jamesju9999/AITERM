@@ -109,7 +109,9 @@ pub async fn handle_inbound(
     }
 
     if let Some(id) = v.get("id").and_then(Value::as_str).map(str::trim).filter(|i| !i.is_empty()) {
-        let first = teams_store::mark_seen(pool, id, now).await.map_err(|e| reject(Rejection::Storage(e.to_string())))?;
+        // activity id 只在對話內唯一（頻道裡是毫秒時間戳），去重鍵帶上對話 id。
+        let conv = v.pointer("/conversation/id").and_then(Value::as_str).unwrap_or_default().trim();
+        let first = teams_store::mark_seen(pool, &format!("{conv}|{id}"), now).await.map_err(|e| reject(Rejection::Storage(e.to_string())))?;
         if !first {
             log::info!("Teams activity {id} 重送，略過");
             return Ok(InboundOutcome::Duplicate(id.to_string()));
@@ -177,6 +179,18 @@ mod tests {
             handle_inbound(&p, Some(&h), &activity("a1", "tid-1"), &settings(), &keys(), NOW).await.unwrap(),
             InboundOutcome::Duplicate("a1".into())
         );
+    }
+
+    /// 頻道的 activity id 是毫秒時間戳，只在對話內唯一：別的對話同一個 id 不是重送。
+    #[tokio::test]
+    async fn the_same_activity_id_in_another_conversation_is_not_a_duplicate() {
+        let p = pool().await;
+        let h = auth(KEY_A, SVC);
+        assert!(matches!(handle_inbound(&p, Some(&h), &activity("1700000000000", "tid-1"), &settings(), &keys(), NOW).await.unwrap(), InboundOutcome::Accepted(_)));
+        let mut other: Value = serde_json::from_slice(&activity("1700000000000", "tid-1")).unwrap();
+        other["conversation"]["id"] = json!("19:other@thread.skype;messageid=9");
+        let got = handle_inbound(&p, Some(&h), other.to_string().as_bytes(), &settings(), &keys(), NOW).await.unwrap();
+        assert!(matches!(got, InboundOutcome::Accepted(_)), "{got:?}");
     }
 
     #[tokio::test]
