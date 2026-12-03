@@ -11,8 +11,10 @@ use crate::teams::auth::{self, Endpoints};
 use crate::teams::export::{export_channel, ChannelReport, ExportOptions, ExportProgress};
 use crate::teams::graph::{GraphClient, GraphError, GRAPH_BASE};
 use crate::teams::state::SyncState;
+use crate::teams::token::{AuthError, RefreshingTokenProvider, TokenProvider};
+use crate::teams::{KeyringRefreshStore, REFRESH_KEY};
 
-const REFRESH_KEY: &str = "teams:refresh_token";
+type DesktopTokens = RefreshingTokenProvider<KeyringRefreshStore>;
 
 #[derive(Debug, Serialize)]
 pub struct NamedItem {
@@ -102,28 +104,31 @@ pub async fn teams_login(
     secrets.set(REFRESH_KEY, &refresh).map_err(|e| e.to_string())
 }
 
-/// 用 refresh token 換一把新的 access token，並把輪替後的 refresh token 存回 keyring。
-async fn fresh_access_token(config: &ConfigStore, secrets: &SecretStore) -> Result<String, String> {
-    let cfg = config.get().teams;
-    require_ids(&cfg)?;
-    let rt = secrets
-        .get(REFRESH_KEY)
-        .map_err(|e| e.to_string())?
-        .ok_or("尚未登入 Microsoft，請先登入")?;
-    let tokens = auth::refresh(
-        &Endpoints::production(), cfg.tenant_id.trim(), cfg.client_id.trim(), &rt,
+/// keyring 的 refresh token 換 access token（快取到 Graph 回 401；輪替後的 refresh token 存回 keyring）。
+fn token_provider(cfg: &TeamsConfig, secrets: &Arc<SecretStore>) -> Result<Arc<DesktopTokens>, String> {
+    require_ids(cfg)?;
+    Ok(Arc::new(RefreshingTokenProvider::new(
+        Endpoints::production(),
+        cfg.tenant_id.trim(),
+        cfg.client_id.trim(),
         &auth::scopes(cfg.include_attachments),
-    ).await.map_err(|e| {
-        if cfg.include_attachments {
-            format!("{e}\n（若剛開啟「附件」，需先登出再重新登入，才會要求檔案權限）")
-        } else {
-            e
-        }
-    })?;
-    if let Some(new_rt) = tokens.refresh.as_deref() {
-        secrets.set(REFRESH_KEY, new_rt).map_err(|e| e.to_string())?;
+        KeyringRefreshStore(secrets.clone()),
+    )))
+}
+
+fn auth_message(cfg: &TeamsConfig, e: &AuthError) -> String {
+    match e {
+        AuthError::NotSignedIn | AuthError::Store(_) => e.to_string(),
+        _ if cfg.include_attachments => format!("{e}\n（若剛開啟「附件」，需先登出再重新登入，才會要求檔案權限）"),
+        _ => e.to_string(),
     }
-    Ok(tokens.access)
+}
+
+/// 先換好一把 access token：登入問題在一開始就以原本的文字回報，而不是包在 Graph 錯誤裡。
+async fn signed_in_graph(cfg: &TeamsConfig, secrets: &Arc<SecretStore>) -> Result<GraphClient, String> {
+    let provider = token_provider(cfg, secrets)?;
+    provider.access_token().await.map_err(|e| auth_message(cfg, &e))?;
+    Ok(GraphClient::with_provider(GRAPH_BASE, provider))
 }
 
 #[tauri::command]
@@ -131,8 +136,7 @@ pub async fn teams_list_teams(
     config: State<'_, Arc<ConfigStore>>,
     secrets: State<'_, Arc<SecretStore>>,
 ) -> Result<Vec<NamedItem>, String> {
-    let token = fresh_access_token(&config, &secrets).await?;
-    let g = GraphClient::new(GRAPH_BASE, &token);
+    let g = signed_in_graph(&config.get().teams, &secrets).await?;
     let teams = g.list_teams().await.map_err(|e| e.to_string())?;
     Ok(teams.into_iter().map(|t| NamedItem { id: t.id, name: t.display_name }).collect())
 }
@@ -143,8 +147,7 @@ pub async fn teams_list_channels(
     config: State<'_, Arc<ConfigStore>>,
     secrets: State<'_, Arc<SecretStore>>,
 ) -> Result<Vec<NamedItem>, String> {
-    let token = fresh_access_token(&config, &secrets).await?;
-    let g = GraphClient::new(GRAPH_BASE, &token);
+    let g = signed_in_graph(&config.get().teams, &secrets).await?;
     let chans = g.list_channels(&team_id).await.map_err(|e| e.to_string())?;
     Ok(chans.into_iter().map(|c| NamedItem { id: c.id, name: c.display_name }).collect())
 }
@@ -168,8 +171,7 @@ pub async fn teams_sync(
         .map_err(|_| format!("找不到筆記本: {notebook_id}"))?;
     let root = std::path::PathBuf::from(&notebook.folder_path);
 
-    let token = fresh_access_token(&config, &secrets).await?;
-    let mut graph = GraphClient::new(GRAPH_BASE, &token);
+    let graph = signed_in_graph(&cfg, &secrets).await?;
     let opts = ExportOptions {
         include_attachments: cfg.include_attachments,
         full,
@@ -196,25 +198,10 @@ pub async fn teams_sync(
                 }
             }
         };
-        let mut result = export_channel(
+        // 長時間同步 access token 會過期：GraphClient 遇 401 會換新 token 重試一次（見 aiterm-teams graph.rs）。
+        let result = export_channel(
             &graph, &root, sel, state.channel_mut(&sel.team_id, &sel.channel_id), &opts, chrono::Utc::now(), &on_progress,
         ).await;
-        // 長時間同步 access token 會過期：換新 token、重建 client，該頻道只重試一次。
-        if matches!(result, Err(GraphError::Unauthorized)) {
-            match fresh_access_token(&config, &secrets).await {
-                Ok(t) => {
-                    graph = GraphClient::new(GRAPH_BASE, &t);
-                    result = export_channel(
-                        &graph, &root, sel, state.channel_mut(&sel.team_id, &sel.channel_id), &opts, chrono::Utc::now(), &on_progress,
-                    ).await;
-                }
-                Err(e) => {
-                    sum.channels_failed += 1;
-                    sum.errors.push(format!("{}／{}：重新取得授權失敗：{e}", sel.team_name, sel.channel_name));
-                    break;
-                }
-            }
-        }
         match result {
             Ok(ChannelReport {
                 threads_written, threads_unchanged, attachments_saved, attachments_failed, files_permission_missing,
@@ -225,6 +212,11 @@ pub async fn teams_sync(
                 sum.attachments_saved += attachments_saved;
                 sum.attachments_failed += attachments_failed;
                 sum.files_permission_missing |= files_permission_missing;
+            }
+            Err(GraphError::Auth(e)) => {
+                sum.channels_failed += 1;
+                sum.errors.push(format!("{}／{}：重新取得授權失敗：{}", sel.team_name, sel.channel_name, auth_message(&cfg, &e)));
+                break;
             }
             Err(GraphError::Unauthorized) => {
                 // 換過 token 仍未授權：保留已累積的結果，停止後面的頻道。

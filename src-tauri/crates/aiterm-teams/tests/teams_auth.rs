@@ -114,7 +114,7 @@ async fn refresh_returns_new_tokens_and_error_text_on_failure() {
     let ok = refresh(&ep, "ten", "cid", "RT", &scopes(false)).await.unwrap();
     assert_eq!(ok.refresh.as_deref(), Some("RT2"));
     let err = refresh(&ep, "ten", "cid", "RT2", &scopes(false)).await.unwrap_err();
-    assert!(err.contains("AADSTS70008"), "{err}");
+    assert!(err.to_string().contains("AADSTS70008"), "{err}");
 }
 
 #[tokio::test]

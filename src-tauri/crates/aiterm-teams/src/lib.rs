@@ -8,6 +8,7 @@ pub mod html;
 pub mod render;
 pub mod sanitize;
 pub mod state;
+pub mod token;
 
 use serde::{Deserialize, Serialize};
 

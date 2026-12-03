@@ -1,4 +1,5 @@
 //! Microsoft Graph 客戶端（只讀 Teams 頻道需要的端點）。
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -6,6 +7,8 @@ use base64::Engine;
 use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
+
+use crate::token::{AuthError, StaticToken, TokenProvider};
 
 pub const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
 const MAX_RETRIES: u32 = 5;
@@ -22,6 +25,9 @@ pub enum GraphError {
     NotFound,
     #[error("Graph 請求失敗：{0}")]
     Other(String),
+    /// 取 access token 失敗（token provider 回的結構化錯誤）。
+    #[error("{0}")]
+    Auth(AuthError),
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -153,7 +159,7 @@ pub struct GraphClient {
     /// 下載專用：不設總逾時（大檔／慢網路），只限連線與「兩次讀取之間」的靜默時間。
     download_http: reqwest::Client,
     base: String,
-    token: String,
+    tokens: Arc<dyn TokenProvider>,
 }
 
 /// 根訊息的分頁游標：每次 `next_page` 只抓一頁。
@@ -188,7 +194,13 @@ fn short(s: &str) -> String {
 }
 
 impl GraphClient {
+    /// 固定一把 access token（401 不重試）。
     pub fn new(base: &str, token: &str) -> Self {
+        Self::with_provider(base, Arc::new(StaticToken(token.to_string())))
+    }
+
+    /// 每個請求向 provider 取 token；Graph 回 401 時請 provider 作廢那把 token，換一把重試一次。
+    pub fn with_provider(base: &str, tokens: Arc<dyn TokenProvider>) -> Self {
         Self {
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(60))
@@ -200,7 +212,7 @@ impl GraphClient {
                 .build()
                 .expect("reqwest download client"),
             base: base.trim_end_matches('/').to_string(),
-            token: token.to_string(),
+            tokens,
         }
     }
 
@@ -210,10 +222,12 @@ impl GraphClient {
 
     async fn send_with(&self, client: &reqwest::Client, url: &str) -> Result<reqwest::Response, GraphError> {
         let mut attempt = 0;
+        let mut renewed = false;
         loop {
+            let token = self.tokens.access_token().await.map_err(GraphError::Auth)?;
             let resp = client
                 .get(url)
-                .bearer_auth(&self.token)
+                .bearer_auth(&token)
                 .send()
                 .await
                 .map_err(|e| GraphError::Other(e.to_string()))?;
@@ -233,6 +247,12 @@ impl GraphClient {
             }
             if status.is_success() {
                 return Ok(resp);
+            }
+            // 長時間同步 access token 會過期：換一把新的只重試一次，仍 401 才算登入失效。
+            if status.as_u16() == 401 && !renewed && self.tokens.invalidate(&token).await {
+                renewed = true;
+                log::warn!("Teams／Graph 回 401，換新 access token 後重試一次");
+                continue;
             }
             log::warn!("Teams／Graph 回應 HTTP {}", status.as_u16());
             let body = resp.text().await.unwrap_or_default();
