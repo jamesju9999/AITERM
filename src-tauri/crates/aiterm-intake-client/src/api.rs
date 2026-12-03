@@ -150,7 +150,6 @@ impl Api {
         self.download(&format!("/v1/teams/manifest?name_short={}&name_full={}&description={}", enc(name_short), enc(name_full), enc(description))).await
     }
 
-    /// 確認 server 的協定版本與此版本相容。
     // ---- Teams 頻道 → 共用知識庫同步（`/v1/teams-sync/*`）。成員可讀，其餘管理員專屬（成員得 `Forbidden`）。
 
     /// 設定、登入狀態、各來源的最後結果與下次排程。
@@ -206,6 +205,7 @@ impl Api {
         self.typed(reqwest::Method::POST, &format!("/v1/teams-sync/sources/{}/attach", enc(id)), Some(body)).await
     }
 
+    /// 確認 server 的協定版本與此版本相容。
     pub async fn check_version(&self) -> Result<Hello, ClientError> {
         let hello: Hello = self.get("/v1/hello").await?;
         if hello.protocol != PROTOCOL {
