@@ -3,6 +3,15 @@
 `aiterm-intake-server` 的更新項目，發版時由 `.github/workflows/release-intake-server.yml`
 放進 GitHub Release。寫給使用者看，只寫實際驗證過的行為。
 
+## v0.11.0
+
+**Server 可以接 Teams 機器人收訊，也能定期把 Teams 頻道同步成知識庫文件**
+
+- **Teams 機器人收訊。** Teams 訊息送到 `POST /teams/messages`（與 LINE 共用同一個監聽埠），設定與狀態用 `/v1/teams/*`。已用真實 Teams 租戶驗證私訊與頻道 @機器人（桌面版本機模式的同一份核心）；**連到 server 的 Teams 路徑與群組聊天只有自動化測試，沒有用真實租戶驗證。**
+- **Teams 定期同步。** `/v1/teams-sync/*` 提供裝置代碼登入、來源管理、立即同步、加入專案參考資料夾；輸出在資料目錄的 `teams-kb/`。成員唯讀，管理員可以改。**裝置代碼登入與排程尚未實機驗證**，有些組織會封鎖裝置代碼登入。
+- 產生 Teams 應用程式包的 API 支援自訂圖示（PNG，上限 4 MiB 的請求），沒給就用 AITerm 圖示；舊版 AITerm 照常可用。
+- 祕密檔改成先寫暫存檔再改名，寫到一半當掉不會留下殘缺的檔案。
+
 ## v0.10.0
 
 **Server 的 LINE 改成優先走免費通道，可以同時接多個官方帳號**
