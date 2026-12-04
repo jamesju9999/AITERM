@@ -230,6 +230,7 @@ export function TeamsBotCard({ canEdit, onError }: { canEdit: boolean; onError: 
             {!st?.app_id && <p className="intake__meta intake__hint">{t.intake_teams_pkg_need_app}</p>}
             {pkgSaved && <p role="status" className="intake__meta">{t.intake_teams_pkg_saved.replace("{path}", pkgSaved)}</p>}
             <p className="intake__meta">{t.intake_teams_install_self}</p>
+            <p className="intake__meta">{t.intake_teams_pkg_reupload}</p>
             <p className="intake__meta">{t.intake_teams_install_admin}</p>
             <details className="intake__more">
               <summary>{t.intake_teams_admin_note_label}</summary>

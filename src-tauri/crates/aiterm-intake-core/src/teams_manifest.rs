@@ -25,7 +25,7 @@ pub fn build_package(app_id: &str, name_short: &str, name_full: &str, descriptio
     let manifest = serde_json::json!({
         "$schema": format!("https://developer.microsoft.com/en-us/json-schemas/teams/v{MANIFEST_VERSION}/MicrosoftTeams.schema.json"),
         "manifestVersion": MANIFEST_VERSION,
-        "version": "1.0.0",
+        "version": package_version(),
         "id": id,
         "developer": {
             "name": "AITerm",
@@ -51,6 +51,12 @@ pub fn build_package(app_id: &str, name_short: &str, name_full: &str, descriptio
         std::io::Write::write_all(&mut z, &bytes).map_err(|e| e.to_string())?;
     }
     Ok(z.finish().map_err(|e| e.to_string())?.into_inner())
+}
+
+/// 每次產生都比上一次大（`1.0.<epoch 分鐘>`）：Teams 用「更新」覆蓋已上傳的同 id 應用程式時，要求版本號變大。
+fn package_version() -> String {
+    let mins = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() / 60).unwrap_or(0);
+    format!("1.0.{mins}")
 }
 
 fn cut(s: &str, max: usize) -> String {
@@ -139,7 +145,9 @@ mod tests {
     fn the_manifest_names_the_bot_and_its_scopes() {
         let m = manifest(&build_package(&APP.to_uppercase(), "客服小幫手", "範例科技客服小幫手", "問問題").unwrap());
         assert_eq!(m["manifestVersion"], MANIFEST_VERSION);
-        assert_eq!(m["version"], "1.0.0");
+        let v = m["version"].as_str().unwrap();
+        let patch: u64 = v.strip_prefix("1.0.").expect("1.0.<n>").parse().expect("數字");
+        assert!(patch > 29_000_000, "用時間遞增，才能用「更新」覆蓋舊版：{v}");
         assert_eq!(m["id"], APP, "GUID 一律小寫");
         assert_eq!(m["bots"][0]["botId"], APP);
         assert_eq!(m["bots"][0]["scopes"], serde_json::json!(["personal", "team", "groupChat"]));
