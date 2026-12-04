@@ -361,3 +361,19 @@
 .intake__lc-step-body { flex: 1 1 auto; min-width: 0; }
 .intake__lc-step-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; margin-bottom: 4px; }
 .intake__lc-card--new { border-color: var(--accent, #a855f7); }
+
+/* Teams 機器人卡片：步驟之間拉開、步驟內統一垂直間距，區塊用分隔線與底框分組 */
+.intake__teams-card .intake__lc-steps { gap: 30px; margin-top: 14px; }
+.intake__teams-card .intake__lc-step { gap: 14px; }
+.intake__teams-card .intake__lc-mark { flex-basis: 26px; font-size: 15px; line-height: 26px; }
+.intake__teams-card .intake__lc-step-body { display: flex; flex-direction: column; gap: 12px; }
+.intake__teams-card .intake__lc-step-head { margin: 0; font-size: 15px; line-height: 26px; }
+.intake__teams-card .intake__lc-step-body > .intake__lc-step-head:not(:first-child) { margin-top: 8px; padding-top: 18px; border-top: 1px solid rgba(255, 255, 255, .08); }
+.intake__teams-card .intake__field { grid-template-columns: minmax(150px, 240px) minmax(0, 560px); row-gap: 6px; }
+.intake__teams-card .intake__field--inline { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.intake__teams-card .intake__meta, .intake__teams-card .intake__hint { margin: 0; line-height: 1.65; }
+.intake__teams-card .intake__meta + .intake__meta { margin-top: -4px; }
+.intake__teams-card code { display: inline-block; max-width: 100%; overflow-wrap: anywhere; padding: 3px 8px; border-radius: 6px; background: rgba(255, 255, 255, .06); }
+.intake__teams-card .intake__lc-step-body > p.intake__meta:has(> code) { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.intake__teams-card [role="group"].intake__meta { display: flex; flex-direction: column; gap: 4px; padding: 10px 14px; border: 1px solid rgba(255, 255, 255, .1); border-radius: 10px; background: rgba(255, 255, 255, .03); }
+.intake__teams-card .intake__more { margin-top: 2px; }

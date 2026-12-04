@@ -132,7 +132,7 @@ export function TeamsBotCard({ canEdit, onError }: { canEdit: boolean; onError: 
   }
 
   return (
-    <div className="intake__card intake__line-channel-card" role="group" aria-label={t.intake_teams_title}>
+    <div className="intake__card intake__line-channel-card intake__teams-card" role="group" aria-label={t.intake_teams_title}>
       <h5 className="intake__card-title">{t.intake_teams_title}</h5>
       <p className="intake__meta intake__hint">{t.intake_teams_intro}</p>
       {!canEdit && <p className="intake__meta intake__readonly" role="note">{t.intake_teams_readonly}</p>}
