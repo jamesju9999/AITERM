@@ -683,10 +683,10 @@ pub async fn intake_teams_forget_unknown(app: AppHandle, db: State<'_, IntakeDb>
 
 /// Teams 應用程式安裝包（zip 位元組；前端用存檔對話框存檔）。
 #[tauri::command]
-pub async fn intake_teams_manifest(db: State<'_, IntakeDb>, name_short: String, name_full: String, description: String, rs: State<'_, Arc<RemoteState>>) -> Result<Vec<u8>, String> {
-    remote_or!(rs, api => api.teams_manifest(&name_short, &name_full, &description));
+pub async fn intake_teams_manifest(db: State<'_, IntakeDb>, name_short: String, name_full: String, description: String, icon: Option<Vec<u8>>, rs: State<'_, Arc<RemoteState>>) -> Result<Vec<u8>, String> {
+    remote_or!(rs, api => api.teams_manifest(&name_short, &name_full, &description, icon.as_deref()));
     let g = config::load_global(&db.pool).await;
-    aiterm_intake_core::teams_manifest::build_package(&g.teams_app_id, &name_short, &name_full, &description)
+    aiterm_intake_core::teams_manifest::build_package(&g.teams_app_id, &name_short, &name_full, &description, icon.as_deref())
 }
 
 // ───────── Teams 頻道 → 知識庫定期同步（核心：aiterm_intake_core::teams_sync）─────────

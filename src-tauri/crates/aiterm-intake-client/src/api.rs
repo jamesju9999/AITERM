@@ -146,7 +146,20 @@ impl Api {
     }
 
     /// Teams 應用程式安裝包（zip 位元組）。
-    pub async fn teams_manifest(&self, name_short: &str, name_full: &str, description: &str) -> Result<Vec<u8>, ClientError> {
+    /// `icon`（PNG）有給才走 POST（圖示放 body）；沒給維持原本的 GET，舊版 server 也能用。
+    pub async fn teams_manifest(&self, name_short: &str, name_full: &str, description: &str, icon: Option<&[u8]>) -> Result<Vec<u8>, ClientError> {
+        if let Some(icon) = icon {
+            use base64::Engine;
+            let body = serde_json::json!({ "name_short": name_short, "name_full": name_full, "description": description, "icon_base64": base64::engine::general_purpose::STANDARD.encode(icon) });
+            let res = self.http.post(format!("{}/v1/teams/manifest", self.base)).bearer_auth(&self.token).json(&body).send().await.map_err(map_send_error)?;
+            return match res.status().as_u16() {
+                401 => Err(ClientError::Revoked),
+                403 => Err(ClientError::Forbidden),
+                400 => Err(ClientError::Server(res.text().await.unwrap_or_default())),
+                s if !(200..300).contains(&s) => Err(ClientError::Server(format!("HTTP {s}"))),
+                _ => res.bytes().await.map(|b| b.to_vec()).map_err(|e| ClientError::Offline(e.to_string())),
+            };
+        }
         self.download(&format!("/v1/teams/manifest?name_short={}&name_full={}&description={}", enc(name_short), enc(name_full), enc(description))).await
     }
 

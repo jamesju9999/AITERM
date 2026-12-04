@@ -42,6 +42,7 @@ export function TeamsBotCard({ canEdit, onError }: { canEdit: boolean; onError: 
   const [pkgName, setPkgName] = useState(t.intake_teams_pkg_default_name);
   const [pkgDesc, setPkgDesc] = useState(t.intake_teams_pkg_default_desc);
   const [pkgSaved, setPkgSaved] = useState<string | null>(null);
+  const [pkgIcon, setPkgIcon] = useState<{ name: string; bytes: Uint8Array } | null>(null);
 
   // 輸入框以後端存的值為準（secret 例外：永遠不回填）。
   const apply = useCallback((s: IntakeTeamsStatus) => {
@@ -93,11 +94,23 @@ export function TeamsBotCard({ canEdit, onError }: { canEdit: boolean; onError: 
     }
   }
 
+  async function pickIcon(file: File | undefined) {
+    if (!file) return;
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const isPng = bytes.length > 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
+    if (!isPng) {
+      onError(t.intake_teams_pkg_icon_not_png);
+      return;
+    }
+    onError(null);
+    setPkgIcon({ name: file.name, bytes });
+  }
+
   async function buildPackage() {
     setPkgSaved(null);
     try {
       const name = pkgName.trim() || t.intake_teams_pkg_default_name;
-      const bytes = await intakeTeamsManifest(name, name, pkgDesc.trim() || t.intake_teams_pkg_default_desc);
+      const bytes = await intakeTeamsManifest(name, name, pkgDesc.trim() || t.intake_teams_pkg_default_desc, pkgIcon?.bytes ?? null);
       // 連 server 時 zip 由 server 產生後傳回本機，一樣存到使用者選的本機位置。
       const path = await save({ defaultPath: "aiterm-teams-app.zip", filters: [{ name: "Zip", extensions: ["zip"] }] });
       if (!path) return;
@@ -222,6 +235,23 @@ export function TeamsBotCard({ canEdit, onError }: { canEdit: boolean; onError: 
               {t.intake_teams_pkg_desc}
               <input value={pkgDesc} maxLength={80} disabled={!canEdit} onChange={(e) => setPkgDesc(e.target.value)} />
             </label>
+            <div className="intake__field">
+              {t.intake_teams_pkg_icon}
+              <div className="intake__field--inline">
+                <label className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" aria-disabled={!canEdit}>
+                  {t.intake_teams_pkg_icon_pick}
+                  <input type="file" accept="image/png" hidden disabled={!canEdit} aria-label={t.intake_teams_pkg_icon_pick}
+                    onChange={(e) => { void pickIcon(e.target.files?.[0]); e.target.value = ""; }} />
+                </label>
+                <span className="intake__meta">{pkgIcon?.name ?? t.intake_teams_pkg_icon_default}</span>
+                {pkgIcon && (
+                  <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => setPkgIcon(null)}>
+                    {t.intake_teams_pkg_icon_clear}
+                  </button>
+                )}
+              </div>
+              <p className="intake__meta intake__hint">{t.intake_teams_pkg_icon_hint}</p>
+            </div>
             <div className="intake__field intake__field--inline">
               <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" disabled={!canEdit || !st?.app_id} onClick={() => void buildPackage()}>
                 {t.intake_teams_pkg_btn}

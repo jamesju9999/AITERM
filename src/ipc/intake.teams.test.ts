@@ -42,8 +42,14 @@ describe("intake Teams ipc", () => {
   it("安裝包把後端回傳的位元組陣列轉成 Uint8Array", async () => {
     invoke.mockResolvedValue([80, 75, 3, 4]);
     const bytes = await intakeTeamsManifest("客服小幫手", "", "問問題");
-    expect(invoke).toHaveBeenCalledWith("intake_teams_manifest", { nameShort: "客服小幫手", nameFull: "", description: "問問題" });
+    expect(invoke).toHaveBeenCalledWith("intake_teams_manifest", { nameShort: "客服小幫手", nameFull: "", description: "問問題", icon: null });
     expect(bytes).toBeInstanceOf(Uint8Array);
     expect(Array.from(bytes)).toEqual([80, 75, 3, 4]);
+  });
+
+  it("自訂圖示以位元組陣列傳給後端", async () => {
+    invoke.mockResolvedValue([80, 75]);
+    await intakeTeamsManifest("a", "a", "d", new Uint8Array([137, 80, 78, 71]));
+    expect(invoke).toHaveBeenCalledWith("intake_teams_manifest", { nameShort: "a", nameFull: "a", description: "d", icon: [137, 80, 78, 71] });
   });
 });

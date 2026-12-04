@@ -168,10 +168,39 @@ describe("TeamsBotCard", () => {
     await waitFor(() => expect(btn).not.toBeDisabled());
     fireEvent.change(screen.getByLabelText(t.intake_teams_pkg_name), { target: { value: "客服小幫手" } });
     fireEvent.click(btn);
-    await waitFor(() => expect(ipc.intakeTeamsManifest).toHaveBeenCalledWith("客服小幫手", "客服小幫手", t.intake_teams_pkg_default_desc));
+    await waitFor(() => expect(ipc.intakeTeamsManifest).toHaveBeenCalledWith("客服小幫手", "客服小幫手", t.intake_teams_pkg_default_desc, null));
     expect(saveDialog).toHaveBeenCalledWith(expect.objectContaining({ filters: [expect.objectContaining({ extensions: ["zip"] })] }));
     await waitFor(() => expect(writeBinaryFile).toHaveBeenCalledWith("/Users/me/Downloads/aiterm-teams.zip", zip));
     expect(await screen.findByText(new RegExp("aiterm-teams\\.zip"))).toBeInTheDocument();
+  });
+
+  it("sends a chosen PNG icon with the package, and can go back to the default", async () => {
+    vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
+    vi.mocked(ipc.intakeTeamsManifest).mockResolvedValue(new Uint8Array([1]));
+    saveDialog.mockResolvedValue(null);
+    wrap();
+    const btn = await screen.findByRole("button", { name: t.intake_teams_pkg_btn });
+    await waitFor(() => expect(btn).not.toBeDisabled());
+    const png = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1])], "logo.png", { type: "image/png" });
+    fireEvent.change(screen.getByLabelText(t.intake_teams_pkg_icon_pick), { target: { files: [png] } });
+    expect(await screen.findByText("logo.png")).toBeInTheDocument();
+    fireEvent.click(btn);
+    await waitFor(() => expect(ipc.intakeTeamsManifest).toHaveBeenCalled());
+    const icon = vi.mocked(ipc.intakeTeamsManifest).mock.calls[0][3] as Uint8Array;
+    expect(Array.from(icon.slice(0, 4))).toEqual([0x89, 0x50, 0x4e, 0x47]);
+    fireEvent.click(screen.getByRole("button", { name: t.intake_teams_pkg_icon_clear }));
+    expect(screen.getByText(t.intake_teams_pkg_icon_default)).toBeInTheDocument();
+  });
+
+  it("refuses a non-PNG icon right away with a message", async () => {
+    vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
+    const onError = vi.fn();
+    render(<LocaleProvider><TeamsBotCard canEdit onError={onError} /></LocaleProvider>);
+    await screen.findByRole("button", { name: t.intake_teams_pkg_btn });
+    const jpg = new File([new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0, 0, 0])], "logo.jpg", { type: "image/jpeg" });
+    fireEvent.change(screen.getByLabelText(t.intake_teams_pkg_icon_pick), { target: { files: [jpg] } });
+    await waitFor(() => expect(onError).toHaveBeenCalledWith(t.intake_teams_pkg_icon_not_png));
+    expect(screen.getByText(t.intake_teams_pkg_icon_default)).toBeInTheDocument();
   });
 
   it("does not write anything when the save dialog is cancelled", async () => {

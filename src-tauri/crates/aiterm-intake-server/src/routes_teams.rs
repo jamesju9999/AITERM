@@ -81,7 +81,35 @@ struct ManifestQuery {
 /// 安裝包（zip）。內容只有 App ID 與名稱，沒有任何祕密。
 async fn manifest(State(st): St, Query(q): Query<ManifestQuery>) -> Response {
     let g = config::load_global(&st.pools.intake).await;
-    match teams_manifest::build_package(&g.teams_app_id, &q.name_short, &q.name_full, &q.description) {
+    match teams_manifest::build_package(&g.teams_app_id, &q.name_short, &q.name_full, &q.description, None) {
+        Ok(bytes) => ([(header::CONTENT_TYPE, "application/zip"), (header::CONTENT_DISPOSITION, "attachment; filename=\"aiterm-teams-app.zip\"")], bytes).into_response(),
+        Err(e) => bad(&e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ManifestBody {
+    #[serde(default)]
+    name_short: String,
+    #[serde(default)]
+    name_full: String,
+    #[serde(default)]
+    description: String,
+    /// 自訂圖示（PNG 位元組的 base64）。
+    #[serde(default)]
+    icon_base64: Option<String>,
+}
+
+/// 帶自訂圖示的安裝包（圖示走 body，不放網址）。
+async fn manifest_with_icon(State(st): St, Json(b): Json<ManifestBody>) -> Response {
+    use base64::Engine;
+    let icon = match b.icon_base64.as_deref().filter(|s| !s.is_empty()).map(|s| base64::engine::general_purpose::STANDARD.decode(s)) {
+        Some(Ok(v)) => Some(v),
+        Some(Err(_)) => return bad("圖示資料不是合法的 base64"),
+        None => None,
+    };
+    let g = config::load_global(&st.pools.intake).await;
+    match teams_manifest::build_package(&g.teams_app_id, &b.name_short, &b.name_full, &b.description, icon.as_deref()) {
         Ok(bytes) => ([(header::CONTENT_TYPE, "application/zip"), (header::CONTENT_DISPOSITION, "attachment; filename=\"aiterm-teams-app.zip\"")], bytes).into_response(),
         Err(e) => bad(&e),
     }
@@ -94,5 +122,5 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/v1/teams/test", post(test))
         .route("/v1/teams/unknown", get(unknown))
         .route("/v1/teams/unknown/{address}", delete(forget_unknown))
-        .route("/v1/teams/manifest", get(manifest))
+        .route("/v1/teams/manifest", get(manifest).post(manifest_with_icon).layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)))
 }

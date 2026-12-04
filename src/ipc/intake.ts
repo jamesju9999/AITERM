@@ -322,9 +322,9 @@ export const intakeTeamsClearCredentials = () => invoke<void>("intake_teams_clea
 export const intakeTeamsTest = () => invoke<{ ok: boolean; message: string }>("intake_teams_test");
 export const intakeTeamsUnknown = () => invoke<IntakeTeamsUnknown[]>("intake_teams_unknown");
 export const intakeTeamsForgetUnknown = (address: string) => invoke<boolean>("intake_teams_forget_unknown", { address });
-/** Teams 應用程式安裝包（zip）。 */
-export const intakeTeamsManifest = async (nameShort: string, nameFull: string, description: string) =>
-  new Uint8Array(await invoke<number[]>("intake_teams_manifest", { nameShort, nameFull, description }));
+/** Teams 應用程式安裝包（zip）。`icon`：自訂圖示（PNG 位元組），沒給用預設純色圖。 */
+export const intakeTeamsManifest = async (nameShort: string, nameFull: string, description: string, icon?: Uint8Array | null) =>
+  new Uint8Array(await invoke<number[]>("intake_teams_manifest", { nameShort, nameFull, description, icon: icon ? Array.from(icon) : null }));
 // ───────── Teams 頻道 → 知識庫定期同步（型別對應 aiterm_intake_core::teams_sync）─────────
 // 本機：refresh token 存系統鑰匙圈、輸出在 App data 的 teams-kb；連 server 時操作 server 的同步（管理員才能改）。
 

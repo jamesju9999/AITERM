@@ -235,9 +235,29 @@ async fn strangers_are_listed_for_review_and_only_admins_manage_credentials() {
 async fn the_install_package_can_be_downloaded_by_members() {
     let f = teams_server("internal").await;
     let member = f.srv.paired("小明", Role::Member).await;
-    let zip = member.teams_manifest("客服小幫手", "", "問問題").await.unwrap();
+    let zip = member.teams_manifest("客服小幫手", "", "問問題", None).await.unwrap();
     assert_eq!(&zip[..2], b"PK");
     let text = String::from_utf8_lossy(&zip);
     assert!(text.contains(APP) && text.contains("客服小幫手"), "manifest 用設定的 App ID 與名稱（stored zip 可直接看到內容）");
     assert!(!text.contains(BOT_SECRET));
+}
+
+#[tokio::test]
+async fn a_custom_icon_travels_in_the_body_and_a_bad_one_is_refused_with_the_reason() {
+    let f = teams_server("internal").await;
+    let member = f.srv.paired("小明", Role::Member).await;
+    // 64x64 純綠 PNG（有圖樣的預設圖示 vs 純綠，兩份 zip 必不同）
+    let mut png_bytes = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut png_bytes, 64, 64);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().unwrap().write_image_data(&[0u8, 200, 0, 255].repeat(64 * 64)).unwrap();
+    }
+    let with_icon = member.teams_manifest("客服小幫手", "", "問問題", Some(&png_bytes)).await.unwrap();
+    let without = member.teams_manifest("客服小幫手", "", "問問題", None).await.unwrap();
+    assert_eq!(&with_icon[..2], b"PK");
+    assert_ne!(with_icon, without, "自訂圖示讓 color.png 不同");
+    let err = member.teams_manifest("客服小幫手", "", "問問題", Some(b"not a png")).await.unwrap_err().to_string();
+    assert!(err.contains("PNG"), "{err}");
 }
