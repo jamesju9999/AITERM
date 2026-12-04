@@ -159,8 +159,10 @@ fn custom_icons(bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
 fn brightness_outline(src: &Rgba) -> Result<Vec<u8>, String> {
     const LO: f32 = 90.0;
     const HI: f32 = 165.0;
-    let small = square_resize(src, 32);
-    let px: Vec<u8> = small
+    const BIG: u32 = 128;
+    // 先在大圖上做剪影，量出圖形範圍，裁成正方形放大填滿，左側欄才不會顯得太小。
+    let big = square_resize(src, BIG);
+    let px: Vec<u8> = big
         .chunks(4)
         .flat_map(|p| {
             let lum = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
@@ -168,7 +170,29 @@ fn brightness_outline(src: &Rgba) -> Result<Vec<u8>, String> {
             [255, 255, 255, (p[3] as f32 * t).round() as u8]
         })
         .collect();
-    encode_png(32, 32, &px)
+    let (mut x0, mut y0, mut x1, mut y1) = (BIG, BIG, 0, 0);
+    for y in 0..BIG {
+        for x in 0..BIG {
+            if px[((y * BIG + x) * 4 + 3) as usize] > 60 {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x + 1);
+                y1 = y1.max(y + 1);
+            }
+        }
+    }
+    if x1 <= x0 || y1 <= y0 {
+        return encode_png(32, 32, &square_resize(&Rgba { w: BIG, h: BIG, px }, 32));
+    }
+    let side = ((x1 - x0).max(y1 - y0) + 4).min(BIG);
+    let cx = ((x0 + x1) / 2).saturating_sub(side / 2).min(BIG - side);
+    let cy = ((y0 + y1) / 2).saturating_sub(side / 2).min(BIG - side);
+    let mut crop = Vec::with_capacity((side * side * 4) as usize);
+    for y in cy..cy + side {
+        let i = ((y * BIG + cx) * 4) as usize;
+        crop.extend_from_slice(&px[i..i + (side * 4) as usize]);
+    }
+    encode_png(32, 32, &square_resize(&Rgba { w: side, h: side, px: crop }, 32))
 }
 
 fn cut(s: &str, max: usize) -> String {
