@@ -32,11 +32,20 @@ fn group_text(group: &str, id: &str, text: &str, mention: bool, age_secs: i64) -
 }
 
 async fn post_hook(port: u16, body: &str, sig: Option<&str>) -> u16 {
-    let mut req = reqwest::Client::new().post(format!("http://127.0.0.1:{port}/line/webhook")).body(body.to_string());
-    if let Some(s) = sig {
-        req = req.header("x-line-signature", s);
+    // 監聽是設定存下之後非同步起來的：慢的機器上第一次連線可能連不上，重試到起來為止（只重試連線失敗）。
+    let mut last = None;
+    for _ in 0..100 {
+        let mut req = reqwest::Client::new().post(format!("http://127.0.0.1:{port}/line/webhook")).body(body.to_string());
+        if let Some(s) = sig {
+            req = req.header("x-line-signature", s);
+        }
+        match req.send().await {
+            Ok(r) => return r.status().as_u16(),
+            Err(e) => last = Some(e),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    req.send().await.unwrap().status().as_u16()
+    panic!("連不上 LINE webhook 埠 {port}：{:?}", last);
 }
 
 /// 起一台已設好 LINE 的 server，回傳（server、管理員 Client、專案 id、webhook 埠）。
