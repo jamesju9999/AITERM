@@ -80,7 +80,10 @@ describe("TeamsSyncCard", () => {
     const pending = login({ state: "pending", user_code: "ABCD-EFGH", verification_uri: "https://microsoft.com/devicelogin", expires_at: Math.floor(Date.now() / 1000) + 900 });
     vi.mocked(ipc.intakeTeamsSyncLoginStatus).mockResolvedValue(pending);
     wrap();
-    fireEvent.click(await screen.findByRole("button", { name: t.intake_tsync_login_btn }));
+    // 狀態還沒載入前登入鈕是 disabled，這時點下去什麼都不會發生（慢的機器上會踩到），要等它可按。
+    const loginBtn = await screen.findByRole("button", { name: t.intake_tsync_login_btn });
+    await waitFor(() => expect(loginBtn).toBeEnabled());
+    fireEvent.click(loginBtn);
     // 狀態框一開始就在（顯示「尚未登入」）；代碼要等登入開始的非同步結果進來才有，慢的機器上不能同步斷言。
     await screen.findByText("ABCD-EFGH");
     const box = await screen.findByRole("status", { name: t.intake_tsync_login_status });
