@@ -627,7 +627,8 @@ describe("IntakeView", () => {
     vi.mocked(ipc.intakeList).mockImplementation((pid) => Promise.resolve(pid === "p2" ? [item({ id: "9", subject: "二號專案的題目", project_id: "p2" })] : [item({})]));
     wrap();
     await screen.findByText("壞掉了");
-    expect(ipc.intakeList).toHaveBeenCalledWith("p1", undefined);
+    // 專案清單還沒載入時會先用空 id 讀一次（畫面也會先出現同一筆），專案載入後才用 p1：要等，不能同步斷言。
+    await waitFor(() => expect(ipc.intakeList).toHaveBeenCalledWith("p1", undefined));
     fireEvent.change(screen.getByLabelText(t.intake_project_label), { target: { value: "p2" } });
     expect(await screen.findByText("二號專案的題目")).toBeInTheDocument();
     expect(screen.queryByText("壞掉了")).toBeNull();
