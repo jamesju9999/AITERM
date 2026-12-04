@@ -41,11 +41,20 @@ fn activity(id: &str, from: &str, service_url: &str) -> String {
 }
 
 async fn post_teams(port: u16, auth: Option<&str>, body: &str) -> u16 {
-    let mut req = reqwest::Client::new().post(format!("http://127.0.0.1:{port}/teams/messages")).header("content-type", "application/json").body(body.to_string());
-    if let Some(a) = auth {
-        req = req.header("authorization", a);
+    // 監聽是設定存下之後非同步起來的：連不上就重試（只重試連線失敗，HTTP 狀態照實回傳）。
+    let mut last = None;
+    for _ in 0..100 {
+        let mut req = reqwest::Client::new().post(format!("http://127.0.0.1:{port}/teams/messages")).header("content-type", "application/json").body(body.to_string());
+        if let Some(a) = auth {
+            req = req.header("authorization", a);
+        }
+        match req.send().await {
+            Ok(r) => return r.status().as_u16(),
+            Err(e) => last = Some(e),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    req.send().await.unwrap().status().as_u16()
+    panic!("連不上 Teams 監聽埠 {port}：{:?}", last);
 }
 
 struct Fx {
@@ -123,7 +132,15 @@ async fn line_and_teams_share_one_port() {
     let mut cfg: Config = serde_json::from_value(f.admin.request(Method::GET, &format!("/v1/projects/{}/config", f.pid), None).await.unwrap()["config"].clone()).unwrap();
     cfg.line_enabled = true;
     f.admin.request(Method::PUT, &format!("/v1/projects/{}/config", f.pid), Some(json!({"config": cfg, "telegram_default": false}))).await.unwrap();
-    let line = reqwest::Client::new().post(format!("http://127.0.0.1:{}/line/webhook", f.port)).body("{}").send().await.unwrap().status().as_u16();
+    // 監聽是設定存下之後非同步起來的：慢的機器上第一次連線可能還連不上，重試到起來為止。
+    let mut line = 0;
+    for _ in 0..100 {
+        if let Ok(r) = reqwest::Client::new().post(format!("http://127.0.0.1:{}/line/webhook", f.port)).body("{}").send().await {
+            line = r.status().as_u16();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     assert_eq!(line, 401, "LINE 路徑在同一埠（沒簽章被拒）");
     let svc = f.ms.uri();
     assert_eq!(post_teams(f.port, Some(&bearer(KEY_A, &svc)), &activity("m1", AAD, &svc)).await, 200, "Teams 路徑也在同一埠");
