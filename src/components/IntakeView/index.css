@@ -67,6 +67,11 @@
 .intake__field--row > span { width: 190px; flex: none; }
 .intake__field--inline { display: flex; flex-wrap: wrap; gap: 8px; }
 .intake__field--inline > input { width: 280px; max-width: none; }
+.intake__teams-icon { display: flex; align-items: flex-start; gap: 14px; padding: 10px 12px; border: 1px solid var(--border, rgba(255,255,255,.12)); border-radius: 10px; }
+.intake__teams-icon-preview { flex: none; width: 72px; height: 72px; object-fit: contain; border-radius: 16px; background: rgba(255,255,255,.06); }
+.intake__teams-icon-body { display: flex; flex-direction: column; gap: 6px; min-width: 0; flex: 1; font-size: 13px; }
+.intake__teams-icon-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.intake__settings .intake__teams-icon .intake__meta, .intake__settings .intake__teams-icon .intake__hint { margin: 0; }
 .intake__field > label { display: inline-flex; align-items: center; gap: 6px; }
 .intake__settings input:not([type="checkbox"]), .intake__settings select { min-width: 0; max-width: 320px; padding: 6px 10px; font: inherit; color: inherit; background: var(--bg-primary, #0a0b14); border: 1px solid var(--border, #333); border-radius: 6px; }
 .intake__settings input[type="checkbox"] { accent-color: var(--accent, #a855f7); }

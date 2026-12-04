@@ -11,6 +11,7 @@ import {
 } from "../../ipc/intake";
 import { writeBinaryFile } from "../../ipc/fs";
 import { openUrl } from "../../ipc/shell";
+import appIcon from "../../assets/icon.png";
 
 // 官方入口：Developer Portal 的 Bot 管理頁，以及 Teams Bot 的官方文件。
 const PORTAL_URL = "https://dev.teams.microsoft.com/bots";
@@ -29,6 +30,13 @@ function teamsEndpoint(publicUrl: string): string {
  * Teams 機器人的全域設定卡（三個步驟）。本機與連 server 時共用：IPC 命令在桌面端自己分流到 server，
  * 所以這裡只需要知道「能不能改」（server 的成員是唯讀，只有管理員能改）。
  */
+/** 選到的 PNG 直接做成 data URL 預覽（上限 2 MB，不必管 object URL 的釋放）。 */
+function pngDataUrl(bytes: Uint8Array): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return `data:image/png;base64,${btoa(bin)}`;
+}
+
 export function TeamsBotCard({ canEdit, onError }: { canEdit: boolean; onError: (m: string | null) => void }) {
   const { t } = useLocale();
   const [st, setSt] = useState<IntakeTeamsStatus | null>(null);
@@ -42,7 +50,8 @@ export function TeamsBotCard({ canEdit, onError }: { canEdit: boolean; onError: 
   const [pkgName, setPkgName] = useState(t.intake_teams_pkg_default_name);
   const [pkgDesc, setPkgDesc] = useState(t.intake_teams_pkg_default_desc);
   const [pkgSaved, setPkgSaved] = useState<string | null>(null);
-  const [pkgIcon, setPkgIcon] = useState<{ name: string; bytes: Uint8Array } | null>(null);
+  const [pkgIcon, setPkgIcon] = useState<{ name: string; bytes: Uint8Array; url: string } | null>(null);
+  const iconPreview = pkgIcon?.url ?? appIcon;
 
   // 輸入框以後端存的值為準（secret 例外：永遠不回填）。
   const apply = useCallback((s: IntakeTeamsStatus) => {
@@ -103,7 +112,7 @@ export function TeamsBotCard({ canEdit, onError }: { canEdit: boolean; onError: 
       return;
     }
     onError(null);
-    setPkgIcon({ name: file.name, bytes });
+    setPkgIcon({ name: file.name, bytes, url: pngDataUrl(bytes) });
   }
 
   async function buildPackage() {
@@ -235,22 +244,25 @@ export function TeamsBotCard({ canEdit, onError }: { canEdit: boolean; onError: 
               {t.intake_teams_pkg_desc}
               <input value={pkgDesc} maxLength={80} disabled={!canEdit} onChange={(e) => setPkgDesc(e.target.value)} />
             </label>
-            <div className="intake__field">
-              {t.intake_teams_pkg_icon}
-              <div className="intake__field--inline">
-                <label className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" aria-disabled={!canEdit}>
-                  {t.intake_teams_pkg_icon_pick}
-                  <input type="file" accept="image/png" hidden disabled={!canEdit} aria-label={t.intake_teams_pkg_icon_pick}
-                    onChange={(e) => { void pickIcon(e.target.files?.[0]); e.target.value = ""; }} />
-                </label>
-                <span className="intake__meta">{pkgIcon?.name ?? t.intake_teams_pkg_icon_default}</span>
-                {pkgIcon && (
-                  <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => setPkgIcon(null)}>
-                    {t.intake_teams_pkg_icon_clear}
-                  </button>
-                )}
+            <div className="intake__teams-icon" role="group" aria-label={t.intake_teams_pkg_icon}>
+              <img className="intake__teams-icon-preview" src={iconPreview} alt={t.intake_teams_pkg_icon_preview_alt} width={72} height={72} />
+              <div className="intake__teams-icon-body">
+                <strong>{t.intake_teams_pkg_icon}</strong>
+                <div className="intake__teams-icon-actions">
+                  <label className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" aria-disabled={!canEdit}>
+                    {t.intake_teams_pkg_icon_pick}
+                    <input type="file" accept="image/png" hidden disabled={!canEdit} aria-label={t.intake_teams_pkg_icon_pick}
+                      onChange={(e) => { void pickIcon(e.target.files?.[0]); e.target.value = ""; }} />
+                  </label>
+                  {pkgIcon && (
+                    <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => setPkgIcon(null)}>
+                      {t.intake_teams_pkg_icon_clear}
+                    </button>
+                  )}
+                  <span className="intake__meta">{pkgIcon?.name ?? t.intake_teams_pkg_icon_default}</span>
+                </div>
+                <p className="intake__meta intake__hint">{t.intake_teams_pkg_icon_hint}</p>
               </div>
-              <p className="intake__meta intake__hint">{t.intake_teams_pkg_icon_hint}</p>
             </div>
             <div className="intake__field intake__field--inline">
               <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" disabled={!canEdit || !st?.app_id} onClick={() => void buildPackage()}>

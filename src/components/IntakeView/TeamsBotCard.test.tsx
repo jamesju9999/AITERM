@@ -182,14 +182,19 @@ describe("TeamsBotCard", () => {
     const btn = await screen.findByRole("button", { name: t.intake_teams_pkg_btn });
     await waitFor(() => expect(btn).not.toBeDisabled());
     const png = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1])], "logo.png", { type: "image/png" });
+    const preview = screen.getByAltText(t.intake_teams_pkg_icon_preview_alt) as HTMLImageElement;
+    const defaultSrc = preview.src;
+    expect(defaultSrc).not.toMatch(/^data:/);
     fireEvent.change(screen.getByLabelText(t.intake_teams_pkg_icon_pick), { target: { files: [png] } });
     expect(await screen.findByText("logo.png")).toBeInTheDocument();
+    expect(preview.src).toMatch(/^data:image\/png;base64,/);
     fireEvent.click(btn);
     await waitFor(() => expect(ipc.intakeTeamsManifest).toHaveBeenCalled());
     const icon = vi.mocked(ipc.intakeTeamsManifest).mock.calls[0][3] as Uint8Array;
     expect(Array.from(icon.slice(0, 4))).toEqual([0x89, 0x50, 0x4e, 0x47]);
     fireEvent.click(screen.getByRole("button", { name: t.intake_teams_pkg_icon_clear }));
     expect(screen.getByText(t.intake_teams_pkg_icon_default)).toBeInTheDocument();
+    expect(preview.src).toBe(defaultSrc);
   });
 
   it("refuses a non-PNG icon right away with a message", async () => {
