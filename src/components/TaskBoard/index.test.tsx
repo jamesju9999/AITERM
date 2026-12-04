@@ -118,8 +118,9 @@ describe("ProjectBoard", () => {
     view();
     const planning = await screen.findByTestId("column-planning");
     const running = screen.getByTestId("column-running");
-    expect(within(planning).getByText("PlanCard")).toBeInTheDocument();
-    expect(within(running).getByText("RunCard")).toBeInTheDocument();
+    // 欄位一開始就在，卡片要等清單載入後才出現；慢的機器上不能同步斷言。
+    expect(await within(planning).findByText("PlanCard")).toBeInTheDocument();
+    expect(await within(running).findByText("RunCard")).toBeInTheDocument();
   });
 
   it("re-fetches when tasks-updated fires", async () => {
