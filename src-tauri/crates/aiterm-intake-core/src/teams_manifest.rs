@@ -50,8 +50,9 @@ pub fn build_package(app_id: &str, name_short: &str, name_full: &str, descriptio
     });
     let (outline, color) = match icon {
         Some(bytes) => custom_icons(bytes)?,
-        // 預設：AITerm 的 App 圖示當彩色圖；外框圖示維持白框（把圓角方塊整個塗白只會是一塊白色）。
-        None => (outline_png()?, custom_icons(DEFAULT_ICON)?.1),
+        // 預設：AITerm 的 App 圖示當彩色圖；外框圖示取圖中偏亮的圖樣（大腦與資料庫）當白色剪影，
+        // 深色底變透明——Teams 左側欄顯示的就是這張，用空白框會看不出是什麼。
+        None => (brightness_outline(&decode_png(DEFAULT_ICON)?)?, custom_icons(DEFAULT_ICON)?.1),
     };
     let json = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
     let files: [(&str, Vec<u8>); 3] = [("manifest.json", json), ("outline.png", outline), ("color.png", color)];
@@ -152,6 +153,22 @@ fn custom_icons(bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
         outline_png()?
     };
     Ok((outline, color))
+}
+
+/// 依亮度做白色剪影：亮的留下、深色底透明（只用在內建的 AITerm 圖示；任意自訂圖示的亮暗不可預期）。
+fn brightness_outline(src: &Rgba) -> Result<Vec<u8>, String> {
+    const LO: f32 = 90.0;
+    const HI: f32 = 165.0;
+    let small = square_resize(src, 32);
+    let px: Vec<u8> = small
+        .chunks(4)
+        .flat_map(|p| {
+            let lum = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+            let t = ((lum - LO) / (HI - LO)).clamp(0.0, 1.0);
+            [255, 255, 255, (p[3] as f32 * t).round() as u8]
+        })
+        .collect();
+    encode_png(32, 32, &px)
 }
 
 fn cut(s: &str, max: usize) -> String {
@@ -256,10 +273,8 @@ mod tests {
         let files = unzip(&build_package(APP, "", "", "", None).unwrap());
         let (w, h, outline) = png_info(&files["outline.png"]);
         assert_eq!((w, h), (32, 32));
-        // RGBA：左上角是白框（不透明白），正中央透明
-        assert_eq!(&outline[0..4], &[255, 255, 255, 255]);
-        let center = ((16 * 32 + 16) * 4) as usize;
-        assert_eq!(outline[center + 3], 0, "中央透明");
+        // Teams 規定外框圖示只能是白色與透明（剪影的形狀由另一個測試檢查）。
+        assert!(outline.chunks(4).all(|p| p[3] == 0 || p[..3] == [255, 255, 255]));
         let (w, h, color) = png_info(&files["color.png"]);
         assert_eq!((w, h), (192, 192));
         // 預設是 AITerm 的 App 圖示：不是純色，而且圓角外是透明的。
@@ -331,8 +346,21 @@ mod tests {
         // 整張不透明的圖直接當剪影會變成一整塊白方塊，所以外框圖示維持預設的白框。
         let icon = make_png(100, 100, |_, _| [10, 20, 30, 255]);
         let files = unzip(&build_package(APP, "", "", "", Some(&icon)).unwrap());
-        let default = unzip(&build_package(APP, "", "", "", None).unwrap());
-        assert_eq!(files["outline.png"], default["outline.png"]);
+        assert_eq!(files["outline.png"], outline_png().unwrap());
+    }
+
+    #[test]
+    fn the_default_outline_is_a_white_silhouette_of_the_aiterm_icon_not_an_empty_frame() {
+        let files = unzip(&build_package(APP, "", "", "", None).unwrap());
+        let o = &files["outline.png"];
+        assert_ne!(o, &outline_png().unwrap(), "不是空白框");
+        let (w, h, buf) = png_info(o);
+        assert_eq!((w, h), (32, 32));
+        assert!(buf.chunks(4).all(|p| p[3] == 0 || p[..3] == [255, 255, 255]), "只有白色與透明");
+        let lit = buf.chunks(4).filter(|p| p[3] > 128).count();
+        assert!((40..=500).contains(&lit), "有圖樣但不是一整塊：{lit}");
+        assert_eq!(pixel(o, 0, 0)[3], 0, "圓角外透明");
+        assert!(pixel(o, 16, 9)[3] > 128, "上方大腦處是亮的");
     }
 
     #[test]
