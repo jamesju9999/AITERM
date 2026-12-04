@@ -5,6 +5,7 @@
 ## 桌面版（CHANGELOG.md 新段落草稿）
 
 ### 新增
+- **Teams 應用程式包可換圖示**：產生安裝包時可選自己的 PNG 圖示（會自動置中裁成正方形並縮放），沒選就用 AITerm 圖示；每次產生的版本號自動遞增，重新上傳可直接用 Teams 的「更新」。
 - **Teams 當收訊管道（機器人）**：同事在 Teams 頻道 @機器人，或私訊機器人，就會進問題收集並由 AI 處理、回到同一個對話。設定頁新增「Teams」分頁：三步驟建立機器人、填 App ID／租戶／密鑰／公開網址、產生 Teams 應用程式包（.zip）。未知寄件者可一鍵加入白名單。
 - **Teams 定期同步**：設定頁「Teams 同步」可用裝置代碼登入，選頻道、設間隔（預設 6 小時、最短 15 分鐘），定期把頻道內容同步成 Markdown，再一鍵加入專案參考資料夾。連到 server 時改由 server 同步。
 
@@ -21,4 +22,4 @@
 - 祕密檔改為先寫暫存檔再改名（原子寫入）。
 
 ## 未實機驗證清單
-（已實機驗證：私訊收訊→白名單→開題→AI→回覆、單租戶入站 JWT、ngrok 固定網域、manifest 1.25＋tier1。）尚未驗證：頻道 @Bot、群組、頻道 `aadObjectId`、replyChains 與 activities 落點、程式輸出的 Stored 格式 zip 是否被 Teams 接受、裝置代碼登入（同意畫面、refresh token、被組織政策擋下的實際錯誤）、`slow_down`、真實鑰匙圈三平台、設定畫面實際排版。
+（已實機驗證：私訊與頻道 @Bot 收訊→白名單→開題→AI→回覆、單租戶入站 JWT、ngrok 固定網域、manifest 1.25＋tier1、自訂圖示與預設 AITerm 圖示、重新上傳要用「更新」。）尚未驗證：群組聊天、頻道 `aadObjectId` 細節、replyChains 與 activities 落點、程式輸出的 Stored 格式 zip 是否被 Teams 接受、裝置代碼登入（同意畫面、refresh token、被組織政策擋下的實際錯誤）、`slow_down`、真實鑰匙圈三平台、設定畫面實際排版。
