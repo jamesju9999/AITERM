@@ -3,6 +3,12 @@
 `aiterm-intake-server` 的更新項目，發版時由 `.github/workflows/release-intake-server.yml`
 放進 GitHub Release。寫給使用者看，只寫實際驗證過的行為。
 
+## v0.11.1
+
+**補發 0.11.0：Linux x64 版本當時沒能打包出來**
+
+- 功能與 0.11.0 完全相同（Teams 機器人收訊與定期同步），沒有行為上的變更。0.11.0 發佈時 Linux x64 的自動檢查沒通過，所以那個版本缺少 Linux x64 的檔案；這一版補齊全部平台。**請改用 0.11.1，不要用 0.11.0。**
+
 ## v0.11.0
 
 **Server 可以接 Teams 機器人收訊，也能定期把 Teams 頻道同步成知識庫文件**
