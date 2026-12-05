@@ -137,15 +137,23 @@ pub enum Mode {
 
 /// 子行程只拿到它需要的環境變數：不要把 server 的其他祕密環境帶進去。
 fn minimal_env() -> Vec<(String, String)> {
-    std::env::vars()
-        .filter(|(k, _)| {
-            matches!(k.as_str(), "PATH" | "HOME" | "USER" | "LOGNAME" | "LANG" | "SHELL" | "TMPDIR" | "TZ" | "SSL_CERT_FILE" | "SSL_CERT_DIR")
-                || k.starts_with("LC_")
-                || k.starts_with("XDG_")
-                || k.starts_with("ANTHROPIC_")
-                || k.starts_with("CLAUDE_")
-        })
-        .collect()
+    std::env::vars().filter(|(k, _)| env_passes(k)).collect()
+}
+
+/// Windows 的環境變數名稱不分大小寫（常見的是 `Path`、`SystemRoot`），而且 Claude Code（Bun）沒有
+/// `SystemRoot` 連網路都不能用，沒有 `USERPROFILE` 找不到登入憑證，所以這幾個一定要帶。
+fn env_passes(name: &str) -> bool {
+    const WINDOWS: &[&str] = &[
+        "PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "USERPROFILE", "USERNAME", "USERDOMAIN", "HOMEDRIVE", "HOMEPATH",
+        "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "COMMONPROGRAMFILES", "ALLUSERSPROFILE",
+        "TEMP", "TMP", "COMPUTERNAME", "OS", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS",
+    ];
+    matches!(name, "PATH" | "HOME" | "USER" | "LOGNAME" | "LANG" | "SHELL" | "TMPDIR" | "TZ" | "SSL_CERT_FILE" | "SSL_CERT_DIR")
+        || name.starts_with("LC_")
+        || name.starts_with("XDG_")
+        || name.starts_with("ANTHROPIC_")
+        || name.starts_with("CLAUDE_")
+        || WINDOWS.contains(&name.to_ascii_uppercase().as_str())
 }
 
 /// 這次呼叫要不要保留對話：預設不留（`--no-session-persistence`）；
@@ -621,5 +629,28 @@ pub fn start(st: &Arc<AppState>) {
 pub fn stop(st: &AppState) {
     if let Some(h) = st.runner.task.lock().take() {
         h.abort();
+    }
+}
+
+#[cfg(test)]
+mod env_tests {
+    use super::env_passes;
+
+    #[test]
+    fn windows_variables_claude_code_needs_are_passed_whatever_their_case() {
+        // 這就是使用者在 Windows 上看到「The %SystemRoot% environment variable is not set」的原因。
+        for k in ["SystemRoot", "SYSTEMROOT", "Path", "PATHEXT", "USERPROFILE", "APPDATA", "LocalAppData", "ComSpec", "TEMP", "ProgramFiles(x86)"] {
+            assert!(env_passes(k), "{k} 要帶給子行程");
+        }
+        for k in ["PATH", "HOME", "ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR", "LC_ALL", "XDG_CONFIG_HOME"] {
+            assert!(env_passes(k), "{k} 原本就帶");
+        }
+    }
+
+    #[test]
+    fn other_environment_stays_out_of_the_child() {
+        for k in ["AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "AITERM_SERVER_KEY", "OPENAI_API_KEY", "DATABASE_URL", "SSH_AUTH_SOCK"] {
+            assert!(!env_passes(k), "{k} 不能帶給子行程");
+        }
     }
 }
