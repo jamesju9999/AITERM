@@ -70,6 +70,9 @@ export interface IntakeItem {
   merge_state?: string | null;
 }
 
+/** server 自己處理題目時的派送目標：直接處理（預設）、看板、Agent 協作桌布、系統連線。 */
+export type IntakeServerRoute = "direct" | "board" | "canvas" | "system";
+
 export interface IntakeConfig {
   enabled: boolean;
   account_id: string;
@@ -133,6 +136,10 @@ export interface IntakeConfig {
   route: IntakeRoute;
   /** 派送目標是系統連線時，要用哪個系統（SystemConnection.id）。 */
   system_id: string;
+  /** 連到 server 時：server 自動處理這個專案的題目要派到哪裡（舊 server 不會送，視為 direct）。 */
+  server_route?: IntakeServerRoute;
+  /** server_route 是系統連線時，要用哪個 server 系統。 */
+  server_system_id?: string;
 }
 
 export interface IntakeSender {

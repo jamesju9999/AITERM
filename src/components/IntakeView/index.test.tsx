@@ -17,6 +17,7 @@ const openDialog = vi.fn();
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: (...a: unknown[]) => openDialog(...a) }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(() => Promise.resolve(() => {})) }));
 vi.mock("../../ipc/systems", () => ({ systemsList: vi.fn(() => Promise.resolve([{ id: "sys1", name: "訂單系統", start_url: "https://x/", allowed_hosts: ["x"], mode: "autonomous", rules: [], enabled: true }])) }));
+vi.mock("../../ipc/serverSystems", () => ({ listServerSystems: vi.fn(() => Promise.resolve([{ id: "ss1", name: "server 上的訂單系統" }])) }));
 vi.mock("../../ipc/mail", () => ({ mailListAccounts: vi.fn(() => Promise.resolve([])) }));
 vi.mock("../../ipc/intake", async (orig) => ({
   ...(await orig<typeof import("../../ipc/intake")>()),
@@ -1733,6 +1734,41 @@ describe("IntakeView", () => {
       vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue({ connected: false, online: false, addr: "", name: "", role: null, error: null });
       await openSettings();
       expect(screen.queryByLabelText(t.intake_auto_process)).toBeNull();
+    });
+
+    it("while connected, the dispatch target is the server's (direct by default, no terminal tab) and it saves with the project config", async () => {
+      vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
+      await openSettings();
+      const sel = (await screen.findByLabelText(t.intake_set_route)) as HTMLSelectElement;
+      expect(sel.value).toBe("direct");
+      expect(Array.from(sel.options).map((o) => o.value)).toEqual(["direct", "board", "canvas", "system"]);
+      expect(screen.getByText(t.intake_server_route_hint_direct)).toBeTruthy();
+      fireEvent.change(sel, { target: { value: "canvas" } });
+      expect(screen.getByText(t.intake_server_route_hint_canvas)).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: t.intake_set_save }));
+      await waitFor(() => expect(vi.mocked(ipc.intakeSetConfig).mock.calls.some((c) => (c[1] as { server_route?: string }).server_route === "canvas")).toBe(true));
+    });
+
+    it("the system route asks for a server system and says so until one is chosen", async () => {
+      vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
+      await openSettings();
+      fireEvent.change(await screen.findByLabelText(t.intake_set_route), { target: { value: "system" } });
+      expect(screen.getByText(t.intake_system_required)).toBeTruthy();
+      const sys = (await screen.findByLabelText(t.intake_set_system)) as HTMLSelectElement;
+      expect(await screen.findByRole("option", { name: "server 上的訂單系統" })).toBeTruthy();
+      expect(screen.queryByRole("option", { name: "訂單系統" }), "不能列出本機自己的系統").toBeNull();
+      fireEvent.change(sys, { target: { value: "ss1" } });
+      expect(screen.queryByText(t.intake_system_required)).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: t.intake_set_save }));
+      await waitFor(() => expect(vi.mocked(ipc.intakeSetConfig).mock.calls.some((c) => (c[1] as { server_system_id?: string }).server_system_id === "ss1")).toBe(true));
+    });
+
+    it("in local mode the desktop dispatch targets (including the terminal tab) stay as they were", async () => {
+      vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue({ connected: false, online: false, addr: "", name: "", role: null, error: null });
+      await openSettings();
+      const sel = (await screen.findByLabelText(t.intake_set_route)) as HTMLSelectElement;
+      expect(Array.from(sel.options).map((o) => o.value)).toEqual(["terminal", "board", "canvas", "system"]);
+      expect(screen.queryByText(t.intake_server_route_hint_direct)).toBeNull();
     });
 
     it("says Telegram is not active, with the reason, when the token is set but no project turned it on", async () => {

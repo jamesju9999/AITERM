@@ -587,6 +587,8 @@ async fn edit_in_worktree(_st: &AppState, item: &IntakeItem, s: &RunnerSettings,
 
 /// 掃一次：對開了自動處理的專案，在並行上限內領題目並開始處理。回傳這次開始處理的題數。
 pub async fn tick_once(st: &Arc<AppState>) -> usize {
+    // 已建成卡片的題目：卡片做完就收回成回覆草稿（不論專案現在的派送目標是什麼）。
+    crate::routing::settle_all(st).await;
     let settings = load(&st.pools.intake).await;
     if settings.validate().is_err() {
         return 0;
@@ -596,6 +598,11 @@ pub async fn tick_once(st: &Arc<AppState>) -> usize {
     for p in crate::routes_data::project_list(st).await {
         let cfg = config::load(&st.pools.intake, &p.id).await;
         if !cfg.auto_process || !cfg.enabled {
+            continue;
+        }
+        // 派送目標不是「直接處理」：建成卡片交給編排器（不需要 Claude Code 在這裡可用）。
+        if cfg.server_route != config::ServerRoute::Direct {
+            crate::routing::route_project(st, &p.id, &cfg).await;
             continue;
         }
         if !checked {

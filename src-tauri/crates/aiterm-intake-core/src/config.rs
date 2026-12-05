@@ -26,6 +26,21 @@ pub enum Route {
     System,
 }
 
+/// server 自己處理題目時的派送目標（只有 server 讀；桌面本機模式用 `Route`）。
+/// 預設 `Direct`＝既有行為：server 領題目、用 Claude Code 直接處理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerRoute {
+    #[default]
+    Direct,
+    /// 建成看板卡片（有 Coder 就指派給最閒的，沒有就留在共用看板給成員桌面認領）。
+    Board,
+    /// 建成 Agent 協作卡：要改程式→bug 卡走審查鏈，提問→唯讀問答卡；沒有 Coder 就退回看板。
+    Canvas,
+    /// 交給裝了 `server_system_id` 的 Agent，在 server 的系統連線上完成。
+    System,
+}
+
 /// 一個管道收到的問題要怎麼處理。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -165,6 +180,10 @@ pub struct Config {
     pub route: Route,
     /// 派送目標是系統連線時，要用哪個系統（`SystemConnection.id`）。
     pub system_id: String,
+    /// 連到 server 時：server 自動處理這個專案的題目要派到哪裡（預設直接處理）。
+    pub server_route: ServerRoute,
+    /// `server_route` 是系統連線時，要用哪個 server 系統（server 上的系統 id）。
+    pub server_system_id: String,
 }
 
 impl Default for Config {
@@ -211,6 +230,8 @@ impl Default for Config {
             reference_folders: RefFolders::default(),
             route: Route::Board,
             system_id: String::new(),
+            server_route: ServerRoute::Direct,
+            server_system_id: String::new(),
         }
     }
 }

@@ -205,6 +205,12 @@ pub async fn list_unrouted(pool: &SqlitePool, project_id: &str) -> Result<Vec<In
         .bind(project_id).bind(PENDING).bind(QUEUED).fetch_all(pool).await
 }
 
+/// server 路線用：還沒建卡、也還沒被領走的題目（待派送或已排隊），舊的先。不看有沒有分類過。
+pub async fn list_routable(pool: &SqlitePool, project_id: &str) -> Result<Vec<IntakeItem>, sqlx::Error> {
+    sqlx::query_as("SELECT * FROM intake_items WHERE project_id = ? AND board_task_id IS NULL AND status IN (?, ?) ORDER BY created_at, rowid")
+        .bind(project_id).bind(PENDING).bind(QUEUED).fetch_all(pool).await
+}
+
 /// 桌布用：除了未分類的，還包括「已分類為提問、已放行、還沒建卡」的（手動模式的提問要等放行才建問答卡）。
 pub async fn list_unrouted_canvas(pool: &SqlitePool, project_id: &str) -> Result<Vec<IntakeItem>, sqlx::Error> {
     sqlx::query_as(

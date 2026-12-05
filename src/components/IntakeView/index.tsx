@@ -59,6 +59,7 @@ import {
   type IntakeRefFolders,
   type IntakeFolderCheck,
   type IntakeConfig,
+  type IntakeServerRoute,
   type IntakeLineStatus,
   type IntakeLineOutboxEntry,
   type IntakeLineChannel,
@@ -78,6 +79,7 @@ import { useNavigate } from "react-router-dom";
 import { suggestChannelId } from "./lineChannelId";
 import { mailListAccounts, type MailAccount } from "../../ipc/mail";
 import { systemsList, type SystemConnection } from "../../ipc/systems";
+import { listServerSystems, type ServerSystem } from "../../ipc/serverSystems";
 import { useIntakeChanged } from "../../hooks/useIntakeChanged";
 import { useIntakeRemote } from "../../hooks/useIntakeRemote";
 import { useLocale } from "../../contexts/LocaleContext";
@@ -1494,6 +1496,7 @@ function SettingsPanel({ projectId, projectName, legacySettings, remote, onError
   const [editLabel, setEditLabel] = useState("");
   const [accounts, setAccounts] = useState<MailAccount[]>([]);
   const [systems, setSystems] = useState<SystemConnection[]>([]);
+  const [serverSystems, setServerSystems] = useState<ServerSystem[]>([]);
   const [senders, setSenders] = useState<IntakeSender[]>([]);
   const [dropped, setDropped] = useState<[string, number][]>([]);
   const [newAddr, setNewAddr] = useState("");
@@ -1519,8 +1522,9 @@ function SettingsPanel({ projectId, projectName, legacySettings, remote, onError
     intakeTeamsUnknown().then(setTeamsUnknown).catch(() => {});
     mailListAccounts().then(setAccounts).catch(() => {});
     systemsList().then(setSystems).catch(() => {});
+    if (remote.connected) listServerSystems().then(setServerSystems).catch(() => {});
     loadSenders();
-  }, [loadSenders, onError, projectId]);
+  }, [loadSenders, onError, projectId, remote.connected]);
 
   const refPaths = cfg ? Array.from(new Set([...cfg.reference_folders.shared, ...cfg.reference_folders.internal])) : [];
   const refKey = JSON.stringify(refPaths);
@@ -2067,30 +2071,70 @@ function SettingsPanel({ projectId, projectName, legacySettings, remote, onError
           </label>
         </div>
       ))}
-      <label className="intake__field">
-        {t.intake_set_route}
-        <select value={cfg.route} onChange={(e) => set("route", e.target.value as IntakeConfig["route"])}>
-          <option value="terminal">{t.intake_route_terminal}</option>
-          <option value="board">{t.intake_route_board}</option>
-          <option value="canvas">{t.intake_route_canvas}</option>
-          <option value="system">{t.intake_route_system}</option>
-        </select>
-      </label>
-      <p className="intake__meta intake__hint">{t[`intake_route_hint_${cfg.route}` as const]}</p>
-      {cfg.route === "system" && (
-        <label className="intake__field">
-          {t.intake_set_system}
-          <select value={cfg.system_id} onChange={(e) => set("system_id", e.target.value)}>
-            <option value="">{t.intake_system_none}</option>
-            {systems.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.name}
-              </option>
-            ))}
-          </select>
-        </label>
+      {remote.connected && (
+        <>
+          <label className="intake__check">
+            <input type="checkbox" checked={cfg.auto_process ?? false} onChange={(e) => set("auto_process", e.target.checked)} />
+            {t.intake_auto_process}
+          </label>
+          {hint(t.intake_auto_process_hint)}
+        </>
       )}
-      {cfg.route === "system" && !cfg.system_id && <p className="intake__error">{t.intake_system_required}</p>}
+      {remote.connected ? (
+        <>
+          <label className="intake__field">
+            {t.intake_set_route}
+            <select value={cfg.server_route ?? "direct"} onChange={(e) => set("server_route", e.target.value as IntakeServerRoute)}>
+              <option value="direct">{t.intake_route_direct}</option>
+              <option value="board">{t.intake_route_board}</option>
+              <option value="canvas">{t.intake_route_canvas}</option>
+              <option value="system">{t.intake_route_system}</option>
+            </select>
+          </label>
+          <p className="intake__meta intake__hint">{t[`intake_server_route_hint_${cfg.server_route ?? "direct"}` as const]}</p>
+          {cfg.server_route === "system" && (
+            <label className="intake__field">
+              {t.intake_set_system}
+              <select value={cfg.server_system_id ?? ""} onChange={(e) => set("server_system_id", e.target.value)}>
+                <option value="">{t.intake_system_none}</option>
+                {serverSystems.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          {cfg.server_route === "system" && !cfg.server_system_id && <p className="intake__error">{t.intake_system_required}</p>}
+        </>
+      ) : (
+        <>
+          <label className="intake__field">
+            {t.intake_set_route}
+            <select value={cfg.route} onChange={(e) => set("route", e.target.value as IntakeConfig["route"])}>
+              <option value="terminal">{t.intake_route_terminal}</option>
+              <option value="board">{t.intake_route_board}</option>
+              <option value="canvas">{t.intake_route_canvas}</option>
+              <option value="system">{t.intake_route_system}</option>
+            </select>
+          </label>
+          <p className="intake__meta intake__hint">{t[`intake_route_hint_${cfg.route}` as const]}</p>
+          {cfg.route === "system" && (
+            <label className="intake__field">
+              {t.intake_set_system}
+              <select value={cfg.system_id} onChange={(e) => set("system_id", e.target.value)}>
+                <option value="">{t.intake_system_none}</option>
+                {systems.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          {cfg.route === "system" && !cfg.system_id && <p className="intake__error">{t.intake_system_required}</p>}
+        </>
+      )}
       <label className="intake__field">
         {t.intake_set_rate}
         <input
@@ -2113,15 +2157,6 @@ function SettingsPanel({ projectId, projectName, legacySettings, remote, onError
           onChange={(e) => set("verify_command", e.target.value)}
         />
       </label>
-      {remote.connected && (
-        <>
-          <label className="intake__check">
-            <input type="checkbox" checked={cfg.auto_process ?? false} onChange={(e) => set("auto_process", e.target.checked)} />
-            {t.intake_auto_process}
-          </label>
-          {hint(t.intake_auto_process_hint)}
-        </>
-      )}
       <label className="intake__field">
         {t.intake_set_verify_timeout}
         <input

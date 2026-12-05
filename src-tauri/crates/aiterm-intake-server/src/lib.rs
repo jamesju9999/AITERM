@@ -12,6 +12,7 @@ pub mod members;
 pub mod secrets;
 pub mod pairing;
 pub mod reply;
+pub mod routing;
 pub mod runner;
 pub mod skills;
 pub mod dbconn;
