@@ -3,6 +3,14 @@
 `aiterm-intake-server` 的更新項目，發版時由 `.github/workflows/release-intake-server.yml`
 放進 GitHub Release。寫給使用者看，只寫實際驗證過的行為。
 
+## v0.11.2
+
+**修正 Windows 上 server 自動處理全部失敗（Claude Code 說找不到 SystemRoot）**
+
+- **Windows 上 server 自動處理題目會失敗，已修正。** 之前 server 啟動 Claude Code 時只交給它一小份環境變數，缺了 Windows 必要的 `SystemRoot`、`USERPROFILE`、`APPDATA`、`Path`、`PATHEXT` 等，Claude Code 一啟動就報「The %SystemRoot% environment variable is not set」，題目退回「待派送」。現在這些變數會帶進去（名稱不分大小寫）；其他環境變數（各種金鑰）照舊不會交給它。
+- 只有自動測試（確認哪些變數會被帶進去）。**尚未在真實的 Windows server 上重跑一次完整的自動處理，更新後請送一題確認。**
+- Windows 上 Claude Code 若是用 npm 安裝，執行檔路徑要填 `claude.cmd`（例如 `C:\Users\<帳號>\AppData\Roaming\npm\claude.cmd`），不能填 `.ps1`。
+
 ## v0.11.1
 
 **補發 0.11.0：Linux x64 版本當時沒能打包出來**
