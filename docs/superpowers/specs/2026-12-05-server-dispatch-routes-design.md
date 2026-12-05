@@ -37,19 +37,21 @@ server 的回覆只有人按「寄出」才會送（`routes_data` 的 send 路�
   `error_message` 組回覆（`compose_reply_by`）→`finish_from_board`→`Drafted { success }`。
 - `pick_agent(agents, loads, filter)`：負載最低、同負載先建立的先選（同桌面 `pick_bug_assignee`）。
 
-### 3. 三條路線的卡片形狀（server 編排器只跑「有指派 Agent 的卡」）
+### 3. 三條路線的卡片形狀（實作時定案；與原草案不同處已改）
 
-| 路線 | 建什麼 | 指派 | 審查鏈 |
-|---|---|---|---|
-| `board` | 一般卡（label「問題收集」），要改程式＝實作內文，提問＝唯讀內文 | 最閒的 coder；**沒有 coder 就不指派**（留在共用看板，由成員桌面認領，同現行 server 看板機制） | `module_override=true`：不走審查 |
-| `canvas` | 要改程式→bug 卡；提問→問答卡 | 最閒的 coder（bug 卡走專案的審查鏈）；提問卡 `module_override=true` | bug 卡有審查者就審 |
-| `system` | 一般卡，內文用 `system_goal` 的規則（請求是外部寄件者寫的，當作待辦） | 裝了 `server_system_id` 的 coder；沒有就失敗退回「待派送」並寫明原因 | `module_override=true` |
+編排器只跑「有指派 Agent 的卡」。兩種卡片標籤（`intake_route`）：
 
-分類（要改程式／提問）沿用 `classify::classify(st.ai, …)`；沒設 AI 或失敗＝保守當「要改程式」（同桌面）。
-外部客戶的題目一律提問（唯讀）：`handling` 設定與 `level` 規則照 `runner::decide_mode`。
+- `WORK_LABEL`「問題收集」：要改程式的 bug 卡，是一般「模組」，走專案的審查鏈、改動在 Agent 的隔離分支、等管理員核准合併。
+- `ASK_LABEL`「問題收集·唯讀」：提問與系統連線的卡。**不算模組**（`orchestration::modules` 排除它）→ 不審查、不進合併；
+  編排器遇到它用唯讀模式，不跑驗證、不 commit。（原草案用 `module_override`，但它在卡片沒做完時就算「通過」，會產生空的合併待核准卡，所以改用標籤。）
 
-要建卡的題目：`list_unrouted`（`pending`／`queued` 且 `kind IS NULL`）；`queued`＝自動派送→卡進排隊欄；
-`pending`（手動）→卡留規劃欄，由人移到排隊欄才會被編排器領。
+| 路線 | 建什麼 | 指派 |
+|---|---|---|
+| `board`、`canvas` | 提問→唯讀卡；要改程式→bug 卡 | 最閒的 Coder；沒有就不指派（留在共用看板由成員桌面認領） |
+| `system` | 唯讀卡，內文用 `system_goal` | 裝了 `server_system_id` 的 Coder；沒有就留在原狀態並在題目寫明原因 |
+
+兩條看板／桌布路線在 server 上共用同一套建卡規則（server 的看板卡片都經同一個編排器）；差別只是題目的 `route_kind`
+（`board`｜`canvas_bug`｜`canvas_ask`），收回時 `canvas_bug` 要等審查鏈通過才算完成，其餘卡片 `done` 即收回。
 
 ### 4. server 路線掃描 `routing.rs`
 
@@ -60,11 +62,12 @@ server 的回覆只有人按「寄出」才會送（`routes_data` 的 send 路�
   `Drafted` 後交給「自動寄出」。路線掃描不需要 Claude Code 可用（卡片由編排器執行，編排器自己檢查）。
   編排需要專案「Agent 協作」啟用（`orchestrator::enabled`）；沒啟用時卡片仍建立，狀態欄說明「編排未啟用」。
 
-### 5. 自動寄出回覆（server 補齊）
+### 5. 自動寄出回覆（server 補齊，只在路線路徑）
 
-`Drafted`（路線）與 `direct` 完成都走同一個 `auto_reply(st, item)`：依題目等級讀 `reply_internal_auto`／
-`reply_external_auto`，**只有成功才自動寄**；失敗保留為草稿並在錯誤欄寫明（同桌面）。
-寄出用既有 `reply::send`（LINE 省費、等待免費通道等邏輯不動）。預設值不變（外部預設不自動）。
+卡片收回成草稿後，依題目等級讀 `reply_internal_auto`／`reply_external_auto`，**只有成功才自動寄**；
+失敗保留草稿並在錯誤欄寫明（同桌面）。寄出用既有 `reply::send`（LINE 省費等邏輯不動）。
+**直接處理的路徑不改**：`reply_internal_auto` 預設是 true，若 direct 也開始自動寄，既有 server 升級後會突然自動寄信；
+這個行為差異另案決定（已在交接說明列出）。
 
 ### 6. 畫面
 
