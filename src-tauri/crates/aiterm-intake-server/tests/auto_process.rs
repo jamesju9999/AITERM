@@ -461,3 +461,29 @@ async fn direct_processing_follows_the_auto_reply_checkboxes_and_never_auto_send
     let b = r.settle(&b.id).await;
     assert_eq!((b.status.as_str(), b.error), (store::DRAFT, None), "沒勾就不寄");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_askers_earlier_exchange_reaches_claude_but_other_askers_do_not() {
+    let fake = Fake::new("", "好的，請再試一次");
+    let r = rig(&fake, true, "").await;
+    let done = |sender: &'static str, subject: &'static str, body: &'static str, mid: &'static str, reply: &'static str, ago: i64| {
+        let (pool, pid) = (r.srv.state().pools.intake.clone(), r.pid.clone());
+        async move {
+            let it = store::insert_item(&pool, NewItem { project_id: &pid, id: None, source: "email", sender, level: Level::External, subject, body, message_id: mid, status: store::DONE }).await.unwrap().unwrap();
+            sqlx::query("UPDATE intake_items SET reply_draft = ?, created_at = ? WHERE id = ?").bind(reply).bind(aiterm_intake_server::db::now() - ago).bind(&it.id).execute(&pool).await.unwrap();
+        }
+    };
+    done("bob@corp.com", "印表機", "印表機卡紙", "m1", "請先關機再開機", 600).await;
+    done("eve@corp.com", "印表機", "別人的私密問題", "m2", "別人的私密回覆", 500).await;
+    let cur = store::insert_item(&r.srv.state().pools.intake, NewItem { project_id: &r.pid, id: None, source: "email", sender: "bob@corp.com", level: Level::External, subject: "Re: 印表機", body: "照做了還是卡紙", message_id: "m3", status: store::QUEUED }).await.unwrap().unwrap();
+    // 外部題預設手動派送；這裡直接是 queued，由 server 領走。
+    assert_eq!(runner::tick_once(r.srv.state()).await, 1);
+    r.settle(&cur.id).await;
+    let prompt = fake.read("prompt.txt");
+    assert!(prompt.contains("印表機卡紙") && prompt.contains("請先關機再開機"), "同一位提問者先前的問題與回覆要帶進去：{prompt}");
+    assert!(prompt.contains("照做了還是卡紙"), "這一題本身還在");
+    assert!(!prompt.contains("別人的私密"), "別的提問者的往來不能帶：{prompt}");
+    // 成員在自己電腦上處理這題時，歷史由 server 組好給他。
+    let h: String = r.admin.get(&format!("/v1/items/{}/history", cur.id)).await.unwrap();
+    assert!(h.contains("請先關機再開機") && !h.contains("別人的私密"), "{h}");
+}

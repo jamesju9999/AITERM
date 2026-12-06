@@ -61,7 +61,8 @@ async fn build_prompt(api: &Api, rs: &RemoteState, pool: Option<&sqlx::SqlitePoo
         Some(p) => usable_refs(&load_local_refs(p, &item.project_id).await, item.sender_level == "internal"),
         None => Vec::new(),
     };
-    (format!("{}{}", dispatcher::build_prompt(item, &images, diagnose), dispatcher::refs_note(&refs)), cfg)
+    let history = remote::get_history(api, &item.id).await;
+    (format!("{}{}{history}", dispatcher::build_prompt(item, &images, diagnose), dispatcher::refs_note(&refs)), cfg)
 }
 
 /// 這題做完後要不要驗證：只有「要改程式」的才驗證——server 標了是提問、或這個管道設成只診斷，就不驗證；

@@ -540,7 +540,8 @@ async fn process_inner(st: &Arc<AppState>, item: &IntakeItem) -> Result<Done, St
     if let Some(dir) = attachments.first().and_then(|a| Path::new(&a.path).parent()) {
         extra.push(dir.to_string_lossy().to_string());
     }
-    let prompt = format!("{}{}", dispatcher::build_prompt(item, &attachments, matches!(mode, Mode::ReadOnly)), dispatcher::refs_note(&refs));
+    let history = aiterm_intake_core::thread_ctx::build(&st.pools.intake, item, &cfg).await;
+    let prompt = format!("{}{}{history}", dispatcher::build_prompt(item, &attachments, matches!(mode, Mode::ReadOnly)), dispatcher::refs_note(&refs));
 
     match mode {
         // 驗收只由編排（`verifier::run_verify`）使用，問題收集的題目不會走到這裡。

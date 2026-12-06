@@ -2144,6 +2144,35 @@ function SettingsPanel({ projectId, projectName, legacySettings, remote, onError
           onChange={(e) => set("rate_limit_per_hour", Math.max(0, Number(e.target.value) || 0))}
         />
       </label>
+      <label className="intake__check">
+        <input type="checkbox" checked={cfg.thread_context ?? true} onChange={(e) => set("thread_context", e.target.checked)} />
+        {t.intake_thread_context}
+      </label>
+      <p className="intake__meta intake__hint">{t.intake_thread_context_hint}</p>
+      {(cfg.thread_context ?? true) && (
+        <>
+          <label className="intake__field">
+            {t.intake_thread_items}
+            <input type="number" min={0} value={cfg.thread_context_items ?? 5} onChange={(e) => set("thread_context_items", Math.max(0, Number(e.target.value) || 0))} />
+          </label>
+          <label className="intake__field">
+            {t.intake_thread_chars}
+            <input type="number" min={0} step={500} value={cfg.thread_context_chars ?? 4000} onChange={(e) => set("thread_context_chars", Math.max(0, Number(e.target.value) || 0))} />
+          </label>
+          <label className="intake__field">
+            {t.intake_thread_days}
+            <input type="number" min={0} value={cfg.thread_context_days ?? 30} onChange={(e) => set("thread_context_days", Math.max(0, Number(e.target.value) || 0))} />
+          </label>
+          <label className="intake__field">
+            {t.intake_thread_group_hours}
+            <input type="number" min={0} value={cfg.thread_context_group_hours ?? 2} onChange={(e) => set("thread_context_group_hours", Math.max(0, Number(e.target.value) || 0))} />
+          </label>
+          <label className="intake__check">
+            <input type="checkbox" checked={cfg.thread_context_external ?? true} onChange={(e) => set("thread_context_external", e.target.checked)} />
+            {t.intake_thread_external}
+          </label>
+        </>
+      )}
       </section>
       </div>
       <div className="intake__col">

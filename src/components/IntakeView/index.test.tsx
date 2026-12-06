@@ -1763,6 +1763,30 @@ describe("IntakeView", () => {
       await waitFor(() => expect(vi.mocked(ipc.intakeSetConfig).mock.calls.some((c) => (c[1] as { server_system_id?: string }).server_system_id === "ss1")).toBe(true));
     });
 
+    it("conversation memory is on by default with the agreed limits, can be tuned, and is saved with the project config in both modes", async () => {
+      for (const connected of [true, false]) {
+        cleanup();
+        vi.mocked(ipc.intakeSetConfig).mockClear();
+        vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(connected ? remoteStatus("admin") : { connected: false, online: false, addr: "", name: "", role: null, error: null });
+        await openSettings();
+        const box = (await screen.findByLabelText(t.intake_thread_context)) as HTMLInputElement;
+        expect(box.checked).toBe(true);
+        expect((screen.getByLabelText(t.intake_thread_items) as HTMLInputElement).value).toBe("5");
+        expect((screen.getByLabelText(t.intake_thread_chars) as HTMLInputElement).value).toBe("4000");
+        expect((screen.getByLabelText(t.intake_thread_days) as HTMLInputElement).value).toBe("30");
+        expect((screen.getByLabelText(t.intake_thread_group_hours) as HTMLInputElement).value).toBe("2");
+        expect((screen.getByLabelText(t.intake_thread_external) as HTMLInputElement).checked).toBe(true);
+        fireEvent.change(screen.getByLabelText(t.intake_thread_items), { target: { value: "3" } });
+        fireEvent.click(screen.getByLabelText(t.intake_thread_external));
+        fireEvent.click(screen.getByRole("button", { name: t.intake_set_save }));
+        await waitFor(() =>
+          expect(vi.mocked(ipc.intakeSetConfig).mock.calls.some((c) => (c[1] as { thread_context_items?: number; thread_context_external?: boolean }).thread_context_items === 3 && (c[1] as { thread_context_external?: boolean }).thread_context_external === false)).toBe(true),
+        );
+        fireEvent.click(box);
+        expect(screen.queryByLabelText(t.intake_thread_items)).toBeNull();
+      }
+    });
+
     it("in local mode the desktop dispatch targets (including the terminal tab) stay as they were", async () => {
       vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue({ connected: false, online: false, addr: "", name: "", role: null, error: null });
       await openSettings();

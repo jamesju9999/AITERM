@@ -50,6 +50,7 @@ struct TelegramMessage {
 
 #[derive(Debug, Deserialize)]
 struct TelegramUser {
+    id: Option<i64>,
     first_name: Option<String>,
     last_name: Option<String>,
     username: Option<String>,
@@ -70,6 +71,11 @@ struct TelegramDocument {
 
 impl TelegramMessage {
     /// 發話者的顯示名稱：姓名優先，沒有就用 @username。
+    /// 群組裡的發言者 id 與對方引用的那則訊息 id（對話串記憶用）。
+    fn thread_hints(&self) -> (String, Option<i64>) {
+        (self.from.as_ref().and_then(|u| u.id).map(|i| i.to_string()).unwrap_or_default(), self.reply_to_message.as_ref().map(|r| r.message_id))
+    }
+
     fn sender_display(&self) -> String {
         let Some(u) = &self.from else { return String::new() };
         let full = [u.first_name.as_deref(), u.last_name.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ");
@@ -224,7 +230,7 @@ async fn poll_updates(app: AppHandle, token: String, allowed_chat_id: i64) {
                                         let photos = msg.attachment_ids();
                                         if msg.body_text().is_some() || !photos.is_empty() {
                                             let text = msg.body_text().unwrap_or("");
-                                            if crate::intake::on_telegram(&app, msg.chat.id, msg.message_id, text, true, photos, &msg.sender_display()).await {
+                                            if crate::intake::on_telegram(&app, msg.chat.id, msg.message_id, text, true, photos, &msg.sender_display(), msg.thread_hints()).await {
                                                 continue;
                                             }
                                         }
@@ -241,7 +247,7 @@ async fn poll_updates(app: AppHandle, token: String, allowed_chat_id: i64) {
                                         let photos = msg.attachment_ids();
                                         if msg.body_text().is_some() || !photos.is_empty() {
                                             let text = msg.body_text().unwrap_or("");
-                                            if crate::intake::on_telegram(&app, msg.chat.id, msg.message_id, text, false, photos, &msg.sender_display()).await {
+                                            if crate::intake::on_telegram(&app, msg.chat.id, msg.message_id, text, false, photos, &msg.sender_display(), msg.thread_hints()).await {
                                                 continue;
                                             }
                                         }

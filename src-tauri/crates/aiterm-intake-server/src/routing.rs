@@ -49,6 +49,7 @@ pub async fn route_project(st: &AppState, pid: &str, cfg: &Config) -> usize {
         let diagnose = cfg.handling(&item.source) == Handling::Diagnose;
         let files = store::list_attachments(pool, &item.id).await.unwrap_or_default();
         let refs = dispatcher::refs_note(&cfg.refs_for(item.sender_level == "internal"));
+        let history = aiterm_intake_core::thread_ctx::build(pool, &item, cfg).await;
         let coder = |a: &bs::BoardAgent| a.kind == "coder" && !a.produces_spec;
         let (agent, label, body, route_kind) = match cfg.server_route {
             ServerRoute::System => {
@@ -68,9 +69,9 @@ pub async fn route_project(st: &AppState, pid: &str, cfg: &Config) -> usize {
                 let question = kind_of(st, &item, cfg).await == Kind::Question;
                 let a = ir::pick_agent(&agents, &loads, coder);
                 let (label, body) = if question {
-                    (ir::ASK_LABEL, format!("{}{refs}", ir::question_body(&item, &files, diagnose)))
+                    (ir::ASK_LABEL, format!("{}{refs}{history}", ir::question_body(&item, &files, diagnose)))
                 } else {
-                    (ir::WORK_LABEL, format!("{}{refs}", ir::bug_body(&item, &files)))
+                    (ir::WORK_LABEL, format!("{}{refs}{history}", ir::bug_body(&item, &files)))
                 };
                 // 有工程師才走桌布（要改程式的卡接審查鏈）；沒有就是留在共用看板的一般卡。
                 let kind = match (a.is_some(), question) {
