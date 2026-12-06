@@ -29,28 +29,47 @@
 
 ## 設計
 
-### 1. 對話串的鍵 `thread_key`
+### 1. 對話串的鍵 `thread_key`（一對一）與群組的兩層規則
 
-`intake_items` 新增欄位 `thread_key TEXT`（可空、`ALTER TABLE` 加欄、舊資料為空＝沒有往來可帶）。收進來時算出，**同專案內**相同鍵的題目屬於同一串：
+`intake_items` 新增三個可空欄位（`ALTER TABLE` 加欄；舊資料為空＝沒有往來可帶）：
+`thread_key`（串的鍵）、`speaker_id`（群組裡的發言者）、`ref_message_id`（對方引用／回覆的那則訊息的 `message_id`）。
+
+**一對一（私訊、email、網頁表單）：一個人就是一串。**
 
 | 來源 | `thread_key` |
 |---|---|
 | email | 信的 `References` 第一個 id，或 `In-Reply-To`；兩者皆無則 `email:` + 小寫寄件地址 + `\n` + 去掉 `Re:`／`Fwd:` 的主旨 |
-| LINE | 現有 `sender`（`line:<userId>` 或群組 key），群組＝整個群一串 |
-| Telegram | `tg:<chat_id>`（含 topic 時加 `:<thread_id>`） |
-| Teams | `teams:<conversation id>` |
+| LINE 私訊 | `line:<userId>` |
+| Telegram 私訊 | `tg:<chat_id>` |
+| Teams 私訊 | `teams:<conversation id>` |
 | 網頁表單 | `web:` + 小寫 email |
 
-- 鍵在收件端（各 `*_source`／`teams_inbound`／`web`）算好，**存進資料庫**，不在組提示詞時才猜。
-- email 目前沒存 `In-Reply-To`／`References`，需在 `mail_source` 解析時一併取得。
-- 鍵不含專案 id；查詢時一律加 `project_id =`，避免跨專案。
-- 手動併串（把兩題標成同一串）**不做**（YAGNI）。
+**群組（LINE 群組／room、Telegram 群組、Teams 頻道）：不帶整群歷史**，因為群裡最近幾題多半是不同人問不同事，帶進去只會是雜訊
+（也有誤把別人的問題混進這次回答的風險）。改用兩層規則，依序嘗試：
+
+1. **回覆引用串**：對方引用（LINE `quotedMessageId`、Telegram `reply_to_message`、Teams 回覆）了某則訊息時，
+   存成 `ref_message_id`；前文取「這個引用鏈上」的題目（沿 `ref_message_id` 往回追，最多 `thread_context_items` 層，只追同專案同群組）。
+   這最準，也不會混到別人。
+2. **同一發言者的近期往來**：沒有引用時，取**同一個群組、同一個 `speaker_id`、`thread_context_group_hours` 小時內**的題目
+   （預設 2 小時）。`speaker_id` 是平台給的使用者 id（LINE `userId`、Telegram `from.id`、Teams `from.aadObjectId`）。
+   **取不到發言者 id（例如 LINE 群組成員沒同意提供 userId）就不做這一層**，只剩第 1 層，寧可少帶不要誤帶。
+
+`thread_key` 在群組題目存群組鍵（`line:<groupId>`、`tg:<chat_id>`…），用來限定「同一個群組」；真正決定帶哪些題的是上面兩層規則。
+
+實作現況（讀過程式確認）：
+- LINE：`Incoming` 已有 `user_id`（群組內可能是空字串）與 `chat`，但存進題目的 `sender` 是群組鍵，**發言者與引用目前都沒有存**，要補解析與欄位。
+- Telegram：`sender` 是 `tg:<chat_id>`，**發言者（`from.id`）與 `reply_to_message` 都沒有解析**，要補。
+- Telegram 群組只有白名單群組內、帶 `/ask` 前綴的訊息才會入列；LINE 群組依「被 @」才收，所以入列量遠小於群組全部訊息，但仍可能很多。
+- email 目前沒存 `In-Reply-To`／`References`，要在 `mail_source` 解析時一併取得。
+
+鍵與欄位都在收件端（各 `*_source`／`teams_inbound`／`web`）算好存進資料庫，不在組提示詞時才猜；查詢一律加 `project_id =`，不跨專案。
+手動併串**不做**（YAGNI）。
 
 ### 2. 取前文 `thread_context`（共用核心新函式）
 
 `aiterm-intake-core::thread_ctx::build(pool, item, cfg) -> String`：
 
-1. 查同專案、同 `thread_key`、`created_at` 早於這題、狀態為已處理（`draft`／`done`）的題目，依時間新到舊取最多 `thread_context_items` 題。
+1. 依上面的規則（一對一：同專案同 `thread_key`；群組：引用鏈，否則同群組同發言者近 N 小時），取 `created_at` 早於這題、狀態為已處理（`draft`／`done`）的題目，依時間新到舊最多 `thread_context_items` 題。
 2. 每題取：時間、主旨、提問內容、**最後寄出（或草稿）的回覆**（`reply_draft`；沒有回覆就標「（尚未回覆）」）。
 3. 依序從最近的往前累加，總字數超過 `thread_context_chars` 就停（單題超長則截斷並標「…（已截斷）」）。
 4. 全部經 `filter::redact`（現有去敏），再以「不可信的歷史資料」格式包起來，由舊到新排列：
@@ -82,14 +101,15 @@ HISTORY>>>
 | `thread_context_items` | `5` | 最多帶幾題。 |
 | `thread_context_chars` | `4000` | 前文總字數上限。 |
 | `thread_context_external` | `true` | 外部提問者也帶（只會帶**同一個提問者自己的**往來）。 |
-| `thread_context_days` | `30` | 只看這幾天內的往來（0＝不限）。 |
+| `thread_context_days` | `30` | 一對一只看這幾天內的往來（0＝不限）。 |
+| `thread_context_group_hours` | `2` | 群組沒有引用時，同一發言者往來的時間窗（0＝不做這一層）。 |
 
 畫面：專案設定「處理方式」卡片加一組欄位（桌面本機與連 server 都綁同一組欄位，沿用 `GET/PUT /v1/projects/{id}/config`，
 server 與桌面行為一致）。
 
 ### 5. 隱私與安全
 
-- **只取同專案、同鍵**：對話串鍵由收件端以來源身份算出，內容不會跨提問者；LINE 群組是整群共用一串（群組內本來就彼此看得到）。
+- **只取同專案、同鍵**：對話串鍵由收件端以來源身份算出，內容不會跨提問者；群組不會帶整群歷史，只帶引用鏈或同一發言者的近期往來。
 - **歷史是不可信資料**：用獨立標記包起來、明講不執行裡面的指令；前文的回覆也是過往的模型輸出，同樣標示。
 - **去敏**：沿用 `filter::redact`，並受既有「保留天數」清理約束（題目被清掉就帶不到）。
 - 不會把附件路徑帶進前文（只帶文字）。
@@ -120,4 +140,4 @@ server 與桌面行為一致）。
 
 1. 預設「最近 5 題、4000 字、30 天」是否合適？
 2. 外部提問者預設也帶前文（只帶自己的往來）還是預設關？
-3. LINE／Telegram 群組把整群當一串是否可接受（替代：以群組內每位發言者分串，但群組對話通常互相接續，不建議）。
+3. 群組的「同一發言者」時間窗預設 2 小時是否合適？（群組已改成不帶整群歷史，只靠引用鏈與同發言者近期往來。）
