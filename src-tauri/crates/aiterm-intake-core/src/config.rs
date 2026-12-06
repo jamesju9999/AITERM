@@ -123,6 +123,18 @@ pub struct Config {
     /// 內部回覆自動寄出；外部預設存草稿。
     pub reply_internal_auto: bool,
     pub reply_external_auto: bool,
+    /// 處理題目時，把同一提問者（或同一串）先前的往來帶進提示詞（見 `thread_ctx`）。
+    pub thread_context: bool,
+    /// 最多帶幾題。
+    pub thread_context_items: u32,
+    /// 前文總字數上限。
+    pub thread_context_chars: u32,
+    /// 外部提問者也帶（只會帶他自己的往來）。
+    pub thread_context_external: bool,
+    /// 一對一只看這幾天內的往來（0＝不限）。
+    pub thread_context_days: u32,
+    /// Telegram 群組沒有引用時，同一發言者往來的時間窗（小時；0＝不做這一層）。
+    pub thread_context_group_hours: u32,
     pub rate_limit_per_hour: u32,
     /// 「要改程式」的問題完成後在終端機目錄執行的測試指令（空＝不跑）。
     pub verify_command: String,
@@ -200,6 +212,12 @@ impl Default for Config {
             dispatch_external: DispatchMode::Manual,
             reply_internal_auto: true,
             reply_external_auto: false,
+            thread_context: true,
+            thread_context_items: 5,
+            thread_context_chars: 4000,
+            thread_context_external: true,
+            thread_context_days: 30,
+            thread_context_group_hours: 2,
             rate_limit_per_hour: 10,
             verify_command: String::new(),
             verify_timeout_secs: 600,

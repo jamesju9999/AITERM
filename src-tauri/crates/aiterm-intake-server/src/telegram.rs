@@ -135,6 +135,7 @@ fn note_chat(st: &AppState, chat: &Chat) {
 
 #[derive(Debug, Deserialize)]
 struct User {
+    id: Option<i64>,
     first_name: Option<String>,
     last_name: Option<String>,
     username: Option<String>,
@@ -153,6 +154,14 @@ struct Document {
 }
 
 impl Message {
+    /// 群組裡的發言者 id 與對方引用的那則訊息 id（對話串記憶用）。
+    fn thread_hints(&self) -> (String, String) {
+        (
+            self.from.as_ref().and_then(|u| u.id).map(|i| i.to_string()).unwrap_or_default(),
+            self.reply_to_message.as_ref().map(|r| format!("tg:{}:{}", self.chat.id, r.message_id)).unwrap_or_default(),
+        )
+    }
+
     fn sender_display(&self) -> String {
         let Some(u) = &self.from else { return String::new() };
         let full = [u.first_name.as_deref(), u.last_name.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ");
@@ -238,6 +247,8 @@ async fn handle(st: &Arc<AppState>, client: &reqwest::Client, base: &str, token_
     match telegram_source::route(&st.pools.intake, cands, &default_project, msg.chat.id, msg.message_id, &text, is_owner, &root, has_files, fetch).await {
         Ok(Ingested::Queued(id)) => {
             store::set_sender_name(&st.pools.intake, &id, &msg.sender_display(), &telegram_source::sender_key(msg.chat.id)).await.ok();
+            let (speaker, quoted) = msg.thread_hints();
+            store::set_thread_hints(&st.pools.intake, &id, &speaker, &quoted).await.ok();
             true
         }
         Ok(_) => false,

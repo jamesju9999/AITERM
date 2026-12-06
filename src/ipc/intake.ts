@@ -85,6 +85,13 @@ export interface IntakeConfig {
   dispatch_external: DispatchMode;
   reply_internal_auto: boolean;
   reply_external_auto: boolean;
+  /** 對話串記憶：處理時帶入同一提問者先前的往來。舊 server 沒有這些欄位（畫面用預設值）。 */
+  thread_context?: boolean;
+  thread_context_items?: number;
+  thread_context_chars?: number;
+  thread_context_external?: boolean;
+  thread_context_days?: number;
+  thread_context_group_hours?: number;
   rate_limit_per_hour: number;
   verify_command: string;
   verify_timeout_secs: number;

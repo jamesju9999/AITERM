@@ -470,6 +470,11 @@ pub async fn get_config(api: &Api, pid: &str) -> Result<ConfigView, ClientError>
     api.get(&format!("/v1/projects/{}/config", enc(pid))).await
 }
 
+/// 這題的「先前往來」（server 組好）；舊 server 沒有這個端點或失敗就是空字串。
+pub async fn get_history(api: &Api, item_id: &str) -> String {
+    api.get::<String>(&format!("/v1/items/{}/history", enc(item_id))).await.unwrap_or_default()
+}
+
 pub async fn set_config(api: &Api, pid: &str, config: &Config, telegram_default: bool) -> Result<(), ClientError> {
     api.request(Method::PUT, &format!("/v1/projects/{}/config", enc(pid)), Some(json!({ "config": config, "telegram_default": telegram_default }))).await.map(|_| ())
 }

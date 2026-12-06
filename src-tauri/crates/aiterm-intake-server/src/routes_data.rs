@@ -427,6 +427,14 @@ async fn attachment_file(State(st): St, Path(att): Path<String>) -> Response {
     }
 }
 
+// ---- 對話串記憶 ----
+
+/// 這題要帶進提示詞的「先前往來」（成員用自己電腦處理題目時，歷史在 server 上，所以由 server 組好給他）。
+async fn history(State(st): St, Path(id): Path<String>) -> Response {
+    let Some(item) = item_of(&st, &id).await else { return not_found() };
+    Json(aiterm_intake_core::thread_ctx::build_for(&st.pools.intake, &item).await).into_response()
+}
+
 // ---- 附件 ----
 
 async fn attachments(State(st): St, Path(id): Path<String>) -> Response {
@@ -827,6 +835,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/v1/items/{id}/result", post(claim_result))
         .route("/v1/projects/{pid}/claim-next", post(claim_next))
         .route("/v1/items/{id}/attachments", get(attachments))
+        .route("/v1/items/{id}/history", get(history))
         .route("/v1/attachments/{att}/data", get(attachment_data))
         .route("/v1/attachments/{att}/text", get(attachment_text))
         .route("/v1/attachments/{att}/file", get(attachment_file))

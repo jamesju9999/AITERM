@@ -57,6 +57,15 @@ pub struct IntakeItem {
     pub branch: Option<String>,
     /// 分支的合併狀態：`pending`（等人核准）｜`merging`｜`merged`｜`rejected`；沒有分支就是 `None`。
     pub merge_state: Option<String>,
+    /// 對話串的鍵（見 `thread_ctx::key_for`）；沒有（例如 LINE 群組、舊資料）為 `None`。
+    #[serde(default)]
+    pub thread_key: Option<String>,
+    /// Telegram 群組裡的發言者 id；其他情況 `None`。
+    #[serde(default)]
+    pub speaker_id: Option<String>,
+    /// 對方引用／回覆的那則訊息的 `message_id`（Telegram 群組）；沒有為 `None`。
+    #[serde(default)]
+    pub ref_message_id: Option<String>,
 }
 
 pub struct NewItem<'a> {
@@ -144,9 +153,18 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     }
     // 第 2 期新增的欄位。CREATE 是 IF NOT EXISTS，舊資料庫不會自動長出來，逐欄補。
     let have: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('intake_items')").fetch_all(pool).await?;
-    for (col, ty) in [("kind", "TEXT"), ("snapshot_head", "TEXT"), ("verification", "TEXT"), ("verified", "INTEGER"), ("sender_name", "TEXT"), ("to_addrs", "TEXT"), ("cc_addrs", "TEXT"), ("board_task_id", "TEXT"), ("route_kind", "TEXT"), ("claimed_by", "TEXT"), ("claimed_at", "INTEGER"), ("claim_expires_at", "INTEGER"), ("branch", "TEXT"), ("merge_state", "TEXT")] {
+    for (col, ty) in [("kind", "TEXT"), ("snapshot_head", "TEXT"), ("verification", "TEXT"), ("verified", "INTEGER"), ("sender_name", "TEXT"), ("to_addrs", "TEXT"), ("cc_addrs", "TEXT"), ("board_task_id", "TEXT"), ("route_kind", "TEXT"), ("claimed_by", "TEXT"), ("claimed_at", "INTEGER"), ("claim_expires_at", "INTEGER"), ("branch", "TEXT"), ("merge_state", "TEXT"), ("thread_key", "TEXT"), ("speaker_id", "TEXT"), ("ref_message_id", "TEXT")] {
         if !have.iter().any(|c| c == col) {
             sqlx::query(&format!("ALTER TABLE intake_items ADD COLUMN {col} {ty}")).execute(pool).await?;
+        }
+    }
+    if !have.iter().any(|c| c == "thread_key") {
+        // 新長出的欄位：舊題目依同一套規則補上鍵，升級後馬上就有往來可帶。
+        let rows: Vec<(String, String, String, String)> = sqlx::query_as("SELECT id, source, sender, subject FROM intake_items").fetch_all(pool).await?;
+        for (id, source, sender, subject) in rows {
+            if let Some(k) = crate::thread_ctx::key_for(&source, &sender, &subject) {
+                sqlx::query("UPDATE intake_items SET thread_key = ? WHERE id = ?").bind(k).bind(id).execute(pool).await?;
+            }
         }
     }
     if !have.iter().any(|c| c == "project_id") {
@@ -255,17 +273,40 @@ pub async fn set_verification(pool: &SqlitePool, id: &str, report: &str, passed:
     Ok(())
 }
 
+/// 補上群組發言者與引用（Telegram 群組）。空字串視為沒有。
+pub async fn set_thread_hints(pool: &SqlitePool, id: &str, speaker_id: &str, ref_message_id: &str) -> Result<(), sqlx::Error> {
+    let nz = |s: &str| if s.is_empty() { None } else { Some(s.to_string()) };
+    sqlx::query("UPDATE intake_items SET speaker_id = ?, ref_message_id = ? WHERE id = ?").bind(nz(speaker_id)).bind(nz(ref_message_id)).bind(id).execute(pool).await?;
+    Ok(())
+}
+
+/// 這個專案裡用 `message_id` 找題目（引用鏈用）。
+pub async fn get_by_message_id(pool: &SqlitePool, project_id: &str, message_id: &str) -> Result<Option<IntakeItem>, sqlx::Error> {
+    sqlx::query_as("SELECT * FROM intake_items WHERE project_id = ? AND message_id = ?").bind(project_id).bind(message_id).fetch_optional(pool).await
+}
+
+/// 同一串先前已處理（草稿或已寄出）的題目，新的在前。`speaker` 給了就只取同一發言者；`since` 之前的不取。
+#[allow(clippy::too_many_arguments)]
+pub async fn list_thread_history(pool: &SqlitePool, project_id: &str, thread_key: &str, exclude_id: &str, until: i64, since: i64, speaker: Option<&str>, limit: i64) -> Result<Vec<IntakeItem>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT * FROM intake_items WHERE project_id = ? AND thread_key = ? AND id != ? AND status IN (?,?) AND created_at <= ? AND created_at >= ? AND (? IS NULL OR speaker_id = ?) ORDER BY created_at DESC, rowid DESC LIMIT ?",
+    )
+    .bind(project_id).bind(thread_key).bind(exclude_id).bind(DRAFT).bind(DONE).bind(until).bind(since).bind(speaker).bind(speaker).bind(limit)
+    .fetch_all(pool).await
+}
+
 /// 以 `message_id` 去重：已存在回 `None`。
 pub async fn insert_item(pool: &SqlitePool, n: NewItem<'_>) -> Result<Option<IntakeItem>, sqlx::Error> {
     let id = n.id.map(str::to_string).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let t = now();
     let r = sqlx::query(
         "INSERT OR IGNORE INTO intake_items
-         (id, source, sender, sender_level, subject, body, message_id, status, created_at, updated_at, project_id)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+         (id, source, sender, sender_level, subject, body, message_id, status, created_at, updated_at, project_id, thread_key)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
     )
     .bind(&id).bind(n.source).bind(n.sender).bind(level_str(n.level)).bind(n.subject)
     .bind(n.body).bind(n.message_id).bind(n.status).bind(t).bind(t).bind(n.project_id)
+    .bind(crate::thread_ctx::key_for(n.source, n.sender, n.subject))
     .execute(pool).await?;
     if r.rows_affected() == 0 {
         return Ok(None);

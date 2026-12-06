@@ -24,10 +24,15 @@ async fn refs_text(intake: &SqlitePool, item: &IntakeItem) -> String {
     super::dispatcher::refs_note(&super::config::load(intake, &item.project_id).await.refs_for(item.sender_level == "internal"))
 }
 
+/// 先前往來（對話串記憶）；沒有就是空字串。
+async fn history_text(intake: &SqlitePool, item: &IntakeItem) -> String {
+    aiterm_intake_core::thread_ctx::build_for(intake, item).await
+}
+
 pub async fn route_item(intake: &SqlitePool, handle: &ProjectHandle, item: &IntakeItem, repo_dir: &str, question: bool, diagnose: bool) -> Result<String, String> {
     let files = store::list_attachments(intake, &item.id).await.map_err(|e| e.to_string())?;
     let body = if question { question_body(item, &files, diagnose) } else { card_body(item, &files) };
-    let body = format!("{body}{}", refs_text(intake, item).await);
+    let body = format!("{body}{}{}", refs_text(intake, item).await, history_text(intake, item).await);
     let id = tasks::create_task(&handle.pool, &card_title(item), &body, repo_dir, true, false)
         .await
         .map_err(|e| e.to_string())?;
@@ -138,7 +143,7 @@ pub async fn pick_bug_assignee(pool: &SqlitePool) -> Result<Option<AgentRow>, sq
 /// `pending`（手動）→ 留在規劃欄不指派，使用者在桌布上自己指派。
 pub async fn route_canvas_bug(intake: &SqlitePool, handle: &ProjectHandle, item: &IntakeItem, agent: &AgentRow) -> Result<String, String> {
     let files = store::list_attachments(intake, &item.id).await.map_err(|e| e.to_string())?;
-    let body = format!("{}{}", bug_body(item, &files), refs_text(intake, item).await);
+    let body = format!("{}{}{}", bug_body(item, &files), refs_text(intake, item).await, history_text(intake, item).await);
     let id = tasks::create_task(&handle.pool, &card_title(item), &body, &agent.project_dir, true, false)
         .await
         .map_err(|e| e.to_string())?;
@@ -156,7 +161,7 @@ pub async fn route_canvas_bug(intake: &SqlitePool, handle: &ProjectHandle, item:
 
 /// 建問答卡交給最閒的 Agent 讀程式庫回答，並認領為 `on_board`（`canvas_ask`）。
 pub async fn route_canvas_ask(intake: &SqlitePool, handle: &ProjectHandle, item: &IntakeItem, agent: &AgentRow, diagnose: bool) -> Result<String, String> {
-    let question = format!("{}{}", ask_question(item, diagnose), refs_text(intake, item).await);
+    let question = format!("{}{}{}", ask_question(item, diagnose), refs_text(intake, item).await, history_text(intake, item).await);
     let id = workflow::create_ask_card(&handle.pool, &handle.path, agent, &question).await.map_err(|e| e.to_string())?;
     let built = async {
         sqlx::query("UPDATE tasks SET title = ? WHERE id = ?")
