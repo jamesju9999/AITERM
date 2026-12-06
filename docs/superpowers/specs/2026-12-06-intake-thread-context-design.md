@@ -44,22 +44,24 @@
 | Teams 私訊 | `teams:<conversation id>` |
 | 網頁表單 | `web:` + 小寫 email |
 
-**群組（LINE 群組／room、Telegram 群組、Teams 頻道）：不帶整群歷史**，因為群裡最近幾題多半是不同人問不同事，帶進去只會是雜訊
+**LINE 群組／room：沿用現有的「前情」機制，這個功能不碰它。** LINE 群組訊息本來就存在本機（`line_retention_days`），開題時已帶最近 30 則、24 小時內、內文上限 6000 字（`line_source::CONTEXT_LIMIT`／`CONTEXT_WINDOW_SECS`／`BODY_MAX_CHARS`）。LINE 群組題目不再另外帶「先前往來」，避免同一段歷史重複兩次。LINE 私訊仍走上面一對一的規則。
+
+**Telegram 群組、Teams 頻道：不帶整群歷史**，因為群裡最近幾題多半是不同人問不同事，帶進去只會是雜訊
 （也有誤把別人的問題混進這次回答的風險）。改用兩層規則，依序嘗試：
 
-1. **回覆引用串**：對方引用（LINE `quotedMessageId`、Telegram `reply_to_message`、Teams 回覆）了某則訊息時，
+1. **回覆引用串**：對方引用（Telegram `reply_to_message`、Teams 回覆）了某則訊息時，
    存成 `ref_message_id`；前文取「這個引用鏈上」的題目（沿 `ref_message_id` 往回追，最多 `thread_context_items` 層，只追同專案同群組）。
    這最準，也不會混到別人。
 2. **同一發言者的近期往來**：沒有引用時，取**同一個群組、同一個 `speaker_id`、`thread_context_group_hours` 小時內**的題目
-   （預設 2 小時）。`speaker_id` 是平台給的使用者 id（LINE `userId`、Telegram `from.id`、Teams `from.aadObjectId`）。
-   **取不到發言者 id（例如 LINE 群組成員沒同意提供 userId）就不做這一層**，只剩第 1 層，寧可少帶不要誤帶。
+   （預設 2 小時）。`speaker_id` 是平台給的使用者 id（Telegram `from.id`、Teams `from.aadObjectId`）。
+   **取不到發言者 id 就不做這一層**，只剩第 1 層，寧可少帶不要誤帶。
 
-`thread_key` 在群組題目存群組鍵（`line:<groupId>`、`tg:<chat_id>`…），用來限定「同一個群組」；真正決定帶哪些題的是上面兩層規則。
+`thread_key` 在群組題目存群組鍵（`tg:<chat_id>`、`teams:<channel/conversation id>`），用來限定「同一個群組」；真正決定帶哪些題的是上面兩層規則。
 
 實作現況（讀過程式確認）：
-- LINE：`Incoming` 已有 `user_id`（群組內可能是空字串）與 `chat`，但存進題目的 `sender` 是群組鍵，**發言者與引用目前都沒有存**，要補解析與欄位。
+- LINE 群組：已有前情機制（見上），不補發言者與引用。LINE 私訊只需 `thread_key`。
 - Telegram：`sender` 是 `tg:<chat_id>`，**發言者（`from.id`）與 `reply_to_message` 都沒有解析**，要補。
-- Telegram 群組只有白名單群組內、帶 `/ask` 前綴的訊息才會入列；LINE 群組依「被 @」才收，所以入列量遠小於群組全部訊息，但仍可能很多。
+- Telegram 群組只有白名單群組內、帶 `/ask` 前綴的訊息才會入列，入列量遠小於群組全部訊息，但仍可能很多。
 - email 目前沒存 `In-Reply-To`／`References`，要在 `mail_source` 解析時一併取得。
 
 鍵與欄位都在收件端（各 `*_source`／`teams_inbound`／`web`）算好存進資料庫，不在組提示詞時才猜；查詢一律加 `project_id =`，不跨專案。
@@ -102,7 +104,7 @@ HISTORY>>>
 | `thread_context_chars` | `4000` | 前文總字數上限。 |
 | `thread_context_external` | `true` | 外部提問者也帶（只會帶**同一個提問者自己的**往來）。 |
 | `thread_context_days` | `30` | 一對一只看這幾天內的往來（0＝不限）。 |
-| `thread_context_group_hours` | `2` | 群組沒有引用時，同一發言者往來的時間窗（0＝不做這一層）。 |
+| `thread_context_group_hours` | `2` | Telegram／Teams 群組沒有引用時，同一發言者往來的時間窗（0＝不做這一層）。 |
 
 畫面：專案設定「處理方式」卡片加一組欄位（桌面本機與連 server 都綁同一組欄位，沿用 `GET/PUT /v1/projects/{id}/config`，
 server 與桌面行為一致）。
@@ -140,4 +142,4 @@ server 與桌面行為一致）。
 
 1. 預設「最近 5 題、4000 字、30 天」是否合適？
 2. 外部提問者預設也帶前文（只帶自己的往來）還是預設關？
-3. 群組的「同一發言者」時間窗預設 2 小時是否合適？（群組已改成不帶整群歷史，只靠引用鏈與同發言者近期往來。）
+3. Telegram／Teams 群組的「同一發言者」時間窗預設 2 小時是否合適？（LINE 群組沿用現有前情，不受影響。）
