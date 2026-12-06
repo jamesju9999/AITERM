@@ -66,7 +66,7 @@ server 的回覆只有人按「寄出」才會送（`routes_data` 的 send 路�
 
 卡片收回成草稿後，依題目等級讀 `reply_internal_auto`／`reply_external_auto`，**只有成功才自動寄**；
 失敗保留草稿並在錯誤欄寫明（同桌面）。寄出用既有 `reply::send`（LINE 省費等邏輯不動）。
-**直接處理的路徑不改**：`reply_internal_auto` 預設是 true，若 direct 也開始自動寄，既有 server 升級後會突然自動寄信；
+**直接處理也讀同樣的設定**（使用者要求畫面設定在 client 與 server 一致）：`runner::process` 成功後呼叫同一個 `auto_reply`；有改動分支等人核准合併時不自動寄。升級後內部預設勾選的專案會直接寄出，已寫進 CHANGELOG。
 這個行為差異另案決定（已在交接說明列出）。
 
 ### 6. 畫面

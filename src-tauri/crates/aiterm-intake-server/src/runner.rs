@@ -491,6 +491,10 @@ async fn process(st: Arc<AppState>, item: IntakeItem) {
             match store::finish_claim_with_branch(pool, &item.id, WHO, &done.reply, v, done.branch.as_deref(), now).await {
                 Ok(true) => {
                     crate::audit::record(&st.pools.server, WHO, "item.auto", &item.id).await;
+                    // 畫面上的「自動寄出回覆」：成功才寄。有改動分支等人核准合併時不自動寄（回覆會說已修好，卻還沒合併）。
+                    if done.branch.is_none() {
+                        crate::routing::auto_reply(&st, &item.id, true).await;
+                    }
                 }
                 _ => {
                     // 租約已被收回：結果不採用，別留下沒人管的分支。
