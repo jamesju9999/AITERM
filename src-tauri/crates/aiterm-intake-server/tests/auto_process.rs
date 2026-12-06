@@ -408,7 +408,9 @@ fn quota_and_rate_limit_errors_are_told_apart_from_a_card_that_really_failed_and
         assert_eq!(runner::quota_wait(e, now), Some(now + 20 * 60), "{e}");
     }
     // 這張卡自己的失敗：不是額度。
-    for e in ["處理逾時（超過 600 秒），已終止", "Claude Code 失敗（exit status: 1）：找不到檔案", "git merge 失敗", ""] {
+    // 含「429」的提交雜湊、埠號不是 HTTP 429（合併衝突訊息裡會出現提交雜湊，曾因此被誤當額度而卡在等待）。
+    assert_eq!(runner::quota_wait("HTTP 429", now), Some(now + 20 * 60));
+    for e in ["處理逾時（超過 600 秒），已終止", "Claude Code 失敗（exit status: 1）：找不到檔案", "git merge 失敗", "合併衝突：a1429f3 與 7e4290b 都改了 shared.txt", "listen 127.0.0.1:14290 失敗", ""] {
         assert_eq!(runner::quota_wait(e, now), None, "{e}");
     }
 }

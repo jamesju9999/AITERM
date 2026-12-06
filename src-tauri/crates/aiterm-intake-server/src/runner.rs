@@ -370,7 +370,13 @@ pub async fn exec_claude_attached(s: &RunnerSettings, cwd: &Path, mode: &Mode, a
 /// 回傳該等到什麼時候（unix 秒）：錯誤裡帶了重置時間（`…limit reached|<unix 秒>`）就用它，否則等 20 分鐘。
 pub fn quota_wait(err: &str, now: i64) -> Option<i64> {
     let low = err.to_lowercase();
-    let hit = ["usage limit", "limit reached", "rate limit", "rate_limit", "too many requests", "quota", "overloaded", "429"].iter().any(|k| low.contains(k));
+    // 「429」要單獨成詞：提交雜湊、埠號、時間戳裡常含這三個字元，不能當成 HTTP 429。
+    let http_429 = low.match_indices("429").any(|(i, m)| {
+        let before = low[..i].chars().next_back();
+        let after = low[i + m.len()..].chars().next();
+        !before.is_some_and(|c| c.is_ascii_alphanumeric()) && !after.is_some_and(|c| c.is_ascii_alphanumeric())
+    });
+    let hit = http_429 || ["usage limit", "limit reached", "rate limit", "rate_limit", "too many requests", "quota", "overloaded"].iter().any(|k| low.contains(k));
     if !hit {
         return None;
     }

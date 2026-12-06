@@ -132,9 +132,9 @@ async fn line_and_teams_share_one_port() {
     let mut cfg: Config = serde_json::from_value(f.admin.request(Method::GET, &format!("/v1/projects/{}/config", f.pid), None).await.unwrap()["config"].clone()).unwrap();
     cfg.line_enabled = true;
     f.admin.request(Method::PUT, &format!("/v1/projects/{}/config", f.pid), Some(json!({"config": cfg, "telegram_default": false}))).await.unwrap();
-    // 監聽是設定存下之後非同步起來的：慢的機器上第一次連線可能還連不上，重試到起來為止。
+    // 監聽是設定存下之後非同步起來的：慢的機器（Linux arm64 CI）上 5 秒都可能還連不上，重試最多 20 秒。
     let mut line = 0;
-    for _ in 0..100 {
+    for _ in 0..400 {
         if let Ok(r) = reqwest::Client::new().post(format!("http://127.0.0.1:{}/line/webhook", f.port)).body("{}").send().await {
             line = r.status().as_u16();
             break;
