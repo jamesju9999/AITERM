@@ -13,6 +13,7 @@ pub mod line_channels;
 pub mod dispatcher;
 pub mod smtp;
 pub mod store;
+pub mod intake_route;
 pub mod board_formations;
 pub mod board_questions;
 pub mod board_store;

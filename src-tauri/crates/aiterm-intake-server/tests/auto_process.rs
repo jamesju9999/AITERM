@@ -438,3 +438,26 @@ fn denied_bash_calls_are_read_from_claude_output() {
     assert!(runner::denied_commands("not json").is_empty());
     assert!(runner::denied_commands(r#"{"result":"ok"}"#).is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_processing_follows_the_auto_reply_checkboxes_and_never_auto_sends_a_pending_merge() {
+    let fake = Fake::new("", "請重開機再試");
+    let r = rig(&fake, true, "").await;
+    let set = |internal: bool| {
+        let cfg = Config { enabled: true, auto_process: true, reply_internal_auto: internal, reply_external_auto: false, ..Config::default() };
+        let (admin, pid) = (r.admin.clone(), r.pid.clone());
+        async move { admin.request(Method::PUT, &format!("/v1/projects/{pid}/config"), Some(json!({"config": cfg, "telegram_default": false}))).await.unwrap() }
+    };
+    // 內部勾了「自動寄出回覆」：處理成功就試著寄（測試環境沒有 LINE 憑證所以寄不出，錯誤說明證明真的試過）。
+    set(true).await;
+    let a = r.item("題目甲", "line", Level::Internal).await;
+    assert_eq!(runner::tick_once(r.srv.state()).await, 1);
+    let a = r.settle(&a.id).await;
+    assert!(a.error.unwrap_or_default().contains("自動寄出失敗"), "勾了自動寄出就要試著寄");
+    // 沒勾：只留草稿，不寄。
+    set(false).await;
+    let b = r.item("題目乙", "line", Level::Internal).await;
+    assert_eq!(runner::tick_once(r.srv.state()).await, 1);
+    let b = r.settle(&b.id).await;
+    assert_eq!((b.status.as_str(), b.error), (store::DRAFT, None), "沒勾就不寄");
+}

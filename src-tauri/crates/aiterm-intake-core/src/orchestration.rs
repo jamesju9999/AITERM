@@ -90,7 +90,8 @@ pub fn module_state(module: &BoardCard, chain: &[BoardCard], has_reviewer: bool)
 pub fn modules<'a>(cards: &'a [BoardCard], agents: &[BoardAgent]) -> Vec<&'a BoardCard> {
     cards
         .iter()
-        .filter(|c| c.card_kind == "work" && c.archived_at.is_none() && c.agent_id.as_deref().is_some_and(|a| agents.iter().any(|g| g.id == a && g.kind == "coder")))
+        // 問題收集的唯讀卡（提問、系統連線、看板卡）不是「模組」：不審查、也不進合併。
+        .filter(|c| c.card_kind == "work" && c.archived_at.is_none() && c.label.as_deref() != Some(crate::intake_route::ASK_LABEL) && c.agent_id.as_deref().is_some_and(|a| agents.iter().any(|g| g.id == a && g.kind == "coder")))
         .collect()
 }
 
@@ -701,4 +702,18 @@ mod tests {
         c.depends_on = Some("壞掉".into());
         assert!(deps_of(&c).is_empty());
     }
+    #[test]
+    fn intake_read_only_cards_are_not_modules_so_they_are_never_reviewed_or_merged() {
+        let mut ask = module();
+        ask.id = "ask".into();
+        ask.label = Some(crate::intake_route::ASK_LABEL.into());
+        let normal = module();
+        let agents = vec![coder_agent("c1")];
+        let cards = vec![normal.clone(), ask.clone()];
+        let ids: Vec<&str> = modules(&cards, &agents).iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["m"], "唯讀卡不算模組");
+        // 只有唯讀卡時，沒有東西要審查或合併。
+        assert_eq!(merge_status(&[ask], &agents), MergeStatus::NothingToMerge);
+    }
+
 }

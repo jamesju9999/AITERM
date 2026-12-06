@@ -295,10 +295,12 @@ async fn run_inner(st: &Arc<AppState>, card_id: &str) -> Result<String, String> 
             runner::git(&wt, &["rev-parse", "HEAD"]).await?.trim().to_string()
         }
     };
-    let mode = Mode::Edit { verify_command: cfg.verify_command.clone() };
+    // 問題收集的唯讀卡（提問、系統連線）：只讀不改，不跑驗證、不 commit。
+    let ask = card.label.as_deref() == Some(aiterm_intake_core::intake_route::ASK_LABEL);
+    let mode = if ask { Mode::ReadOnly } else { Mode::Edit { verify_command: cfg.verify_command.clone() } };
     // Agent 裝了技能：給一份一次性的副本（結束就刪），提示詞附清單。
     let skills = crate::skills::SkillCtx::prepare(st, &agent, card_id).await;
-    let prompt = format!("{}{}{}", orch::work_prompt(&agent, &card), orch::verify_note(&cfg.verify_command), skills.note());
+    let prompt = format!("{}{}{}", orch::work_prompt(&agent, &card), if ask { String::new() } else { orch::verify_note(&cfg.verify_command) }, skills.note());
     let before = if prior.is_some() { Some(start.clone()) } else { verify::snapshot(&wt).await };
     let mut resumed: Option<Result<String, String>> = None;
     if let Some(p) = &prior {
@@ -318,11 +320,11 @@ async fn run_inner(st: &Arc<AppState>, card_id: &str) -> Result<String, String> 
         }
     };
     // 專案設了驗證指令：Coder 做完由 server 在 worktree 裡實際跑一次（Coder 自己多半沒權限跑），結果交給審查。
-    if !cfg.verify_command.trim().is_empty() {
+    if !ask && !cfg.verify_command.trim().is_empty() {
         let report = verify::verify(&wt, before.as_deref(), &cfg.verify_command, Duration::from_secs(cfg.verify_timeout_secs.clamp(1, 600))).await;
         bs::set_verification(pool, card_id, &aiterm_intake_core::filter::redact(&report.text()), report.passed()).await.map_err(|e| e.to_string())?;
     }
-    if !runner::git(&wt, &["status", "--porcelain"]).await?.trim().is_empty() {
+    if !ask && !runner::git(&wt, &["status", "--porcelain"]).await?.trim().is_empty() {
         runner::git(&wt, &["add", "-A"]).await?;
         runner::git(&wt, &["commit", "-q", "-m", &format!("{}：{}", agent.name, card.title.chars().take(60).collect::<String>())]).await?;
     }

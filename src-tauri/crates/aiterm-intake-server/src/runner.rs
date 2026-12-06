@@ -491,6 +491,10 @@ async fn process(st: Arc<AppState>, item: IntakeItem) {
             match store::finish_claim_with_branch(pool, &item.id, WHO, &done.reply, v, done.branch.as_deref(), now).await {
                 Ok(true) => {
                     crate::audit::record(&st.pools.server, WHO, "item.auto", &item.id).await;
+                    // 畫面上的「自動寄出回覆」：成功才寄。有改動分支等人核准合併時不自動寄（回覆會說已修好，卻還沒合併）。
+                    if done.branch.is_none() {
+                        crate::routing::auto_reply(&st, &item.id, true).await;
+                    }
                 }
                 _ => {
                     // 租約已被收回：結果不採用，別留下沒人管的分支。
@@ -587,6 +591,8 @@ async fn edit_in_worktree(_st: &AppState, item: &IntakeItem, s: &RunnerSettings,
 
 /// 掃一次：對開了自動處理的專案，在並行上限內領題目並開始處理。回傳這次開始處理的題數。
 pub async fn tick_once(st: &Arc<AppState>) -> usize {
+    // 已建成卡片的題目：卡片做完就收回成回覆草稿（不論專案現在的派送目標是什麼）。
+    crate::routing::settle_all(st).await;
     let settings = load(&st.pools.intake).await;
     if settings.validate().is_err() {
         return 0;
@@ -596,6 +602,11 @@ pub async fn tick_once(st: &Arc<AppState>) -> usize {
     for p in crate::routes_data::project_list(st).await {
         let cfg = config::load(&st.pools.intake, &p.id).await;
         if !cfg.auto_process || !cfg.enabled {
+            continue;
+        }
+        // 派送目標不是「直接處理」：建成卡片交給編排器（不需要 Claude Code 在這裡可用）。
+        if cfg.server_route != config::ServerRoute::Direct {
+            crate::routing::route_project(st, &p.id, &cfg).await;
             continue;
         }
         if !checked {
