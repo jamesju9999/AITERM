@@ -13,7 +13,8 @@ import { writeBinaryFile } from "../../ipc/fs";
 import { openUrl } from "../../ipc/shell";
 import appIcon from "../../assets/icon.png";
 
-// 官方入口：Developer Portal 的 Bot 管理頁，以及 Teams Bot 的官方文件。
+// 官方入口：Azure 建立 Azure Bot（實測可行）、Developer Portal 的 Bot 管理頁（備用，實測建單租戶失敗過），以及 Teams Bot 的官方文件。
+const AZURE_URL = "https://portal.azure.com/#create/Microsoft.AzureBot";
 const PORTAL_URL = "https://dev.teams.microsoft.com/bots";
 const DOCS_URL = "https://learn.microsoft.com/microsoftteams/platform/bots/what-are-bots";
 
@@ -142,7 +143,11 @@ export function TeamsBotCard({ canEdit, onError }: { canEdit: boolean; onError: 
           <div className="intake__lc-step-body">
             <div className="intake__lc-step-head"><strong>{t.intake_teams_step1_title}</strong></div>
             <p className="intake__meta intake__hint">{t.intake_teams_step1_body}</p>
+            <p className="intake__meta intake__hint">{t.intake_teams_step1_alt}</p>
             <div className="intake__field intake__field--inline">
+              <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => void openUrl(AZURE_URL).catch(() => {})}>
+                {t.intake_teams_open_azure}
+              </button>
               <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => void openUrl(PORTAL_URL).catch(() => {})}>
                 {t.intake_teams_open_portal}
               </button>

@@ -46,10 +46,13 @@ describe("TeamsBotCard", () => {
     expect(await screen.findByText(t.intake_teams_step1_title)).toBeInTheDocument();
     expect(screen.getByText(t.intake_teams_step2_title)).toBeInTheDocument();
     expect(screen.getByText(t.intake_teams_step3_title)).toBeInTheDocument();
-    // 步驟一的說明要提到「不需 Azure 訂用帳戶」與「單一租用戶」。
-    expect(t.intake_teams_step1_body).toMatch(/Azure/);
+    // 步驟一要講明建議走 Azure Bot（需訂用帳戶、單一租用戶），Developer Portal 只是備用。
+    expect(t.intake_teams_step1_body).toMatch(/Azure Bot/);
     expect(t.intake_teams_step1_body).toMatch(/Single Tenant/);
     expect(screen.getByText(t.intake_teams_step1_body)).toBeInTheDocument();
+    expect(screen.getByText(t.intake_teams_step1_alt)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: t.intake_teams_open_azure }));
+    expect(openUrl).toHaveBeenCalledWith(expect.stringMatching(/^https:\/\/portal\.azure\.com\//));
     fireEvent.click(screen.getByRole("button", { name: t.intake_teams_open_portal }));
     expect(openUrl).toHaveBeenCalledWith(expect.stringMatching(/^https:\/\/dev\.teams\.microsoft\.com/));
     fireEvent.click(screen.getByRole("button", { name: t.intake_teams_open_docs }));
