@@ -1270,6 +1270,7 @@ function LineChannelCard({ ch, onChanged, onError, reveal }: { ch: IntakeLineCha
   const [newName, setNewName] = useState(ch.name);
   const [copied, setCopied] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [testing, setTesting] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (reveal) rootRef.current?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
@@ -1350,16 +1351,18 @@ function LineChannelCard({ ch, onChanged, onError, reveal }: { ch: IntakeLineCha
                 </button>
               )}
               <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm"
+                disabled={testing}
                 onClick={() => {
                   setTestResult(null);
-                  intakeLineTestCredentials(channelArg).then(setTestResult).catch((e) => setTestResult({ ok: false, message: errText(e) }));
+                  setTesting(true);
+                  intakeLineTestCredentials(channelArg).then(setTestResult).catch((e) => setTestResult({ ok: false, message: errText(e) })).finally(() => setTesting(false));
                 }}>
-                {t.intake_line_test_creds}
+                {testing ? t.intake_line_testing : t.intake_line_test_creds}
               </button>
             </div>
             {testResult && (testResult.ok
-              ? <p role="status" className="intake__meta">{testResult.message}</p>
-              : <p role="alert" className="intake__error">{testResult.message}</p>)}
+              ? <div role="status" className="intake__test-result intake__test-result--ok"><span aria-hidden="true">✓</span><span>{testResult.message}</span></div>
+              : <div role="alert" className="intake__test-result intake__test-result--fail"><span aria-hidden="true">✕</span><span>{testResult.message}</span></div>)}
           </div>
         </li>
         <li className="intake__lc-step">

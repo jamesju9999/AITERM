@@ -1079,6 +1079,18 @@ describe("IntakeView", () => {
       expect(ipc.intakeLineTestCredentials).toHaveBeenLastCalledWith("shop");
     });
 
+    it("while testing credentials the button shows a progress label and is disabled", async () => {
+      let done: (r: { ok: boolean; message: string }) => void = () => {};
+      vi.mocked(ipc.intakeLineTestCredentials).mockReturnValueOnce(new Promise((r) => { done = r; }));
+      await open([chan(), shop({ has_secret: true, has_token: true })]);
+      const c = await card("分店帳號");
+      fireEvent.click(c.getByRole("button", { name: t.intake_line_test_creds }));
+      expect(await c.findByRole("button", { name: t.intake_line_testing })).toBeDisabled();
+      done({ ok: true, message: "token 有效" });
+      expect(await c.findByRole("status")).toHaveTextContent("token 有效");
+      expect(c.getByRole("button", { name: t.intake_line_test_creds })).toBeEnabled();
+    });
+
     it("saves credentials for the right channel: custom passes its id, default passes none", async () => {
       await open([chan(), shop()]);
       const c = await card("分店帳號");
