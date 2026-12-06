@@ -484,6 +484,7 @@ async fn process(st: Arc<AppState>, item: IntakeItem) {
     beat.abort();
     let now = crate::db::now();
     let pool = &st.pools.intake;
+    let mut send_reply = false;
     match outcome {
         Ok(done) => {
             let v = done.verification.as_ref().map(|(t, ok)| (t.as_str(), *ok));
@@ -492,9 +493,7 @@ async fn process(st: Arc<AppState>, item: IntakeItem) {
                 Ok(true) => {
                     crate::audit::record(&st.pools.server, WHO, "item.auto", &item.id).await;
                     // 畫面上的「自動寄出回覆」：成功才寄。有改動分支等人核准合併時不自動寄（回覆會說已修好，卻還沒合併）。
-                    if done.branch.is_none() {
-                        crate::routing::auto_reply(&st, &item.id, true).await;
-                    }
+                    send_reply = done.branch.is_none();
                 }
                 _ => {
                     // 租約已被收回：結果不採用，別留下沒人管的分支。
@@ -509,7 +508,11 @@ async fn process(st: Arc<AppState>, item: IntakeItem) {
             crate::audit::record(&st.pools.server, WHO, "item.auto_fail", &item.id).await;
         }
     }
+    // 先放掉名額再寄回覆：寄信不是 Claude Code 的工作，不該讓下一題多等一輪（也避免結案後名額還被占著）。
     st.runner.running.fetch_sub(1, Ordering::SeqCst);
+    if send_reply {
+        crate::routing::auto_reply(&st, &item.id, true).await;
+    }
     use aiterm_intake_core::host::Notifier;
     st.events.changed();
 }
