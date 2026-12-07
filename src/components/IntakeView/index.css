@@ -75,6 +75,8 @@
 .intake__field > label { display: inline-flex; align-items: center; gap: 6px; }
 .intake__settings input:not([type="checkbox"]), .intake__settings select { min-width: 0; max-width: 320px; padding: 6px 10px; font: inherit; color: inherit; background: var(--bg-primary, #0a0b14); border: 1px solid var(--border, #333); border-radius: 6px; }
 .intake__settings input[type="checkbox"] { accent-color: var(--accent, #a855f7); }
+/* 設定頁單獨一列的勾選項（沒有左邊欄位標籤）：字級與其他勾選一致，勾框與文字留間距。 */
+.intake__check { display: flex; align-items: center; gap: 8px; font-size: 13px; }
 .intake__settings .intake__meta, .intake__settings .intake__error { margin-left: 202px; }
 .intake__save { position: sticky; bottom: 0; z-index: 1; margin: 0; padding: 10px 0; gap: 12px; background: var(--bg-primary, #0a0b14); border-top: 1px solid var(--border, #2a2a2a); }
 .intake__saved { font-size: 13px; color: #34d399; animation: intake-saved-in 0.2s ease-out; }
