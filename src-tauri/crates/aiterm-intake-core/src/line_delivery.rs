@@ -498,7 +498,7 @@ pub async fn flush_chat(ctx: &Ctx<'_>, chat: &str) -> Result<Vec<String>, String
 }
 
 /// 第二期按鈕上的文字與 postback 資料格式。這幾句是唯一會出現在 LINE 的系統文字；不含任何用量／額度資訊。
-pub const ACK_TEXT: &str = "已收到，處理完成後請點下方按鈕查看回覆";
+pub const ACK_TEXT: &str = "收到了，我正在處理您的問題。請稍等一下，再點下方「查看回覆」，我就把答案傳給您。";
 pub const BUTTON_LABEL: &str = "查看回覆";
 pub const BUTTON_DATA_PREFIX: &str = "p=";
 
@@ -523,9 +523,9 @@ pub async fn ack_if_needed(ctx: &Ctx<'_>, item_id: &str, chat: &str, reply_token
     Ok(true)
 }
 
-pub const WORKING_TEXT: &str = "還在處理中，完成後請再點一次";
+pub const WORKING_TEXT: &str = "還在處理中，請稍等一下再點「查看回覆」。";
 pub const ALREADY_SENT_TEXT: &str = "這題的回覆已送出";
-pub const MORE_TEXT: &str = "還有後續，請再點一次";
+pub const MORE_TEXT: &str = "後面還有內容，請再點一次「查看回覆」。";
 /// postback 資料裡項目編號的長度上限（編號是 UUID；官方 data 上限 300）。
 const MAX_ITEM_ID_LEN: usize = 64;
 
@@ -1488,7 +1488,7 @@ mod tests {
         draft(&p, "i1", USER).await; // 草稿未確認，不在 outbox
         assert!(on_postback(&ctx(&p, &api, &pol), &pb_user("pt", "p=i1")).await.unwrap());
         assert_eq!(api.calls(), vec![button("pt", WORKING_TEXT, "p=i1")]);
-        assert_eq!(WORKING_TEXT, "還在處理中，完成後請再點一次");
+        assert_eq!(WORKING_TEXT, "還在處理中，請稍等一下再點「查看回覆」。");
         assert_eq!(status(&p, "i1").await, store::DRAFT, "不動項目");
     }
 
@@ -1560,7 +1560,7 @@ mod tests {
             }
             c => panic!("{c:?}"),
         }
-        assert_eq!(MORE_TEXT, "還有後續，請再點一次");
+        assert_eq!(MORE_TEXT, "後面還有內容，請再點一次「查看回覆」。");
         let row = line_store::outbox_get(&p, "i1").await.unwrap().unwrap();
         assert_eq!((row.state.as_str(), row.text.as_str()), ("waiting", segs[4..].concat().as_str()));
         assert_eq!(status(&p, "i1").await, store::DRAFT);

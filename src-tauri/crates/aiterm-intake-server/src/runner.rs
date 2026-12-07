@@ -25,6 +25,8 @@ pub const SETTING_KEY: &str = "server_runner";
 pub const WHO: &str = "server";
 /// 多久掃一次有沒有可以自動處理的題目。
 pub const TICK_EVERY: Duration = Duration::from_secs(10);
+/// 被「有變動」通知喚醒後，等這麼久再掃（合併連續通知）。
+const WAKE_DEBOUNCE: Duration = Duration::from_millis(300);
 /// 處理中每隔多久向自己續約（租約 15 分鐘，留很大的餘裕）。
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(120);
 /// 多久重新確認一次 claude 能不能用。
@@ -638,10 +640,20 @@ pub async fn tick_once(st: &Arc<AppState>) -> usize {
 
 pub fn start(st: &Arc<AppState>) {
     let st2 = st.clone();
+    // 訂閱「有變動」通知：新題目入列（LINE／Telegram／Teams／網頁／信件）會發出，這時立刻掃一次，
+    // 不必等下一個 10 秒（那段時間也算在 LINE 免費回覆憑證的 55 秒裡）。10 秒定時掃描留作保底。
+    let mut rx = st.events.subscribe();
     let h = tokio::spawn(async move {
         loop {
             tick_once(&st2).await;
-            tokio::time::sleep(TICK_EVERY).await;
+            tokio::select! {
+                _ = tokio::time::sleep(TICK_EVERY) => {}
+                _ = rx.recv() => {
+                    // 處理本身也會發通知：留一點間隔合併連續通知，避免空轉。
+                    tokio::time::sleep(WAKE_DEBOUNCE).await;
+                    while rx.try_recv().is_ok() {}
+                }
+            }
         }
     });
     *st.runner.task.lock() = Some(h);

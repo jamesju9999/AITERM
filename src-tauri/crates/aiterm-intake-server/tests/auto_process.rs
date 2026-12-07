@@ -75,6 +75,8 @@ async fn rig(fake: &Fake, auto: bool, verify_command: &str) -> Rig {
     let cfg = Config { enabled: true, auto_process: auto, verify_command: verify_command.into(), ..Config::default() };
     admin.request(Method::PUT, &format!("/v1/projects/{pid}/config"), Some(json!({"config": cfg, "telegram_default": false}))).await.unwrap();
     admin.request(Method::PUT, "/v1/runner", Some(json!({"claude_path": fake.path(), "max_concurrent": 1, "timeout_secs": 60, "max_turns": 7}))).await.unwrap();
+    // 這些測試自己呼叫 tick_once 逐步驅動；背景執行器（設定變動會喚醒它）會搶先領題目，先停掉。
+    runner::stop(srv.state());
     Rig { srv, admin, pid, work }
 }
 
@@ -497,4 +499,26 @@ async fn the_askers_earlier_exchange_reaches_claude_but_other_askers_do_not() {
     // 成員在自己電腦上處理這題時，歷史由 server 組好給他。
     let h: String = r.admin.get(&format!("/v1/items/{}/history", cur.id)).await.unwrap();
     assert!(h.contains("請先關機再開機") && !h.contains("別人的私密"), "{h}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_item_wakes_the_runner_at_once_instead_of_waiting_for_the_ten_second_sweep() {
+    let fake = Fake::new("", "好的");
+    let r = rig(&fake, true, "").await;
+    runner::start(r.srv.state());
+    // 讓背景執行器先完成開機那一輪掃描，接下來它會睡 10 秒。
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let it = r.item("馬上處理", "line", Level::Internal).await;
+    r.srv.state().events.changed_for_test(); // 各管道入列後都會發這個通知
+    let mut got = None;
+    for _ in 0..80 {
+        let x = r.get(&it.id).await;
+        if x.status != store::RUNNING && x.status != store::QUEUED {
+            got = Some(x);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let done = got.expect("4 秒內就該處理完；沒被喚醒的話要等下一輪 10 秒掃描");
+    assert_eq!(done.status, store::DRAFT);
 }

@@ -7,7 +7,7 @@ use crate::pty::PtyManager;
 use crate::secret::SecretStore;
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager, Runtime};
+use tauri::{AppHandle, Emitter, Listener, Manager, Runtime};
 
 pub struct IntakeRuntime {
     pub registry: dispatcher::Registry,
@@ -75,13 +75,26 @@ pub fn install<R: Runtime>(app: &AppHandle<R>, activity: &Arc<ClaudeActivity>) {
     });
 
     let h = app.clone();
+    // 有新題目入列（各收訊管道都會發 CHANGED_EVENT）就立刻掃一次，不必等下一個 3 秒；定時掃描留作保底。
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let w = wake.clone();
+    app.listen(CHANGED_EVENT, move |_| w.notify_one());
     tauri::async_runtime::spawn(async move {
         loop {
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(TICK_EVERY) => {}
+                _ = wake.notified() => {
+                    // 掃描本身也會發通知：留一點間隔合併連續通知，避免空轉。
+                    tokio::time::sleep(WAKE_DEBOUNCE).await;
+                }
+            }
             tick(&h).await;
         }
     });
 }
+
+const TICK_EVERY: Duration = Duration::from_secs(3);
+const WAKE_DEBOUNCE: Duration = Duration::from_millis(300);
 
 /// 派出去的提問超過這麼多秒還沒被 Claude Code 收到，就當作派送失敗。
 const UNARMED_TIMEOUT_SECS: u64 = 90;
