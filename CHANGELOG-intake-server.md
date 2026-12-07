@@ -3,6 +3,14 @@
 `aiterm-intake-server` 的更新項目，發版時由 `.github/workflows/release-intake-server.yml`
 放進 GitHub Release。寫給使用者看，只寫實際驗證過的行為。
 
+## v0.12.4
+
+**LINE 一對一與 Teams 收到圖片、檔案時存成附件**
+
+- **LINE 一對一的圖片與檔案、Teams 貼上的圖片與私訊上傳的檔案，會下載後存成題目附件。** 只收白名單內的人的附件，單檔上限 20 MB；LINE 需要 Channel access token，Teams 需要 Bot 的 client secret（私訊上傳的檔案不需要）。下載失敗仍會開題並註明。
+- **限制：** LINE 群組裡的圖片、Teams 頻道裡的 SharePoint 檔案這版不收；LINE「先傳圖片、再傳文字」會變成兩題。
+- **尚未實機驗證：** 只有自動化測試，沒有用真實 LINE 或 Teams 帳號測過。
+
 ## v0.12.3
 
 **新題目進來立刻開始自動處理；LINE 訊息改寫；回報題目從建立到產生回覆的時間**
