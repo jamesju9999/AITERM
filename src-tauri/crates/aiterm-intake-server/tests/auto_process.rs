@@ -454,8 +454,17 @@ async fn direct_processing_follows_the_auto_reply_checkboxes_and_never_auto_send
     set(true).await;
     let a = r.item("題目甲", "line", Level::Internal).await;
     assert_eq!(runner::tick_once(r.srv.state()).await, 1);
-    let a = r.settle(&a.id).await;
-    assert!(a.error.unwrap_or_default().contains("自動寄出失敗"), "勾了自動寄出就要試著寄");
+    // 自動寄出在結案（變成草稿）之後才做：要等到錯誤說明寫進去，不能一看到草稿就斷言。
+    r.settle(&a.id).await;
+    let mut err = String::new();
+    for _ in 0..200 {
+        err = r.get(&a.id).await.error.unwrap_or_default();
+        if err.contains("自動寄出失敗") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(err.contains("自動寄出失敗"), "勾了自動寄出就要試著寄：{err}");
     // 沒勾：只留草稿，不寄。
     set(false).await;
     let b = r.item("題目乙", "line", Level::Internal).await;
