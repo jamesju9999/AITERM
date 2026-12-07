@@ -84,9 +84,16 @@ mod tests {
     async fn hit(port: u16, path_query: &str) -> String {
         let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         s.write_all(format!("GET {path_query} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes()).await.unwrap();
-        let mut out = String::new();
-        s.read_to_string(&mut out).await.unwrap();
-        out
+        // Windows 上伺服器關連線時偶爾回 RST（ConnectionReset）：讀到哪算哪，已讀到的內容照樣可驗。
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while let Ok(n) = s.read(&mut chunk).await {
+            if n == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..n]);
+        }
+        String::from_utf8_lossy(&bytes).to_string()
     }
 
     async fn listener() -> (TcpListener, u16) {
