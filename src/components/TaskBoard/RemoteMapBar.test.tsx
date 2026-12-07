@@ -50,6 +50,15 @@ describe("RemoteMapBar（在我的電腦處理）", () => {
     expect(screen.queryByRole("button", { name: "儲存" })).toBeNull();
   });
 
+  it("下拉選單取得焦點時重抓專案清單：停在畫面上時別處新增的專案也看得到", async () => {
+    mount();
+    await screen.findByText(/還沒設定/);
+    expect(screen.queryByRole("option", { name: "新專案" })).toBeNull();
+    listProjects.mockResolvedValue([proj("local-1", "本機專案"), proj("local-2", "新專案")]);
+    fireEvent.focus(screen.getByLabelText(PROJECT));
+    expect(await screen.findByRole("option", { name: "新專案" })).toBeTruthy();
+  });
+
   it("選了專案就直接存（不用再按儲存），顯示已儲存與該專案的資料夾", async () => {
     mount();
     await screen.findByText(/還沒設定/);

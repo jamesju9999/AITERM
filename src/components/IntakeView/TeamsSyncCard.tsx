@@ -354,6 +354,7 @@ export function TeamsSyncCard({
                     <div className="intake__field intake__field--inline" role="group" aria-label={t.intake_tsync_attach_title}>
                       <span className="intake__meta">{t.intake_tsync_attach_title}</span>
                       <select aria-label={t.intake_tsync_attach_project} value={sel.project}
+                        onFocus={() => void intakeProjects().then((p) => setProjects(p.projects)).catch(() => {})}
                         onChange={(e) => setAttachTo((m) => ({ ...m, [v.id]: { ...sel, project: e.target.value } }))}>
                         <option value="">—</option>
                         {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}

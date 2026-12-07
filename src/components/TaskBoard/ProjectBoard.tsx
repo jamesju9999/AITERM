@@ -104,7 +104,11 @@ export function RemoteMapBar({ serverProjectId }: { serverProjectId: string }) {
     <details
       className="task-board-remote-details"
       open={userOpen ?? saved === false}
-      onToggle={(e) => setUserOpen(e.currentTarget.open)}
+      onToggle={(e) => {
+        setUserOpen(e.currentTarget.open);
+        // 展開時重抓：停在畫面上時別處新增的專案才看得到。
+        if (e.currentTarget.open) void loadProjects().then(setProjects);
+      }}
     >
       <summary>
         <strong>{t.board_remote_map_title}</strong>
@@ -115,7 +119,7 @@ export function RemoteMapBar({ serverProjectId }: { serverProjectId: string }) {
         {projects.length === 0 ? (
           <span>{t.board_remote_map_none}</span>
         ) : (
-          <select aria-label={t.board_remote_map_project} value={boardId} onChange={(e) => void choose(e.target.value)}>
+          <select aria-label={t.board_remote_map_project} value={boardId} onFocus={() => void loadProjects().then(setProjects)} onChange={(e) => void choose(e.target.value)}>
             <option value="">{t.board_remote_map_project}</option>
             {projects.map((p) => (
               <option key={p.id} value={p.id}>{p.name}</option>

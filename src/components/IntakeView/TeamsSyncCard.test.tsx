@@ -184,6 +184,18 @@ describe("TeamsSyncCard", () => {
     }));
   });
 
+  it("refetches the project list when the project picker is focused, so a project added elsewhere shows up", async () => {
+    vi.mocked(ipc.intakeTeamsSyncStatus).mockResolvedValue(status({ config: CONFIGURED, login: login({ state: "signed_in" }), sources: [view()] }));
+    wrap();
+    const card = await screen.findByRole("group", { name: "研發／一般" });
+    const attach = within(card).getByRole("group", { name: t.intake_tsync_attach_title });
+    await waitFor(() => expect(within(attach).getByRole("option", { name: "乙專案" })).toBeInTheDocument());
+    expect(within(attach).queryByRole("option", { name: "丙專案" })).toBeNull();
+    vi.mocked(ipc.intakeProjects).mockResolvedValue({ projects: [{ id: "p1", name: "甲專案" }, { id: "p2", name: "乙專案" }, { id: "p3", name: "丙專案" }] } as unknown as Awaited<ReturnType<typeof ipc.intakeProjects>>);
+    fireEvent.focus(within(attach).getByLabelText(t.intake_tsync_attach_project));
+    expect(await within(attach).findByRole("option", { name: "丙專案" })).toBeInTheDocument();
+  });
+
   it("attaches the folder to the chosen project's internal group and tells the settings page", async () => {
     vi.mocked(ipc.intakeTeamsSyncStatus).mockResolvedValue(status({ config: CONFIGURED, login: login({ state: "signed_in" }), sources: [view()] }));
     vi.mocked(ipc.intakeTeamsSyncAttach).mockResolvedValue({ path: "/real/kb", added: true });
