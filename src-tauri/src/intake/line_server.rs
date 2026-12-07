@@ -258,6 +258,7 @@ mod tests {
                 outbox: vec![],
                 top_chats: vec![],
                 projects: vec!["甲".into()],
+                projects_off: vec![],
             }],
         };
         let v = serde_json::to_value(&st).unwrap();
