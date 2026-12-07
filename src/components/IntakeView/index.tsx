@@ -250,6 +250,9 @@ export function IntakeView() {
           ))}
           {unassigned > 0 && <option value="">{t.intake_unassigned} ({unassigned})</option>}
         </select>
+        <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" title={t.intake_reload_projects} aria-label={t.intake_reload_projects} onClick={reload}>
+          <span aria-hidden="true">⟳</span>
+        </button>
         {!inUnassigned && !noProject && (
           <button className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" aria-pressed={showSettings} onClick={() => setShowSettings((v) => !v)}>
             {showSettings ? t.intake_settings_back : t.intake_settings}

@@ -141,6 +141,18 @@ describe("IntakeView", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
+  it("the reload button next to the project picker picks up a project added elsewhere, even in settings", async () => {
+    vi.mocked(ipc.intakeList).mockResolvedValue([]);
+    vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ enabled: true }));
+    wrap();
+    await screen.findByRole("option", { name: /專案二/ });
+    expect(screen.queryByRole("option", { name: /專案三/ })).toBeNull();
+    vi.mocked(ipc.intakeProjects).mockResolvedValue({ projects: [P1, P2, { ...P2, id: "p3", name: "專案三" }], unassigned: 0, legacy_settings: false });
+    fireEvent.click(screen.getByRole("button", { name: t.intake_settings }));
+    fireEvent.click(screen.getByRole("button", { name: t.intake_reload_projects }));
+    expect(await screen.findByRole("option", { name: /專案三/ })).toBeInTheDocument();
+  });
+
   it("lists items with their status and lets a pending one be dispatched", async () => {
     vi.mocked(ipc.intakeList).mockResolvedValue([item({})]);
     wrap();
