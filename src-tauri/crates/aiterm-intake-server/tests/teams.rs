@@ -278,3 +278,16 @@ async fn a_custom_icon_travels_in_the_body_and_a_bad_one_is_refused_with_the_rea
     let err = member.teams_manifest("客服小幫手", "", "問問題", Some(b"not a png")).await.unwrap_err().to_string();
     assert!(err.contains("PNG"), "{err}");
 }
+
+#[tokio::test]
+async fn a_new_teams_item_tells_connected_clients_so_the_list_refreshes_without_a_manual_reload() {
+    let f = teams_server("internal").await;
+    let svc = f.ms.uri();
+    // 連著的 client 是靠這條 WebSocket 通知才重抓清單；先連上，確認真的收得到。
+    let mut stream = f.admin.events().await.unwrap();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next()).await; // 連上先送目前序號
+    assert_eq!(post_teams(f.port, Some(&bearer(KEY_A, &svc)), &activity("m9", AAD, &svc)).await, 200);
+    let got = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next()).await;
+    assert!(matches!(got, Ok(Some(_))), "Teams 開了新題，client 要在幾秒內收到變動通知：{got:?}");
+    assert_eq!(wait_items(&f.admin, &f.pid, 1).await.len(), 1);
+}
