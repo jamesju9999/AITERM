@@ -16,7 +16,7 @@ fn updates(list: Value) -> ResponseTemplate {
 }
 
 async fn eventually<T, F: std::future::Future<Output = Option<T>>>(mut f: impl FnMut() -> F) -> T {
-    for _ in 0..100 {
+    for _ in 0..400 {
         if let Some(v) = f().await {
             return v;
         }

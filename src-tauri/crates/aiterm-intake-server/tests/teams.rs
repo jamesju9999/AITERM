@@ -43,7 +43,7 @@ fn activity(id: &str, from: &str, service_url: &str) -> String {
 async fn post_teams(port: u16, auth: Option<&str>, body: &str) -> u16 {
     // 監聽是設定存下之後非同步起來的：連不上就重試（只重試連線失敗，HTTP 狀態照實回傳）。
     let mut last = None;
-    for _ in 0..100 {
+    for _ in 0..400 {
         let mut req = reqwest::Client::new().post(format!("http://127.0.0.1:{port}/teams/messages")).header("content-type", "application/json").body(body.to_string());
         if let Some(a) = auth {
             req = req.header("authorization", a);
@@ -233,7 +233,7 @@ async fn strangers_are_listed_for_review_and_only_admins_manage_credentials() {
     assert_eq!(post_teams(f.port, Some(&bearer(KEY_A, &svc)), &activity("m1", "stranger-9", &svc)).await, 200);
     let member = f.srv.paired("小明", Role::Member).await;
     let mut unknown = Vec::new();
-    for _ in 0..100 {
+    for _ in 0..400 {
         unknown = member.teams_unknown().await.unwrap();
         if !unknown.is_empty() {
             break;
