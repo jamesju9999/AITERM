@@ -607,6 +607,9 @@ function Detail({ item, run, projects, remote, outbox }: { item: IntakeItem; run
       {item.error && <div className="intake__banner">{item.error}</div>}
       {item.status === "draft" && outboxNote(outbox, t) && <div className="intake__banner">{outboxNote(outbox, t)}</div>}
       {item.status === "draft" && outbox?.state === "waiting" && <div className="intake__meta">{t.intake_line_outbox_waiting_hint}</div>}
+      {item.status === "draft" && outbox?.state === "waiting" && outbox.queued_at ? (
+        <div className="intake__meta">{t.intake_line_outbox_latency.replace("{n}", String(Math.max(0, outbox.queued_at - item.created_at)))}</div>
+      ) : null}
       {item.board_task_id && <div className="intake__meta">{item.route_kind?.startsWith("canvas") ? t.intake_on_canvas_note : t.intake_on_board_note}（{item.board_task_id.slice(0, 8)}）</div>}
       <Recipients item={item} />
 

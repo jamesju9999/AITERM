@@ -1280,6 +1280,14 @@ describe("IntakeView", () => {
       expect((await screen.findAllByText("等待免費送達（已等 5 分）")).length).toBeGreaterThan(0);
     });
 
+    it("tells how many seconds it took from the question to a ready reply, to compare with the 55 s free window", async () => {
+      vi.mocked(ipc.intakeLineStatus).mockResolvedValue(lineStatus({ outbox: [{ item_id: "1", waited_secs: 5, queued_at: 1_000_072, state: "waiting", channel: "line", note: "" }] }));
+      vi.mocked(ipc.intakeList).mockResolvedValue([item({ status: "draft", source: "line", reply_draft: "您好", created_at: 1_000_000 })]);
+      wrap();
+      fireEvent.click(await screen.findByText("壞掉了"));
+      expect(await screen.findByText(t.intake_line_outbox_latency.replace("{n}", "72"))).toBeInTheDocument();
+    });
+
     it("a waiting draft keeps the normal send (no force) and offers a second, confirmed push-now button", async () => {
       vi.mocked(ipc.intakeLineStatus).mockResolvedValue(lineStatus({ outbox: [{ item_id: "1", waited_secs: 60, state: "waiting", channel: "line", note: "" }] }));
       await openDraft();

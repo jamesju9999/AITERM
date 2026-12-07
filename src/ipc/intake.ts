@@ -254,6 +254,8 @@ export interface IntakeLineUsage {
 export interface IntakeLineOutboxEntry {
   item_id: string;
   waited_secs: number;
+  /** 回覆進入送達佇列的時間（unix 秒）；舊 server 沒有。 */
+  queued_at?: number;
   state: "waiting" | "needs_staff";
   channel: string;
   note: string;

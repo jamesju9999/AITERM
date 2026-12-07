@@ -751,6 +751,9 @@ pub async fn usage_by_chat(pool: &SqlitePool, channel: &str, month_prefix: &str)
 pub struct OutboxView {
     pub item_id: String,
     pub waited_secs: i64,
+    /// 回覆進入送達佇列的時間（unix 秒）；減掉題目的建立時間，就是「收到訊息到產生回覆」花了多久。
+    #[serde(default)]
+    pub queued_at: i64,
     pub state: String,
     pub channel: String,
     pub note: String,
@@ -778,7 +781,7 @@ pub async fn delivery_status(pool: &SqlitePool, channel: &str, api: &dyn LineApi
         .await
         .unwrap_or_default()
         .into_iter()
-        .map(|r| OutboxView { waited_secs: (now - r.created_at).max(0), item_id: r.item_id, state: r.state, channel: r.channel, note: r.note })
+        .map(|r| OutboxView { waited_secs: (now - r.created_at).max(0), queued_at: r.created_at, item_id: r.item_id, state: r.state, channel: r.channel, note: r.note })
         .collect();
     let mut top_chats = usage_by_chat(pool, channel, month_prefix).await;
     top_chats.truncate(5);
@@ -1334,7 +1337,7 @@ mod tests {
         let ctx = Ctx { pool: &p, channel: "default", api: &api, policy: &pol, usage_pct: None, now: 1000 };
         enqueue(&ctx, "i1", USER, "答案").await.unwrap();
         let view = delivery_status(&p, "default", &api, &pol, 1090, "2026-12").await;
-        assert_eq!(view.outbox, vec![OutboxView { item_id: "i1".into(), waited_secs: 90, state: "waiting".into(), channel: String::new(), note: String::new() }]);
+        assert_eq!(view.outbox, vec![OutboxView { item_id: "i1".into(), waited_secs: 90, queued_at: 1000, state: "waiting".into(), channel: String::new(), note: String::new() }]);
         assert_eq!(view.usage.pct, Some(50));
         let json = serde_json::to_string(&view).unwrap();
         // 序列化後的欄位名稱就是前端要讀的。
