@@ -148,7 +148,12 @@ async fn handle(st: &LineState, ch: &ChannelRuntime, cands: &[Candidate], parsed
                 line_source::route_group(&st.pool, cands, &m, &group_name, retention, now, global.line_skip_chitchat, &st.attach_root).await?
             }
             None => {
-                let r = line_source::route(&st.pool, cands, &ev.user_id, &ev.message_id, &ev.text, global.line_skip_chitchat, &st.attach_root).await?;
+                // 圖片／檔案：白名單內且有憑證才下載；內容只當附件存下來，題目文字用一句說明代替。
+                let (text, files) = match &ev.media {
+                    Some(m) => media_item(st, ch, cands, &ev.user_id, m).await?,
+                    None => (ev.text.clone(), Vec::new()),
+                };
+                let r = line_source::route_with_files(&st.pool, cands, &ev.user_id, &ev.message_id, &text, global.line_skip_chitchat, &st.attach_root, files).await?;
                 if r == Ingested::Dropped("not_allowed") {
                     note_unknown(st, ch, &ev.user_id, "user", now).await?;
                     changed = true;
@@ -192,6 +197,37 @@ async fn handle(st: &LineState, ch: &ChannelRuntime, cands: &[Candidate], parsed
     line_store::purge_expired(&st.pool, retention, now).await?;
     line_store::purge_tokens(&st.pool, now, 300).await?;
     Ok(changed)
+}
+
+/// LINE 下載訊息內容的主機與一般 API 不同（api-data.line.me）；測試用的假伺服器兩者同一個。
+fn data_base(api_base: &str) -> String {
+    if api_base == API_BASE { "https://api-data.line.me".to_string() } else { api_base.to_string() }
+}
+
+/// 下載圖片／檔案訊息的內容。失敗（沒憑證、逾時、太大、LINE 說不行）回 `None`。
+async fn download_media(st: &LineState, ch: &ChannelRuntime, id: &str) -> Option<Vec<u8>> {
+    let token = ch.token.as_deref()?;
+    let res = reqwest::Client::new().get(format!("{}/v2/bot/message/{id}/content", data_base(&st.api_base))).bearer_auth(token).timeout(std::time::Duration::from_secs(30)).send().await.ok()?;
+    if !res.status().is_success() || res.content_length().is_some_and(|n| n as usize > crate::attach::MAX_BYTES) {
+        return None;
+    }
+    let bytes = res.bytes().await.ok()?;
+    (bytes.len() <= crate::attach::MAX_BYTES).then(|| bytes.to_vec())
+}
+
+/// 圖片／檔案訊息變成「題目文字＋附件」。不在白名單的人不下載任何東西（照一般訊息走，會被記成未知寄件者）。
+async fn media_item(st: &LineState, ch: &ChannelRuntime, cands: &[Candidate], user_id: &str, m: &line_source::MediaRef) -> Result<(String, Vec<crate::attach::Raw>), sqlx::Error> {
+    let what = if m.is_image { "圖片".to_string() } else if m.file_name.is_empty() { "檔案".to_string() } else { format!("檔案「{}」", m.file_name) };
+    if !line_source::is_whitelisted(&st.pool, cands, &line_source::sender_key(user_id)).await? {
+        return Ok((format!("（傳來{what}）"), Vec::new()));
+    }
+    match download_media(st, ch, &m.id).await {
+        Some(bytes) => {
+            let name = if m.is_image || m.file_name.is_empty() { format!("line-{}", m.id) } else { m.file_name.clone() };
+            Ok((format!("（傳來{what}，請看附件）"), vec![crate::attach::Raw { name, bytes }]))
+        }
+        None => Ok((format!("（傳來{what}，但下載失敗，沒有附件。可能是檔案超過 20 MB、沒設定 LINE 憑證，或內容已過期）"), Vec::new())),
+    }
 }
 
 /// 記下一個還沒加入白名單的來源（名稱取得失敗就只記編號）。
@@ -389,6 +425,66 @@ mod tests {
         assert_eq!(post_hook(&r, &body, Some(&sign(SECRET, body.as_bytes()))).await, StatusCode::OK);
         assert_eq!(store::list_items(&pool, "", None).await.unwrap().len(), 1);
         assert_eq!(changes.load(Ordering::SeqCst), 1);
+    }
+
+    const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+
+    fn media_event(id: &str, kind: &str, uid: &str) -> String {
+        let extra = if kind == "file" { r#","fileName":"報表.xlsx","fileSize":10"# } else { "" };
+        format!(r#"{{"events":[{{"type":"message","source":{{"type":"user","userId":"{uid}"}},"message":{{"type":"{kind}","id":"{id}"{extra}}}}}]}}"#)
+    }
+
+    #[tokio::test]
+    async fn a_picture_from_an_allowlisted_user_is_downloaded_and_opens_an_item_with_the_attachment() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/bot/message/m1/content"))
+            .and(header("authorization", "Bearer tok"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(PNG.to_vec()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (r, pool, _) = app_with(Some("tok".into()), server.uri()).await;
+        let body = media_event("m1", "image", UID);
+        assert_eq!(post_hook(&r, &body, Some(&sign(SECRET, body.as_bytes()))).await, StatusCode::OK);
+        let items = store::list_items(&pool, "", None).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].body.contains("圖片") && items[0].body.contains("請看附件"), "{}", items[0].body);
+        let atts = store::list_attachments(&pool, &items[0].id).await.unwrap();
+        assert_eq!(atts.len(), 1);
+        assert_eq!(atts[0].mime, "image/png", "圖片由檔案內容判斷");
+    }
+
+    #[tokio::test]
+    async fn a_file_keeps_its_name_and_a_failed_download_still_opens_an_item_that_says_so() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/v2/bot/message/f1/content")).respond_with(ResponseTemplate::new(200).set_body_bytes(b"a,b\n1,2\n".to_vec())).mount(&server).await;
+        Mock::given(method("GET")).and(path("/v2/bot/message/f2/content")).respond_with(ResponseTemplate::new(404)).mount(&server).await;
+        let (r, pool, _) = app_with(Some("tok".into()), server.uri()).await;
+        for id in ["f1", "f2"] {
+            let body = media_event(id, "file", UID);
+            assert_eq!(post_hook(&r, &body, Some(&sign(SECRET, body.as_bytes()))).await, StatusCode::OK);
+        }
+        let items = store::list_items(&pool, "", None).await.unwrap();
+        assert_eq!(items.len(), 2);
+        let ok = items.iter().find(|i| i.body.contains("請看附件")).expect("成功那題");
+        let bad = items.iter().find(|i| i.body.contains("下載失敗")).expect("失敗那題");
+        assert!(ok.body.contains("報表.xlsx"));
+        let atts = store::list_attachments(&pool, &ok.id).await.unwrap();
+        assert_eq!(atts.len(), 1);
+        assert!(atts[0].filename.ends_with(".xlsx"), "副檔名要留著：{}", atts[0].filename);
+        assert!(store::list_attachments(&pool, &bad.id).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_picture_from_a_stranger_is_never_downloaded_and_opens_nothing() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/v2/bot/message/m9/content")).respond_with(ResponseTemplate::new(200).set_body_bytes(PNG.to_vec())).expect(0).mount(&server).await;
+        let (r, pool, _) = app_with(Some("tok".into()), server.uri()).await;
+        let body = media_event("m9", "image", "Uffffffffffffffffffffffffffffffff");
+        assert_eq!(post_hook(&r, &body, Some(&sign(SECRET, body.as_bytes()))).await, StatusCode::OK);
+        assert!(store::list_items(&pool, "", None).await.unwrap().is_empty());
+        assert_eq!(store::dropped_counts(&pool, "").await.unwrap(), vec![("not_allowed".to_string(), 1)]);
     }
 
     #[tokio::test]

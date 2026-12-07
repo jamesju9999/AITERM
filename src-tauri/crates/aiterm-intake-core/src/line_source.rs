@@ -78,6 +78,17 @@ pub struct Incoming {
     pub mentioned: bool,
     /// 這個事件的 replyToken（可免費回覆一次，約 1 分鐘內有效）；沒有或空字串為 `None`。
     pub reply_token: Option<String>,
+    /// 圖片／檔案訊息（一對一才收）：`text` 是空的，內容要另外向 LINE 下載。
+    pub media: Option<MediaRef>,
+}
+
+/// 一則圖片或檔案訊息在 LINE 的位置（下載用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaRef {
+    pub id: String,
+    pub is_image: bool,
+    /// 檔案訊息的原檔名；圖片沒有。
+    pub file_name: String,
 }
 
 /// 解析結果：文字訊息，以及機器人被拉進哪些群組／聊天室。
@@ -143,6 +154,8 @@ struct Message {
     id: String,
     text: Option<String>,
     mention: Option<Mention>,
+    #[serde(rename = "fileName")]
+    file_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -190,6 +203,15 @@ pub fn parse_webhook(body: &[u8]) -> Parsed {
             continue;
         }
         let Some(msg) = e.message else { continue };
+        // 一對一的圖片與檔案：內容要另外下載，這裡只記位置。群組裡的圖片先不處理（沒有 @ 可判斷是不是對機器人說的）。
+        if e.kind == "message" && matches!(msg.kind.as_str(), "image" | "file") && !msg.id.is_empty() && src.kind == "user" {
+            let Some(user_id) = src.user_id.clone().filter(|u| valid_user_id(u)) else { continue };
+            let ts = if e.timestamp > 0 { e.timestamp / 1000 } else { chrono::Utc::now().timestamp() };
+            let reply_token = e.reply_token.filter(|t| !t.is_empty());
+            let media = MediaRef { id: msg.id.clone(), is_image: msg.kind == "image", file_name: msg.file_name.clone().unwrap_or_default() };
+            out.messages.push(Incoming { user_id, chat: None, message_id: msg.id, text: String::new(), ts, mentioned: false, reply_token, media: Some(media) });
+            continue;
+        }
         if e.kind != "message" || msg.kind != "text" || msg.id.is_empty() {
             continue;
         }
@@ -205,10 +227,10 @@ pub fn parse_webhook(body: &[u8]) -> Parsed {
                 Some(_) => continue,
                 None => String::new(),
             };
-            out.messages.push(Incoming { user_id, chat: Some(chat), message_id: msg.id, text, ts, mentioned, reply_token });
+            out.messages.push(Incoming { user_id, chat: Some(chat), message_id: msg.id, text, ts, mentioned, reply_token, media: None });
         } else if src.kind == "user" {
             let Some(user_id) = src.user_id.filter(|u| valid_user_id(u)) else { continue };
-            out.messages.push(Incoming { user_id, chat: None, message_id: msg.id, text, ts, mentioned: false, reply_token });
+            out.messages.push(Incoming { user_id, chat: None, message_id: msg.id, text, ts, mentioned: false, reply_token, media: None });
         }
     }
     out
@@ -277,6 +299,12 @@ pub fn is_chitchat(text: &str) -> bool {
 /// 決定訊息屬於哪個專案再入列：`line:<id>` 在哪個（已啟用 LINE 的）專案的白名單就進哪個。
 /// 不在任何白名單、同時在多個專案、停用，都不入列（也不回覆，免得洩漏機器人在聽）。
 pub async fn route(pool: &SqlitePool, cands: &[Candidate], user_id: &str, message_id: &str, text: &str, skip_chitchat: bool, attach_root: &Path) -> Result<Ingested, sqlx::Error> {
+    route_with_files(pool, cands, user_id, message_id, text, skip_chitchat, attach_root, Vec::new()).await
+}
+
+/// 同 `route`，可帶附件（圖片／檔案訊息）。有附件的訊息不當閒聊略過。
+#[allow(clippy::too_many_arguments)]
+pub async fn route_with_files(pool: &SqlitePool, cands: &[Candidate], user_id: &str, message_id: &str, text: &str, skip_chitchat: bool, attach_root: &Path, files: Vec<attach::Raw>) -> Result<Ingested, sqlx::Error> {
     let text = text.trim();
     let enabled: Vec<&Candidate> = cands.iter().filter(|c| c.cfg.line_enabled).collect();
     if enabled.is_empty() || text.is_empty() {
@@ -297,11 +325,11 @@ pub async fn route(pool: &SqlitePool, cands: &[Candidate], user_id: &str, messag
             Ok(Ingested::Dropped("not_allowed"))
         }
         [(c, level)] => {
-            if skip_chitchat && is_chitchat(text) {
+            if skip_chitchat && files.is_empty() && is_chitchat(text) {
                 return Ok(Ingested::Dropped("chitchat"));
             }
             let mid = format!("line:{}:{message_id}", user_id.to_lowercase());
-            queue::enqueue(pool, &c.cfg, &c.id, *level, "line", &key, &subject_of(text), text, &mid, attach_root, Vec::<attach::Raw>::new()).await
+            queue::enqueue(pool, &c.cfg, &c.id, *level, "line", &key, &subject_of(text), text, &mid, attach_root, files).await
         }
         _ => {
             store::bump_dropped(pool, "", "ambiguous_project").await?;

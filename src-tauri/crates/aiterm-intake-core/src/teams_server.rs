@@ -68,7 +68,11 @@ pub struct TeamsState {
     pub clock: Clock,
     pub candidates: Box<dyn Fn() -> Candidates + Send + Sync>,
     pub on_change: Box<dyn Fn() + Send + Sync>,
+    /// 下載附件用的 API（每次重新組，改了憑證不必重啟）。
+    pub api: Box<dyn Fn() -> ApiFuture + Send + Sync>,
 }
+
+pub type ApiFuture = Pin<Box<dyn Future<Output = Arc<dyn TeamsApi>> + Send>>;
 
 /// `POST /teams/messages`：驗證、去重後**立即**回 200，建立項目在背景做（Teams 要求 25 秒內回應）。
 /// 被拒時回 `Rejection::http_status()`，原因寫日誌（`handle_inbound` 已寫）並記進統計。
@@ -215,17 +219,68 @@ pub fn wanted(g: &GlobalConfig, configs: &[&Config]) -> bool {
 /// 背景建立項目；有新題或未知寄件者清單有變動就通知畫面。
 async fn ingest(st: Arc<TeamsState>, m: TeamsInbound, now: i64) {
     let cands = (st.candidates)().await;
-    match route(&st.pool, &cands, &m, &st.attach_root, now).await {
+    let (m, files) = fetch_attachments(&st, &cands, m).await;
+    match route_with_files(&st.pool, &cands, &m, &st.attach_root, now, files).await {
         Ok(Ingested::Queued(_)) | Ok(Ingested::Dropped("not_allowed")) => (st.on_change)(),
         Ok(other) => log::debug!("Teams 訊息未開題：{other:?}"),
         Err(e) => log::warn!("Teams 訊息建立項目失敗：{e}"),
     }
 }
 
+/// 這個寄件者在不在任何已啟用 Teams 的專案白名單（不在的人不下載任何附件）。
+async fn sender_allowed(pool: &SqlitePool, cands: &[Candidate], key: &str) -> Result<bool, sqlx::Error> {
+    for c in cands.iter().filter(|c| c.cfg.teams_enabled) {
+        if store::list_senders(pool, &c.id).await?.iter().any(|s| rules::normalize(&s.address) == key) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// 白名單內的寄件者：下載訊息附的圖片與檔案，並把結果寫進題目文字（成功幾個、失敗幾個）。
+/// 沒有附件、或寄件者不在白名單時原樣回傳，什麼都不下載。
+async fn fetch_attachments(st: &TeamsState, cands: &[Candidate], mut m: TeamsInbound) -> (TeamsInbound, Vec<crate::attach::Raw>) {
+    if m.attachments.is_empty() {
+        return (m, Vec::new());
+    }
+    if !sender_allowed(&st.pool, cands, &m.address()).await.unwrap_or(false) {
+        if m.text.is_empty() {
+            m.text = "（傳來圖片／檔案）".into(); // 只有附件也要走一般流程，才會被記成未知寄件者
+        }
+        return (m, Vec::new());
+    }
+    let api = (st.api)().await;
+    let mut files = Vec::new();
+    let mut failed = 0usize;
+    for (i, a) in m.attachments.iter().enumerate() {
+        match api.download(a, &m.conv.service_url).await {
+            Ok(bytes) => {
+                let name = if a.name.is_empty() { format!("teams-{}-{}", m.activity_id, i + 1) } else { a.name.clone() };
+                files.push(crate::attach::Raw { name, bytes });
+            }
+            Err(e) => {
+                log::warn!("Teams 附件下載失敗：{e}");
+                failed += 1;
+            }
+        }
+    }
+    let note = match (files.len(), failed) {
+        (n, 0) => format!("（附 {n} 個圖片／檔案，請看附件）"),
+        (0, f) => format!("（有 {f} 個圖片／檔案，但下載失敗，沒有附件）"),
+        (n, f) => format!("（附 {n} 個圖片／檔案，另有 {f} 個下載失敗）"),
+    };
+    m.text = if m.text.is_empty() { note } else { format!("{}\n\n{note}", m.text) };
+    (m, files)
+}
+
 /// 決定 Teams 訊息屬於哪個專案再入列：`teams:<aad>` 在哪個（已啟用 Teams 的）專案白名單就進哪個。
 /// 不在任何白名單：記到「未知寄件者」（只有有啟用專案時才記），不開題也不回覆（不洩漏 Bot 在聽）。
 /// 同時在多個專案：不開題，記 `ambiguous_project`（與 LINE 相同）。私訊與頻道 @Bot 一律視為提問。
 pub async fn route(pool: &SqlitePool, cands: &[Candidate], m: &TeamsInbound, attach_root: &Path, now: i64) -> Result<Ingested, sqlx::Error> {
+    route_with_files(pool, cands, m, attach_root, now, Vec::new()).await
+}
+
+pub async fn route_with_files(pool: &SqlitePool, cands: &[Candidate], m: &TeamsInbound, attach_root: &Path, now: i64, files: Vec<crate::attach::Raw>) -> Result<Ingested, sqlx::Error> {
     let text = m.text.trim();
     let enabled: Vec<&Candidate> = cands.iter().filter(|c| c.cfg.teams_enabled).collect();
     if enabled.is_empty() || text.is_empty() {
@@ -248,7 +303,7 @@ pub async fn route(pool: &SqlitePool, cands: &[Candidate], m: &TeamsInbound, att
         [(c, level)] => {
             // activity id 只在對話內唯一（頻道裡是毫秒時間戳），項目層的去重鍵要帶上對話。
             let mid = format!("teams:{}:{}", m.conv.conversation_id, m.activity_id);
-            let r = queue::enqueue(pool, &c.cfg, &c.id, *level, "teams", &key, &subject_of(text), text, &mid, attach_root, Vec::new()).await?;
+            let r = queue::enqueue(pool, &c.cfg, &c.id, *level, "teams", &key, &subject_of(text), text, &mid, attach_root, files).await?;
             if let Ingested::Queued(id) = &r {
                 teams_store::put_conv(pool, id, &m.conv).await?;
                 store::set_sender_name(pool, id, &m.sender_name, &key).await?;
@@ -301,6 +356,7 @@ mod tests {
                 activity_id: activity.into(),
                 tenant: "tid-1".into(),
             },
+            attachments: vec![],
         }
     }
     async fn go(p: &SqlitePool, cands: &[Candidate], m: &TeamsInbound) -> Ingested {
@@ -453,6 +509,7 @@ mod webhook_tests {
             on_change: Box::new(move || {
                 c.fetch_add(1, Ordering::SeqCst);
             }),
+            api: Box::new(|| Box::pin(async { Arc::new(NoCredentialsApi) as Arc<dyn TeamsApi> })),
         });
         Fx { r: router(st), pool, stats, changes, gate }
     }

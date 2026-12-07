@@ -40,6 +40,48 @@ pub struct TeamsInbound {
     pub text: String,
     pub tenant: String,
     pub conv: ConvRef,
+    /// 訊息附的圖片與檔案（只記位置，內容要另外下載）。
+    #[serde(default)]
+    pub attachments: Vec<TeamsAttachment>,
+}
+
+/// 附件怎麼下載：`downloadUrl` 本身已含授權（私訊上傳的檔案）；其餘的圖片要帶 Bot 的 token。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachAuth {
+    PreAuthorized,
+    BotToken,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamsAttachment {
+    pub name: String,
+    pub url: String,
+    pub auth: AttachAuth,
+    pub is_image: bool,
+}
+
+/// 從 `attachments` 挑出能下載的圖片與檔案：
+/// - `application/vnd.microsoft.teams.file.download.info`：`content.downloadUrl` 是預先授權的短效連結（私訊上傳檔案）；
+/// - `image/*` 且有 `contentUrl`：貼上的圖片，要帶 Bot 的 token 下載。
+/// 其他（text/html 本文、mention 卡片、頻道裡的 SharePoint 連結）一律略過。
+fn parse_attachments(v: &Value) -> Vec<TeamsAttachment> {
+    let mut out = Vec::new();
+    for a in v.get("attachments").and_then(Value::as_array).into_iter().flatten() {
+        let ct = a.get("contentType").and_then(Value::as_str).unwrap_or_default();
+        let name = a.get("name").and_then(Value::as_str).unwrap_or_default().trim().to_string();
+        if ct == "application/vnd.microsoft.teams.file.download.info" {
+            if let Some(url) = a.pointer("/content/downloadUrl").and_then(Value::as_str).filter(|u| !u.is_empty()) {
+                let is_image = a.pointer("/content/fileType").and_then(Value::as_str).is_some_and(|t| matches!(t.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp"));
+                out.push(TeamsAttachment { name, url: url.to_string(), auth: AttachAuth::PreAuthorized, is_image });
+            }
+        } else if ct.starts_with("image/") {
+            if let Some(url) = a.get("contentUrl").and_then(Value::as_str).filter(|u| !u.is_empty()) {
+                out.push(TeamsAttachment { name, url: url.to_string(), auth: AttachAuth::BotToken, is_image: true });
+            }
+        }
+    }
+    out
 }
 
 impl TeamsInbound {
@@ -109,7 +151,9 @@ pub fn parse_activity(v: &Value, bot_app_id: &str) -> Result<TeamsInbound, Skip>
 
     let raw = v.get("text").and_then(Value::as_str).unwrap_or_default();
     let text = decode_entities(&remove_own_mentions(v, raw, bot_app_id)).trim().to_string();
-    if text.is_empty() {
+    let attachments = parse_attachments(v);
+    // 只有圖片／檔案、沒有文字的訊息也要收（內文由呼叫端補一句說明）。
+    if text.is_empty() && attachments.is_empty() {
         return Err(Skip::EmptyText);
     }
     let reply_chain_id = if kind == TeamsKind::Channel { s("/channelData/replyChain/id") } else { None };
@@ -121,6 +165,7 @@ pub fn parse_activity(v: &Value, bot_app_id: &str) -> Result<TeamsInbound, Skip>
         text,
         tenant: tenant.clone(),
         conv: ConvRef { service_url, conversation_id, channel_id, reply_chain_id, activity_id, tenant },
+        attachments,
     })
 }
 
@@ -379,5 +424,30 @@ mod tests {
             v.as_object_mut().unwrap().remove(field);
             assert_eq!(parse_activity(&v, APP).unwrap_err(), Skip::Malformed(f), "{field}");
         }
+    }
+
+    #[test]
+    fn pictures_and_uploaded_files_are_picked_out_and_everything_else_is_ignored() {
+        let mut v = personal();
+        v["text"] = json!("");
+        v["attachments"] = json!([
+            { "contentType": "image/png", "contentUrl": "https://smba.trafficmanager.net/amer/v3/attachments/0-x/views/original", "name": "image.png" },
+            { "contentType": "application/vnd.microsoft.teams.file.download.info", "name": "報表.xlsx", "contentUrl": "https://c.sharepoint.com/x", "content": { "downloadUrl": "https://c.sharepoint.com/dl?tempauth=1", "uniqueId": "u", "fileType": "xlsx" } },
+            { "contentType": "text/html", "content": "<p>hi</p>" },
+            { "contentType": "image/png" }
+        ]);
+        let m = parse_activity(&v, APP).expect("只有附件、沒有文字也要收");
+        assert_eq!(m.text, "");
+        assert_eq!(m.attachments.len(), 2, "text/html 與沒有網址的圖片不算：{:?}", m.attachments);
+        assert_eq!((m.attachments[0].auth, m.attachments[0].is_image), (AttachAuth::BotToken, true));
+        assert_eq!((m.attachments[1].auth, m.attachments[1].name.as_str(), m.attachments[1].is_image), (AttachAuth::PreAuthorized, "報表.xlsx", false));
+    }
+
+    #[test]
+    fn a_message_with_no_text_and_no_usable_attachment_is_still_skipped() {
+        let mut v = personal();
+        v["text"] = json!("");
+        v["attachments"] = json!([{ "contentType": "text/html", "content": "<p>x</p>" }]);
+        assert_eq!(parse_activity(&v, APP), Err(Skip::EmptyText));
     }
 }

@@ -37,7 +37,7 @@ fn login_base<R: Runtime>(app: &AppHandle<R>) -> String {
 
 /// webhook 用的狀態（候選專案每次重讀，改設定不必重啟）。
 pub fn state<R: Runtime>(app: &AppHandle<R>, pool: &sqlx::SqlitePool, server: &LineServer) -> Arc<TeamsState> {
-    let (a_cands, a_change) = (app.clone(), app.clone());
+    let (a_cands, a_change, a_api, a_pool) = (app.clone(), app.clone(), app.clone(), pool.clone());
     Arc::new(TeamsState {
         pool: pool.clone(),
         attach_root: super::attach::root(),
@@ -54,6 +54,14 @@ pub fn state<R: Runtime>(app: &AppHandle<R>, pool: &sqlx::SqlitePool, server: &L
         on_change: Box::new(move || {
             use tauri::Emitter;
             let _ = a_change.emit(super::CHANGED_EVENT, ());
+        }),
+        api: Box::new(move || {
+            let app = a_api.clone();
+            let pool = a_pool.clone();
+            Box::pin(async move {
+                let g = super::config::load_global(&pool).await;
+                teams_server::api_for(&g, secret(&app).as_deref(), &login_base(&app))
+            })
         }),
     })
 }

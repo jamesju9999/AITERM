@@ -291,3 +291,62 @@ async fn a_new_teams_item_tells_connected_clients_so_the_list_refreshes_without_
     assert!(matches!(got, Ok(Some(_))), "Teams 開了新題，client 要在幾秒內收到變動通知：{got:?}");
     assert_eq!(wait_items(&f.admin, &f.pid, 1).await.len(), 1);
 }
+
+const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+
+fn activity_with(id: &str, text: &str, attachments: serde_json::Value, svc: &str) -> String {
+    let mut v: serde_json::Value = serde_json::from_str(&activity(id, AAD, svc)).unwrap();
+    v["text"] = json!(text);
+    v["attachments"] = attachments;
+    v.to_string()
+}
+
+#[tokio::test]
+async fn a_pasted_picture_is_downloaded_with_the_bot_token_and_attached_to_the_item() {
+    let f = teams_server("internal").await;
+    let svc = f.ms.uri();
+    mock_token(&f.ms).await;
+    Mock::given(method("GET"))
+        .and(path("/v3/attachments/a1/views/original"))
+        .and(wiremock::matchers::header("authorization", "Bearer TOKEN-x"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(PNG.to_vec()))
+        .expect(1)
+        .mount(&f.ms)
+        .await;
+    let body = activity_with("p1", "", json!([{ "contentType": "image/png", "contentUrl": format!("{svc}/v3/attachments/a1/views/original"), "name": "image.png" }]), &svc);
+    assert_eq!(post_teams(f.port, Some(&bearer(KEY_A, &svc)), &body).await, 200);
+    let items = wait_items(&f.admin, &f.pid, 1).await;
+    assert_eq!(items.len(), 1, "只有圖片、沒有文字也要開題");
+    assert!(items[0].body.contains("請看附件"), "{}", items[0].body);
+    let atts = aiterm_intake_core::store::list_attachments(&f.srv.state().pools.intake, &items[0].id).await.unwrap();
+    assert_eq!((atts.len(), atts[0].mime.as_str()), (1, "image/png"));
+}
+
+#[tokio::test]
+async fn a_picture_hosted_anywhere_but_the_bot_framework_host_never_gets_the_bot_token() {
+    let f = teams_server("internal").await;
+    let svc = f.ms.uri();
+    mock_token(&f.ms).await;
+    let evil = MockServer::start().await;
+    Mock::given(method("GET")).respond_with(ResponseTemplate::new(200).set_body_bytes(PNG.to_vec())).expect(0).mount(&evil).await;
+    let body = activity_with("p2", "看一下這張", json!([{ "contentType": "image/png", "contentUrl": format!("{}/steal", evil.uri()) }]), &svc);
+    assert_eq!(post_teams(f.port, Some(&bearer(KEY_A, &svc)), &body).await, 200);
+    let items = wait_items(&f.admin, &f.pid, 1).await;
+    assert_eq!(items.len(), 1);
+    assert!(items[0].body.starts_with("看一下這張") && items[0].body.contains("下載失敗"), "題目照開、說明下載失敗：{}", items[0].body);
+    assert!(aiterm_intake_core::store::list_attachments(&f.srv.state().pools.intake, &items[0].id).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_stranger_s_attachment_is_never_downloaded() {
+    let f = teams_server("internal").await;
+    let svc = f.ms.uri();
+    mock_token(&f.ms).await;
+    Mock::given(method("GET")).and(path("/v3/attachments/s1/views/original")).respond_with(ResponseTemplate::new(200).set_body_bytes(PNG.to_vec())).expect(0).mount(&f.ms).await;
+    let stranger = "99999999-4b5a-6978-8796-a5b4c3d2e1f0";
+    let mut v: serde_json::Value = serde_json::from_str(&activity_with("s1", "", json!([{ "contentType": "image/png", "contentUrl": format!("{svc}/v3/attachments/s1/views/original") }]), &svc)).unwrap();
+    v["from"]["aadObjectId"] = json!(stranger);
+    assert_eq!(post_teams(f.port, Some(&bearer(KEY_A, &svc)), &v.to_string()).await, 200);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(wait_items(&f.admin, &f.pid, 1).await.is_empty(), "不在白名單：不開題");
+}

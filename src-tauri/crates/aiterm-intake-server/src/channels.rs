@@ -174,7 +174,7 @@ pub async fn reload(st: &Arc<AppState>) {
     });
     let mut app = line_server::router(state);
     if teams_wanted {
-        let (for_cands, for_change) = (st.clone(), st.clone());
+        let (for_cands, for_change, for_api) = (st.clone(), st.clone(), st.clone());
         let teams = Arc::new(teams_server::TeamsState {
             pool: st.pools.intake.clone(),
             attach_root: st.data_dir.join("attachments"),
@@ -186,6 +186,15 @@ pub async fn reload(st: &Arc<AppState>) {
                 Box::pin(async move { candidates(&st).await })
             }),
             on_change: Box::new(move || for_change.events.changed()),
+            api: Box::new(move || {
+                let st = for_api.clone();
+                Box::pin(async move {
+                    let g = aiterm_intake_core::config::load_global(&st.pools.intake).await;
+                    let secret = aiterm_intake_core::teams_api::teams_secret(st.secrets.as_ref());
+                    let base = st.teams_login_base.lock().clone();
+                    aiterm_intake_core::teams_server::api_for(&g, secret.as_deref(), &base)
+                })
+            }),
         });
         app = app.merge(teams_server::router(teams));
     }

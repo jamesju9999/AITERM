@@ -58,6 +58,49 @@ pub trait TeamsApi: Send + Sync {
     async fn send_reply(&self, conv: &ConvRef, text: &str) -> Result<(), TeamsSendError>;
     /// 用 client credentials 取一次 token（不送訊息），成功＝憑證有效。
     async fn test_credentials(&self) -> Result<(), TeamsSendError>;
+    /// 下載訊息附的圖片／檔案（上限 [`crate::attach::MAX_BYTES`]）。預設不支援（測試用的假實作不必處理）。
+    async fn download(&self, _a: &crate::teams_source::TeamsAttachment, _service_url: &str) -> Result<Vec<u8>, TeamsSendError> {
+        Err(TeamsSendError::NotConfigured)
+    }
+}
+
+/// 下載網址的安全檢查。Bot 的 token 只能送給 Bot Framework 自己的主機（與入站 `serviceUrl` 同主機、同協定）；
+/// 預先授權的連結不帶任何憑證，但只接受 https、不接受 IP 位址或 localhost（避免被指到內網）。
+pub fn download_url_ok(a: &crate::teams_source::TeamsAttachment, service_url: &str, allow_insecure: bool) -> bool {
+    use crate::teams_source::AttachAuth;
+    let (Ok(u), Ok(svc)) = (reqwest::Url::parse(&a.url), reqwest::Url::parse(service_url.trim())) else { return false };
+    let Some(host) = u.host_str() else { return false };
+    match a.auth {
+        AttachAuth::BotToken => u.scheme() == svc.scheme() && Some(host) == svc.host_str() && u.port_or_known_default() == svc.port_or_known_default(),
+        AttachAuth::PreAuthorized => {
+            if allow_insecure {
+                return matches!(u.scheme(), "http" | "https");
+            }
+            let literal_ip = host.parse::<std::net::IpAddr>().is_ok() || host.starts_with('[');
+            u.scheme() == "https" && !literal_ip && !host.eq_ignore_ascii_case("localhost")
+        }
+    }
+}
+
+/// 下載一個附件的內容；超過上限、HTTP 非 2xx 都算失敗。`token` 只在 `BotToken` 時才會用到。
+async fn fetch_bytes(client: &reqwest::Client, url: &str, token: Option<&str>) -> Result<Vec<u8>, TeamsSendError> {
+    let mut req = client.get(url).timeout(Duration::from_secs(30));
+    if let Some(t) = token {
+        req = req.bearer_auth(t);
+    }
+    let res = req.send().await.map_err(|e| TeamsSendError::Network(format!("下載附件連線失敗：{}", e.without_url())))?;
+    let status = res.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(TeamsSendError::Http { status, detail: "下載附件失敗".into() });
+    }
+    if res.content_length().is_some_and(|n| n as usize > crate::attach::MAX_BYTES) {
+        return Err(TeamsSendError::TooLarge);
+    }
+    let bytes = res.bytes().await.map_err(|e| TeamsSendError::Network(format!("下載附件中斷：{}", e.without_url())))?;
+    if bytes.len() > crate::attach::MAX_BYTES {
+        return Err(TeamsSendError::TooLarge);
+    }
+    Ok(bytes.to_vec())
 }
 
 /// 沒設憑證時用的實作：所有呼叫都回 `NotConfigured`。
@@ -70,6 +113,16 @@ impl TeamsApi for NoCredentialsApi {
     }
     async fn test_credentials(&self) -> Result<(), TeamsSendError> {
         Err(TeamsSendError::NotConfigured)
+    }
+    /// 預先授權的連結不需要憑證；要 Bot token 的圖片沒設憑證就下載不了。
+    async fn download(&self, a: &crate::teams_source::TeamsAttachment, service_url: &str) -> Result<Vec<u8>, TeamsSendError> {
+        if a.auth != crate::teams_source::AttachAuth::PreAuthorized {
+            return Err(TeamsSendError::NotConfigured);
+        }
+        if !download_url_ok(a, service_url, false) {
+            return Err(TeamsSendError::Http { status: 0, detail: "附件網址不安全，略過".into() });
+        }
+        fetch_bytes(&reqwest::Client::new(), &a.url, None).await
     }
 }
 
@@ -107,6 +160,8 @@ pub struct HttpTeamsApi {
     sleeper: Arc<dyn Sleeper>,
     /// (access token, 過期時間 Unix 秒)
     token: tokio::sync::Mutex<Option<(String, i64)>>,
+    /// 只給測試：預先授權的下載連結允許 http／本機位址（假伺服器沒有 https）。
+    allow_insecure_downloads: bool,
 }
 
 impl std::fmt::Debug for HttpTeamsApi {
@@ -126,7 +181,13 @@ impl HttpTeamsApi {
             clock: system_clock(),
             sleeper: Arc::new(TokioSleeper),
             token: tokio::sync::Mutex::new(None),
+            allow_insecure_downloads: false,
         }
+    }
+    #[doc(hidden)]
+    pub fn with_insecure_downloads_for_test(mut self) -> Self {
+        self.allow_insecure_downloads = true;
+        self
     }
     pub fn with_login_base(mut self, base: &str) -> Self {
         self.login_base = base.trim_end_matches('/').to_string();
@@ -297,6 +358,17 @@ impl TeamsApi for HttpTeamsApi {
     async fn test_credentials(&self) -> Result<(), TeamsSendError> {
         self.token(true).await.map(|_| ())
     }
+
+    async fn download(&self, a: &crate::teams_source::TeamsAttachment, service_url: &str) -> Result<Vec<u8>, TeamsSendError> {
+        if !download_url_ok(a, service_url, self.allow_insecure_downloads) {
+            return Err(TeamsSendError::Http { status: 0, detail: "附件網址不安全，略過".into() });
+        }
+        let token = match a.auth {
+            crate::teams_source::AttachAuth::BotToken => Some(self.token(false).await?),
+            crate::teams_source::AttachAuth::PreAuthorized => None,
+        };
+        fetch_bytes(&self.client, &a.url, token.as_deref()).await
+    }
 }
 
 /// 依 UTF-8 位元組切段：每段 ≤ `max_bytes`、不拆字元、優先在換行處切（換行留在前一段）。
@@ -371,5 +443,31 @@ mod tests {
     fn the_secret_never_appears_in_debug_output() {
         let api = HttpTeamsApi::new("app", "tenant", "SUPER-SECRET-VALUE");
         assert!(!format!("{api:?}").contains("SUPER-SECRET-VALUE"));
+    }
+
+    fn att(url: &str, auth: crate::teams_source::AttachAuth) -> crate::teams_source::TeamsAttachment {
+        crate::teams_source::TeamsAttachment { name: "a".into(), url: url.into(), auth, is_image: true }
+    }
+
+    #[test]
+    fn the_bot_token_only_goes_to_the_bot_framework_host_that_sent_the_message() {
+        use crate::teams_source::AttachAuth::BotToken;
+        let svc = "https://smba.trafficmanager.net/amer/";
+        assert!(download_url_ok(&att("https://smba.trafficmanager.net/amer/v3/attachments/1/views/original", BotToken), svc, false));
+        assert!(!download_url_ok(&att("https://evil.example.com/x", BotToken), svc, false), "別的主機絕不能收到 token");
+        assert!(!download_url_ok(&att("https://smba.trafficmanager.net.evil.com/x", BotToken), svc, false), "只是前綴相同的主機不算");
+        assert!(!download_url_ok(&att("http://smba.trafficmanager.net/x", BotToken), svc, false), "降成 http 不行");
+        assert!(!download_url_ok(&att("https://smba.trafficmanager.net:8443/x", BotToken), svc, false), "不同埠不行");
+        assert!(!download_url_ok(&att("not a url", BotToken), svc, false));
+    }
+
+    #[test]
+    fn pre_authorized_links_must_be_https_and_never_point_at_an_address_or_localhost() {
+        use crate::teams_source::AttachAuth::PreAuthorized;
+        let svc = "https://smba.trafficmanager.net/amer/";
+        assert!(download_url_ok(&att("https://contoso.sharepoint.com/dl?tempauth=1", PreAuthorized), svc, false));
+        for bad in ["http://contoso.sharepoint.com/x", "https://127.0.0.1/x", "https://10.0.0.5/x", "https://[::1]/x", "https://localhost/x", "file:///etc/passwd"] {
+            assert!(!download_url_ok(&att(bad, PreAuthorized), svc, false), "{bad} 要擋下");
+        }
     }
 }
