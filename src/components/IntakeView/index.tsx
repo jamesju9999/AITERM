@@ -134,6 +134,8 @@ export function IntakeView() {
   const [showSettings, setShowSettings] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  /** 按「重新載入」就加一：設定頁據此重抓「未加入」清單。 */
+  const [reloadTick, setReloadTick] = useState(0);
   const [refreshMsg, setRefreshMsg] = useState<string | null>(null);
   const remote = useIntakeRemote();
   const navigate = useNavigate();
@@ -250,7 +252,7 @@ export function IntakeView() {
           ))}
           {unassigned > 0 && <option value="">{t.intake_unassigned} ({unassigned})</option>}
         </select>
-        <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" title={t.intake_reload_projects} aria-label={t.intake_reload_projects} onClick={reload}>
+        <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" title={t.intake_reload_projects} aria-label={t.intake_reload_projects} onClick={() => { setReloadTick((n) => n + 1); reload(); }}>
           <span aria-hidden="true">⟳</span>
         </button>
         {!inUnassigned && !noProject && (
@@ -273,7 +275,7 @@ export function IntakeView() {
       {noProject ? (
         <p className="intake__empty">{t.intake_no_projects}</p>
       ) : showSettings && !inUnassigned ? (
-        <SettingsPanel key={projectId} projectId={projectId} projectName={current?.name ?? ""} legacySettings={legacySettings} remote={remote} onError={setError} onProjectsChanged={loadProjects} />
+        <SettingsPanel key={projectId} reloadTick={reloadTick} projectId={projectId} projectName={current?.name ?? ""} legacySettings={legacySettings} remote={remote} onError={setError} onProjectsChanged={loadProjects} />
       ) : (
         <>
           {inUnassigned && <AdoptBar projects={projects} run={run} />}
@@ -1390,6 +1392,9 @@ function LineChannelCard({ ch, onChanged, onError, reveal }: { ch: IntakeLineCha
             <p className="intake__meta">
               {hasProjects ? t.intake_line_channel_projects.replace("{names}", ch.projects.join("、")) : t.intake_line_channel_step3_empty}
             </p>
+            {(ch.projects_off ?? []).length > 0 && (
+              <p role="alert" className="intake__error">{t.intake_line_channel_projects_off.replace("{names}", (ch.projects_off ?? []).join("、"))}</p>
+            )}
           </div>
         </li>
       </ol>
@@ -1483,7 +1488,7 @@ function LineChannelsSection({ channels, onChanged, onError }: { channels: Intak
   );
 }
 
-function SettingsPanel({ projectId, projectName, legacySettings, remote, onError, onProjectsChanged }: { projectId: string; projectName: string; legacySettings: boolean; remote: IntakeRemoteStatus; onError: (m: string | null) => void; onProjectsChanged: () => void }) {
+function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, remote, onError, onProjectsChanged }: { projectId: string; reloadTick: number; projectName: string; legacySettings: boolean; remote: IntakeRemoteStatus; onError: (m: string | null) => void; onProjectsChanged: () => void }) {
   const { t } = useLocale();
   const navigate = useNavigate();
   // 連到 server 時：設定是 server 的，只有管理員能改；資料夾是 server 上的路徑，不能用本機的選擇器。
@@ -1510,6 +1515,14 @@ function SettingsPanel({ projectId, projectName, legacySettings, remote, onError
   const [saved, setSaved] = useState(false);
   const [dirty, setDirty] = useState(false);
 
+  /** 「未加入」清單：新傳訊息的人會被 server 記下來，要隨通知與按 ⟳ 重抓，不能只在開設定頁時抓一次。 */
+  const loadUnknown = useCallback(() => {
+    intakeLineUnknown().then(setLineUnknown).catch(() => {});
+    intakeTeamsUnknown().then(setTeamsUnknown).catch(() => {});
+  }, []);
+  useEffect(loadUnknown, [loadUnknown, reloadTick]);
+  useIntakeChanged(loadUnknown);
+
   const loadSenders = useCallback(() => {
     intakeSenders(projectId).then(setSenders).catch((e) => onError(errText(e)));
     intakeDropped(projectId).then(setDropped).catch(() => {});
@@ -1524,8 +1537,6 @@ function SettingsPanel({ projectId, projectName, legacySettings, remote, onError
       })
       .catch((e) => onError(errText(e)));
     intakeLineStatus().then(setLineStatus).catch(() => {});
-    intakeLineUnknown().then(setLineUnknown).catch(() => {});
-    intakeTeamsUnknown().then(setTeamsUnknown).catch(() => {});
     mailListAccounts().then(setAccounts).catch(() => {});
     systemsList().then(setSystems).catch(() => {});
     if (remote.connected) listServerSystems().then(setServerSystems).catch(() => {});

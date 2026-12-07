@@ -97,6 +97,17 @@ async fn a_group_that_is_not_whitelisted_creates_nothing() {
 }
 
 #[tokio::test]
+async fn recording_an_unknown_sender_tells_connected_clients_so_the_whitelist_page_can_refresh() {
+    let (srv, admin, _pid, port) = line_server(&[GROUP]).await;
+    let before = srv.state().events.seq();
+    let body = group_text(GROUP2, "m1", "@bot 幫幫我", true, 0);
+    assert_eq!(post_hook(port, &body, Some(&sign(&body))).await, 200);
+    let unknown: Vec<serde_json::Value> = admin.get("/v1/line/unknown").await.unwrap();
+    assert_eq!(unknown.len(), 1);
+    assert!(srv.state().events.seq() > before, "新記下一個白名單外的來源也要推播變動，不然設定頁看不到");
+}
+
+#[tokio::test]
 async fn a_quiet_customer_message_without_a_mention_opens_an_item_on_the_next_tick() {
     let (srv, admin, pid, port) = line_server(&[GROUP]).await;
     let body = group_text(GROUP, "m1", "印表機又卡紙了", false, 600);

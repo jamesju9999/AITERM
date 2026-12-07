@@ -237,8 +237,10 @@ export interface IntakeLineChannel {
   usage: IntakeLineUsage;
   outbox: IntakeLineOutboxEntry[];
   top_chats: IntakeLineTopChat[];
-  /** 接這個頻道的專案名稱。 */
+  /** 接這個頻道、而且有勾選「接收 LINE 問題」的專案名稱。 */
   projects: string[];
+  /** 選了這個頻道但沒勾「接收 LINE 問題」的專案名稱（舊 server 沒有這個欄位）。 */
+  projects_off?: string[];
 }
 export interface IntakeLineUsage {
   limited: boolean;

@@ -843,6 +843,19 @@ describe("IntakeView", () => {
     await waitFor(() => expect(screen.queryByText(t.intake_line_unknown)).toBeNull());
   });
 
+  it("a sender recorded while the settings page is open shows up after pressing reload", async () => {
+    vi.mocked(ipc.intakeList).mockResolvedValue([]);
+    vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ line_enabled: true }));
+    vi.mocked(ipc.intakeLineUnknown).mockResolvedValue([]);
+    wrap();
+    fireEvent.click(await screen.findByText(t.intake_settings));
+    await screen.findByRole("heading", { name: t.intake_senders });
+    expect(screen.queryByText("新來的客戶")).toBeNull();
+    vi.mocked(ipc.intakeLineUnknown).mockResolvedValue([{ id: "u9999999999999999999999999999999a", kind: "user", name: "新來的客戶", count: 1, first_seen: 1, last_seen: 1 }]);
+    fireEvent.click(screen.getByRole("button", { name: t.intake_reload_projects }));
+    expect(await screen.findByText("新來的客戶")).toBeInTheDocument();
+  });
+
   it("a source without a name can be given one while adding it, and the label is shown on the allowlist and can be changed later", async () => {
     vi.mocked(ipc.intakeList).mockResolvedValue([]);
     vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ line_enabled: true }));
@@ -925,6 +938,14 @@ describe("IntakeView", () => {
       expect(await screen.findByRole("group", { name: "主帳號" })).toBeInTheDocument();
       expect(screen.getByRole("group", { name: "分店帳號" })).toBeInTheDocument();
       expect((await card("分店帳號")).getByText(/專案一/)).toBeInTheDocument();
+    });
+
+    it("warns when a project picked this channel but is not set to receive LINE questions", async () => {
+      await open([chan(), shop({ projects: [], projects_off: ["專案一"] })]);
+      const alert = (await card("分店帳號")).getByRole("alert");
+      expect(alert).toHaveTextContent("專案一");
+      expect(alert).toHaveTextContent(t.intake_set_line);
+      expect(within(await screen.findByRole("group", { name: "主帳號" })).queryByRole("alert")).toBeNull();
     });
 
     it("still shows the default card when an older server sends no line_channels", async () => {

@@ -138,6 +138,7 @@ async fn handle(st: &LineState, ch: &ChannelRuntime, cands: &[Candidate], parsed
                 if !line_source::is_whitelisted(&st.pool, cands, &key).await? {
                     // 白名單外的群組：只記編號與名稱供使用者加入，不存任何訊息。
                     note_unknown(st, ch, chat, "group", now).await?;
+                    changed = true; // 設定頁的「未加入」清單要跟著更新
                     continue;
                 }
                 let name = member_name(st, ch, chat, &ev.user_id).await;
@@ -150,6 +151,7 @@ async fn handle(st: &LineState, ch: &ChannelRuntime, cands: &[Candidate], parsed
                 let r = line_source::route(&st.pool, cands, &ev.user_id, &ev.message_id, &ev.text, global.line_skip_chitchat, &st.attach_root).await?;
                 if r == Ingested::Dropped("not_allowed") {
                     note_unknown(st, ch, &ev.user_id, "user", now).await?;
+                    changed = true;
                 } else {
                     token_chat = Some(line_source::sender_key(&ev.user_id));
                 }
@@ -183,6 +185,7 @@ async fn handle(st: &LineState, ch: &ChannelRuntime, cands: &[Candidate], parsed
     for chat in parsed.joined {
         if !line_source::is_whitelisted(&st.pool, cands, &line_source::sender_key(&chat)).await? {
             note_unknown(st, ch, &chat, "group", now).await?;
+            changed = true;
         }
     }
     // 保存期限到了就刪（保存天數 0＝不保存）。

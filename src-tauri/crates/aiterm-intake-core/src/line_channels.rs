@@ -144,8 +144,12 @@ pub struct ChannelStatus {
     pub usage: crate::line_delivery::UsageSnapshot,
     pub outbox: Vec<crate::line_delivery::OutboxView>,
     pub top_chats: Vec<crate::line_delivery::ChatUsage>,
-    /// 接這個頻道的專案名稱。
+    /// 接這個頻道、而且有勾選「接收 LINE 問題」的專案名稱（訊息真的會進這些專案）。
     pub projects: Vec<String>,
+    /// 選了這個頻道、但沒勾「接收 LINE 問題」的專案名稱：這些專案不會收訊息，
+    /// 如果 `projects` 是空的，傳來的訊息會被直接丟掉（也不會出現在「未加入」清單）。
+    #[serde(default)]
+    pub projects_off: Vec<String>,
 }
 
 /// 每個頻道一份狀態（順序同 `channels`）。
@@ -184,7 +188,8 @@ pub async fn channel_statuses(
             usage: d.usage,
             outbox: d.outbox,
             top_chats: d.top_chats,
-            projects: projects.iter().filter(|(_, cfg)| channel_of(cfg) == c.id).map(|(n, _)| n.clone()).collect(),
+            projects: projects.iter().filter(|(_, cfg)| channel_of(cfg) == c.id && cfg.line_enabled).map(|(n, _)| n.clone()).collect(),
+            projects_off: projects.iter().filter(|(_, cfg)| channel_of(cfg) == c.id && !cfg.line_enabled).map(|(n, _)| n.clone()).collect(),
         });
     }
     out
@@ -361,7 +366,9 @@ mod tests {
         apis.insert(DEFAULT_CHANNEL.into(), api_for(&server.uri(), Some(FAKE_TOKEN)));
         apis.insert("acme".into(), api_for(&server.uri(), None));
         let have: HashSet<String> = [secret_id(DEFAULT_CHANNEL), token_id(DEFAULT_CHANNEL), secret_id("acme")].into_iter().collect();
-        let projects = vec![proj("p-default", ""), proj("p-explicit", DEFAULT_CHANNEL), proj("p-acme", "acme"), proj("p-acme2", "acme")];
+        let mut off = proj("p-acme-off", "acme");
+        off.1.line_enabled = false;
+        let projects = vec![proj("p-default", ""), proj("p-explicit", DEFAULT_CHANNEL), proj("p-acme", "acme"), proj("p-acme2", "acme"), off];
         let policy = Policy::from(&crate::config::load_global(&p).await);
         let st = channel_statuses(&p, &channels, &|k| have.contains(k), &apis, true, &projects, &policy, 1_000_000).await;
         assert_eq!(st.len(), 2);
@@ -371,6 +378,8 @@ mod tests {
         assert!(d.usage.fetched_at > 0, "default 有 token → 有查額度");
         assert_eq!((a.id.as_str(), a.name.as_str(), a.has_secret, a.has_token, a.path.as_str(), a.listening), ("acme", "ACME 客服", true, false, "/line/webhook/acme", true));
         assert_eq!(a.projects, vec!["p-acme", "p-acme2"]);
+        assert_eq!(a.projects_off, vec!["p-acme-off"], "選了頻道但沒勾接收的專案要另外列出，不算接這個頻道");
+        assert!(d.projects_off.is_empty());
         assert_eq!(a.usage, Default::default(), "沒有 token 的頻道不查用量");
         // 序列化後不含任何憑證字串（也不該出現憑證相關欄位的值）。
         let json = serde_json::to_string(&st).unwrap();
