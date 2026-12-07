@@ -363,7 +363,7 @@ async fn deleting_a_channel_in_use_is_refused_with_409_naming_the_projects() {
     let admin = srv.paired("小華", Role::Admin).await;
     let pid = srv.project("專案甲").await;
     admin.request(Method::POST, "/v1/line/channels", Some(json!({"id":"acme","name":"A"}))).await.unwrap();
-    let cfg = aiterm_intake_core::config::Config { line_channel: "acme".into(), ..Default::default() };
+    let cfg = aiterm_intake_core::config::Config { line_channel: "acme".into(), line_enabled: true, ..Default::default() };
     admin.request(Method::PUT, &format!("/v1/projects/{pid}/config"), Some(json!({"config": cfg, "telegram_default": false}))).await.unwrap();
     // 用原始 HTTP 看狀態碼（client 會把 409 包成 Server(msg)）。
     let code = srv.invite("原始", Role::Admin).await;
@@ -383,6 +383,11 @@ async fn deleting_a_channel_in_use_is_refused_with_409_naming_the_projects() {
     let list: Vec<serde_json::Value> = admin.get("/v1/line/channels").await.unwrap();
     assert_eq!(list.len(), 2, "沒被刪");
     assert_eq!(list[1]["projects"][0], "專案甲");
+    // 選了頻道但沒勾「接收 LINE 問題」：不算接這個頻道，改列在 projects_off（刪頻道仍要擋，因為設定還指著它）。
+    let off = aiterm_intake_core::config::Config { line_channel: "acme".into(), line_enabled: false, ..Default::default() };
+    admin.request(Method::PUT, &format!("/v1/projects/{pid}/config"), Some(json!({"config": off, "telegram_default": false}))).await.unwrap();
+    let list: Vec<serde_json::Value> = admin.get("/v1/line/channels").await.unwrap();
+    assert_eq!((list[1]["projects"].as_array().map(|a| a.len()), list[1]["projects_off"][0].as_str()), (Some(0), Some("專案甲")));
     let cfg = aiterm_intake_core::config::Config::default();
     admin.request(Method::PUT, &format!("/v1/projects/{pid}/config"), Some(json!({"config": cfg, "telegram_default": false}))).await.unwrap();
     admin.request(Method::DELETE, "/v1/line/channels/acme", None).await.unwrap();
