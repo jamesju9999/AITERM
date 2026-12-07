@@ -23,6 +23,8 @@ async fn rig(route: ServerRoute, system: &str, mutate: impl FnOnce(&mut Config))
     let mut cfg = Config { enabled: true, auto_process: true, server_route: route, server_system_id: system.into(), ..Config::default() };
     mutate(&mut cfg);
     admin.request(Method::PUT, &format!("/v1/projects/{pid}/config"), Some(json!({"config": cfg, "telegram_default": false}))).await.unwrap();
+    // 這些測試自己呼叫 route／settle 逐步驅動；背景執行器（設定變動會喚醒它）會搶先處理，先停掉。
+    aiterm_intake_server::runner::stop(srv.state());
     Rig { srv, pid }
 }
 

@@ -1236,13 +1236,13 @@ describe("ProjectBoard", () => {
         const { fireEvent } = await import("@testing-library/react");
         fireEvent.mouseDown(dragWrapP2, { clientX: 100, clientY: 100, button: 0 });
         fireEvent.mouseMove(window, { clientX: 100, clientY: 120 });
-        const planningHighlighted = screen
-          .getByTestId("column-planning")
-          .querySelector(".task-label-group--drop-target");
+        // 高亮是拖曳狀態更新後才出現；CI 吃緊時不是同步可見（曾偶發在這裡找不到），所以等它。
+        await waitFor(() => {
+          expect(screen.getByTestId("column-planning").querySelector(".task-label-group--drop-target")).toBeTruthy();
+        });
         const doneHighlighted = screen
           .getByTestId("column-done")
           .querySelector(".task-label-group--drop-target");
-        expect(planningHighlighted).toBeTruthy();
         expect(doneHighlighted).toBeNull();
         fireEvent.mouseUp(window, { clientX: 100, clientY: 120 });
       } finally {
