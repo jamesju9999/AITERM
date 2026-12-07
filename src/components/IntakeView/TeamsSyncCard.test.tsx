@@ -73,6 +73,12 @@ describe("TeamsSyncCard", () => {
     await waitFor(() => expect(ipc.intakeTeamsSyncSetConfig).toHaveBeenCalledWith(CONFIGURED));
   });
 
+  it("step 1 has a button that opens the Entra app-registrations page", async () => {
+    wrap();
+    fireEvent.click(await screen.findByRole("button", { name: t.intake_tsync_open_entra }));
+    expect(openUrl).toHaveBeenCalledWith("https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade");
+  });
+
   it("shows the code, link and countdown while pending, polls login status, and only says signed in when the backend does", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     vi.mocked(ipc.intakeTeamsSyncStatus).mockResolvedValue(status({ config: CONFIGURED }));

@@ -21,6 +21,9 @@ import {
 } from "../../ipc/intake";
 import { openUrl } from "../../ipc/shell";
 
+// Entra 管理中心的「應用程式註冊」清單（在這裡「新增註冊」並設成公用用戶端）。
+const ENTRA_APPS_URL = "https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade";
+
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const when = (secs: number) => new Date(secs * 1000).toLocaleString();
 const nowSecs = () => Math.floor(Date.now() / 1000);
@@ -225,6 +228,11 @@ export function TeamsSyncCard({
           <div className="intake__lc-step-body">
             <div className="intake__lc-step-head"><strong>{t.intake_tsync_step1_title}</strong></div>
             <p className="intake__meta intake__hint">{t.intake_tsync_app_help}</p>
+            <div className="intake__field intake__field--inline">
+              <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => void openUrl(ENTRA_APPS_URL).catch(() => {})}>
+                {t.intake_tsync_open_entra}
+              </button>
+            </div>
             <label className="intake__field">
               {t.intake_tsync_tenant}
               <input value={tenant} disabled={!canEdit} autoComplete="off" onChange={(e) => { setTenant(e.target.value); setCfgSaved(false); }} />
