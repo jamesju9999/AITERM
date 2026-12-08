@@ -81,6 +81,41 @@ pub(crate) async fn execute_query(
     execute_query_counted(connection_id, sql, config, secrets, manager, sidecar).await.map(|(text, _)| text)
 }
 
+/// 沒有核准介面（headless）時使用：任何需要詢問的情況一律拒絕，並記下「被問過」，好換成說明訊息。
+struct NoApprover(std::sync::atomic::AtomicBool);
+
+#[async_trait::async_trait]
+impl crate::computer::approval::Approver for NoApprover {
+    async fn ask(&self, _req: &crate::computer::approval::ApprovalRequest) -> crate::computer::approval::Decision {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        crate::computer::approval::Decision::Deny
+    }
+}
+
+const HEADLESS_DENIED: &str = "這句 SQL 需要使用者核准，但目前沒有可以詢問使用者的介面，所以不執行。\
+需要在這種情況下寫入的話，請使用者把這個連線的寫入管控調成「分級」（一般寫入直接執行）或「全開」。";
+
+/// MCP 的 `execute_query` 入口：先過連線的寫入管控（來源當作 AI，最嚴格的一邊），通過才執行。
+/// `approver` 是 `None`（沒有 GUI）時，只拒絕「本來要問」的情況，不問就能跑的照常執行。
+pub(crate) async fn guarded_execute_query(
+    connection_id: &str,
+    sql: &str,
+    approver: Option<&dyn crate::computer::approval::Approver>,
+    config: &ConfigStore,
+    secrets: &SecretStore,
+    manager: &DbManager,
+    sidecar: &Db2SidecarState,
+) -> Result<String, String> {
+    let none = NoApprover(std::sync::atomic::AtomicBool::new(false));
+    let ap: &dyn crate::computer::approval::Approver = approver.unwrap_or(&none);
+    let verdict = crate::commands::db::guard_sql(&config.get(), ap, connection_id, crate::db_guard::Source::Ai, sql, crate::ai::Locale::ZhTw).await;
+    if let Err(msg) = verdict {
+        let asked_without_ui = none.0.load(std::sync::atomic::Ordering::SeqCst);
+        return Err(if asked_without_ui { HEADLESS_DENIED.to_string() } else { msg });
+    }
+    execute_query(connection_id, sql, config, secrets, manager, sidecar).await
+}
+
 /// 同 `execute_query`，另外回傳列數（Agent 資料庫技能的活動記錄要用）。
 pub(crate) async fn execute_query_counted(
     connection_id: &str,
@@ -176,5 +211,76 @@ mod tests {
         let out = execute_query("sq1", &sql, &config, &secrets, &manager, &sidecar).await.unwrap();
         assert!(out.contains("TRUNCATED"), "{out}");
         assert!(out.len() < MAX_QUERY_RESULT_BYTES + 500, "output should be capped near the byte limit, got {} bytes", out.len());
+    }
+
+    // ── 寫入管控：MCP 路徑要遵守連線的 write_guard ──
+
+    use crate::computer::approval::{ApprovalRequest, Approver, Decision};
+    use crate::config::DbGuardLevel;
+
+    struct Scripted(Decision, parking_lot::Mutex<usize>);
+    #[async_trait::async_trait]
+    impl Approver for Scripted {
+        async fn ask(&self, _req: &ApprovalRequest) -> Decision {
+            *self.1.lock() += 1;
+            self.0
+        }
+    }
+
+    async fn guarded(level: DbGuardLevel, sql: &str, approver: Option<&dyn Approver>) -> (Result<String, String>, DbManager) {
+        let (_dir, config, secrets, manager, sidecar) = setup("sq1");
+        config.update(|c| c.db_connections[0].write_guard = level).unwrap();
+        let r = guarded_execute_query("sq1", sql, approver, &config, &secrets, &manager, &sidecar).await;
+        (r, manager)
+    }
+
+    #[tokio::test]
+    async fn guarded_read_only_blocks_writes_and_never_asks() {
+        let ap = Scripted(Decision::AllowOnce, Default::default());
+        let (r, _m) = guarded(DbGuardLevel::ReadOnly, "CREATE TABLE t(a)", Some(&ap)).await;
+        assert!(r.unwrap_err().contains("唯讀"));
+        assert_eq!(*ap.1.lock(), 0);
+    }
+
+    #[tokio::test]
+    async fn guarded_reads_run_at_every_level_without_asking() {
+        for level in [DbGuardLevel::ReadOnly, DbGuardLevel::ConfirmWrites, DbGuardLevel::Graded, DbGuardLevel::Unrestricted] {
+            let ap = Scripted(Decision::Deny, Default::default());
+            let (r, _m) = guarded(level, "SELECT 7 AS n", Some(&ap)).await;
+            assert!(r.unwrap().contains('7'), "{level:?}");
+            assert_eq!(*ap.1.lock(), 0, "{level:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_confirm_writes_asks_and_honours_the_answer() {
+        let allow = Scripted(Decision::AllowOnce, Default::default());
+        let (r, _m) = guarded(DbGuardLevel::ConfirmWrites, "CREATE TABLE t(a)", Some(&allow)).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(*allow.1.lock(), 1);
+        let deny = Scripted(Decision::Deny, Default::default());
+        let (r, m) = guarded(DbGuardLevel::ConfirmWrites, "CREATE TABLE t(a)", Some(&deny)).await;
+        assert!(r.unwrap_err().contains("拒絕"));
+        assert!(!m.is_connected("sq1").await, "被拒絕就不該連上去執行");
+    }
+
+    #[tokio::test]
+    async fn guarded_without_an_approver_denies_only_what_would_have_asked() {
+        let (r, _m) = guarded(DbGuardLevel::ConfirmWrites, "CREATE TABLE t(a)", None).await;
+        let e = r.unwrap_err();
+        assert!(e.contains("分級") && e.contains("全開"), "訊息要告訴使用者怎麼調：{e}");
+        let (r, _m) = guarded(DbGuardLevel::Graded, "CREATE TABLE t(a)", None).await;
+        assert!(r.is_ok(), "分級的一般寫入本來就不問：{r:?}");
+        let (r, _m) = guarded(DbGuardLevel::Graded, "DROP TABLE t", None).await;
+        assert!(r.is_err(), "分級的破壞性要問，沒有核准介面就拒絕");
+        let (r, _m) = guarded(DbGuardLevel::Unrestricted, "CREATE TABLE t(a)", None).await;
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn guarded_unknown_connection_is_refused() {
+        let (_dir, config, secrets, manager, sidecar) = setup("sq1");
+        let r = guarded_execute_query("nope", "SELECT 1", None, &config, &secrets, &manager, &sidecar).await;
+        assert!(r.unwrap_err().contains("nope"));
     }
 }

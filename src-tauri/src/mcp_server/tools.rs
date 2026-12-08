@@ -372,12 +372,16 @@ impl AiTermTools {
         to_call_result(db_ops::get_table_schema(&connection_id, &schema, &table, &self.config, &self.secrets, &self.db_manager, &self.sidecar).await)
     }
 
-    #[tool(description = "Execute arbitrary SQL on a database connection and return the result as JSON. NOT restricted to read-only — INSERT/UPDATE/DELETE/DDL are all allowed. Connects automatically if not already connected.")]
+    #[tool(description = "Execute SQL on a database connection and return the result as JSON. Reads always run; writes follow the connection's write-guard level set in AITerm (read-only connections refuse writes, others may ask the user to approve first). Connects automatically if not already connected.")]
     async fn execute_query(
         &self,
         Parameters(ExecuteQueryArgs { connection_id, sql }): Parameters<ExecuteQueryArgs>,
     ) -> Result<CallToolResult, McpError> {
-        to_call_result(db_ops::execute_query(&connection_id, &sql, &self.config, &self.secrets, &self.db_manager, &self.sidecar).await)
+        use tauri::Manager;
+        // 取得 GUI 核准介面；沒有（headless）就傳 None，由 db_ops 只拒絕「本來要問」的情況。
+        let approver = self.app.as_ref().and_then(|a| a.try_state::<Arc<crate::computer::approval::TauriApprover>>());
+        let approver_ref: Option<&dyn crate::computer::approval::Approver> = approver.as_ref().map(|s| s.inner().as_ref() as &dyn crate::computer::approval::Approver);
+        to_call_result(db_ops::guarded_execute_query(&connection_id, &sql, approver_ref, &self.config, &self.secrets, &self.db_manager, &self.sidecar).await)
     }
 
     #[tool(description = "List notebooks in AITerm's knowledge base.")]
