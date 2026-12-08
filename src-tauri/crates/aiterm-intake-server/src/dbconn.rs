@@ -71,6 +71,10 @@ pub async fn remove(st: &AppState, id: &str) -> Result<bool, String> {
     let gone = bs::delete_db_conn(&st.pools.intake, id).await.map_err(|e| e.to_string())?;
     let _ = st.secrets.delete(&secret_key(id));
     invalidate(st, id).await;
+    // 各專案已勾選的清單也拿掉，不留指向不存在連線的設定。
+    if let Err(e) = aiterm_intake_core::config::forget_db_conn(&st.pools.intake, id).await {
+        log::warn!("清掉專案設定裡的資料庫連線失敗：{e}");
+    }
     Ok(gone)
 }
 

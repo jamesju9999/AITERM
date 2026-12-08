@@ -543,6 +543,9 @@ pub struct ServerDbConn {
     pub port: i64,
     #[serde(default)]
     pub username: String,
+    /// 分享當下 server 給的提醒（例如 DB2 還沒有 sidecar）；平常沒有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// server 上的一筆資料庫查詢記錄（待核准清單也是這個形狀）。

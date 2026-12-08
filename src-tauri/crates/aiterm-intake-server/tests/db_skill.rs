@@ -87,12 +87,17 @@ async fn members_see_only_names_admins_manage_and_the_password_never_leaks() {
     let again = r.share("正式機", None).await;
     assert_eq!(again["id"], c["id"]);
     assert_eq!(r.srv.state().secrets.get(&format!("dbconn:{id}")).unwrap(), "超級機密密碼");
+    // 專案已勾選這個連線；刪除後設定裡也不能留著它。
+    let mut cfg = aiterm_intake_core::config::load(&r.srv.state().pools.intake, "pX").await;
+    cfg.db_conns = vec![id.to_string(), "other".to_string()];
+    aiterm_intake_core::config::save(&r.srv.state().pools.intake, "pX", &cfg).await.unwrap();
     // 測試連線、刪除連同密碼。
     assert_eq!(r.admin.request(Method::POST, &format!("/v1/db/connections/{id}/test"), None).await.unwrap()["ok"], json!(true));
     assert!(r.member.request(Method::POST, &format!("/v1/db/connections/{id}/test"), None).await.is_err());
     assert!(r.member.request(Method::DELETE, &format!("/v1/db/connections/{id}"), None).await.is_err());
     r.admin.request(Method::DELETE, &format!("/v1/db/connections/{id}"), None).await.unwrap();
     assert_eq!(r.srv.state().secrets.get(&format!("dbconn:{id}")), None, "密碼也刪了");
+    assert_eq!(aiterm_intake_core::config::load(&r.srv.state().pools.intake, "pX").await.db_conns, vec!["other".to_string()], "專案設定裡的勾選一併拿掉");
     let audited: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit WHERE action LIKE 'db.connection.%'").fetch_one(&r.srv.state().pools.server).await.unwrap();
     assert_eq!(audited, 3, "分享×2、刪除都寫稽核");
 }
@@ -289,6 +294,9 @@ async fn db2_can_be_shared_and_without_the_sidecar_the_test_says_what_is_missing
     let r = rig().await;
     let c = r.admin.request(Method::POST, "/v1/db/connections", Some(json!({"name": "總行", "db_type": "db2", "host": "db2.example", "port": 50000, "database": "LBOTHODB", "username": "u", "password": "p"}))).await.unwrap();
     assert_eq!(c["db_type"], "db2");
+    assert!(c["warning"].as_str().is_some_and(|w| w.contains("db2sidecar.jar") && w.contains("db2-sidecar")), "分享當下就警告缺 sidecar：{c}");
+    let sq = r.share("本機", None).await;
+    assert!(sq.get("warning").is_none(), "SQLite 不需要 sidecar，不該有警告");
     let e = err(r.admin.request(Method::POST, &format!("/v1/db/connections/{}/test", c["id"].as_str().unwrap()), None).await.unwrap_err());
     assert!(e.contains("sidecar") && e.contains("db2-sidecar") && e.contains("AITERM_DB2_SIDECAR_DIR"), "要說明缺什麼、放哪裡：{e}");
 }

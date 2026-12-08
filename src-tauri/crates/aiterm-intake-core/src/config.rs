@@ -330,6 +330,22 @@ pub async fn save(pool: &SqlitePool, project_id: &str, c: &Config) -> Result<(),
     store::set_setting(pool, &key_for(project_id), &serde_json::to_string(c).unwrap_or_default()).await
 }
 
+/// server 上的資料庫連線被刪除時，把它從所有專案已勾選的清單裡拿掉（不留指向不存在連線的設定）。回傳改了幾個專案。
+pub async fn forget_db_conn(pool: &SqlitePool, conn_id: &str) -> Result<usize, sqlx::Error> {
+    let rows: Vec<(String, String)> = sqlx::query_as("SELECT key, value FROM intake_settings WHERE key = 'config' OR key LIKE 'config:%'").fetch_all(pool).await?;
+    let mut changed = 0;
+    for (key, value) in rows {
+        let Ok(mut c) = serde_json::from_str::<Config>(&value) else { continue };
+        let before = c.db_conns.len();
+        c.db_conns.retain(|x| x != conn_id);
+        if c.db_conns.len() != before {
+            store::set_setting(pool, &key, &serde_json::to_string(&c).unwrap_or_default()).await?;
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
 /// 這個專案是否已有自己的設定（還沒存過的專案畫面上要提示「從既有設定複製」）。
 pub async fn exists(pool: &SqlitePool, project_id: &str) -> bool {
     matches!(store::get_setting(pool, &key_for(project_id)).await, Ok(Some(_)))
@@ -444,6 +460,20 @@ mod tests {
 
     fn c(mode: MatchMode, alias: &str, tag: &str) -> Config {
         Config { enabled: true, account_id: "acc".into(), mode, alias: alias.into(), tag: tag.into(), ..Config::default() }
+    }
+
+    #[tokio::test]
+    async fn forgetting_a_deleted_db_connection_removes_it_from_every_project_selection() {
+        let p = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        store::init_schema(&p).await.unwrap();
+        for (proj, conns) in [("a", vec!["c1", "c2"]), ("b", vec!["c2"]), ("", vec!["c1"]), ("d", vec!["c3"])] {
+            save(&p, proj, &Config { db_conns: conns.into_iter().map(String::from).collect(), ..Config::default() }).await.unwrap();
+        }
+        assert_eq!(forget_db_conn(&p, "c1").await.unwrap(), 2);
+        assert_eq!(load(&p, "a").await.db_conns, vec!["c2".to_string()]);
+        assert_eq!(load(&p, "").await.db_conns, Vec::<String>::new());
+        assert_eq!(load(&p, "b").await.db_conns, vec!["c2".to_string()], "沒選它的專案不動");
+        assert_eq!(load(&p, "d").await.db_conns, vec!["c3".to_string()]);
     }
 
     #[test]

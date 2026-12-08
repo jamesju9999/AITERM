@@ -63,7 +63,15 @@ async fn upsert(State(st): St, Admin(me): Admin, Json(b): Json<ConnBody>) -> Res
         Ok(conn) => {
             crate::audit::record(&st.pools.server, &me.name, "db.connection.upsert", &conn.name).await;
             st.events.changed();
-            Json(conn).into_response()
+            let mut out = serde_json::to_value(&conn).unwrap_or_default();
+            // DB2 要 server 上有 sidecar：分享當下就說，不要等到查詢失敗才發現。
+            if conn.db_type == "db2" && !crate::state::db2_sidecar_dir(&st.data_dir).join("db2sidecar.jar").exists() {
+                out["warning"] = json!(format!(
+                    "已分享，但 server 上還沒有 DB2 sidecar，現在還查不了。請把 db2sidecar.jar（可附 jre 資料夾，沒附就需要主機裝有 Java）放到 {}，或用環境變數 AITERM_DB2_SIDECAR_DIR 指定資料夾後重新啟動 server。",
+                    crate::state::db2_sidecar_dir(&st.data_dir).display()
+                ));
+            }
+            Json(out).into_response()
         }
         Err(why) => bad(&why),
     }

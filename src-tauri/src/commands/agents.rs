@@ -898,7 +898,7 @@ pub async fn server_db_conn_share(
     };
     let password = secrets.get(&super::db::secret_key(&connection_id)).ok().flatten();
     let api = crate::intake::board_remote::require(&rs)?;
-    let shared = crate::intake::board_remote::ServerDbConn { id: String::new(), name: conn.name.clone(), db_type: db_type.into(), database: conn.database.clone(), host: conn.host.clone(), port: conn.port as i64, username: conn.username.clone() };
+    let shared = crate::intake::board_remote::ServerDbConn { id: String::new(), name: conn.name.clone(), db_type: db_type.into(), database: conn.database.clone(), host: conn.host.clone(), port: conn.port as i64, username: conn.username.clone(), warning: None };
     crate::intake::board_remote::db_conn_share(&api, &shared, conn.default_schema.as_deref(), password.as_deref()).await.map_err(|e| crate::intake::board_remote::fail(&rs, e))
 }
 
