@@ -44,6 +44,7 @@ vi.mock("../../ipc/intake", async (orig) => ({
   intakeLineChannelSetEnabled: vi.fn(() => Promise.resolve()),
   intakeLineChannelRemove: vi.fn(() => Promise.resolve()),
   intakeLineUnknown: vi.fn(() => Promise.resolve([])),
+  intakeHeldCounts: vi.fn(() => Promise.resolve({})),
   intakeLineForgetUnknown: vi.fn(() => Promise.resolve(true)),
   intakeTeamsStatus: vi.fn(() => Promise.resolve({ configured: false, has_secret: false, app_id: "", tenant_id: "", public_url: "", endpoint_url: "", port: 8321, listening: false, last_inbound_at: null, last_reject_reason: null, last_reject_at: null, reject_count: 0 })),
   intakeTeamsUnknown: vi.fn(() => Promise.resolve([])),
@@ -1488,6 +1489,18 @@ describe("IntakeView", () => {
       expect(ipc.intakeUpsertSender, "忽略不會加入白名單").not.toHaveBeenCalled();
       await waitFor(() => expect(screen.queryByLabelText(t.intake_teams_unknown)).toBeNull());
     });
+  });
+
+  it("shows how many messages are held for each not-yet-listed sender", async () => {
+    const addr = "teams:00000000-0000-0000-0000-0000000000cc";
+    vi.mocked(ipc.intakeTeamsUnknown).mockResolvedValue([{ address: addr, name: "陳小華", last_text: "VPN 連不上", last_at: 1 }]);
+    vi.mocked(ipc.intakeHeldCounts).mockResolvedValue({ [addr]: 3 });
+    vi.mocked(ipc.intakeList).mockResolvedValue([]);
+    vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ teams_enabled: true }));
+    wrap();
+    fireEvent.click(await screen.findByText(t.intake_settings));
+    const list = await screen.findByLabelText(t.intake_teams_unknown);
+    expect(await within(list).findByText(t.intake_held_count(3))).toBeInTheDocument();
   });
 
   it("accepts telegram chat ids in the allowlist but rejects malformed addresses", () => {

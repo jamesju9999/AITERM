@@ -126,6 +126,11 @@ pub async fn count_for(pool: &SqlitePool, address: &str) -> Result<i64, sqlx::Er
     sqlx::query_scalar("SELECT COUNT(*) FROM intake_held WHERE address = ?").bind(address).fetch_one(pool).await
 }
 
+/// 各位址目前暫存幾則（設定頁「未加入」清單顯示用）。
+pub async fn counts(pool: &SqlitePool) -> Result<Vec<(String, i64)>, sqlx::Error> {
+    sqlx::query_as("SELECT address, COUNT(*) FROM intake_held GROUP BY address").fetch_all(pool).await
+}
+
 /// 清掉暫存：給位址就只清那一位，否則全部。回傳刪除筆數。
 pub async fn clear(pool: &SqlitePool, address: Option<&str>) -> Result<u64, sqlx::Error> {
     let r = match address {
@@ -319,6 +324,17 @@ mod tests {
         assert_eq!(clear(&p, Some("teams:a")).await.unwrap(), 1);
         assert_eq!(count_for(&p, "teams:b").await.unwrap(), 1);
         assert_eq!(clear(&p, None).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn counts_groups_the_held_messages_by_address() {
+        let p = pool().await;
+        hold(&p, &held("teams:a", "1", 1)).await.unwrap();
+        hold(&p, &held("teams:a", "2", 2)).await.unwrap();
+        hold(&p, &held("teams:b", "3", 3)).await.unwrap();
+        let mut c = counts(&p).await.unwrap();
+        c.sort();
+        assert_eq!(c, vec![("teams:a".to_string(), 2), ("teams:b".to_string(), 1)]);
     }
 
     // ---- release ----

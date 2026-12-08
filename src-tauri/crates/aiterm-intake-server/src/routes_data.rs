@@ -240,6 +240,14 @@ async fn senders_import(State(st): St, Admin(me): Admin, Path(pid): Path<String>
     }
 }
 
+/// 各位址暫存幾則（成員也能看，只有數字；內容看不到）。
+async fn held_counts(State(st): St) -> Response {
+    match aiterm_intake_core::held::counts(&st.pools.intake).await {
+        Ok(v) => Json(v.into_iter().collect::<std::collections::HashMap<String, i64>>()).into_response(),
+        Err(e) => internal(e.to_string()),
+    }
+}
+
 #[derive(Deserialize, Default)]
 pub struct HeldClearBody {
     #[serde(default)]
@@ -914,6 +922,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/v1/projects/{pid}/senders", get(list_senders).put(upsert_sender).delete(delete_sender))
         .route("/v1/projects/{pid}/senders/label", put(set_label))
         .route("/v1/held", delete(held_clear))
+        .route("/v1/held/counts", get(held_counts))
         .route("/v1/projects/{pid}/senders/export", get(senders_export))
         .route("/v1/projects/{pid}/senders/import/preview", post(senders_import_preview))
         .route("/v1/projects/{pid}/senders/import", post(senders_import))

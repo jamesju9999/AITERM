@@ -740,6 +740,13 @@ pub async fn intake_senders_import_apply(app: AppHandle, db: State<'_, IntakeDb>
     Ok(ImportApplied { preview, released })
 }
 
+/// 各位址目前暫存幾則（設定頁「未加入」清單顯示用）。
+#[tauri::command]
+pub async fn intake_held_counts(db: State<'_, IntakeDb>, rs: State<'_, Arc<RemoteState>>) -> Result<std::collections::HashMap<String, i64>, String> {
+    remote_or!(rs, api => api.held_counts());
+    Ok(aiterm_intake_core::held::counts(&db.pool).await.map_err(e)?.into_iter().collect())
+}
+
 /// 清掉暫存的白名單外訊息：給位址只清那一位，不給就全清。回傳刪除則數。
 #[tauri::command]
 pub async fn intake_held_clear(db: State<'_, IntakeDb>, address: Option<String>, rs: State<'_, Arc<RemoteState>>) -> Result<u64, String> {

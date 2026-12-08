@@ -479,6 +479,8 @@ export const intakeSendersImportPreview = (projectId: string, dataBase64: string
 /** 套用匯入；`released` 是因此補開成項目的暫存訊息數。 */
 export const intakeSendersImportApply = (projectId: string, dataBase64: string, mode: SenderImportMode, allowLoosen: boolean) =>
   invoke<{ preview: SenderImportPreview; released: number }>("intake_senders_import_apply", { projectId, dataBase64, mode, allowLoosen });
+/** 各位址目前暫存幾則（「未加入」清單顯示用）。 */
+export const intakeHeldCounts = () => invoke<Record<string, number>>("intake_held_counts");
 /** 清掉暫存的白名單外訊息：給位址只清那一位，不給就全清；回傳刪除則數。 */
 export const intakeHeldClear = (address?: string) => invoke<number>("intake_held_clear", { address: address ?? null });
 export const intakeDeleteSender = (projectId: string, address: string) => invoke<boolean>("intake_delete_sender", { projectId, address });

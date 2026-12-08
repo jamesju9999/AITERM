@@ -257,6 +257,7 @@ async fn a_stranger_s_earlier_message_opens_an_item_once_an_admin_allows_them() 
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let member = f.srv.paired("小明", Role::Member).await;
     assert!(member.get::<Vec<IntakeItem>>(&format!("/v1/projects/{}/items", f.pid)).await.unwrap().is_empty(), "加入之前不開題");
+    assert_eq!(member.held_counts().await.unwrap().get("teams:stranger-9"), Some(&1), "成員看得到暫存了幾則（只有數字）");
     assert!(member.request(Method::PUT, &format!("/v1/projects/{}/senders", f.pid), Some(json!({"address": "teams:stranger-9", "level": "external", "skip_auth": false, "label": ""}))).await.is_err(), "成員不能加白名單");
     f.admin.request(Method::PUT, &format!("/v1/projects/{}/senders", f.pid), Some(json!({"address": "teams:stranger-9", "level": "external", "skip_auth": false, "label": ""}))).await.unwrap();
     let items = wait_items(&member, &f.pid, 1).await;

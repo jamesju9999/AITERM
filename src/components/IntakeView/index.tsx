@@ -20,6 +20,7 @@ import {
   intakeLineClearCredentials,
   intakeLineTestCredentials,
   intakeLineForgetUnknown,
+  intakeHeldCounts,
   intakeLineUnknown,
   intakeLineSetCredentials,
   intakeLineStatus,
@@ -1517,6 +1518,7 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
   const [serverDbConns, setServerDbConns] = useState<ServerDbConn[]>([]);
   const [senders, setSenders] = useState<IntakeSender[]>([]);
   const [dropped, setDropped] = useState<[string, number][]>([]);
+  const [heldCounts, setHeldCounts] = useState<Record<string, number>>({});
   const [newAddr, setNewAddr] = useState("");
   const [newLevel, setNewLevel] = useState<Level>("internal");
   const [saved, setSaved] = useState(false);
@@ -1526,6 +1528,7 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
   const loadUnknown = useCallback(() => {
     intakeLineUnknown().then(setLineUnknown).catch(() => {});
     intakeTeamsUnknown().then(setTeamsUnknown).catch(() => {});
+    intakeHeldCounts().then(setHeldCounts).catch(() => {});
   }, []);
   useEffect(loadUnknown, [loadUnknown, reloadTick]);
   useIntakeChanged(loadUnknown);
@@ -2393,7 +2396,7 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
                   placeholder={t.intake_sender_label_ph}
                   onChange={(e) => setUnknownLabels((m) => ({ ...m, [u.id]: e.target.value }))}
                 />
-                <span className="intake__unknown-count">{u.count} {t.intake_line_times}</span>
+                <span className="intake__unknown-count">{u.count} {t.intake_line_times}{heldCounts[`line:${u.id}`] ? ` · ${t.intake_held_count(heldCounts[`line:${u.id}`])}` : ""}</span>
                   <span className="intake__unknown-actions">
                     <button className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" aria-label={`${t.intake_line_add_internal} ${label}`} onClick={() => void addLineUnknown(u, "internal")}>
                       {t.intake_line_add_internal}
@@ -2425,6 +2428,7 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
                     <strong>{u.name || t.intake_teams_unnamed}</strong>
                     <code>{u.address}</code>
                     {u.last_text && <span className="intake__meta">{u.last_text}</span>}
+                    {heldCounts[u.address] ? <span className="intake__meta">{t.intake_held_count(heldCounts[u.address])}</span> : null}
                   </span>
                   <span className="intake__unknown-actions">
                     <button className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" aria-label={`${t.intake_line_add_internal} ${label}`} onClick={() => void addTeamsUnknown(u, "internal")}>

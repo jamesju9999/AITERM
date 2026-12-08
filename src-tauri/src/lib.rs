@@ -655,6 +655,7 @@ pub fn run() {
             intake::commands::intake_teams_unknown,
             intake::commands::intake_teams_forget_unknown,
             intake::commands::intake_held_clear,
+            intake::commands::intake_held_counts,
             intake::commands::intake_senders_export,
             intake::commands::intake_senders_import_preview,
             intake::commands::intake_senders_import_apply,

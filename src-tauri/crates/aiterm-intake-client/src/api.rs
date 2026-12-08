@@ -164,6 +164,11 @@ impl Api {
         self.typed(reqwest::Method::POST, &format!("/v1/projects/{}/senders/import", enc(project_id)), Some(serde_json::json!({ "data_base64": data_base64, "mode": mode, "allow_loosen": allow_loosen }))).await.map_err(too_old)
     }
 
+    /// 各位址目前暫存幾則。
+    pub async fn held_counts(&self) -> Result<std::collections::HashMap<String, i64>, ClientError> {
+        self.get("/v1/held/counts").await.map_err(too_old)
+    }
+
     /// 清掉暫存的白名單外訊息（管理員限定）：給位址只清那一位，不給就全清。回傳刪除則數。
     pub async fn held_clear(&self, address: Option<&str>) -> Result<u64, ClientError> {
         self.typed(reqwest::Method::DELETE, "/v1/held", Some(serde_json::json!({ "address": address }))).await.map_err(too_old)
