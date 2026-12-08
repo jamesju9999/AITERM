@@ -268,6 +268,25 @@ mod tests {
             }
             false
         }
+        /// 等分頁輸出安靜下來（連續 `quiet_ms` 毫秒沒有新位元組，最多等 10 秒）。
+        /// 這個分頁是 `cat`：每個提問會出現兩份（終端機回顯＋cat 的輸出），兩份不是同時到。
+        /// 只等「某段字串出現」會在第二份還在路上時就往下走，之後記下的「這題之前的輸出長度」落在上一題提示詞的中間。
+        async fn settle(&self, quiet_ms: u64) {
+            let step = 50;
+            let (mut last, mut quiet) = (self.out.lock().len(), 0);
+            for _ in 0..200 {
+                tokio::time::sleep(Duration::from_millis(step)).await;
+                let now = self.out.lock().len();
+                if now == last {
+                    quiet += step;
+                    if quiet >= quiet_ms {
+                        return;
+                    }
+                } else {
+                    (last, quiet) = (now, 0);
+                }
+            }
+        }
         async fn add_item(&self, subject: &str, status: &str) -> IntakeItem {
             store::insert_item(&self.srv.state().pools.intake, NewItem { project_id: &self.pid, id: None, source: "line", sender: "line:u0123456789abcdef0123456789abcdef", level: Level::Internal, subject, body: "請幫我看電腦", message_id: subject, status })
                 .await
@@ -402,6 +421,8 @@ mod tests {
         assert!(r.wait_for("internal-notes-xyz").await && r.wait_for("shared-notes-xyz").await, "內部題目帶本機設定的兩組");
         assert!(!r.saw("only-on-the-server"), "server 上的路徑不帶");
         runtime::complete(r.app.handle(), &r.tab, &item.id, Some("好".into())).await;
+        // 內部題目的提示詞（回顯與 cat 輸出兩份）要完全打完，才能記下「外部題目之前」的位置。
+        r.settle(500).await;
 
         let before = r.out.lock().len();
         let ext = r.add_item_as("外部客戶的題目", "line", Level::External).await;
