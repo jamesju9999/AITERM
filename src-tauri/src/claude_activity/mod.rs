@@ -22,6 +22,10 @@ use tree::{Kind, Snapshot, ToolDetail, Tree};
 
 /// 子行程環境變數：該 session 的 hooks 設定檔路徑。
 pub const SETTINGS_ENV: &str = "AITERM_CLAUDE_SETTINGS";
+/// 子行程環境變數：該 session 的 MCP 設定檔路徑。檔案一開始不存在，分頁登記給問題處理時才寫出；
+/// shell 的 `claude` 函式只在檔案存在時才追加 `--mcp-config`。
+pub const MCP_ENV: &str = "AITERM_CLAUDE_MCP";
+const MCP_SUFFIX: &str = ".mcp.json";
 /// 殘留（app 當掉沒清到）的設定檔多久後清掉。
 const STALE_AFTER: Duration = Duration::from_secs(7 * 24 * 3600);
 
@@ -61,6 +65,16 @@ fn purge_stale(dir: &Path) {
             .and_then(|t| SystemTime::now().duration_since(t).ok())
             .is_some_and(|age| age > STALE_AFTER);
         if old {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// 啟動時清掉所有 MCP 設定檔：登記只在記憶體裡，重開之後沒有任何分頁是登記狀態，留著只會洩漏 token。
+fn purge_mcp_configs(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        if e.file_name().to_string_lossy().ends_with(MCP_SUFFIX) {
             let _ = std::fs::remove_file(e.path());
         }
     }
@@ -106,6 +120,7 @@ impl ClaudeActivity {
 
     pub fn new(dir: PathBuf, emit: Emitter) -> Arc<Self> {
         purge_stale(&dir);
+        purge_mcp_configs(&dir);
         Arc::new(Self {
             dir,
             emit,
@@ -129,7 +144,17 @@ impl ClaudeActivity {
             return Vec::new();
         }
         self.sessions.lock().insert(session_id.to_owned(), Tree::default());
-        vec![(SETTINGS_ENV.to_owned(), path.to_string_lossy().into_owned())]
+        let mut envs = vec![(SETTINGS_ENV.to_owned(), path.to_string_lossy().into_owned())];
+        if let Some(mcp) = self.mcp_config_path(session_id) {
+            envs.push((MCP_ENV.to_owned(), mcp.to_string_lossy().into_owned()));
+        }
+        envs
+    }
+
+    /// 這個 session 的 MCP 設定檔路徑。id 只收英數與 `-`、`_`，不能拿來組出資料夾外的路徑。
+    pub fn mcp_config_path(&self, session_id: &str) -> Option<PathBuf> {
+        let ok = !session_id.is_empty() && session_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        ok.then(|| self.dir.join(format!("{session_id}{MCP_SUFFIX}")))
     }
 
     /// 套用一個 hook 事件；沒登記過的 session 一律丟棄（本機其他程式亂打也不會污染）。
@@ -170,6 +195,9 @@ impl ClaudeActivity {
     pub fn forget(&self, session_id: &str) {
         if self.sessions.lock().remove(session_id).is_some() {
             let _ = std::fs::remove_file(self.dir.join(format!("{session_id}.json")));
+            if let Some(p) = self.mcp_config_path(session_id) {
+                let _ = std::fs::remove_file(p);
+            }
         }
     }
 
@@ -300,11 +328,52 @@ mod tests {
     fn prepare_writes_a_settings_file_and_returns_its_path_in_env() {
         let (a, _) = activity("prepare");
         let env = a.prepare("sess-1");
-        assert_eq!(env.len(), 1);
+        assert_eq!(env.len(), 2);
         assert_eq!(env[0].0, SETTINGS_ENV);
         let text = std::fs::read_to_string(&env[0].1).unwrap();
         assert!(text.contains("/activity/"), "{text}");
         assert!(text.contains("/sess-1/pre"), "{text}");
+    }
+
+    #[test]
+    fn prepare_points_the_mcp_env_at_a_file_that_does_not_exist_yet() {
+        let (a, _) = activity("mcp-env");
+        let env = a.prepare("sess-1");
+        let (k, v) = &env[1];
+        assert_eq!(k, MCP_ENV);
+        assert!(v.ends_with("sess-1.mcp.json"), "{v}");
+        assert!(!std::path::Path::new(v).exists(), "沒登記給問題處理之前不能有檔案，函式才不會帶入");
+    }
+
+    #[test]
+    fn mcp_config_path_rejects_ids_that_could_escape_the_directory() {
+        let (a, _) = activity("mcp-path");
+        assert!(a.mcp_config_path("ok-1_x").is_some());
+        for bad in ["", "../x", "a/b", "a\\b", "a b"] {
+            assert!(a.mcp_config_path(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn forget_also_deletes_the_mcp_config() {
+        let (a, _) = activity("mcp-forget");
+        a.prepare("s1");
+        let p = a.mcp_config_path("s1").unwrap();
+        std::fs::write(&p, "{}").unwrap();
+        a.forget("s1");
+        assert!(!p.exists());
+    }
+
+    #[test]
+    fn leftover_mcp_configs_are_removed_on_startup_even_when_fresh() {
+        let dir = temp_dir("mcp-purge");
+        let left = dir.join("old-tab.mcp.json");
+        let keep = dir.join("other.json");
+        std::fs::write(&left, "{}").unwrap();
+        std::fs::write(&keep, "{}").unwrap();
+        let _a = ClaudeActivity::new(dir.clone(), Arc::new(|_, _| {}));
+        assert!(!left.exists(), "token 不能留在磁碟上跨重開");
+        assert!(keep.exists());
     }
 
     #[test]
