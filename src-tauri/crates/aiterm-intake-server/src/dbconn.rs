@@ -1,5 +1,5 @@
 //! server 上的資料庫連線：設定存 intake.db、密碼存加密金鑰檔、連線池依連線快取。
-//! 連線由管理員從 AITerm 分享上來；支援 PostgreSQL、MySQL、SQLite、SQL Server（ODBC、DB2 只在桌面版）。
+//! 連線由管理員從 AITerm 分享上來；支援 PostgreSQL、MySQL、SQLite、SQL Server、DB2（DB2 要 server 上有 Java sidecar；ODBC 只在桌面版）。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,7 +36,7 @@ pub fn validate(c: &ConnInput<'_>) -> Result<(), String> {
         return Err("連線名稱不能是空的、超過 80 字或含控制字元".into());
     }
     if !SUPPORTED_TYPES.contains(&c.db_type) {
-        return Err(format!("server 不支援這種資料庫：{}（支援 {}；ODBC、DB2 只在桌面版）", c.db_type, SUPPORTED_TYPES.join("、")));
+        return Err(format!("server 不支援這種資料庫：{}（支援 {}；ODBC 只在桌面版）", c.db_type, SUPPORTED_TYPES.join("、")));
     }
     if c.host.trim().is_empty() {
         return Err(if c.db_type == "sqlite" { "SQLite 要填 server 主機上的檔案路徑".into() } else { "主機不能是空的".into() });
@@ -85,13 +85,27 @@ pub async fn adapter_for(st: &AppState, id: &str) -> Result<Arc<dyn DbAdapter>, 
     }
     let conn = bs::get_db_conn(&st.pools.intake, id).await.map_err(|e| e.to_string())?.ok_or_else(|| format!("找不到這個資料庫連線：{id}"))?;
     let password = st.secrets.get(&secret_key(id)).unwrap_or_default();
-    let built = tokio::time::timeout(CONNECT_TIMEOUT, aiterm_db::connect::connect(&conn.db_type, &conn.host, conn.port as u16, &conn.database, &conn.username, &password))
+    let built = tokio::time::timeout(CONNECT_TIMEOUT, aiterm_db::connect::connect_with(&conn.db_type, &conn.host, conn.port as u16, &conn.database, &conn.username, &password, Some(&st.db2)))
         .await
         .map_err(|_| format!("連線逾時（超過 {} 秒）：{}", CONNECT_TIMEOUT.as_secs(), conn.name))?
-        .map_err(|e| format!("連不上 {}：{e}", conn.name))?;
+        .map_err(|e| db2_hint(st, &conn.name, &e.to_string()))?;
     let adapter: Arc<dyn DbAdapter> = Arc::from(built);
     st.db_pools.lock().await.insert(id.to_string(), adapter.clone());
     Ok(adapter)
+}
+
+/// 連線失敗的說明。DB2 的 sidecar 缺檔、行程死掉要講清楚怎麼處理，並重置 sidecar 讓下次重新啟動。
+fn db2_hint(st: &AppState, name: &str, err: &str) -> String {
+    if err.contains("db2_sidecar_not_found") {
+        let dir = crate::state::db2_sidecar_dir(&st.data_dir);
+        return format!("連不上 {name}：server 上沒有 DB2 sidecar。請把 db2sidecar.jar（可附 jre 資料夾，沒附就需要系統裝有 Java）放到 {}，或用環境變數 AITERM_DB2_SIDECAR_DIR 指定資料夾後重新啟動 server。（{err}）", dir.display());
+    }
+    if err.contains("db2_sidecar_died") || err.contains("db2_sidecar_timeout") || err.contains("db2_sidecar_invalid_json") {
+        // 行程掛了：下次連線重新啟動它。
+        let db2 = st.db2.clone();
+        tokio::spawn(async move { db2.reset().await });
+    }
+    format!("連不上 {name}：{err}")
 }
 
 /// 實際連一次並 ping（管理員在分享後按「測試」）。不使用快取，才測得到最新的設定與密碼。
@@ -115,7 +129,8 @@ mod tests {
         assert!(validate(&input("sqlite", "/data/app.db", 0)).is_ok());
         assert!(validate(&input("mssql", "10.0.0.2", 1433)).is_ok(), "SQL Server 現在 server 也支援");
         assert!(validate(&input("mssql", "h", 0)).unwrap_err().contains("埠"));
-        assert!(validate(&input("db2", "h", 50000)).unwrap_err().contains("不支援"));
+        assert!(validate(&input("db2", "h", 50000)).is_ok());
+        assert!(validate(&input("oracle", "h", 1521)).unwrap_err().contains("不支援"));
         assert!(validate(&input("postgresql", "", 5432)).unwrap_err().contains("主機"));
         assert!(validate(&input("sqlite", "", 0)).unwrap_err().contains("檔案路徑"));
         assert!(validate(&input("mysql", "h", 0)).unwrap_err().contains("埠"));

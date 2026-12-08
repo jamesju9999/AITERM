@@ -4,8 +4,8 @@ use anyhow::Result;
 use async_trait::async_trait;
 use std::sync::Arc;
 
-use super::adapter::{ColumnInfo, DbAdapter, QueryResult, TableInfo};
-use super::db2_sidecar::Db2SidecarClient;
+use crate::adapter::{ColumnInfo, DbAdapter, QueryResult, TableInfo};
+use crate::db2_sidecar::Db2SidecarClient;
 
 pub struct Db2Adapter {
     conn_id: String,

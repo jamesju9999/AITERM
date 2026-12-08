@@ -100,8 +100,8 @@ async fn members_see_only_names_admins_manage_and_the_password_never_leaks() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unsupported_databases_and_a_dead_connection_are_refused_with_a_reason() {
     let r = rig().await;
-    let e = err(r.admin.request(Method::POST, "/v1/db/connections", Some(json!({"name": "x", "db_type": "db2", "host": "h", "port": 50000}))).await.unwrap_err());
-    assert!(e.contains("不支援") && e.contains("桌面版"), "{e}");
+    let e = err(r.admin.request(Method::POST, "/v1/db/connections", Some(json!({"name": "x", "db_type": "oracle", "host": "h", "port": 1521}))).await.unwrap_err());
+    assert!(e.contains("不支援") && e.contains("oracle"), "{e}");
     let e = err(r.admin.request(Method::POST, "/v1/db/connections", Some(json!({"name": "x", "db_type": "postgresql", "host": "h", "port": 0}))).await.unwrap_err());
     assert!(e.contains("埠"), "{e}");
     let ghost = r.srv.dir.path().join("沒有這個目錄/x.db").to_string_lossy().to_string();
@@ -280,4 +280,31 @@ async fn a_card_that_ends_while_a_write_waits_denies_it_and_the_call_returns() {
     assert!(e || t.is_empty(), "{t}");
     assert!(r.admin.request(Method::GET, &approvals_url, None).await.unwrap().as_array().unwrap().is_empty(), "不再是待核准");
     assert_eq!(a.execute("SELECT * FROM t").await.unwrap().rows.len(), 0, "沒有執行");
+}
+
+// ── DB2：server 靠 Java sidecar（預設在資料目錄的 db2-sidecar/，可用 AITERM_DB2_SIDECAR_DIR 指定）──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn db2_can_be_shared_and_without_the_sidecar_the_test_says_what_is_missing_and_where_to_put_it() {
+    let r = rig().await;
+    let c = r.admin.request(Method::POST, "/v1/db/connections", Some(json!({"name": "總行", "db_type": "db2", "host": "db2.example", "port": 50000, "database": "LBOTHODB", "username": "u", "password": "p"}))).await.unwrap();
+    assert_eq!(c["db_type"], "db2");
+    let e = err(r.admin.request(Method::POST, &format!("/v1/db/connections/{}/test", c["id"].as_str().unwrap()), None).await.unwrap_err());
+    assert!(e.contains("sidecar") && e.contains("db2-sidecar") && e.contains("AITERM_DB2_SIDECAR_DIR"), "要說明缺什麼、放哪裡：{e}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn db2_connects_through_the_sidecar_installed_in_the_data_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = rig().await;
+    // 假的 JVM（照協定回 ok 的腳本），裝在預設位置：資料目錄下的 db2-sidecar/。
+    let dir = r.srv.dir.path().join("db2-sidecar");
+    std::fs::create_dir_all(dir.join("jre/bin")).unwrap();
+    std::fs::write(dir.join("db2sidecar.jar"), "jar").unwrap();
+    let java = dir.join("jre/bin/java");
+    std::fs::write(&java, "#!/bin/sh\nwhile IFS= read -r line; do echo '{\"ok\":true}'; done\n").unwrap();
+    std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let c = r.admin.request(Method::POST, "/v1/db/connections", Some(json!({"name": "總行", "db_type": "db2", "host": "db2.example", "port": 50000, "database": "LBOTHODB", "username": "u", "password": "p"}))).await.unwrap();
+    r.admin.request(Method::POST, &format!("/v1/db/connections/{}/test", c["id"].as_str().unwrap()), None).await.expect("sidecar 在預設位置時測試要通過");
 }

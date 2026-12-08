@@ -30,7 +30,7 @@ const mount = (current: { connections: string[]; mode: "read" | "approve" | "wri
 beforeEach(() => {
   role.value = "admin";
   vi.mocked(listServerDbConns).mockResolvedValue([{ id: "s1", name: "正式機", db_type: "postgresql", database: "app" }]);
-  vi.mocked(dbListConnections).mockResolvedValue([local("l1", "測試機", "mysql"), local("l2", "舊系統", "db2"), local("l3", "正式機", "postgresql"), local("l4", "訂單庫", "mssql")]);
+  vi.mocked(dbListConnections).mockResolvedValue([local("l1", "測試機", "mysql"), local("l2", "舊系統", "odbc"), local("l3", "正式機", "postgresql"), local("l4", "訂單庫", "mssql"), local("l5", "總行庫", "db2")]);
   dialog.confirm.mockResolvedValue(true);
 });
 afterEach(() => {
@@ -68,8 +68,9 @@ describe("ServerDbSkillDialog", () => {
     const share = await screen.findByTestId("server-db-share");
     expect(share.textContent).toContain("測試機");
     expect(share.textContent).not.toContain("· postgresql");
-    expect(screen.getByRole("button", { name: "分享 舊系統" })).toBeDisabled(); // DB2 只在桌面版
+    expect(screen.getByRole("button", { name: "分享 舊系統" })).toBeDisabled(); // ODBC 只在桌面版
     expect(screen.getByRole("button", { name: "分享 訂單庫" })).toBeEnabled(); // SQL Server 現在 server 也支援
+    expect(screen.getByRole("button", { name: "分享 總行庫" })).toBeEnabled(); // DB2 也支援（server 要有 sidecar）
     fireEvent.click(screen.getByRole("button", { name: "分享 測試機" }));
     expect(await screen.findByLabelText("測試機")).toBeChecked();
     expect(shareDbConnection).toHaveBeenCalledWith("l1");

@@ -8,8 +8,8 @@ import { dbListConnections, type DbConnectionInfo } from "../../ipc/db";
 import { deleteServerDbConn, listServerDbConns, shareDbConnection, testServerDbConn, type ServerDbConn } from "../../ipc/serverDb";
 import { RoleIcon } from "./RoleIcon";
 
-/** server 支援的資料庫類型（DB2 只在桌面版）。 */
-const SUPPORTED = ["postgresql", "mysql", "sqlite", "mssql"];
+/** server 支援的資料庫類型（DB2 要 server 上裝了 Java sidecar）。 */
+const SUPPORTED = ["postgresql", "mysql", "sqlite", "mssql", "db2"];
 
 const errText = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : JSON.stringify(e));
 
