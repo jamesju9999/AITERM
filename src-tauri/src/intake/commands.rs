@@ -690,6 +690,14 @@ pub async fn intake_teams_unknown(db: State<'_, IntakeDb>, rs: State<'_, Arc<Rem
     aiterm_intake_core::teams_store::list_unknown(&db.pool).await.map_err(e)
 }
 
+/// 清掉暫存的白名單外訊息：給位址只清那一位，不給就全清。回傳刪除則數。
+#[tauri::command]
+pub async fn intake_held_clear(db: State<'_, IntakeDb>, address: Option<String>, rs: State<'_, Arc<RemoteState>>) -> Result<u64, String> {
+    remote_or!(rs, api => api.held_clear(address.as_deref()));
+    let address = address.map(|a| aiterm_intake_core::rules::normalize(&a));
+    aiterm_intake_core::held::clear(&db.pool, address.as_deref()).await.map_err(e)
+}
+
 #[tauri::command]
 pub async fn intake_teams_forget_unknown(app: AppHandle, db: State<'_, IntakeDb>, address: String, rs: State<'_, Arc<RemoteState>>) -> Result<bool, String> {
     remote_or!(rs, api => api.teams_forget_unknown(&address));

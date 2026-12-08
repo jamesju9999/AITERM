@@ -171,6 +171,24 @@ async fn upsert_sender(State(st): St, Admin(me): Admin, Path(pid): Path<String>,
     StatusCode::NO_CONTENT.into_response()
 }
 
+#[derive(Deserialize, Default)]
+pub struct HeldClearBody {
+    #[serde(default)]
+    pub address: Option<String>,
+}
+
+/// 清掉暫存的白名單外訊息：給位址只清那一位，不給就全清。
+async fn held_clear(State(st): St, Admin(me): Admin, body: Option<Json<HeldClearBody>>) -> Response {
+    let address = body.and_then(|b| b.0.address).map(|a| aiterm_intake_core::rules::normalize(&a));
+    match aiterm_intake_core::held::clear(&st.pools.intake, address.as_deref()).await {
+        Ok(n) => {
+            crate::audit::record(&st.pools.server, &me.name, "held.clear", &format!("{}（{n} 則）", address.as_deref().unwrap_or("全部"))).await;
+            Json(n).into_response()
+        }
+        Err(e) => internal(e.to_string()),
+    }
+}
+
 #[derive(Deserialize)]
 pub struct AddressBody {
     pub address: String,
@@ -826,6 +844,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/v1/projects/{pid}/config", get(get_config).put(set_config))
         .route("/v1/projects/{pid}/senders", get(list_senders).put(upsert_sender).delete(delete_sender))
         .route("/v1/projects/{pid}/senders/label", put(set_label))
+        .route("/v1/held", delete(held_clear))
         .route("/v1/projects/{pid}/dropped", get(dropped))
         .route("/v1/projects/{pid}/check-folders", post(check_folders))
         .route("/v1/projects/{pid}/items", get(list_items))

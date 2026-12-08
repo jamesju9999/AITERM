@@ -654,6 +654,7 @@ pub fn run() {
             intake::commands::intake_teams_test,
             intake::commands::intake_teams_unknown,
             intake::commands::intake_teams_forget_unknown,
+            intake::commands::intake_held_clear,
             intake::commands::intake_teams_manifest,
             intake::commands::intake_teams_sync_status,
             intake::commands::intake_teams_sync_set_config,

@@ -94,6 +94,8 @@ pub async fn unknown_name(pool: &SqlitePool, address: &str) -> Result<Option<Str
 }
 
 pub async fn forget_unknown(pool: &SqlitePool, address: &str) -> Result<bool, sqlx::Error> {
+    // 忽略這個人，也把他被暫存的訊息一起清掉（表不存在的單元測試環境忽略錯誤）。
+    let _ = crate::held::clear(pool, Some(address)).await;
     Ok(sqlx::query("DELETE FROM teams_unknown WHERE address = ?").bind(address).execute(pool).await?.rows_affected() > 0)
 }
 
@@ -165,6 +167,18 @@ mod tests {
         assert!(forget_unknown(&p, "teams:a").await.unwrap());
         assert!(!forget_unknown(&p, "teams:a").await.unwrap());
         assert_eq!(list_unknown(&p).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn ignoring_an_unknown_sender_also_drops_what_was_held_for_them() {
+        let p = full_pool().await;
+        note_unknown(&p, "teams:a", "A", "hi", 1).await.unwrap();
+        let h = crate::held::Held { source: "teams".into(), address: "teams:a".into(), channel: String::new(), message_id: "m".into(), name: "A".into(), text: "hi".into(), chat: String::new(), user_id: String::new(), mentioned: false, conv: Some(conv()), received_at: 1 };
+        crate::held::hold(&p, &h).await.unwrap();
+        crate::held::hold(&p, &crate::held::Held { address: "teams:b".into(), message_id: "n".into(), ..h.clone() }).await.unwrap();
+        assert!(forget_unknown(&p, "teams:a").await.unwrap());
+        assert_eq!(crate::held::count_for(&p, "teams:a").await.unwrap(), 0);
+        assert_eq!(crate::held::count_for(&p, "teams:b").await.unwrap(), 1, "別人的不受影響");
     }
 
     async fn full_pool() -> SqlitePool {

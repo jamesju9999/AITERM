@@ -266,6 +266,27 @@ async fn a_stranger_s_earlier_message_opens_an_item_once_an_admin_allows_them() 
 }
 
 #[tokio::test]
+async fn only_admins_can_clear_held_messages_and_ignoring_a_stranger_clears_theirs() {
+    let f = teams_server("internal").await;
+    let svc = f.ms.uri();
+    assert_eq!(post_teams(f.port, Some(&bearer(KEY_A, &svc)), &activity("m1", "stranger-9", &svc)).await, 200);
+    for _ in 0..200 {
+        if !f.admin.teams_unknown().await.unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let member = f.srv.paired("小明", Role::Member).await;
+    assert!(member.held_clear(None).await.is_err(), "成員不能清暫存");
+    // 忽略（forget）之後，再加入白名單就不會補開出舊訊息。
+    assert!(f.admin.teams_forget_unknown("teams:stranger-9").await.unwrap());
+    f.admin.request(Method::PUT, &format!("/v1/projects/{}/senders", f.pid), Some(json!({"address": "teams:stranger-9", "level": "external", "skip_auth": false, "label": ""}))).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(member.get::<Vec<IntakeItem>>(&format!("/v1/projects/{}/items", f.pid)).await.unwrap().is_empty(), "忽略時暫存已清掉，不會補開");
+    assert_eq!(f.admin.held_clear(None).await.unwrap(), 0);
+}
+
+#[tokio::test]
 async fn the_install_package_can_be_downloaded_by_members() {
     let f = teams_server("internal").await;
     let member = f.srv.paired("小明", Role::Member).await;

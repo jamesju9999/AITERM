@@ -233,6 +233,8 @@ pub async fn unknown_name(pool: &SqlitePool, id: &str) -> Result<Option<String>,
 }
 
 pub async fn forget_unknown(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
+    // 忽略這個人／群組，也把被暫存的訊息一起清掉（表不存在的單元測試環境忽略錯誤）。
+    let _ = crate::held::clear(pool, Some(&format!("line:{}", id.to_lowercase()))).await;
     Ok(sqlx::query("DELETE FROM line_unknown WHERE id = ?").bind(id).execute(pool).await?.rows_affected() > 0)
 }
 

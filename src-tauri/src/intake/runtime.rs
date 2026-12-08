@@ -155,6 +155,10 @@ pub async fn tick<R: Runtime>(app: &AppHandle<R>) {
     if let Err(e) = aiterm_intake_core::teams_store::housekeeping(&db.pool, chrono::Utc::now().timestamp()).await {
         log::warn!("intake: Teams 資料清理失敗：{e}");
     }
+    // 白名單外訊息的暫存：過期的清掉。
+    if let Err(e) = aiterm_intake_core::held::housekeeping(&db.pool, chrono::Utc::now().timestamp()).await {
+        log::warn!("intake: 暫存訊息清理失敗：{e}");
+    }
     if line_tick(&db.pool, super::line_server::API_BASE, &super::line_server::tokens(app, &db.pool).await).await {
         touched = true;
     }

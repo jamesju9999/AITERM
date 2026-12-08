@@ -141,6 +141,11 @@ impl Api {
         self.get("/v1/teams/unknown").await
     }
 
+    /// 清掉暫存的白名單外訊息（管理員限定）：給位址只清那一位，不給就全清。回傳刪除則數。
+    pub async fn held_clear(&self, address: Option<&str>) -> Result<u64, ClientError> {
+        self.typed(reqwest::Method::DELETE, "/v1/held", Some(serde_json::json!({ "address": address }))).await
+    }
+
     pub async fn teams_forget_unknown(&self, address: &str) -> Result<bool, ClientError> {
         self.typed(reqwest::Method::DELETE, &format!("/v1/teams/unknown/{}", enc(address)), None).await
     }

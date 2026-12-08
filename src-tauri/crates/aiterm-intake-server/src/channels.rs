@@ -255,6 +255,10 @@ pub async fn tick_once(st: &Arc<AppState>) -> bool {
     if let Err(e) = aiterm_intake_core::teams_store::housekeeping(&st.pools.intake, crate::db::now()).await {
         log::warn!("Teams 資料清理失敗：{e}");
     }
+    // 白名單外訊息的暫存：過期的清掉。
+    if let Err(e) = aiterm_intake_core::held::housekeeping(&st.pools.intake, crate::db::now()).await {
+        log::warn!("暫存訊息清理失敗：{e}");
+    }
     refresh_projects(st).await;
     let cands = candidates(st).await;
     let opened = pipeline::line_triage(&st.pools.intake, &cands, st.ai.as_ref(), &st.data_dir.join("attachments")).await;
