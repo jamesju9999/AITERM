@@ -28,6 +28,7 @@ export function ServerDbSharePanel({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [warning, setWarning] = useState<string | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -40,16 +41,18 @@ export function ServerDbSharePanel({
   }, []);
 
   const unshared = local.filter((l) => !serverConns.some((c) => c.name === l.name));
-  if (unshared.length === 0 && !notice && !error) return null;
+  if (unshared.length === 0 && !notice && !error && !warning) return null;
 
   const share = async (c: DbConnectionInfo) => {
     setBusy(true);
     setError(null);
     setNotice(null);
+    setWarning(null);
     try {
       const shared = await shareDbConnection(c.id);
       await onShared(shared);
       setNotice(t.ac_sdb_shared(shared.name));
+      setWarning(shared.warning ?? null);
     } catch (e) {
       setError(errText(e));
     } finally {
@@ -89,6 +92,11 @@ export function ServerDbSharePanel({
         </>
       )}
       {notice && !error && <p className={dialog ? "ac-good-text" : "intake__ok"}>{notice}</p>}
+      {warning && (
+        <p className={dialog ? "ac-bad-text" : "intake__warn"} role="status" data-testid="server-db-share-warning">
+          {warning}
+        </p>
+      )}
       {error && (
         <p className={dialog ? "ac-bad-text" : "intake__error"} role="alert">
           {error}

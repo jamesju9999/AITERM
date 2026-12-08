@@ -11,6 +11,8 @@ export interface ServerDbConn {
   host?: string;
   port?: number;
   username?: string;
+  /** 分享當下 server 給的提醒（例如 DB2 還沒有 sidecar）；平常沒有。 */
+  warning?: string;
 }
 
 /** server 上的一筆資料庫查詢記錄；待核准清單也是這個形狀。 */

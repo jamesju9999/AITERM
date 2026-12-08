@@ -14,7 +14,8 @@ import { translations } from "../../lib/i18n";
 import type { IntakeItem } from "../../ipc/intake";
 
 const openDialog = vi.fn();
-vi.mock("@tauri-apps/plugin-dialog", () => ({ open: (...a: unknown[]) => openDialog(...a) }));
+const confirmDialog = vi.fn(() => Promise.resolve(true));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: (...a: unknown[]) => openDialog(...a), confirm: (...a: unknown[]) => (confirmDialog as unknown as (...x: unknown[]) => unknown)(...a) }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(() => Promise.resolve(() => {})) }));
 vi.mock("../../ipc/systems", () => ({ systemsList: vi.fn(() => Promise.resolve([{ id: "sys1", name: "訂單系統", start_url: "https://x/", allowed_hosts: ["x"], mode: "autonomous", rules: [], enabled: true }])) }));
 vi.mock("../../ipc/serverSystems", () => ({ listServerSystems: vi.fn(() => Promise.resolve([{ id: "ss1", name: "server 上的訂單系統" }])) }));
@@ -24,6 +25,8 @@ vi.mock("../../ipc/serverDb", () => ({
     { id: "c2", name: "庫存庫", db_type: "postgresql", database: "stock" },
   ])),
   shareDbConnection: vi.fn(() => Promise.resolve({ id: "c3", name: "本機新庫", db_type: "mysql", database: "" })),
+  testServerDbConn: vi.fn(() => Promise.resolve()),
+  deleteServerDbConn: vi.fn(() => Promise.resolve()),
 }));
 vi.mock("../../ipc/db", () => ({
   dbListConnections: vi.fn(() => Promise.resolve([
@@ -1821,8 +1824,8 @@ describe("IntakeView", () => {
       const box = (await screen.findByLabelText(t.intake_auto_process)) as HTMLInputElement;
       expect(screen.queryByText(t.intake_db_conns)).toBeNull();
       fireEvent.click(box);
-      fireEvent.click(await screen.findByLabelText(/銷售庫/));
-      fireEvent.click(screen.getByLabelText(/庫存庫/));
+      fireEvent.click(await screen.findByLabelText(/銷售庫/, { selector: "input" }));
+      fireEvent.click(screen.getByLabelText(/庫存庫/, { selector: "input" }));
       const mode = screen.getByLabelText(t.intake_db_mode) as HTMLSelectElement;
       expect(mode.value).toBe("read");
       expect(Array.from(mode.options).map((o) => o.value)).toEqual(["read", "approve", "write"]);
@@ -1875,13 +1878,65 @@ describe("IntakeView", () => {
       expect(screen.queryByLabelText(t.intake_held_days)).toBeNull();
     });
 
+    it("an admin can test a shared connection and sees the reason when it fails", async () => {
+      const serverDb = await import("../../ipc/serverDb");
+      vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
+      await openSettings();
+      fireEvent.click(await screen.findByLabelText(t.intake_auto_process));
+      fireEvent.click(await screen.findByRole("button", { name: `${t.ac_sdb_test} 銷售庫` }));
+      await waitFor(() => expect(serverDb.testServerDbConn).toHaveBeenCalledWith("c1"));
+      expect(await screen.findByText(t.ac_sdb_test_ok("銷售庫"))).toBeTruthy();
+      vi.mocked(serverDb.testServerDbConn).mockRejectedValueOnce("server 上沒有 DB2 sidecar，請放到 …/db2-sidecar");
+      fireEvent.click(screen.getByRole("button", { name: `${t.ac_sdb_test} 庫存庫` }));
+      expect((await screen.findByRole("alert")).textContent).toContain("db2-sidecar");
+    });
+
+    it("deleting a shared connection asks first, removes it from the server and from the picked list; cancelling does nothing", async () => {
+      const serverDb = await import("../../ipc/serverDb");
+      vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
+      await openSettings();
+      fireEvent.click(await screen.findByLabelText(t.intake_auto_process));
+      fireEvent.click(await screen.findByLabelText(/銷售庫/, { selector: "input" }));
+      confirmDialog.mockResolvedValueOnce(false);
+      fireEvent.click(screen.getByRole("button", { name: `${t.ac_ss_delete} 銷售庫` }));
+      await waitFor(() => expect(confirmDialog).toHaveBeenCalled());
+      expect(serverDb.deleteServerDbConn, "取消就不刪").not.toHaveBeenCalled();
+      vi.mocked(serverDb.listServerDbConns).mockResolvedValueOnce([{ id: "c2", name: "庫存庫", db_type: "postgresql", database: "stock" }]);
+      fireEvent.click(screen.getByRole("button", { name: `${t.ac_ss_delete} 銷售庫` }));
+      await waitFor(() => expect(serverDb.deleteServerDbConn).toHaveBeenCalledWith("c1"));
+      await waitFor(() => expect(screen.queryByLabelText(/銷售庫/, { selector: "input" })).toBeNull());
+      fireEvent.click(screen.getByRole("button", { name: t.intake_set_save }));
+      await waitFor(() => expect(vi.mocked(ipc.intakeSetConfig).mock.calls.some((c) => !(c[1] as { db_conns?: string[] }).db_conns?.includes("c1"))).toBe(true));
+    });
+
+    it("members get no test or delete buttons", async () => {
+      vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("member"));
+      vi.mocked(ipc.intakeList).mockResolvedValue([]);
+      vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ auto_process: true }));
+      render(<LocaleProvider><MemoryRouter><IntakeView /></MemoryRouter></LocaleProvider>);
+      fireEvent.click(await screen.findByText(t.intake_settings));
+      await screen.findByLabelText(/銷售庫/, { selector: "input" });
+      expect(screen.queryByRole("button", { name: `${t.ac_sdb_test} 銷售庫` })).toBeNull();
+      expect(screen.queryByRole("button", { name: `${t.ac_ss_delete} 銷售庫` })).toBeNull();
+    });
+
+    it("sharing a DB2 connection without a sidecar on the server warns right away", async () => {
+      const serverDb = await import("../../ipc/serverDb");
+      vi.mocked(serverDb.shareDbConnection).mockResolvedValueOnce({ id: "c3", name: "本機新庫", db_type: "mysql", database: "", warning: "已分享，但 server 上還沒有 DB2 sidecar" });
+      vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
+      await openSettings();
+      fireEvent.click(await screen.findByLabelText(t.intake_auto_process));
+      fireEvent.click(await screen.findByRole("button", { name: `${t.ac_sdb_share} 本機新庫` }));
+      expect((await screen.findByTestId("server-db-share-warning")).textContent).toContain("DB2 sidecar");
+    });
+
     it("unchecking a connection removes it from the saved list", async () => {
       vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
       await openSettings();
       fireEvent.click(await screen.findByLabelText(t.intake_auto_process));
-      fireEvent.click(await screen.findByLabelText(/銷售庫/));
-      fireEvent.click(screen.getByLabelText(/庫存庫/));
-      fireEvent.click(screen.getByLabelText(/銷售庫/));
+      fireEvent.click(await screen.findByLabelText(/銷售庫/, { selector: "input" }));
+      fireEvent.click(screen.getByLabelText(/庫存庫/, { selector: "input" }));
+      fireEvent.click(screen.getByLabelText(/銷售庫/, { selector: "input" }));
       fireEvent.click(screen.getByRole("button", { name: t.intake_set_save }));
       await waitFor(() => expect(vi.mocked(ipc.intakeSetConfig).mock.calls.some((c) => JSON.stringify((c[1] as { db_conns?: string[] }).db_conns) === JSON.stringify(["c2"]))).toBe(true));
     });

@@ -344,6 +344,11 @@
 .intake__held-nums .intake__inline { display: inline-flex; align-items: center; gap: 6px; }
 .intake__held-nums input { width: 80px; min-width: 0; }
 
+.intake__dbconn-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.intake__dbconn-actions { display: inline-flex; gap: 6px; flex: none; }
+.intake__warn { margin: 0; color: #fbbf24; }
+.intake__settings .intake__dbshare .intake__warn { margin: 0; }
+
 /* 把本機資料庫連線分享到 server */
 .intake__dbshare { display: flex; flex-direction: column; gap: 6px; margin: 4px 0 8px; padding-top: 10px; border-top: 1px solid var(--border, #2a2a2a); font-size: 13px; }
 .intake__dbshare-title { font-size: 13px; }

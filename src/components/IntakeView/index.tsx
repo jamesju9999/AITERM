@@ -84,6 +84,7 @@ import { listServerSystems, type ServerSystem } from "../../ipc/serverSystems";
 import { listServerDbConns, type ServerDbConn } from "../../ipc/serverDb";
 import { ServerDbSharePanel } from "../ServerDbShare";
 import { SenderTransfer } from "./SenderTransfer";
+import { ServerDbConns } from "./ServerDbConns";
 import { useIntakeChanged } from "../../hooks/useIntakeChanged";
 import { useIntakeRemote } from "../../hooks/useIntakeRemote";
 import { useLocale } from "../../contexts/LocaleContext";
@@ -2231,20 +2232,20 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
           {serverDbConns.length === 0 ? (
             <p className="intake__meta">{remote.role === "admin" ? t.intake_db_none_admin : t.intake_db_none}</p>
           ) : (
-            serverDbConns.map((c) => (
-              <label key={c.id} className="intake__check">
-                <input
-                  type="checkbox"
-                  disabled={readOnly}
-                  checked={(cfg.db_conns ?? []).includes(c.id)}
-                  onChange={(e) => {
-                    const cur = cfg.db_conns ?? [];
-                    set("db_conns", e.target.checked ? [...cur, c.id] : cur.filter((x) => x !== c.id));
-                  }}
-                />
-                {c.name}（{c.db_type}）
-              </label>
-            ))
+            <ServerDbConns
+              conns={serverDbConns}
+              picked={cfg.db_conns ?? []}
+              readOnly={readOnly}
+              onToggle={(id, checked) => {
+                const cur = cfg.db_conns ?? [];
+                set("db_conns", checked ? [...cur, id] : cur.filter((x) => x !== id));
+              }}
+              onDeleted={async (id) => {
+                setServerDbConns(await listServerDbConns());
+                // server 已把它從各專案的設定拿掉；這裡的草稿也同步，避免下次儲存又寫回去。
+                set("db_conns", (cfg.db_conns ?? []).filter((x) => x !== id));
+              }}
+            />
           )}
         </fieldset>
         {!readOnly && (
