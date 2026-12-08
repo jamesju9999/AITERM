@@ -4,12 +4,9 @@ import { useEffect, useState } from "react";
 import { useLocale } from "../../contexts/LocaleContext";
 import { useIntakeRemote } from "../../hooks/useIntakeRemote";
 import type { DbSkill, DbSkillMode } from "../../ipc/agents";
-import { dbListConnections, type DbConnectionInfo } from "../../ipc/db";
-import { deleteServerDbConn, listServerDbConns, shareDbConnection, testServerDbConn, type ServerDbConn } from "../../ipc/serverDb";
+import { deleteServerDbConn, listServerDbConns, testServerDbConn, type ServerDbConn } from "../../ipc/serverDb";
+import { ServerDbSharePanel } from "../ServerDbShare";
 import { RoleIcon } from "./RoleIcon";
-
-/** server 支援的資料庫類型（DB2 要 server 上裝了 Java sidecar）。 */
-const SUPPORTED = ["postgresql", "mysql", "sqlite", "mssql", "db2"];
 
 const errText = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : JSON.stringify(e));
 
@@ -31,7 +28,6 @@ export function ServerDbSkillDialog({
   const { t } = useLocale();
   const isAdmin = useIntakeRemote().role === "admin";
   const [conns, setConns] = useState<ServerDbConn[] | null>(null);
-  const [local, setLocal] = useState<DbConnectionInfo[]>([]);
   const [picked, setPicked] = useState<string[]>(current?.connections ?? []);
   const [mode, setMode] = useState<DbSkillMode>(current?.mode ?? "read");
   const [busy, setBusy] = useState(false);
@@ -49,11 +45,6 @@ export function ServerDbSkillDialog({
         setConns([]);
         setError(errText(e));
       });
-    if (isAdmin) {
-      dbListConnections()
-        .then((c) => alive && setLocal(c))
-        .catch(() => {});
-    }
     return () => {
       alive = false;
     };
@@ -71,14 +62,6 @@ export function ServerDbSkillDialog({
       setBusy(false);
     }
   };
-
-  const share = (c: DbConnectionInfo) =>
-    run(async () => {
-      const shared = await shareDbConnection(c.id);
-      await reload();
-      setPicked((p) => (p.includes(shared.id) ? p : [...p, shared.id]));
-      setNotice(t.ac_sdb_shared(shared.name));
-    });
 
   const test = (c: ServerDbConn) =>
     run(async () => {
@@ -105,7 +88,6 @@ export function ServerDbSkillDialog({
     { value: "approve", label: t.ac_db_mode_approve, hint: t.ac_sdb_mode_approve_hint },
     { value: "write", label: t.ac_db_mode_write, hint: t.ac_db_mode_write_hint },
   ];
-  const unshared = local.filter((l) => !(conns ?? []).some((c) => c.name === l.name));
 
   return (
     <div className="task-dialog-backdrop">
@@ -152,33 +134,15 @@ export function ServerDbSkillDialog({
           </div>
         )}
 
-        {isAdmin && unshared.length > 0 && (
-          <div data-testid="server-db-share">
-            <div className="ac-db-section">{t.ac_sdb_share_title}</div>
-            <div className="ac-db-conns">
-            {unshared.map((l) => {
-              const ok = SUPPORTED.includes(l.db_type);
-              return (
-                <div key={l.id} className="ac-db-option ac-ss-row">
-                  <span>
-                    {l.name} <span className="ac-db-meta">· {l.db_type}</span>
-                  </span>
-                  <button
-                    type="button"
-                    className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm"
-                    disabled={busy || !ok}
-                    title={ok ? undefined : t.ac_sdb_unsupported}
-                    onClick={() => void share(l)}
-                    aria-label={`${t.ac_sdb_share} ${l.name}`}
-                  >
-                    {ok ? t.ac_sdb_share : t.ac_sdb_unsupported_short}
-                  </button>
-                </div>
-              );
-            })}
-            </div>
-            <p className="task-field-hint">{t.ac_sdb_share_hint}</p>
-          </div>
+        {isAdmin && (
+          <ServerDbSharePanel
+            variant="dialog"
+            serverConns={conns ?? []}
+            onShared={async (shared) => {
+              await reload();
+              setPicked((p) => (p.includes(shared.id) ? p : [...p, shared.id]));
+            }}
+          />
         )}
 
         <div className="ac-db-section">{t.ac_db_permission}</div>

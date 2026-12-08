@@ -61,10 +61,10 @@
 @media (max-width: 1100px) { .intake__cols { grid-template-columns: minmax(0, 1fr); } }
 .intake__card { display: flex; flex-direction: column; gap: 10px; padding: 14px 18px; background: var(--bg-secondary, #1a1a2e); border: 1px solid var(--border, #2a2a2a); border-radius: 10px; }
 .intake__card-title { margin: 0 0 2px; font-size: 13px; font-weight: 600; letter-spacing: 0.04em; color: var(--text-secondary, #888); }
-.intake__field { display: grid; grid-template-columns: minmax(120px, 190px) minmax(0, 1fr); align-items: center; column-gap: 12px; row-gap: 4px; font-size: 13px; }
+.intake__field { display: grid; grid-template-columns: minmax(120px, 224px) minmax(0, 1fr); align-items: center; column-gap: 12px; row-gap: 4px; font-size: 13px; }
 .intake__field:has(> input[type="checkbox"]) { display: flex; gap: 8px; }
 .intake__field--row { display: flex; align-items: center; gap: 12px; }
-.intake__field--row > span { width: 190px; flex: none; }
+.intake__field--row > span { width: 224px; flex: none; }
 .intake__field--inline { display: flex; flex-wrap: wrap; gap: 8px; }
 .intake__field--inline > input { width: 280px; max-width: none; }
 .intake__teams-icon { display: flex; align-items: flex-start; gap: 14px; padding: 10px 12px; border: 1px solid var(--border, rgba(255,255,255,.12)); border-radius: 10px; }
@@ -77,7 +77,8 @@
 .intake__settings input[type="checkbox"] { accent-color: var(--accent, #a855f7); }
 /* 設定頁單獨一列的勾選項（沒有左邊欄位標籤）：字級與其他勾選一致，勾框與文字留間距。 */
 .intake__check { display: flex; align-items: center; gap: 8px; font-size: 13px; }
-.intake__settings .intake__meta, .intake__settings .intake__error { margin-left: 202px; }
+.intake__settings .intake__meta, .intake__settings .intake__error { margin-left: 236px; }
+.intake__settings .intake__field + .intake__check { margin-top: 6px; }
 .intake__save { position: sticky; bottom: 0; z-index: 1; margin: 0; padding: 10px 0; gap: 12px; background: var(--bg-primary, #0a0b14); border-top: 1px solid var(--border, #2a2a2a); }
 .intake__saved { font-size: 13px; color: #34d399; animation: intake-saved-in 0.2s ease-out; }
 @keyframes intake-saved-in { from { opacity: 0; transform: translateX(-4px); } to { opacity: 1; transform: none; } }
@@ -305,6 +306,34 @@
   min-width: 0;
   display: contents;
 }
+
+/* 資料庫連線清單：單欄排版（不可套兩欄的 .intake__field，否則空狀態文字會被擠成一字一行）。 */
+.intake__dbconns { display: flex; flex-direction: column; gap: 6px; min-width: 0; margin: 0; padding: 0; border: 0; font-size: 13px; }
+.intake__dbconns legend { float: left; width: 100%; padding: 0; margin-bottom: 6px; font-size: 13px; color: inherit; }
+.intake__dbconns legend + * { clear: both; }
+.intake__settings .intake__dbconns .intake__meta { margin: 0; }
+
+/* 卡片內的小型欄位：標籤字級一致；本機參考資料夾改單欄（不套兩欄的 .intake__field，輸入框才拉得開）。 */
+.intake__mailcard-row .intake__inline { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
+.intake__mailcard-row .intake__inline input { min-width: 0; width: 80px; }
+.intake__reflist { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.intake__reflist li { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 10px; background: var(--bg-primary, #0a0b14); border: 1px solid var(--border, #2a2a2a); border-radius: 6px; font-size: 13px; }
+.intake__reflist li code { overflow-wrap: anywhere; }
+.intake__reflist:empty { display: none; }
+.intake__mailcard > .intake__field { display: flex; flex-direction: column; align-items: stretch; gap: 6px; font-size: 13px; }
+.intake__mailcard .intake__field--inline > input { flex: 1 1 280px; width: auto; max-width: none; }
+
+/* 卡片頂端的說明列沒有左邊欄位標籤，不要縮進；卡片內的輸入框依寬度伸展，佔位字才不會被截斷。 */
+.intake__settings > .intake__meta { margin-left: 0; }
+.intake__mailcard-row > input { flex: 1 1 200px; }
+
+/* 把本機資料庫連線分享到 server */
+.intake__dbshare { display: flex; flex-direction: column; gap: 6px; margin: 4px 0 8px; padding-top: 10px; border-top: 1px solid var(--border, #2a2a2a); font-size: 13px; }
+.intake__dbshare-title { font-size: 13px; }
+.intake__dbshare-list { display: flex; flex-direction: column; gap: 6px; }
+.intake__dbshare-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.intake__settings .intake__dbshare .intake__meta { margin: 0; }
+.intake__ok { margin: 0; color: #34d399; }
 
 /* Server 寄信帳號卡片 */
 .intake__mailcard { display: flex; flex-direction: column; gap: 8px; margin: 0 0 16px; padding: 12px 14px; border: 1px solid var(--border, #2a2a2a); border-radius: 8px; background: rgba(255, 255, 255, 0.02); min-width: 0; }

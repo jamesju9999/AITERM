@@ -23,6 +23,13 @@ vi.mock("../../ipc/serverDb", () => ({
     { id: "c1", name: "銷售庫", db_type: "sqlite", database: "" },
     { id: "c2", name: "庫存庫", db_type: "postgresql", database: "stock" },
   ])),
+  shareDbConnection: vi.fn(() => Promise.resolve({ id: "c3", name: "本機新庫", db_type: "mysql", database: "" })),
+}));
+vi.mock("../../ipc/db", () => ({
+  dbListConnections: vi.fn(() => Promise.resolve([
+    { id: "L1", name: "銷售庫", db_type: "sqlite" },
+    { id: "L2", name: "本機新庫", db_type: "mysql" },
+  ])),
 }));
 vi.mock("../../ipc/mail", () => ({ mailListAccounts: vi.fn(() => Promise.resolve([])) }));
 vi.mock("../../ipc/intake", async (orig) => ({
@@ -1815,6 +1822,28 @@ describe("IntakeView", () => {
           return JSON.stringify(x.db_conns) === JSON.stringify(["c1", "c2"]) && x.db_mode === "approve";
         })).toBe(true),
       );
+    });
+
+    it("an admin can share a local connection to the server from here and it is picked automatically; a member cannot", async () => {
+      const serverDb = await import("../../ipc/serverDb");
+      vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
+      await openSettings();
+      fireEvent.click(await screen.findByLabelText(t.intake_auto_process));
+      // 只列出 server 上還沒有同名連線的本機連線（銷售庫已在 server）
+      const share = await screen.findByRole("button", { name: `${t.ac_sdb_share} 本機新庫` });
+      expect(screen.queryByRole("button", { name: `${t.ac_sdb_share} 銷售庫` })).toBeNull();
+      vi.mocked(serverDb.listServerDbConns).mockResolvedValueOnce([
+        { id: "c1", name: "銷售庫", db_type: "sqlite", database: "" },
+        { id: "c3", name: "本機新庫", db_type: "mysql", database: "" },
+      ]);
+      fireEvent.click(share);
+      await waitFor(() => expect(serverDb.shareDbConnection).toHaveBeenCalledWith("L2"));
+      expect(await screen.findByText(t.ac_sdb_shared("本機新庫"))).toBeTruthy();
+      expect((screen.getByLabelText(/本機新庫/, { selector: "input" }) as HTMLInputElement).checked).toBe(true);
+      cleanup();
+      vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("member"));
+      await openSettings();
+      expect(screen.queryByRole("button", { name: `${t.ac_sdb_share} 本機新庫` })).toBeNull();
     });
 
     it("unchecking a connection removes it from the saved list", async () => {
