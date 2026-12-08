@@ -878,7 +878,7 @@ pub async fn server_db_conns_list(rs: State<'_, Arc<crate::intake::remote::Remot
 }
 
 /// 把這台電腦上設定好的資料庫連線分享到 server（管理員限定）：帳密由 server 加密保存。
-/// server 支援 PostgreSQL、MySQL、SQLite；SQL Server、DB2 只在桌面版。SQLite 的檔案路徑是 **server 主機上的**路徑。
+/// server 支援 PostgreSQL、MySQL、SQLite、SQL Server；DB2 只在桌面版。SQLite 的檔案路徑是 **server 主機上的**路徑。
 #[tauri::command]
 pub async fn server_db_conn_share(
     connection_id: String,
@@ -892,7 +892,8 @@ pub async fn server_db_conn_share(
         DbType::Postgresql => "postgresql",
         DbType::Mysql => "mysql",
         DbType::Sqlite => "sqlite",
-        _ => return Err("server 只支援 PostgreSQL、MySQL、SQLite（SQL Server、DB2 只在桌面版）".into()),
+        DbType::Mssql => "mssql",
+        _ => return Err("server 只支援 PostgreSQL、MySQL、SQLite、SQL Server（DB2 只在桌面版）".into()),
     };
     let password = secrets.get(&super::db::secret_key(&connection_id)).ok().flatten();
     let api = crate::intake::board_remote::require(&rs)?;

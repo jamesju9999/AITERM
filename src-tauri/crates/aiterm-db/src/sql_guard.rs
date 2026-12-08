@@ -12,6 +12,9 @@ const WRITE_WORDS: &[&str] = &[
     "GRANT", "REVOKE", "EXEC", "EXECUTE", "CALL", "DO", "COPY", "LOAD", "ATTACH", "DETACH", "VACUUM", "REINDEX",
     "LOCK", "SET", "PRAGMA", "INTO", "COMMIT", "ROLLBACK", "BEGIN", "SAVEPOINT", "ANALYZE", "CLUSTER", "REFRESH",
     "IMPORT", "UNLOAD", "OPTIMIZE", "PREPARE", "DEALLOCATE", "LISTEN", "NOTIFY", "DISCARD", "RESET", "USE",
+    // SQL Server：能讀遠端資料來源／本機檔案、或長時間占用鎖的唯讀外觀語法。
+    "OPENROWSET", "OPENQUERY", "OPENDATASOURCE", "WAITFOR", "DBCC", "SHUTDOWN", "RECONFIGURE", "UPDLOCK", "XLOCK",
+    "TABLOCKX", "HOLDLOCK",
 ];
 
 /// 去掉註解，字串常值與引號識別字換成空白（裡面的字不算關鍵字）。
@@ -113,7 +116,7 @@ pub enum SqlClass {
 }
 
 /// 這些字出現在任何位置都是破壞性。
-const DESTRUCTIVE_ANYWHERE: &[&str] = &["DROP", "TRUNCATE", "ALTER", "GRANT", "REVOKE"];
+const DESTRUCTIVE_ANYWHERE: &[&str] = &["DROP", "TRUNCATE", "ALTER", "GRANT", "REVOKE", "OPENROWSET", "OPENQUERY", "OPENDATASOURCE"];
 /// 這些字當開頭是破壞性（程序呼叫，看不出做什麼）。
 const DESTRUCTIVE_STARTS: &[&str] = &["EXEC", "EXECUTE", "CALL", "DO"];
 /// 當開頭算一般寫入的字。
@@ -229,6 +232,28 @@ pub fn classify(sql: &str) -> SqlClass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sql_server_reads_that_reach_outside_the_database_are_not_read_only_and_are_destructive() {
+        for sql in [
+            "SELECT * FROM OPENROWSET('SQLNCLI', 'Server=x;Trusted_Connection=yes;', 'SELECT 1')",
+            "SELECT * FROM OPENROWSET(BULK 'C:\\secrets.txt', SINGLE_CLOB) AS t",
+            "SELECT * FROM OPENQUERY(linked, 'SELECT 1')",
+            "SELECT * FROM OPENDATASOURCE('SQLNCLI','Data Source=x').db.dbo.t",
+            "SELECT * FROM t WITH (UPDLOCK, HOLDLOCK)",
+            "WAITFOR DELAY '00:10:00'",
+            "DBCC CHECKDB",
+        ] {
+            assert!(!is_read_only(sql), "{sql}");
+        }
+        for sql in ["SELECT * FROM OPENROWSET('SQLNCLI', 'x', 'SELECT 1')", "SELECT * FROM OPENQUERY(linked, 'SELECT 1')", "WAITFOR DELAY '00:10:00'", "DBCC CHECKDB"] {
+            assert_eq!(classify(sql), SqlClass::Destructive, "{sql}：能碰外部資料來源或拖住伺服器，「分級」不能直接放行");
+        }
+        // 一般 T-SQL 讀取照常放行。
+        for sql in ["SELECT TOP 10 * FROM dbo.Orders ORDER BY Id DESC", "SELECT [Name], N'中文' AS x FROM dbo.t WITH (NOLOCK)", "WITH c AS (SELECT 1 AS n) SELECT * FROM c"] {
+            assert!(is_read_only(sql), "{sql}");
+        }
+    }
 
     #[test]
     fn classify_covers_the_three_classes() {

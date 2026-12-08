@@ -10,6 +10,11 @@ anyhow = "1"
 async-trait = "0.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
+# SQL Server（TDS）。不開任何 TLS 功能：server 不必裝 OpenSSL；桌面版自己的 tiberius 依賴開 native-tls，
+# 同一個套件在桌面版編譯時功能會合併。連線設定是 EncryptionLevel::NotSupported（不加密）。
+tiberius = { version = "0.12", default-features = false, features = ["tds73"] }
+tokio = { version = "1", features = ["net", "sync"] }
+tokio-util = { version = "0.7", features = ["compat"] }
 sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "mysql", "sqlite", "uuid"] }
 
 [dev-dependencies]

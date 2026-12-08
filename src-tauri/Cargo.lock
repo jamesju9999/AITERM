@@ -118,7 +118,9 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "tiberius",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

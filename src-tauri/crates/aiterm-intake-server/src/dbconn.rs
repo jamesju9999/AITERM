@@ -1,5 +1,5 @@
 //! server 上的資料庫連線：設定存 intake.db、密碼存加密金鑰檔、連線池依連線快取。
-//! 連線由管理員從 AITerm 分享上來；支援 PostgreSQL、MySQL、SQLite（SQL Server、ODBC、DB2 只在桌面版）。
+//! 連線由管理員從 AITerm 分享上來；支援 PostgreSQL、MySQL、SQLite、SQL Server（ODBC、DB2 只在桌面版）。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,7 +36,7 @@ pub fn validate(c: &ConnInput<'_>) -> Result<(), String> {
         return Err("連線名稱不能是空的、超過 80 字或含控制字元".into());
     }
     if !SUPPORTED_TYPES.contains(&c.db_type) {
-        return Err(format!("server 不支援這種資料庫：{}（支援 {}；SQL Server、ODBC、DB2 只在桌面版）", c.db_type, SUPPORTED_TYPES.join("、")));
+        return Err(format!("server 不支援這種資料庫：{}（支援 {}；ODBC、DB2 只在桌面版）", c.db_type, SUPPORTED_TYPES.join("、")));
     }
     if c.host.trim().is_empty() {
         return Err(if c.db_type == "sqlite" { "SQLite 要填 server 主機上的檔案路徑".into() } else { "主機不能是空的".into() });
@@ -113,7 +113,9 @@ mod tests {
     fn only_supported_types_with_sane_fields_pass() {
         assert!(validate(&input("postgresql", "10.0.0.1", 5432)).is_ok());
         assert!(validate(&input("sqlite", "/data/app.db", 0)).is_ok());
-        assert!(validate(&input("mssql", "h", 1433)).unwrap_err().contains("不支援"));
+        assert!(validate(&input("mssql", "10.0.0.2", 1433)).is_ok(), "SQL Server 現在 server 也支援");
+        assert!(validate(&input("mssql", "h", 0)).unwrap_err().contains("埠"));
+        assert!(validate(&input("db2", "h", 50000)).unwrap_err().contains("不支援"));
         assert!(validate(&input("postgresql", "", 5432)).unwrap_err().contains("主機"));
         assert!(validate(&input("sqlite", "", 0)).unwrap_err().contains("檔案路徑"));
         assert!(validate(&input("mysql", "h", 0)).unwrap_err().contains("埠"));

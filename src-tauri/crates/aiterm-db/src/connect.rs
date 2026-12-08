@@ -1,9 +1,10 @@
-//! 依連線設定建適配器（PostgreSQL／MySQL／SQLite），以及把查詢結果整理成給 Agent 的文字。
-//! SQL Server、ODBC、DB2 的適配器只在桌面版，這裡回「不支援」。
+//! 依連線設定建適配器（PostgreSQL／MySQL／SQLite／SQL Server），以及把查詢結果整理成給 Agent 的文字。
+//! ODBC、DB2 的適配器只在桌面版，這裡回「不支援」。
 
 use anyhow::{anyhow, Result};
 
 use crate::adapter::{DbAdapter, QueryResult};
+use crate::mssql::MssqlAdapter;
 use crate::mysql::MySqlAdapter;
 use crate::postgres::PostgresAdapter;
 use crate::sqlite::SqliteAdapter;
@@ -12,7 +13,7 @@ use crate::sqlite::SqliteAdapter;
 pub const MAX_RESULT_BYTES: usize = 100 * 1024;
 
 /// server 端支援的資料庫類型（小寫，與桌面版設定檔的 `db_type` 同寫法）。
-pub const SUPPORTED_TYPES: [&str; 3] = ["postgresql", "mysql", "sqlite"];
+pub const SUPPORTED_TYPES: [&str; 4] = ["postgresql", "mysql", "sqlite", "mssql"];
 
 /// URL 的使用者名稱／密碼／資料庫名稱要百分比編碼（`@`、`:`、`/` 之類會破壞連線字串）。
 pub fn pct_encode(s: &str) -> String {
@@ -40,6 +41,7 @@ pub async fn connect(db_type: &str, host: &str, port: u16, database: &str, usern
             Ok(Box::new(MySqlAdapter::connect(&url).await?))
         }
         "sqlite" => Ok(Box::new(SqliteAdapter::connect(host).await?)),
+        "mssql" => Ok(Box::new(MssqlAdapter::connect(host, port, database, username, password).await?)),
         other => Err(anyhow!("server 不支援這種資料庫：{other}（支援 {}）", SUPPORTED_TYPES.join("、"))),
     }
 }
@@ -84,10 +86,14 @@ mod tests {
     async fn sqlite_connects_and_unsupported_or_bad_targets_are_refused() {
         let db = connect("sqlite", ":memory:", 0, "", "", "").await.unwrap();
         db.test().await.unwrap();
-        for t in ["mssql", "db2", "oracle"] {
+        for t in ["db2", "oracle"] {
             let e = connect(t, "h", 1, "d", "u", "p").await.err().expect("要拒絕").to_string();
             assert!(e.contains("不支援") && e.contains(t), "{e}");
         }
+        // SQL Server 現在支援：連不上是連線錯誤，不是「不支援」。
+        let e = connect("mssql", "127.0.0.1", 1, "master", "sa", "x").await.err().expect("連不上").to_string();
+        assert!(!e.contains("不支援"), "{e}");
+        assert!(SUPPORTED_TYPES.contains(&"mssql"));
         // 壞的主機名稱：連線字串解析不過，立刻回錯誤，不是 panic。
         assert!(connect("postgresql", "bad host", 1, "d", "u", "p").await.is_err());
     }

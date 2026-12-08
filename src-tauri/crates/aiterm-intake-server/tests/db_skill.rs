@@ -100,7 +100,7 @@ async fn members_see_only_names_admins_manage_and_the_password_never_leaks() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unsupported_databases_and_a_dead_connection_are_refused_with_a_reason() {
     let r = rig().await;
-    let e = err(r.admin.request(Method::POST, "/v1/db/connections", Some(json!({"name": "x", "db_type": "mssql", "host": "h", "port": 1433}))).await.unwrap_err());
+    let e = err(r.admin.request(Method::POST, "/v1/db/connections", Some(json!({"name": "x", "db_type": "db2", "host": "h", "port": 50000}))).await.unwrap_err());
     assert!(e.contains("不支援") && e.contains("桌面版"), "{e}");
     let e = err(r.admin.request(Method::POST, "/v1/db/connections", Some(json!({"name": "x", "db_type": "postgresql", "host": "h", "port": 0}))).await.unwrap_err());
     assert!(e.contains("埠"), "{e}");
