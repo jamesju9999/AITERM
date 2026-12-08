@@ -60,11 +60,14 @@ pub async fn mcp_tool_server_apply(
     let cfg = config.get().mcp_tool_server;
     if !cfg.enabled {
         server.stop();
+        // 登記給問題處理的分頁：伺服器停了就把它們的設定檔刪掉，不留指向死位址的設定。
+        crate::intake::mcp_inject::sync_all(&app);
         return Ok(McpToolServerStatus { running: false, port: None, token: None, error: None });
     }
 
     let token = ensure_token(&secrets).map_err(|e| e.to_string())?;
-    match server
+    let app_for_sync = app.clone();
+    let started = server
         .start(
             config.inner().clone(),
             secrets.inner().clone(),
@@ -73,8 +76,10 @@ pub async fn mcp_tool_server_apply(
             Some(app),
             pty_manager.inner().clone(),
         )
-        .await
-    {
+        .await;
+    // 換埠或啟動失敗之後，登記中的分頁重新同步（成功就改寫位址，失敗就刪檔）。
+    crate::intake::mcp_inject::sync_all(&app_for_sync);
+    match started {
         Ok(()) => Ok(McpToolServerStatus {
             running: true,
             port: Some(cfg.port),

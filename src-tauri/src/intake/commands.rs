@@ -290,18 +290,29 @@ pub async fn intake_send_reply(app: AppHandle, db: State<'_, IntakeDb>, id: Stri
 
 /// 這個分頁開始接收問題。
 #[tauri::command]
-pub async fn intake_tab_start(app: AppHandle, rt: State<'_, Arc<IntakeRuntime>>, tab_id: String, project_id: String, rs: State<'_, Arc<RemoteState>>) -> Result<(), String> {
+pub async fn intake_tab_start(app: AppHandle, rt: State<'_, Arc<IntakeRuntime>>, tab_id: String, project_id: String, rs: State<'_, Arc<RemoteState>>) -> Result<TabStartInfo, String> {
     // 連到 server 時也能登錄：這個分頁成為該 server 專案的接收端，閒置時自動向 server 領題目。
     let _ = &rs;
     rt.registry.register(&tab_id, &project_id);
+    // 讓這個分頁之後啟動的 claude 帶入 aiterm-tools（資料庫工具）。已經在跑的 claude 要重啟才會生效。
+    let db_tools = super::mcp_inject::sync_tab(&app, &tab_id);
+    let claude_running = rt.registry.claude_up(&tab_id);
     changed(&app);
     runtime::tick(&app).await;
-    Ok(())
+    Ok(TabStartInfo { db_tools, claude_running })
+}
+
+/// 登記分頁的結果：資料庫工具有沒有帶入、Claude 是不是已經在跑（在跑要重啟才會生效）。
+#[derive(Serialize)]
+pub struct TabStartInfo {
+    pub db_tools: super::mcp_inject::DbTools,
+    pub claude_running: bool,
 }
 
 /// 這個分頁停止接收；進行中的問題退回 pending。
 #[tauri::command]
 pub async fn intake_tab_stop(app: AppHandle, db: State<'_, IntakeDb>, rt: State<'_, Arc<IntakeRuntime>>, tab_id: String) -> Result<(), String> {
+    super::mcp_inject::unsync_tab(&app, &tab_id);
     if let Some(id) = rt.registry.unregister(&tab_id) {
         // 從 server 領來的題目放回待派送讓別人可以領；本機的題目照舊退回。
         if !super::remote_work::abandon(&app, &id, "", true).await {

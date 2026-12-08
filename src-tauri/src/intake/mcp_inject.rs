@@ -76,6 +76,42 @@ pub fn sync(path: &Path, port: Option<u16>, token: Option<&str>) -> DbTools {
     }
 }
 
+/// 依 AITerm 目前的 MCP 工具伺服器狀態，替一個登記中的分頁寫檔或刪檔。
+pub fn sync_tab(app: &tauri::AppHandle, tab_id: &str) -> DbTools {
+    use tauri::Manager;
+    let Some(path) = app
+        .try_state::<std::sync::Arc<crate::claude_activity::ClaudeActivity>>()
+        .and_then(|a| a.mcp_config_path(tab_id))
+    else {
+        return DbTools::ServerOff;
+    };
+    let port = app.try_state::<std::sync::Arc<crate::mcp_server::McpToolServerState>>().and_then(|s| s.port());
+    let token = app
+        .try_state::<std::sync::Arc<crate::secret::SecretStore>>()
+        .and_then(|s| s.get(crate::mcp_server::MCP_TOOL_SERVER_TOKEN_KEY).ok().flatten());
+    sync(&path, port, token.as_deref())
+}
+
+/// 取消登記：刪掉這個分頁的設定檔，之後啟動的 claude 不再帶入。
+pub fn unsync_tab(app: &tauri::AppHandle, tab_id: &str) {
+    use tauri::Manager;
+    if let Some(path) = app
+        .try_state::<std::sync::Arc<crate::claude_activity::ClaudeActivity>>()
+        .and_then(|a| a.mcp_config_path(tab_id))
+    {
+        remove(&path);
+    }
+}
+
+/// 伺服器啟停或換埠之後，所有登記中的分頁重新同步。
+pub fn sync_all(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    let Some(rt) = app.try_state::<std::sync::Arc<super::runtime::IntakeRuntime>>() else { return };
+    for tab in rt.registry.tabs() {
+        sync_tab(app, &tab);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

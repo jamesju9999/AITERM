@@ -22,6 +22,8 @@ export function IntakeToggle({ sessionId }: Props) {
   const [busy, setBusy] = useState(false);
   const [cdError, setCdError] = useState<string | null>(null);
   const [startError, setStartError] = useState<string | null>(null);
+  // 登記後關於資料庫工具的提醒（伺服器沒開／Claude 要重啟）；取消登記時清掉。
+  const [dbNote, setDbNote] = useState<string | null>(null);
   // 連到 server 時，這個分頁從 server 領題目（提示文字不同）；其餘操作與本機相同。
   const remote = useIntakeRemote();
   const [picking, setPicking] = useState<{ projects: IntakeProject[]; choice: string; cwd: string | null } | null>(null);
@@ -44,7 +46,8 @@ export function IntakeToggle({ sessionId }: Props) {
     setBusy(true);
     setStartError(null);
     try {
-      await intakeTabStart(sessionId, project);
+      const info = await intakeTabStart(sessionId, project);
+      setDbNote(info?.db_tools === "server_off" ? t.intake_db_tools_off : info?.claude_running ? t.intake_db_tools_restart : null);
       setPicking(null);
       refresh();
     } catch (e) {
@@ -76,6 +79,7 @@ export function IntakeToggle({ sessionId }: Props) {
       setBusy(true);
       try {
         await intakeTabStop(sessionId);
+        setDbNote(null);
         refresh();
       } finally {
         setBusy(false);
@@ -120,6 +124,7 @@ export function IntakeToggle({ sessionId }: Props) {
         <span>{on ? `${t.intake_toggle_on}${names[projectId] ? `：${names[projectId]}` : ""}${ready ? "" : `（${t.intake_toggle_waiting}）`}` : t.intake_toggle_off}</span>
       </button>
       {startError && <p className="aiterm-intake-toggle__err" role="alert">{startError}</p>}
+      {on && dbNote && <p className="aiterm-intake-toggle__note">{dbNote}</p>}
       {picking && (
         <div className="aiterm-intake-toggle__pop" role="dialog" onClick={(e) => e.stopPropagation()}>
           {picking.projects.length === 0 ? (

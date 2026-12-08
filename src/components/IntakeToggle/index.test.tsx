@@ -44,6 +44,34 @@ describe("IntakeToggle", () => {
     expect(await screen.findByText(`${t.intake_toggle_on}：專案一`)).toBeInTheDocument();
   });
 
+  it("tells the user when the database tools could not be attached because the MCP server is off", async () => {
+    vi.mocked(ipc.intakeProjects).mockResolvedValue({ projects: ONE, unassigned: 0, legacy_settings: false });
+    vi.mocked(ipc.intakeTabs).mockResolvedValueOnce([]).mockResolvedValue([{ tab_id: "pty-1", project_id: "p1", claude_ready: true }]);
+    vi.mocked(ipc.intakeTabStart).mockResolvedValueOnce({ db_tools: "server_off", claude_running: false });
+    wrap();
+    fireEvent.click(await screen.findByText(t.intake_toggle_off));
+    expect(await screen.findByText(t.intake_db_tools_off)).toBeInTheDocument();
+  });
+
+  it("asks to restart Claude when it was already running while the database tools were attached", async () => {
+    vi.mocked(ipc.intakeProjects).mockResolvedValue({ projects: ONE, unassigned: 0, legacy_settings: false });
+    vi.mocked(ipc.intakeTabs).mockResolvedValueOnce([]).mockResolvedValue([{ tab_id: "pty-1", project_id: "p1", claude_ready: true }]);
+    vi.mocked(ipc.intakeTabStart).mockResolvedValueOnce({ db_tools: "on", claude_running: true });
+    wrap();
+    fireEvent.click(await screen.findByText(t.intake_toggle_off));
+    expect(await screen.findByText(t.intake_db_tools_restart)).toBeInTheDocument();
+  });
+
+  it("shows no database note when the tools are attached and Claude is not running yet", async () => {
+    vi.mocked(ipc.intakeProjects).mockResolvedValue({ projects: ONE, unassigned: 0, legacy_settings: false });
+    vi.mocked(ipc.intakeTabStart).mockResolvedValueOnce({ db_tools: "on", claude_running: false });
+    wrap();
+    fireEvent.click(await screen.findByText(t.intake_toggle_off));
+    await waitFor(() => expect(ipc.intakeTabStart).toHaveBeenCalled());
+    expect(screen.queryByText(t.intake_db_tools_off)).toBeNull();
+    expect(screen.queryByText(t.intake_db_tools_restart)).toBeNull();
+  });
+
   it("with several projects it asks which one, defaulting to the project that contains the tab's directory", async () => {
     wrap();
     fireEvent.click(await screen.findByText(t.intake_toggle_off));
