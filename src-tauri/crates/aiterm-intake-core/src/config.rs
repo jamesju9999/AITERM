@@ -187,6 +187,12 @@ pub struct Config {
     pub line_ack_with_button: bool,
     /// 略過不需要回覆的閒聊。
     pub line_skip_chitchat: bool,
+    /// 白名單外的 LINE／Teams 訊息先暫存，寄件者加入白名單時補開成項目（所有專案共用）。
+    pub held_enabled: bool,
+    /// 暫存保留幾天。
+    pub held_days: u32,
+    /// 每個寄件者最多暫存幾則（超過刪最舊）。
+    pub held_max_per_sender: u32,
     /// 是否接收 Teams 機器人來的問題（每專案）。
     pub teams_enabled: bool,
     /// 以下 Teams 欄位是全域設定的鏡像（存在 `GlobalConfig`）。App ID／租戶 ID／公開網址是唯讀鏡像，只由
@@ -255,6 +261,9 @@ impl Default for Config {
             line_daily_cap_per_chat: 30,
             line_ack_with_button: false,
             line_skip_chitchat: true,
+            held_enabled: true,
+            held_days: 7,
+            held_max_per_sender: 20,
             teams_enabled: false,
             teams_app_id: String::new(),
             teams_tenant_id: String::new(),
@@ -340,6 +349,12 @@ pub struct GlobalConfig {
     pub line_daily_cap_per_chat: u32,
     pub line_ack_with_button: bool,
     pub line_skip_chitchat: bool,
+    /// 白名單外的 LINE／Teams 訊息先暫存，寄件者加入白名單時補開成項目（所有專案共用）。
+    pub held_enabled: bool,
+    /// 暫存保留幾天。
+    pub held_days: u32,
+    /// 每個寄件者最多暫存幾則（超過刪最舊）。
+    pub held_max_per_sender: u32,
     /// 主人用 `/ask 問題` 而沒指定專案時，問題進哪個專案（空＝只有一個已啟用 Telegram 的專案時用它）。
     pub telegram_default_project: String,
     /// Teams Bot 的 App ID、租戶 ID（client secret 在祕密庫，鍵 `teams_bot_secret`）。
@@ -370,6 +385,9 @@ impl Default for GlobalConfig {
             line_daily_cap_per_chat: 30,
             line_ack_with_button: false,
             line_skip_chitchat: true,
+            held_enabled: true,
+            held_days: 7,
+            held_max_per_sender: 20,
             telegram_default_project: String::new(),
             teams_app_id: String::new(),
             teams_tenant_id: String::new(),
@@ -426,6 +444,14 @@ mod tests {
 
     fn c(mode: MatchMode, alias: &str, tag: &str) -> Config {
         Config { enabled: true, account_id: "acc".into(), mode, alias: alias.into(), tag: tag.into(), ..Config::default() }
+    }
+
+    #[test]
+    fn held_settings_default_when_missing_from_old_json() {
+        let g: GlobalConfig = serde_json::from_str(r#"{"web_port":8320,"line_port":8321}"#).unwrap();
+        assert_eq!((g.held_enabled, g.held_days, g.held_max_per_sender), (true, 7, 20));
+        let c: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!((c.held_enabled, c.held_days, c.held_max_per_sender), (true, 7, 20));
     }
 
     #[test]

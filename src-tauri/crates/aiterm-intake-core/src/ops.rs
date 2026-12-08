@@ -31,6 +31,9 @@ pub async fn get_config(pool: &SqlitePool, project_id: &str) -> ConfigView {
     config.line_daily_cap_per_chat = global.line_daily_cap_per_chat;
     config.line_ack_with_button = global.line_ack_with_button;
     config.line_skip_chitchat = global.line_skip_chitchat;
+    config.held_enabled = global.held_enabled;
+    config.held_days = global.held_days;
+    config.held_max_per_sender = global.held_max_per_sender;
     config.teams_app_id = global.teams_app_id.clone();
     config.teams_tenant_id = global.teams_tenant_id.clone();
     config.teams_public_url = global.teams_public_url.clone();
@@ -91,6 +94,9 @@ pub async fn set_config(pool: &SqlitePool, project_id: &str, config: Config, tel
     global.line_daily_cap_per_chat = config.line_daily_cap_per_chat;
     global.line_ack_with_button = config.line_ack_with_button;
     global.line_skip_chitchat = config.line_skip_chitchat;
+    global.held_enabled = config.held_enabled;
+    global.held_days = config.held_days.clamp(1, 30);
+    global.held_max_per_sender = config.held_max_per_sender.clamp(1, 100);
     // Teams 的 App ID／租戶 ID／公開網址只由憑證 API（teams_server::set_credentials）寫入：
     // 專案設定裡的是唯讀鏡像，畫面若帶著舊值送回來也不能把剛存的憑證蓋掉。
     global.teams_allowed_tenants = config::clean_paths(&config.teams_allowed_tenants);
@@ -171,6 +177,19 @@ mod tests {
         let bad = Config { db_mode: "root".into(), ..Config::default() };
         let err = set_config(&p, "p1", bad, false, &[("p1".into(), "甲".into())]).await.unwrap_err();
         assert!(err.contains("read") && err.contains("approve") && err.contains("write"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn held_settings_round_trip_through_the_global_config_and_are_clamped() {
+        let p = pool().await;
+        let cfg = Config { held_enabled: false, held_days: 3, held_max_per_sender: 5, ..Config::default() };
+        set_config(&p, "p1", cfg, false, &[("p1".into(), "甲".into())]).await.unwrap();
+        let v = get_config(&p, "p2").await.config;
+        assert_eq!((v.held_enabled, v.held_days, v.held_max_per_sender), (false, 3, 5), "全域共用，別的專案也讀得到");
+        let wild = Config { held_days: 0, held_max_per_sender: 9999, ..Config::default() };
+        set_config(&p, "p1", wild, false, &[("p1".into(), "甲".into())]).await.unwrap();
+        let g = config::load_global(&p).await;
+        assert_eq!((g.held_days, g.held_max_per_sender), (1, 100));
     }
 
     #[tokio::test]
