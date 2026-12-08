@@ -690,6 +690,56 @@ pub async fn intake_teams_unknown(db: State<'_, IntakeDb>, rs: State<'_, Arc<Rem
     aiterm_intake_core::teams_store::list_unknown(&db.pool).await.map_err(e)
 }
 
+fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.decode(s.trim().as_bytes()).map_err(|_| "檔案內容不是有效的 base64".to_string())
+}
+
+fn mode_str(m: aiterm_intake_core::sender_io::Mode) -> &'static str {
+    match m {
+        aiterm_intake_core::sender_io::Mode::Merge => "merge",
+        aiterm_intake_core::sender_io::Mode::Replace => "replace",
+    }
+}
+
+/// 匯出專案白名單；回傳檔案內容的 base64（前端用存檔對話框選位置後寫檔）。
+#[tauri::command]
+pub async fn intake_senders_export(db: State<'_, IntakeDb>, project_id: String, format: aiterm_intake_core::sender_io::Format, rs: State<'_, Arc<RemoteState>>) -> Result<String, String> {
+    use base64::Engine;
+    let fmt = if format == aiterm_intake_core::sender_io::Format::Json { "json" } else { "csv" };
+    remote_or!(rs, api => api.senders_export(&project_id, fmt));
+    let bytes = aiterm_intake_core::sender_io::export(&db.pool, &project_id, format).await?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+/// 預覽匯入白名單（不寫入）。
+#[tauri::command]
+pub async fn intake_senders_import_preview(db: State<'_, IntakeDb>, project_id: String, data_base64: String, mode: aiterm_intake_core::sender_io::Mode, rs: State<'_, Arc<RemoteState>>) -> Result<aiterm_intake_core::sender_io::Preview, String> {
+    remote_or!(rs, api => async { api.senders_import_preview(&project_id, &data_base64, mode_str(mode)).await.and_then(|v| serde_json::from_value(v).map_err(|e| aiterm_intake_client::ClientError::Server(e.to_string()))) });
+    aiterm_intake_core::sender_io::preview(&db.pool, &project_id, &b64_decode(&data_base64)?, mode).await
+}
+
+#[derive(Serialize)]
+pub struct ImportApplied {
+    pub preview: aiterm_intake_core::sender_io::Preview,
+    pub released: usize,
+}
+
+/// 套用匯入白名單；新增的位址之前被暫存的訊息一併補開成項目。
+#[tauri::command]
+pub async fn intake_senders_import_apply(app: AppHandle, db: State<'_, IntakeDb>, project_id: String, data_base64: String, mode: aiterm_intake_core::sender_io::Mode, allow_loosen: bool, rs: State<'_, Arc<RemoteState>>) -> Result<ImportApplied, String> {
+    remote_or!(rs, api => async {
+        let v = api.senders_import_apply(&project_id, &data_base64, mode_str(mode), allow_loosen).await?;
+        let preview = serde_json::from_value(v["preview"].clone()).map_err(|e| aiterm_intake_client::ClientError::Server(e.to_string()))?;
+        Ok(ImportApplied { preview, released: v["released"].as_u64().unwrap_or(0) as usize })
+    });
+    let (preview, released) = aiterm_intake_core::sender_io::apply_and_release(&db.pool, &project_id, &b64_decode(&data_base64)?, mode, allow_loosen, &super::attach::root()).await?;
+    if released > 0 || !preview.added.is_empty() || !preview.updated.is_empty() || !preview.removed.is_empty() {
+        changed(&app);
+    }
+    Ok(ImportApplied { preview, released })
+}
+
 /// 清掉暫存的白名單外訊息：給位址只清那一位，不給就全清。回傳刪除則數。
 #[tauri::command]
 pub async fn intake_held_clear(db: State<'_, IntakeDb>, address: Option<String>, rs: State<'_, Arc<RemoteState>>) -> Result<u64, String> {

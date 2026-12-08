@@ -31,6 +31,14 @@ fn map_send_error(e: reqwest::Error) -> ClientError {
     }
 }
 
+/// 舊版 server 沒有的新路由會回 404：換成看得懂的說明，不要只丟「HTTP 404」。
+fn too_old(e: ClientError) -> ClientError {
+    match e {
+        ClientError::Server(m) if m.starts_with("HTTP 404") => ClientError::Server("server 版本太舊，還不支援這個功能，請先升級 server".into()),
+        other => other,
+    }
+}
+
 impl Api {
     /// `addr` 是 `host:port` 或 `https://host:port`。`fingerprint` 有值就只信那個憑證（內網自簽）；
     /// 沒有就用一般的根憑證驗證（公開網路的正式憑證）。
@@ -141,9 +149,24 @@ impl Api {
         self.get("/v1/teams/unknown").await
     }
 
+    /// 匯出專案白名單（管理員限定）；回傳檔案內容的 base64。`format` 是 `csv` 或 `json`。
+    pub async fn senders_export(&self, project_id: &str, format: &str) -> Result<String, ClientError> {
+        self.get(&format!("/v1/projects/{}/senders/export?format={}", enc(project_id), enc(format))).await.map_err(too_old)
+    }
+
+    /// 預覽匯入（不寫入）。`mode` 是 `merge` 或 `replace`。
+    pub async fn senders_import_preview(&self, project_id: &str, data_base64: &str, mode: &str) -> Result<Value, ClientError> {
+        self.typed(reqwest::Method::POST, &format!("/v1/projects/{}/senders/import/preview", enc(project_id)), Some(serde_json::json!({ "data_base64": data_base64, "mode": mode }))).await.map_err(too_old)
+    }
+
+    /// 套用匯入，回傳 `{preview, released}`。
+    pub async fn senders_import_apply(&self, project_id: &str, data_base64: &str, mode: &str, allow_loosen: bool) -> Result<Value, ClientError> {
+        self.typed(reqwest::Method::POST, &format!("/v1/projects/{}/senders/import", enc(project_id)), Some(serde_json::json!({ "data_base64": data_base64, "mode": mode, "allow_loosen": allow_loosen }))).await.map_err(too_old)
+    }
+
     /// 清掉暫存的白名單外訊息（管理員限定）：給位址只清那一位，不給就全清。回傳刪除則數。
     pub async fn held_clear(&self, address: Option<&str>) -> Result<u64, ClientError> {
-        self.typed(reqwest::Method::DELETE, "/v1/held", Some(serde_json::json!({ "address": address }))).await
+        self.typed(reqwest::Method::DELETE, "/v1/held", Some(serde_json::json!({ "address": address }))).await.map_err(too_old)
     }
 
     pub async fn teams_forget_unknown(&self, address: &str) -> Result<bool, ClientError> {
@@ -326,5 +349,17 @@ pub async fn decide_pin(addr: &str, fingerprint: &str) -> Option<String> {
     match plain.get(format!("https://{host}:{port}/v1/hello")).send().await {
         Ok(r) if r.status().is_success() => None,
         _ => Some(fingerprint.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod too_old_tests {
+    use super::*;
+
+    #[test]
+    fn a_404_from_an_old_server_becomes_an_upgrade_hint_and_other_errors_pass_through() {
+        assert!(matches!(too_old(ClientError::Server("HTTP 404 Not Found".into())), ClientError::Server(m) if m.contains("升級")));
+        assert!(matches!(too_old(ClientError::Server("位址不對".into())), ClientError::Server(m) if m == "位址不對"));
+        assert!(matches!(too_old(ClientError::Forbidden), ClientError::Forbidden));
     }
 }

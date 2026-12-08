@@ -314,6 +314,16 @@ pub async fn apply(pool: &SqlitePool, project_id: &str, bytes: &[u8], mode: Mode
     Ok(preview)
 }
 
+/// 套用匯入並對「新增」的位址補開暫存訊息（宿主用）。回傳 `(預覽結果, 補開成項目的則數)`。
+pub async fn apply_and_release(pool: &SqlitePool, project_id: &str, bytes: &[u8], mode: Mode, allow_loosen: bool, attach_root: &std::path::Path) -> Result<(Preview, usize), String> {
+    let preview = apply(pool, project_id, bytes, mode, allow_loosen).await?;
+    let mut released = 0;
+    for r in preview.added.iter().chain(preview.updated.iter()) {
+        released += crate::held::release_logged(pool, project_id, &r.address, attach_root).await;
+    }
+    Ok((preview, released))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -448,5 +458,21 @@ mod tests {
         let (rows, _) = parse("address,level,label,skip_auth\nx@corp.com,external,先,false\nX@corp.com,internal,後,false\n".as_bytes()).unwrap();
         assert_eq!((rows.len(), rows[0].label.as_str(), rows[0].level), (1, "後", Level::Internal));
         assert!(parse("name,level\nx,external\n".as_bytes()).is_err(), "沒有 address 標題欄");
+    }
+
+    #[tokio::test]
+    async fn importing_an_address_re_opens_what_was_held_for_it() {
+        let p = pool().await;
+        let mut c = crate::config::load(&p, "p1").await;
+        c.teams_enabled = true;
+        crate::config::save(&p, "p1", &c).await.unwrap();
+        let conv = crate::teams_source::ConvRef { service_url: "https://s/".into(), conversation_id: "c1".into(), channel_id: None, reply_chain_id: None, activity_id: "a1".into(), tenant: "t".into() };
+        let h = crate::held::Held { source: "teams".into(), address: TEAMS.into(), channel: String::new(), message_id: "m1".into(), name: "甲".into(), text: "VPN 連不上".into(), chat: String::new(), user_id: String::new(), mentioned: false, conv: Some(conv), received_at: 100 };
+        crate::held::hold(&p, &h).await.unwrap();
+        let csv = format!("address,level,label,skip_auth\n{TEAMS},external,,false\n");
+        let d = tempfile::tempdir().unwrap();
+        let (v, released) = apply_and_release(&p, "p1", csv.as_bytes(), Mode::Merge, false, d.path()).await.unwrap();
+        assert_eq!((v.added.len(), released), (1, 1));
+        assert_eq!(crate::store::list_items(&p, "p1", None).await.unwrap().len(), 1);
     }
 }

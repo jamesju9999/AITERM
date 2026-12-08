@@ -286,6 +286,38 @@ async fn only_admins_can_clear_held_messages_and_ignoring_a_stranger_clears_thei
     assert_eq!(f.admin.held_clear(None).await.unwrap(), 0);
 }
 
+/// 白名單匯出匯入：只有管理員；預覽不寫入；放寬權限要確認；匯入後新位址之前被暫存的訊息補開。
+#[tokio::test]
+async fn admins_can_export_and_import_the_allowlist_and_import_re_opens_held_messages() {
+    use base64::Engine;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let f = teams_server("internal").await;
+    let svc = f.ms.uri();
+    let member = f.srv.paired("小明", Role::Member).await;
+    let pid = &f.pid;
+    assert!(member.senders_export(pid, "csv").await.is_err(), "成員不能匯出");
+    assert!(member.senders_import_preview(pid, &b64(b"address,level\n"), "merge").await.is_err(), "成員不能預覽匯入");
+
+    let exported = base64::engine::general_purpose::STANDARD.decode(f.admin.senders_export(pid, "csv").await.unwrap()).unwrap();
+    assert!(String::from_utf8(exported.clone()).unwrap().contains(&format!("teams:{AAD}")), "匯出含現有白名單");
+
+    // 陌生人先傳一則被暫存；匯入把他加進來。
+    assert_eq!(post_teams(f.port, Some(&bearer(KEY_A, &svc)), &activity("m1", "stranger-9", &svc)).await, 200);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let csv = format!("address,level,label,skip_auth\nteams:{AAD},internal,,false\nteams:stranger-9,external,新同事,false\n");
+    let p = f.admin.senders_import_preview(pid, &b64(csv.as_bytes()), "merge").await.unwrap();
+    assert_eq!((p["added"].as_array().unwrap().len(), p["unchanged"].as_u64().unwrap()), (1, 1));
+    assert!(member.get::<Vec<IntakeItem>>(&format!("/v1/projects/{pid}/items")).await.unwrap().is_empty(), "預覽不寫入也不補開");
+    let r = f.admin.senders_import_apply(pid, &b64(csv.as_bytes()), "merge", false).await.unwrap();
+    assert_eq!(r["released"].as_u64(), Some(1));
+    assert_eq!(wait_items(&member, pid, 1).await.len(), 1);
+
+    // 放寬權限（外部改內部）沒確認時被拒，確認後才寫入。
+    let up = format!("address,level,label,skip_auth\nteams:stranger-9,internal,新同事,false\n");
+    assert!(f.admin.senders_import_apply(pid, &b64(up.as_bytes()), "merge", false).await.is_err());
+    f.admin.senders_import_apply(pid, &b64(up.as_bytes()), "merge", true).await.unwrap();
+}
+
 #[tokio::test]
 async fn the_install_package_can_be_downloaded_by_members() {
     let f = teams_server("internal").await;

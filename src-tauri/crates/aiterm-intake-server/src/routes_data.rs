@@ -171,6 +171,75 @@ async fn upsert_sender(State(st): St, Admin(me): Admin, Path(pid): Path<String>,
     StatusCode::NO_CONTENT.into_response()
 }
 
+#[derive(Deserialize)]
+pub struct ExportQuery {
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct ImportBody {
+    pub data_base64: String,
+    pub mode: aiterm_intake_core::sender_io::Mode,
+    #[serde(default)]
+    pub allow_loosen: bool,
+}
+
+fn decode_b64(s: &str) -> Result<Vec<u8>, Response> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.decode(s.trim().as_bytes()).map_err(|_| bad("檔案內容不是有效的 base64"))
+}
+
+/// 匯出這個專案的白名單（base64；CSV 或 JSON）。
+async fn senders_export(State(st): St, Admin(me): Admin, Path(pid): Path<String>, Query(q): Query<ExportQuery>) -> Response {
+    use base64::Engine;
+    if !project_exists(&st, &pid).await {
+        return not_found();
+    }
+    let format = if q.format.as_deref() == Some("json") { aiterm_intake_core::sender_io::Format::Json } else { aiterm_intake_core::sender_io::Format::Csv };
+    match aiterm_intake_core::sender_io::export(&st.pools.intake, &pid, format).await {
+        Ok(bytes) => {
+            crate::audit::record(&st.pools.server, &me.name, "sender.export", &pid).await;
+            Json(base64::engine::general_purpose::STANDARD.encode(bytes)).into_response()
+        }
+        Err(e) => internal(e),
+    }
+}
+
+/// 預覽匯入（不寫入）。
+async fn senders_import_preview(State(st): St, Admin(_): Admin, Path(pid): Path<String>, Json(b): Json<ImportBody>) -> Response {
+    if !project_exists(&st, &pid).await {
+        return not_found();
+    }
+    let bytes = match decode_b64(&b.data_base64) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match aiterm_intake_core::sender_io::preview(&st.pools.intake, &pid, &bytes, b.mode).await {
+        Ok(p) => Json(p).into_response(),
+        Err(e) => bad(&e),
+    }
+}
+
+/// 套用匯入；新增的位址之前被暫存的訊息一併補開。
+async fn senders_import(State(st): St, Admin(me): Admin, Path(pid): Path<String>, Json(b): Json<ImportBody>) -> Response {
+    if !project_exists(&st, &pid).await {
+        return not_found();
+    }
+    let bytes = match decode_b64(&b.data_base64) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match aiterm_intake_core::sender_io::apply_and_release(&st.pools.intake, &pid, &bytes, b.mode, b.allow_loosen, &st.data_dir.join("attachments")).await {
+        Ok((p, released)) => {
+            crate::audit::record(&st.pools.server, &me.name, "sender.import", &format!("{pid}：新增 {}、更新 {}、刪除 {}、補開 {released}", p.added.len(), p.updated.len(), p.removed.len())).await;
+            st.events.changed();
+            Json(serde_json::json!({ "preview": p, "released": released })).into_response()
+        }
+        Err(e) => bad(&e),
+    }
+}
+
 #[derive(Deserialize, Default)]
 pub struct HeldClearBody {
     #[serde(default)]
@@ -845,6 +914,9 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/v1/projects/{pid}/senders", get(list_senders).put(upsert_sender).delete(delete_sender))
         .route("/v1/projects/{pid}/senders/label", put(set_label))
         .route("/v1/held", delete(held_clear))
+        .route("/v1/projects/{pid}/senders/export", get(senders_export))
+        .route("/v1/projects/{pid}/senders/import/preview", post(senders_import_preview))
+        .route("/v1/projects/{pid}/senders/import", post(senders_import))
         .route("/v1/projects/{pid}/dropped", get(dropped))
         .route("/v1/projects/{pid}/check-folders", post(check_folders))
         .route("/v1/projects/{pid}/items", get(list_items))
