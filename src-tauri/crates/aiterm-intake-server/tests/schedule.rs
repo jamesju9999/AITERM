@@ -155,7 +155,10 @@ async fn daily_and_weekly_fire_at_their_clock_times_in_the_servers_local_time() 
     assert_eq!(scheduler::tick_at(r.srv.state(), at(9, 0, 0)).await, 0, "同一個時間點不會再觸發");
     // 每週：只在勾選的星期。
     let weekday = at(9, 0, 0).format("%u").to_string().parse::<u32>().unwrap();
-    let other = if weekday == 1 { 2 } else { 1 };
+    // last_fired_at 設在前一天 09:00，所以「昨天」的 10:00 也在掃描範圍內；
+    // 挑的星期要同時避開今天與昨天，否則在星期二（昨天是星期一）這種日子會多觸發一次。
+    let yesterday = if weekday == 1 { 7 } else { weekday - 1 };
+    let other = (1..=7u32).find(|d| *d != weekday && *d != yesterday).unwrap();
     let w = r.admin.request(Method::POST, &format!("/v1/board/projects/{}/schedules", r.pid), Some(r.body("週報", "weekly", json!({"times": ["10:00"], "days": [other]})))).await.unwrap();
     sqlx::query("UPDATE board_schedules SET last_fired_at = ? WHERE id = ?").bind(aiterm_intake_core::schedule::local_ts(at(9, 0, -1))).bind(w["id"].as_str().unwrap()).execute(r.pool()).await.unwrap();
     assert_eq!(scheduler::tick_at(r.srv.state(), at(10, 30, 0)).await, 0, "今天不是勾選的星期");
