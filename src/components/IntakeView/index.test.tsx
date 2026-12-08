@@ -1846,6 +1846,22 @@ describe("IntakeView", () => {
       expect(screen.queryByRole("button", { name: `${t.ac_sdb_share} 本機新庫` })).toBeNull();
     });
 
+    it("the held-message switch is on by default and its days and per-sender limit are saved with the settings", async () => {
+      vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
+      await openSettings();
+      const sw = (await screen.findByLabelText(t.intake_held_enable)) as HTMLInputElement;
+      expect(sw.checked).toBe(true);
+      fireEvent.change(screen.getByLabelText(t.intake_held_days), { target: { value: "3" } });
+      fireEvent.change(screen.getByLabelText(t.intake_held_max), { target: { value: "5" } });
+      fireEvent.click(screen.getByRole("button", { name: t.intake_set_save }));
+      await waitFor(() => expect(vi.mocked(ipc.intakeSetConfig).mock.calls.some((c) => {
+        const x = c[1] as { held_enabled?: boolean; held_days?: number; held_max_per_sender?: number };
+        return x.held_enabled !== false && x.held_days === 3 && x.held_max_per_sender === 5;
+      })).toBe(true));
+      fireEvent.click(sw);
+      expect(screen.queryByLabelText(t.intake_held_days)).toBeNull();
+    });
+
     it("unchecking a connection removes it from the saved list", async () => {
       vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
       await openSettings();

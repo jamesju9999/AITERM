@@ -125,6 +125,10 @@ export interface IntakeConfig {
   line_ack_with_button: boolean;
   /** 略過閒聊（謝謝、OK 等）不開題。 */
   line_skip_chitchat: boolean;
+  /** 白名單外的 LINE／Teams 訊息先暫存，寄件者加入白名單時補開成項目（所有專案共用）。舊 server 沒有這些欄位（畫面用預設值）。 */
+  held_enabled?: boolean;
+  held_days?: number;
+  held_max_per_sender?: number;
   /** 這個專案接哪個 LINE 頻道（頻道 id；空字串＝default）。 */
   line_channel: string;
   /** 是否接收 Teams 機器人來的問題（每專案）。舊版後端沒有以下 Teams 欄位。 */
@@ -448,6 +452,35 @@ export const intakeSenders = (projectId: string) => invoke<IntakeSender[]>("inta
 export const intakeSetSenderLabel = (projectId: string, address: string, label: string) =>
   invoke<void>("intake_set_sender_label", { projectId, address, label });
 export const intakeUpsertSender = (projectId: string, sender: IntakeSender) => invoke<void>("intake_upsert_sender", { projectId, sender });
+/** 匯出／匯入白名單用的一列。 */
+export interface SenderRow {
+  address: string;
+  level: Level;
+  label: string;
+  skip_auth: boolean;
+}
+export interface SenderImportPreview {
+  added: SenderRow[];
+  updated: SenderRow[];
+  unchanged: number;
+  /** 只有「取代」才有：檔案裡沒有、會被刪掉的位址。 */
+  removed: string[];
+  /** 會放寬權限的位址（外部改內部、略過驗證由關變開、新增就是內部／略過驗證）。 */
+  loosened: string[];
+  errors: { line: number; reason: string }[];
+}
+export type SenderFormat = "csv" | "json";
+export type SenderImportMode = "merge" | "replace";
+/** 匯出白名單；回傳檔案內容的 base64（存檔用 writeBinaryFile）。 */
+export const intakeSendersExport = (projectId: string, format: SenderFormat) => invoke<string>("intake_senders_export", { projectId, format });
+/** 預覽匯入（不寫入）。`dataBase64` 是檔案內容的 base64。 */
+export const intakeSendersImportPreview = (projectId: string, dataBase64: string, mode: SenderImportMode) =>
+  invoke<SenderImportPreview>("intake_senders_import_preview", { projectId, dataBase64, mode });
+/** 套用匯入；`released` 是因此補開成項目的暫存訊息數。 */
+export const intakeSendersImportApply = (projectId: string, dataBase64: string, mode: SenderImportMode, allowLoosen: boolean) =>
+  invoke<{ preview: SenderImportPreview; released: number }>("intake_senders_import_apply", { projectId, dataBase64, mode, allowLoosen });
+/** 清掉暫存的白名單外訊息：給位址只清那一位，不給就全清；回傳刪除則數。 */
+export const intakeHeldClear = (address?: string) => invoke<number>("intake_held_clear", { address: address ?? null });
 export const intakeDeleteSender = (projectId: string, address: string) => invoke<boolean>("intake_delete_sender", { projectId, address });
 export const intakeDropped = (projectId: string) => invoke<[string, number][]>("intake_dropped", { projectId });
 export const intakeApprove = (id: string) => invoke<boolean>("intake_approve", { id });

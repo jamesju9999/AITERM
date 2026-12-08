@@ -327,6 +327,23 @@
 .intake__settings > .intake__meta { margin-left: 0; }
 .intake__mailcard-row > input { flex: 1 1 200px; }
 
+/* 白名單匯出匯入 */
+.intake__xfer { display: flex; flex-direction: column; gap: 8px; margin: 0 0 8px; }
+.intake__xfer-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.intake__xfer-panel { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border: 1px solid var(--border, #2a2a2a); border-radius: 8px; background: rgba(255, 255, 255, 0.02); font-size: 13px; }
+.intake__xfer-mode { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 0; border: 0; min-width: 0; }
+.intake__xfer-mode legend { padding: 0; margin-bottom: 4px; font-size: 12px; color: var(--text-secondary, #888); }
+.intake__xfer-summary { margin: 0; }
+.intake__xfer-panel p, .intake__settings .intake__xfer-panel .intake__error { margin: 0; }
+.intake__xfer-panel ul { margin: 4px 0; padding-left: 18px; max-height: 140px; overflow: auto; }
+.intake__xfer-warn { padding: 8px 10px; border-radius: 6px; background: rgba(245, 158, 11, 0.1); }
+.intake__xfer-actions { display: flex; gap: 8px; }
+
+.intake__held { display: flex; flex-direction: column; gap: 6px; margin: 0 0 10px; padding: 0; border: 0; min-width: 0; font-size: 13px; }
+.intake__held-nums { display: flex; flex-wrap: wrap; gap: 14px; margin-left: 26px; }
+.intake__held-nums .intake__inline { display: inline-flex; align-items: center; gap: 6px; }
+.intake__held-nums input { width: 80px; min-width: 0; }
+
 /* 把本機資料庫連線分享到 server */
 .intake__dbshare { display: flex; flex-direction: column; gap: 6px; margin: 4px 0 8px; padding-top: 10px; border-top: 1px solid var(--border, #2a2a2a); font-size: 13px; }
 .intake__dbshare-title { font-size: 13px; }

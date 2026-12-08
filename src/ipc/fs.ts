@@ -40,3 +40,6 @@ export const writeTextFile = (path: string, content: string): Promise<void> =>
 /** Write a binary file (e.g. a zip the user picked a location for). Creates or overwrites. */
 export const writeBinaryFile = (path: string, bytes: Uint8Array): Promise<void> =>
   invoke<void>("write_binary_file", { path, bytes: Array.from(bytes) });
+
+/** Read any file as base64 (e.g. a CSV/JSON the user picked in an open dialog). */
+export const readFileBase64 = (path: string): Promise<string> => invoke<string>("read_file_as_bytes", { path });

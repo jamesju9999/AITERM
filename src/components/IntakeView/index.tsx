@@ -82,6 +82,7 @@ import { systemsList, type SystemConnection } from "../../ipc/systems";
 import { listServerSystems, type ServerSystem } from "../../ipc/serverSystems";
 import { listServerDbConns, type ServerDbConn } from "../../ipc/serverDb";
 import { ServerDbSharePanel } from "../ServerDbShare";
+import { SenderTransfer } from "./SenderTransfer";
 import { useIntakeChanged } from "../../hooks/useIntakeChanged";
 import { useIntakeRemote } from "../../hooks/useIntakeRemote";
 import { useLocale } from "../../contexts/LocaleContext";
@@ -2275,6 +2276,26 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
       </div>
       <section className={senders.length === 0 ? "intake__card" : "intake__card intake__card--grow"}>
       <h3 className="intake__card-title">{t.intake_senders}</h3>
+      <SenderTransfer projectId={projectId} projectName={projectName} readOnly={readOnly} onImported={loadSenders} onError={onError} />
+      <fieldset className="intake__held" disabled={readOnly}>
+        <label className="intake__check">
+          <input type="checkbox" checked={cfg.held_enabled ?? true} onChange={(e) => set("held_enabled", e.target.checked)} />
+          {t.intake_held_enable}
+        </label>
+        {hint(t.intake_held_hint)}
+        {(cfg.held_enabled ?? true) && (
+          <div className="intake__held-nums">
+            <label className="intake__inline">
+              {t.intake_held_days}
+              <input type="number" min={1} max={30} aria-label={t.intake_held_days} value={cfg.held_days ?? 7} onChange={(e) => set("held_days", Math.min(30, Math.max(1, Math.floor(Number(e.target.value)) || 1)))} />
+            </label>
+            <label className="intake__inline">
+              {t.intake_held_max}
+              <input type="number" min={1} max={100} aria-label={t.intake_held_max} value={cfg.held_max_per_sender ?? 20} onChange={(e) => set("held_max_per_sender", Math.min(100, Math.max(1, Math.floor(Number(e.target.value)) || 1)))} />
+            </label>
+          </div>
+        )}
+      </fieldset>
       <ul className="intake__senders">
         {senders.map((s) => (
           <li key={s.address}>
