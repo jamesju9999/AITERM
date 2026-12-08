@@ -3,6 +3,13 @@
 `aiterm-intake-server` 的更新項目，發版時由 `.github/workflows/release-intake-server.yml`
 放進 GitHub Release。寫給使用者看，只寫實際驗證過的行為。
 
+## v0.14.1
+
+**刪除資料庫連線會清掉專案勾選；分享 DB2 缺 sidecar 時當場提醒**
+
+- **刪除連線時，所有專案已勾選的清單一併拿掉**，不再留下指向不存在連線的設定。
+- **分享 DB2 連線時，若資料目錄（或 `AITERM_DB2_SIDECAR_DIR`）裡沒有 `db2sidecar.jar`，回應會帶一則提醒**，說明要放到哪個資料夾；已分享的連線不補提醒，用「測試」可以看到。
+
 ## v0.14.0
 
 **白名單外的訊息先暫存、加入白名單後補開；白名單可以匯出匯入**
