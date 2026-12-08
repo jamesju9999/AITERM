@@ -179,6 +179,7 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     }
     crate::line_store::init(pool).await?;
     crate::teams_store::init(pool).await?;
+    crate::held::init(pool).await?;
     Ok(())
 }
 
