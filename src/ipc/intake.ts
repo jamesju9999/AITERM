@@ -97,6 +97,10 @@ export interface IntakeConfig {
   verify_timeout_secs: number;
   /** 連到 server 時：由 server 自己用 Claude Code 處理這個專案的題目（預設關）。 */
   auto_process?: boolean;
+  /** server 自己處理題目時可以用的資料庫連線（server 上已分享的連線 id）。空＝不帶入。 */
+  db_conns?: string[];
+  /** 這些連線的權限；外部提問者的題目不管設什麼都是 read。 */
+  db_mode?: "read" | "approve" | "write";
   telegram_enabled: boolean;
   line_enabled: boolean;
   /** LINE webhook 的本機埠號（所有專案共用）。 */

@@ -18,6 +18,12 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({ open: (...a: unknown[]) => openDia
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(() => Promise.resolve(() => {})) }));
 vi.mock("../../ipc/systems", () => ({ systemsList: vi.fn(() => Promise.resolve([{ id: "sys1", name: "訂單系統", start_url: "https://x/", allowed_hosts: ["x"], mode: "autonomous", rules: [], enabled: true }])) }));
 vi.mock("../../ipc/serverSystems", () => ({ listServerSystems: vi.fn(() => Promise.resolve([{ id: "ss1", name: "server 上的訂單系統" }])) }));
+vi.mock("../../ipc/serverDb", () => ({
+  listServerDbConns: vi.fn(() => Promise.resolve([
+    { id: "c1", name: "銷售庫", db_type: "sqlite", database: "" },
+    { id: "c2", name: "庫存庫", db_type: "postgresql", database: "stock" },
+  ])),
+}));
 vi.mock("../../ipc/mail", () => ({ mailListAccounts: vi.fn(() => Promise.resolve([])) }));
 vi.mock("../../ipc/intake", async (orig) => ({
   ...(await orig<typeof import("../../ipc/intake")>()),
@@ -1787,6 +1793,39 @@ describe("IntakeView", () => {
       vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue({ connected: false, online: false, addr: "", name: "", role: null, error: null });
       await openSettings();
       expect(screen.queryByLabelText(t.intake_auto_process)).toBeNull();
+    });
+
+    it("lets the admin pick several server connections and a permission for auto-processed items, only while auto-processing is on", async () => {
+      vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
+      await openSettings();
+      const box = (await screen.findByLabelText(t.intake_auto_process)) as HTMLInputElement;
+      expect(screen.queryByText(t.intake_db_conns)).toBeNull();
+      fireEvent.click(box);
+      fireEvent.click(await screen.findByLabelText(/銷售庫/));
+      fireEvent.click(screen.getByLabelText(/庫存庫/));
+      const mode = screen.getByLabelText(t.intake_db_mode) as HTMLSelectElement;
+      expect(mode.value).toBe("read");
+      expect(Array.from(mode.options).map((o) => o.value)).toEqual(["read", "approve", "write"]);
+      fireEvent.change(mode, { target: { value: "approve" } });
+      expect(screen.getByText(t.intake_db_hint)).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: t.intake_set_save }));
+      await waitFor(() =>
+        expect(vi.mocked(ipc.intakeSetConfig).mock.calls.some((c) => {
+          const x = c[1] as { db_conns?: string[]; db_mode?: string };
+          return JSON.stringify(x.db_conns) === JSON.stringify(["c1", "c2"]) && x.db_mode === "approve";
+        })).toBe(true),
+      );
+    });
+
+    it("unchecking a connection removes it from the saved list", async () => {
+      vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
+      await openSettings();
+      fireEvent.click(await screen.findByLabelText(t.intake_auto_process));
+      fireEvent.click(await screen.findByLabelText(/銷售庫/));
+      fireEvent.click(screen.getByLabelText(/庫存庫/));
+      fireEvent.click(screen.getByLabelText(/銷售庫/));
+      fireEvent.click(screen.getByRole("button", { name: t.intake_set_save }));
+      await waitFor(() => expect(vi.mocked(ipc.intakeSetConfig).mock.calls.some((c) => JSON.stringify((c[1] as { db_conns?: string[] }).db_conns) === JSON.stringify(["c2"]))).toBe(true));
     });
 
     it("while connected, the dispatch target is the server's (direct by default, no terminal tab) and it saves with the project config", async () => {

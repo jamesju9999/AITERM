@@ -80,6 +80,7 @@ import { suggestChannelId } from "./lineChannelId";
 import { mailListAccounts, type MailAccount } from "../../ipc/mail";
 import { systemsList, type SystemConnection } from "../../ipc/systems";
 import { listServerSystems, type ServerSystem } from "../../ipc/serverSystems";
+import { listServerDbConns, type ServerDbConn } from "../../ipc/serverDb";
 import { useIntakeChanged } from "../../hooks/useIntakeChanged";
 import { useIntakeRemote } from "../../hooks/useIntakeRemote";
 import { useLocale } from "../../contexts/LocaleContext";
@@ -1511,6 +1512,7 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
   const [accounts, setAccounts] = useState<MailAccount[]>([]);
   const [systems, setSystems] = useState<SystemConnection[]>([]);
   const [serverSystems, setServerSystems] = useState<ServerSystem[]>([]);
+  const [serverDbConns, setServerDbConns] = useState<ServerDbConn[]>([]);
   const [senders, setSenders] = useState<IntakeSender[]>([]);
   const [dropped, setDropped] = useState<[string, number][]>([]);
   const [newAddr, setNewAddr] = useState("");
@@ -1543,6 +1545,7 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
     mailListAccounts().then(setAccounts).catch(() => {});
     systemsList().then(setSystems).catch(() => {});
     if (remote.connected) listServerSystems().then(setServerSystems).catch(() => {});
+    if (remote.connected) listServerDbConns().then(setServerDbConns).catch(() => {});
     loadSenders();
   }, [loadSenders, onError, projectId, remote.connected]);
 
@@ -2098,6 +2101,40 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
             {t.intake_auto_process}
           </label>
           {hint(t.intake_auto_process_hint)}
+          {cfg.auto_process && (
+            <>
+              <fieldset className="intake__field">
+                <legend>{t.intake_db_conns}</legend>
+                {serverDbConns.length === 0 ? (
+                  <p className="intake__meta">{t.intake_db_none}</p>
+                ) : (
+                  serverDbConns.map((c) => (
+                    <label key={c.id} className="intake__check">
+                      <input
+                        type="checkbox"
+                        disabled={readOnly}
+                        checked={(cfg.db_conns ?? []).includes(c.id)}
+                        onChange={(e) => {
+                          const cur = cfg.db_conns ?? [];
+                          set("db_conns", e.target.checked ? [...cur, c.id] : cur.filter((x) => x !== c.id));
+                        }}
+                      />
+                      {c.name}（{c.db_type}）
+                    </label>
+                  ))
+                )}
+              </fieldset>
+              <label className="intake__field">
+                {t.intake_db_mode}
+                <select value={cfg.db_mode ?? "read"} disabled={readOnly} onChange={(e) => set("db_mode", e.target.value as NonNullable<IntakeConfig["db_mode"]>)}>
+                  <option value="read">{t.intake_db_mode_read}</option>
+                  <option value="approve">{t.intake_db_mode_approve}</option>
+                  <option value="write">{t.intake_db_mode_write}</option>
+                </select>
+              </label>
+              {hint(t.intake_db_hint)}
+            </>
+          )}
         </>
       )}
       {remote.connected ? (
