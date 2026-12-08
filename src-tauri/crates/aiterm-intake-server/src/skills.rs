@@ -123,6 +123,20 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
 /// 每張卡都有的「中途問人」說明。
 const ASK_NOTE: &str = "\n\n遇到需要人決定的事（規格不清楚、有多種做法要選）時，可以用 ask_human 工具問人；它會等到有人回答才回來。能自己判斷的事不要問，一次只問一個問題。";
 
+/// 問題處理的資料庫權限：外部提問者一律唯讀（外部內容可能含提示詞注入，不能讓外人的一句話觸發寫入）；
+/// 內部依專案設定，看不懂的值也當唯讀。
+pub fn intake_db_mode(setting: &str, internal: bool) -> aiterm_db::skill::DbMode {
+    use aiterm_db::skill::DbMode;
+    if !internal {
+        return DbMode::Read;
+    }
+    match setting {
+        "approve" => DbMode::Approve,
+        "write" => DbMode::Write,
+        _ => DbMode::Read,
+    }
+}
+
 /// 一張卡這次執行用的技能：副本資料夾（`--add-dir`）與提示詞附註。被丟掉時副本一併刪除。
 #[derive(Debug, Default)]
 pub struct SkillCtx {
@@ -203,6 +217,32 @@ impl SkillCtx {
                 ctx.run_root.get_or_insert_with(|| run.join("skills"));
             }
         }
+        ctx
+    }
+
+    /// server 自己處理題目（`auto_process`）用：依專案設定的預設資料庫連線註冊 MCP。
+    /// 設定的連線都不存在、沒設連線、或 MCP 端點沒啟動時回「沒裝技能」，題目照常處理。
+    /// 題目不開放 `ask_human`（沒有人在等）。
+    pub async fn for_intake(st: &Arc<AppState>, item: &aiterm_intake_core::store::IntakeItem, cfg: &aiterm_intake_core::config::Config) -> Self {
+        let mut connections = Vec::new();
+        for id in &cfg.db_conns {
+            if matches!(bs::get_db_conn(&st.pools.intake, id).await, Ok(Some(_))) {
+                connections.push(id.clone());
+            }
+        }
+        if connections.is_empty() {
+            return Self::none();
+        }
+        let skill = aiterm_db::skill::DbSkill { connections, mode: intake_db_mode(&cfg.db_mode, item.sender_level == "internal") };
+        let run = st.data_dir.join("run").join(&item.id);
+        let mctx = crate::dbmcp::McpCtx { card_id: item.id.clone(), agent_id: None, project_id: item.project_id.clone(), skill: Some(skill.clone()), systems: Vec::new() };
+        let Some(guard) = crate::dbmcp::register(st, mctx, &run) else { return Self::none() };
+        let mut ctx = Self::none();
+        ctx.note.push_str(&crate::dbmcp::prompt_note(st, &skill).await);
+        ctx.has_db = true;
+        ctx.db = Some(guard);
+        // 結束時把 `run/<題目 id>` 一併清掉（裡面有 MCP 設定檔）。
+        ctx.run_root = Some(run.join("skills"));
         ctx
     }
 
@@ -287,6 +327,17 @@ mod tests {
         let pools = db::open(dir.path()).await.unwrap();
         let secrets = Arc::new(FileSecrets::open(dir.path()).unwrap());
         (AppState::new(pools, secrets, "fp".into(), dir.path().to_path_buf()), dir)
+    }
+
+    #[test]
+    fn external_askers_are_always_read_only_whatever_the_project_allows() {
+        use aiterm_db::skill::DbMode::*;
+        assert_eq!(intake_db_mode("write", false), Read);
+        assert_eq!(intake_db_mode("approve", false), Read);
+        assert_eq!(intake_db_mode("write", true), Write);
+        assert_eq!(intake_db_mode("approve", true), Approve);
+        assert_eq!(intake_db_mode("read", true), Read);
+        assert_eq!(intake_db_mode("root", true), Read, "看不懂的值要當最嚴格的");
     }
 
     fn files(skill_md: &str) -> Vec<(String, Vec<u8>)> {

@@ -522,3 +522,81 @@ async fn a_new_item_wakes_the_runner_at_once_instead_of_waiting_for_the_ten_seco
     let done = got.expect("4 秒內就該處理完；沒被喚醒的話要等下一輪 10 秒掃描");
     assert_eq!(done.status, store::DRAFT);
 }
+
+// ── 專案預設資料庫連線：server 自己處理的題目也能用分享上來的連線 ──
+
+async fn share_sqlite_conn(r: &Rig, name: &str) -> String {
+    aiterm_intake_core::board_store::upsert_db_conn(
+        &r.srv.state().pools.intake,
+        aiterm_intake_core::board_store::NewDbConn { name, db_type: "sqlite", host: ":memory:", port: 0, database: "", username: "", default_schema: None, created_by: "test" },
+    )
+    .await
+    .unwrap()
+    .id
+}
+
+async fn set_db(r: &Rig, conns: Vec<String>, mode: &str, verify: &str) {
+    let cfg = Config { enabled: true, auto_process: true, verify_command: verify.into(), db_conns: conns, db_mode: mode.into(), ..Config::default() };
+    r.admin.request(Method::PUT, &format!("/v1/projects/{}/config", r.pid), Some(json!({"config": cfg, "telegram_default": false}))).await.unwrap();
+    runner::stop(r.srv.state());
+}
+
+/// 假 claude 在執行當下把收到的 `--mcp-config` 檔案複製到自己的資料夾（執行結束後這個檔會被清掉）。
+const COPY_MCP: &str = "prev=''; for a in \"$@\"; do if [ \"$prev\" = \"--mcp-config\" ]; then cp \"$a\" \"$(dirname \"$0\")/mcp.json\"; fi; prev=\"$a\"; done";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_projects_default_connections_are_attached_to_a_read_only_item_and_revoked_afterwards() {
+    let fake = Fake::new(COPY_MCP, "好");
+    let r = rig(&fake, true, "").await;
+    let c1 = share_sqlite_conn(&r, "銷售庫").await;
+    let c2 = share_sqlite_conn(&r, "庫存庫").await;
+    set_db(&r, vec![c1, c2], "read", "").await;
+    let it = r.item("上月銷售前五名", "line", Level::Internal).await;
+    assert_eq!(runner::tick_once(r.srv.state()).await, 1);
+    let done = r.settle(&it.id).await;
+    assert_eq!(done.status, store::DRAFT, "{:?}", done.error);
+
+    let allowed = fake.arg_after("--allowedTools");
+    assert!(allowed.starts_with("Read,Grep,Glob") && allowed.split(',').any(|t| t == "mcp__aiterm-db"), "{allowed}");
+    assert!(!allowed.contains("ask"), "問題處理沒有人在等，不能開 ask_human：{allowed}");
+    assert!(fake.args().contains(&"--strict-mcp-config".to_string()));
+    let mcp = fake.read("mcp.json");
+    assert!(mcp.contains("aiterm-db") && mcp.contains("127.0.0.1"), "{mcp}");
+    let prompt = fake.read("prompt.txt");
+    assert!(prompt.contains("銷售庫") && prompt.contains("庫存庫"), "提示詞要列出可用的連線：{prompt}");
+    assert!(!r.srv.dir.path().join("run").join(&it.id).exists(), "結束後 MCP 設定與暫存要清掉（token 作廢）");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_selected_connections_or_when_they_no_longer_exist_nothing_is_attached() {
+    let fake = Fake::new("", "好");
+    let r = rig(&fake, true, "").await;
+    let it = r.item("沒選連線", "line", Level::Internal).await;
+    runner::tick_once(r.srv.state()).await;
+    r.settle(&it.id).await;
+    assert_eq!(fake.arg_after("--allowedTools"), "Read,Grep,Glob");
+    assert!(!fake.args().contains(&"--mcp-config".to_string()), "預設不帶任何資料庫");
+
+    set_db(&r, vec!["不存在的連線".into()], "read", "").await;
+    let it2 = r.item("連線被刪了", "line", Level::Internal).await;
+    runner::tick_once(r.srv.state()).await;
+    let d = r.settle(&it2.id).await;
+    assert_eq!(d.status, store::DRAFT, "連線不存在不能讓題目失敗：{:?}", d.error);
+    assert_eq!(fake.arg_after("--allowedTools"), "Read,Grep,Glob");
+    assert!(!fake.args().contains(&"--mcp-config".to_string()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_code_change_item_gets_the_connections_too_and_keeps_its_edit_tools() {
+    let fake = Fake::new(&format!("{COPY_MCP}\necho changed > app.txt"), "已修好");
+    let r = rig(&fake, true, "true").await;
+    let c = share_sqlite_conn(&r, "銷售庫").await;
+    set_db(&r, vec![c], "read", "true").await;
+    let it = edit_item(&r).await;
+    runner::tick_once(r.srv.state()).await;
+    let done = r.settle(&it.id).await;
+    assert_eq!((done.status.as_str(), done.merge_state.as_deref()), (store::DRAFT, Some("pending")), "{:?}", done.error);
+    let allowed = fake.arg_after("--allowedTools");
+    assert!(allowed.contains("Edit") && allowed.contains("Bash(true)") && allowed.split(',').any(|t| t == "mcp__aiterm-db"), "{allowed}");
+    assert!(fake.read("mcp.json").contains("aiterm-db"));
+}

@@ -552,13 +552,17 @@ async fn process_inner(st: &Arc<AppState>, item: &IntakeItem) -> Result<Done, St
         extra.push(dir.to_string_lossy().to_string());
     }
     let history = aiterm_intake_core::thread_ctx::build(&st.pools.intake, item, &cfg).await;
-    let prompt = format!("{}{}{history}", dispatcher::build_prompt(item, &attachments, matches!(mode, Mode::ReadOnly)), dispatcher::refs_note(&refs));
+    // 專案預設的資料庫連線（沒設就是沒有）；題目處理完這個值被丟掉，MCP token 跟著作廢。
+    let skills = crate::skills::SkillCtx::for_intake(st, item, &cfg).await;
+    let mut attach = skills.attach();
+    attach.dirs.extend(extra.iter().cloned());
+    let prompt = format!("{}{}{history}{}", dispatcher::build_prompt(item, &attachments, matches!(mode, Mode::ReadOnly)), dispatcher::refs_note(&refs), skills.note());
 
     match mode {
         // 驗收只由編排（`verifier::run_verify`）使用，問題收集的題目不會走到這裡。
         Mode::Verify { .. } => Err("內部錯誤：題目不應該用驗收模式處理".to_string()),
         Mode::ReadOnly => {
-            let text = exec_claude(&settings, &work_dir, &mode, &extra, &prompt).await?;
+            let text = exec_claude_attached(&settings, &work_dir, &mode, &attach, &prompt, None, &SessionUse::None).await?.text;
             Ok(Done { reply: aiterm_intake_core::filter::redact(&text), verification: None, branch: None, work_dir: None })
         }
         Mode::Edit { .. } => {
@@ -567,7 +571,7 @@ async fn process_inner(st: &Arc<AppState>, item: &IntakeItem) -> Result<Done, St
             std::fs::create_dir_all(wt.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
             git(&work_dir, &["rev-parse", "--verify", "HEAD"]).await.map_err(|_| "工作資料夾不是有提交紀錄的 git 專案，無法開隔離的 worktree".to_string())?;
             git(&work_dir, &["worktree", "add", "-b", &branch, &wt.to_string_lossy(), "HEAD"]).await?;
-            let result = edit_in_worktree(st, item, &settings, &cfg, &mode, &wt, &extra, &prompt).await;
+            let result = edit_in_worktree(st, item, &settings, &cfg, &mode, &wt, &attach, &prompt).await;
             match result {
                 Ok((reply, report, changed)) => {
                     let verification = Some((aiterm_intake_core::filter::redact(&report.text()), report.passed()));
@@ -589,9 +593,9 @@ async fn process_inner(st: &Arc<AppState>, item: &IntakeItem) -> Result<Done, St
 }
 
 /// 在 worktree 裡跑 Claude Code、驗證、commit；回傳（回答、驗證報告、是否有改動）。
-async fn edit_in_worktree(_st: &AppState, item: &IntakeItem, s: &RunnerSettings, cfg: &config::Config, mode: &Mode, wt: &Path, extra: &[String], prompt: &str) -> Result<(String, verify::Report, bool), String> {
+async fn edit_in_worktree(_st: &AppState, item: &IntakeItem, s: &RunnerSettings, cfg: &config::Config, mode: &Mode, wt: &Path, attach: &Attach, prompt: &str) -> Result<(String, verify::Report, bool), String> {
     let base = verify::snapshot(wt).await;
-    let text = exec_claude(s, wt, mode, extra, prompt).await?;
+    let text = exec_claude_attached(s, wt, mode, attach, prompt, None, &SessionUse::None).await?.text;
     let report = verify::verify(wt, base.as_deref(), &cfg.verify_command, Duration::from_secs(cfg.verify_timeout_secs.clamp(1, 600))).await;
     let changed = !report.files.is_empty();
     if changed {

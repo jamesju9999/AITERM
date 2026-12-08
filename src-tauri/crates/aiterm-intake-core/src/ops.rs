@@ -75,6 +75,10 @@ pub async fn resolve_conflicts(pool: &SqlitePool, project_id: &str, cfg: &Config
 pub async fn set_config(pool: &SqlitePool, project_id: &str, config: Config, telegram_default: bool, projects: &[(String, String)]) -> Result<(), String> {
     let mut config = config;
     config.reference_folders = config.reference_folders.cleaned();
+    if !config::DB_MODES.contains(&config.db_mode.as_str()) {
+        return Err(format!("資料庫權限只能是 {}", config::DB_MODES.join("、")));
+    }
+    config.db_conns = config::clean_db_conns(&config.db_conns);
     resolve_conflicts(pool, project_id, &config, projects).await?;
     let mut global = config::load_global(pool).await;
     global.web_port = config.web_port;
@@ -155,6 +159,18 @@ mod tests {
         let p = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
         store::init_schema(&p).await.unwrap();
         p
+    }
+
+    #[tokio::test]
+    async fn db_settings_are_cleaned_saved_and_an_unknown_mode_is_refused() {
+        let p = pool().await;
+        let cfg = Config { db_conns: vec![" c1 ".into(), "c1".into(), "c2".into()], db_mode: "approve".into(), ..Config::default() };
+        set_config(&p, "p1", cfg, false, &[("p1".into(), "甲".into())]).await.unwrap();
+        let v = get_config(&p, "p1").await.config;
+        assert_eq!((v.db_conns, v.db_mode.as_str()), (vec!["c1".to_string(), "c2".to_string()], "approve"));
+        let bad = Config { db_mode: "root".into(), ..Config::default() };
+        let err = set_config(&p, "p1", bad, false, &[("p1".into(), "甲".into())]).await.unwrap_err();
+        assert!(err.contains("read") && err.contains("approve") && err.contains("write"), "{err}");
     }
 
     #[tokio::test]

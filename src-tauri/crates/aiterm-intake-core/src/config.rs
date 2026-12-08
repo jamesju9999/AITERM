@@ -92,6 +92,18 @@ pub fn clean_paths(paths: &[String]) -> Vec<String> {
     out
 }
 
+/// `db_mode` 允許的值。
+pub const DB_MODES: [&str; 3] = ["read", "approve", "write"];
+/// 一個專案最多選幾個資料庫連線。
+pub const MAX_DB_CONNS: usize = 20;
+
+/// 連線 id 清單：去空白、去重、最多 `MAX_DB_CONNS` 個。
+pub fn clean_db_conns(ids: &[String]) -> Vec<String> {
+    let mut v = clean_paths(ids);
+    v.truncate(MAX_DB_CONNS);
+    v
+}
+
 impl RefFolders {
     pub fn cleaned(&self) -> Self {
         Self { shared: clean_paths(&self.shared), internal: clean_paths(&self.internal) }
@@ -142,6 +154,11 @@ pub struct Config {
     pub verify_timeout_secs: u64,
     /// 連到 server 時：由 server 自己用 Claude Code 處理這個專案的題目（預設關）。桌面版本機派送不用這個。
     pub auto_process: bool,
+    /// server 自己處理題目時，Claude 可以用的資料庫連線（server 上已分享的連線 id，可多個）。空＝不帶入。
+    pub db_conns: Vec<String>,
+    /// 這些連線的權限：`read`（只能查）、`approve`（寫入等管理員核准）、`write`（寫入直接放行）。
+    /// 外部提問者的題目不管設什麼都當 `read`。
+    pub db_mode: String,
     /// 是否接收 Telegram 來的問題（需先在設定裡設好機器人）。
     pub telegram_enabled: bool,
     /// 是否接收 LINE 來的問題（需先設好官方帳號的憑證，並讓 LINE 連得到本機 webhook）。
@@ -222,6 +239,8 @@ impl Default for Config {
             verify_command: String::new(),
             verify_timeout_secs: 600,
             auto_process: false,
+            db_conns: Vec::new(),
+            db_mode: "read".into(),
             telegram_enabled: false,
             line_enabled: false,
             line_channel: String::new(),
@@ -407,6 +426,23 @@ mod tests {
 
     fn c(mode: MatchMode, alias: &str, tag: &str) -> Config {
         Config { enabled: true, account_id: "acc".into(), mode, alias: alias.into(), tag: tag.into(), ..Config::default() }
+    }
+
+    #[test]
+    fn db_defaults_are_off_and_read_only_and_old_configs_still_load() {
+        let c = Config::default();
+        assert!(c.db_conns.is_empty());
+        assert_eq!(c.db_mode, "read");
+        let old: Config = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        assert!(old.db_conns.is_empty() && old.db_mode == "read", "舊設定檔缺這兩個欄位時要用預設，不能變成別的值");
+    }
+
+    #[test]
+    fn clean_db_conns_trims_dedupes_and_caps() {
+        let ids: Vec<String> = [" a ", "b", "a", "", "  "].iter().map(|x| x.to_string()).collect();
+        assert_eq!(clean_db_conns(&ids), ["a", "b"]);
+        let many: Vec<String> = (0..50).map(|i| format!("c{i}")).collect();
+        assert_eq!(clean_db_conns(&many).len(), MAX_DB_CONNS);
     }
 
     #[test]
