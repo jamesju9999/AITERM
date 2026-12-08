@@ -138,6 +138,10 @@ async fn handle(st: &LineState, ch: &ChannelRuntime, cands: &[Candidate], parsed
                 if !line_source::is_whitelisted(&st.pool, cands, &key).await? {
                     // 白名單外的群組：只記編號與名稱供使用者加入，不存任何訊息。
                     note_unknown(st, ch, chat, "group", now).await?;
+                    // 有 @ 機器人的才暫存（群組量大，其餘不留）；之後群組加入白名單時補開。
+                    if ev.mentioned {
+                        hold_line(st, ch, &key, chat, &ev, now).await;
+                    }
                     changed = true; // 設定頁的「未加入」清單要跟著更新
                     continue;
                 }
@@ -156,6 +160,10 @@ async fn handle(st: &LineState, ch: &ChannelRuntime, cands: &[Candidate], parsed
                 let r = line_source::route_with_files(&st.pool, cands, &ev.user_id, &ev.message_id, &text, global.line_skip_chitchat, &st.attach_root, files).await?;
                 if r == Ingested::Dropped("not_allowed") {
                     note_unknown(st, ch, &ev.user_id, "user", now).await?;
+                    // 圖片／檔案不暫存（內容不留）；文字留著，使用者之後被加進白名單時補開。
+                    if ev.media.is_none() {
+                        hold_line(st, ch, &line_source::sender_key(&ev.user_id), "", &ev, now).await;
+                    }
                     changed = true;
                 } else {
                     token_chat = Some(line_source::sender_key(&ev.user_id));
@@ -231,6 +239,19 @@ async fn media_item(st: &LineState, ch: &ChannelRuntime, cands: &[Candidate], us
 }
 
 /// 記下一個還沒加入白名單的來源（名稱取得失敗就只記編號）。
+/// 白名單外的 LINE 文字訊息先暫存（失敗只記日誌，不影響原流程）。名稱只用已知的快取，不為暫存多打 LINE API。
+async fn hold_line(st: &LineState, ch: &ChannelRuntime, address: &str, chat: &str, ev: &line_source::Incoming, now: i64) {
+    let name = line_store::get_name(&st.pool, &ev.user_id).await.ok().flatten().unwrap_or_default();
+    let h = crate::held::Held {
+        source: "line".into(), address: address.to_string(), channel: ch.id.clone(),
+        message_id: ev.message_id.clone(), name, text: ev.text.clone(), chat: chat.to_string(), user_id: ev.user_id.clone(),
+        mentioned: ev.mentioned, conv: None, received_at: if ev.ts > 0 { ev.ts } else { now },
+    };
+    if let Err(e) = crate::held::hold(&st.pool, &h).await {
+        log::warn!("intake: 暫存白名單外的 LINE 訊息失敗：{e}");
+    }
+}
+
 async fn note_unknown(st: &LineState, ch: &ChannelRuntime, id: &str, kind: &str, now: i64) -> Result<(), sqlx::Error> {
     let id = id.to_lowercase();
     let name = if kind == "group" { chat_name(st, ch, &id).await } else { user_profile_name(st, ch, &id).await };
@@ -588,6 +609,25 @@ mod tests {
         let join = format!(r#"{{"events":[{{"type":"join","source":{{"type":"group","groupId":"{GROUP}"}}}}]}}"#);
         assert_eq!(signed(&r, &join).await, StatusCode::OK);
         assert_eq!(line_store::list_unknown(&pool).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stranger_texts_are_held_but_unmentioned_group_chatter_is_not() {
+        let (r, pool, _) = app().await;
+        // 一對一：陌生人（不在白名單）的文字被暫存。
+        let dm = r#"{"events":[{"type":"message","source":{"type":"user","userId":"U99999999999999999999999999999999"},"message":{"type":"text","id":"d1","text":"我想問帳單"}}]}"#;
+        assert_eq!(signed(&r, dm).await, StatusCode::OK);
+        let held = crate::held::take(&pool, "line:u99999999999999999999999999999999").await.unwrap();
+        assert_eq!((held.len(), held[0].1.text.as_str(), held[0].1.chat.as_str(), held[0].1.source.as_str()), (1, "我想問帳單", "", "line"));
+        // 群組：沒 @ 不暫存，有 @ 才暫存。
+        signed(&r, &group_text("g1", "閒聊一下", false)).await;
+        assert_eq!(crate::held::count_for(&pool, &gkey()).await.unwrap(), 0, "沒 @ 的群組訊息不暫存");
+        signed(&r, &group_text("g2", "@AI 請幫忙", true)).await;
+        let held = crate::held::take(&pool, &gkey()).await.unwrap();
+        assert_eq!((held.len(), held[0].1.mentioned, held[0].1.chat.to_lowercase()), (1, true, GROUP.to_lowercase()));
+        // 白名單內的使用者不暫存。
+        signed(&r, &text_event("w1", "電腦壞了")).await;
+        assert_eq!(crate::held::count_for(&pool, &format!("line:{}", UID.to_lowercase())).await.unwrap(), 0);
     }
 
     #[tokio::test]

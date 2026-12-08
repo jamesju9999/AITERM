@@ -298,6 +298,16 @@ pub async fn route_with_files(pool: &SqlitePool, cands: &[Candidate], m: &TeamsI
             let pid = if enabled.len() == 1 { enabled[0].id.as_str() } else { "" };
             store::bump_dropped(pool, pid, "not_allowed").await?;
             teams_store::note_unknown(pool, &key, &m.sender_name, text, now).await?;
+            // 先留著：之後這個人被加進白名單時，把這些訊息補開成項目（暫存失敗不影響原流程）。
+            let h = crate::held::Held {
+                source: "teams".into(), address: key.clone(), channel: String::new(),
+                message_id: format!("teams:{}:{}", m.conv.conversation_id, m.activity_id),
+                name: m.sender_name.clone(), text: text.to_string(), chat: String::new(), user_id: String::new(),
+                mentioned: false, conv: Some(m.conv.clone()), received_at: now,
+            };
+            if let Err(e) = crate::held::hold(pool, &h).await {
+                log::warn!("intake: 暫存白名單外的 Teams 訊息失敗：{e}");
+            }
             Ok(Ingested::Dropped("not_allowed"))
         }
         [(c, level)] => {
@@ -405,6 +415,20 @@ mod tests {
         assert_eq!(u.len(), 1);
         assert_eq!((u[0].address.as_str(), u[0].name.as_str(), u[0].last_at), (format!("teams:{AAD}").as_str(), "王小明", NOW));
         assert_eq!(store::dropped_counts(&p, "p1").await.unwrap(), vec![("not_allowed".to_string(), 1)]);
+    }
+
+    #[tokio::test]
+    async fn a_stranger_message_is_held_with_its_reply_address_and_an_allowed_one_is_not() {
+        let p = pool().await;
+        let m = msg("a1", TeamsKind::Channel);
+        assert_eq!(go(&p, &[cand("p1", true)], &m).await, Ingested::Dropped("not_allowed"));
+        let key = format!("teams:{}", AAD.to_lowercase());
+        let held = crate::held::take(&p, &key).await.unwrap();
+        assert_eq!(held.len(), 1, "陌生人的訊息被暫存");
+        assert_eq!((held[0].1.text.as_str(), held[0].1.name.as_str(), held[0].1.conv.clone()), (m.text.trim(), "王小明", Some(m.conv.clone())));
+        allow(&p, "p1", Level::Internal).await;
+        go(&p, &[cand("p1", true)], &msg("a2", TeamsKind::Channel)).await;
+        assert_eq!(crate::held::count_for(&p, &key).await.unwrap(), 1, "白名單內的訊息不暫存");
     }
 
     #[tokio::test]
