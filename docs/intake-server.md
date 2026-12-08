@@ -84,6 +84,8 @@ Server 可以自己用 Claude Code 處理題目（不必等成員領取）。結
 - **唯讀（預設）**：Claude Code 只拿到讀檔與搜尋工具，明確禁用改檔案、執行指令與網路。以下一律唯讀：外部客戶的題目、管道設成「只診斷」、提問類題目、沒標種類又無法分類的題目。參考資料夾（server 上的路徑）會開放給它讀。
 - **可改檔案（需管理員核准）**：只對內部、管道設成「可改檔案」、種類是「要改程式」的題目。Claude Code 在隔離的 git worktree 與專屬分支（`intake/…`）裡改，除了讀寫檔案，只多開放專案設定的「驗證指令」這一個指令；做完 commit、跑驗證，題目詳情會顯示「server 自動處理的改動」與驗證報告。**永不自動合併**：管理員按「核准並合併」才會以 `--no-ff` 合併進專案目前的分支（衝突時會還原、什麼都不改並回報，可以處理後再試）；按「駁回」就刪除分支。核准之前專案本身不會被改。
 
+**資料庫（server 0.13.0 起）**：專案設定頁「由 server 自動處理」開啟後，會多出「資料庫連線」與「資料庫權限」。勾選 server 上已分享的連線（可多個，見「Server 資料庫技能」），server 處理這個專案的題目時就會把 `db_list_connections`、`db_query` 等工具交給 Claude Code；不勾就完全不帶。權限三選一：只能查詢（預設）、寫入要管理員核准、寫入直接放行。**外部提問者的題目不管選哪個權限都只能查詢**（外部內容可能含提示詞注入，不能讓外人的一句話觸發寫入）；內部提問者才套用你選的權限。需要核准的寫入會出現在待核准清單，與 Agent 的資料庫技能同一套流程、最久等 24 小時。被勾選的連線後來刪除了，題目照常處理，只是少那個連線。
+
 **Windows**：Claude Code 的執行檔要填完整路徑（例如 `C:\\Users\\…\\claude.exe`），server 不會自己找 `.cmd` 外殼。
 
 **限制與安全**：同時處理題數、每題逾時（上限 800 秒）、回合上限都可在卡片調整；逾時會終止 Claude Code；傳給它的環境變數只有必要的幾個；回覆與驗證報告先去敏。沒有串流顯示處理過程，只看得到最終結果。已用真實 Claude Code 驗證：唯讀問答讀得到專案檔案；改檔案題在隔離分支改完、驗證通過，核准後合併。
@@ -180,7 +182,9 @@ Server 可以自己用 Claude Code 處理題目（不必等成員領取）。結
 1. 管理員在共用專案的畫布，把「資料庫」技能拖到 Agent 上。對話框會列出 server 上已分享的連線。
 2. 管理員按「分享本機連線到 server」，把這台電腦上設定好的連線送上去：帳號密碼由 server 加密保存（跟 AI 金鑰同一套），不會交給 Agent，成員也看不到主機與帳號。分享後可以按「測試」讓 server 實際連一次。
 3. 勾選這位 Agent 能用的連線、選權限：**唯讀**、**寫入每次核准**、**可寫入直接放行**。下一張卡開始生效。
-4. 支援 **PostgreSQL、MySQL、SQLite**。SQL Server、ODBC、DB2 只能在桌面版用，分享時會明講不支援。SQLite 的檔案路徑是 **server 主機上的路徑**。
+4. 支援 **PostgreSQL、MySQL、SQLite、SQL Server、DB2**（0.13.0 起；ODBC 只能在桌面版，分享時會明講不支援）。SQLite 的檔案路徑是 **server 主機上的路徑**。
+5. **DB2 需要 Java sidecar**：DB2 是透過 `db2sidecar.jar`（JDBC）連的。把 sidecar 資料夾放到 server 資料目錄下的 `db2-sidecar/`（或用環境變數 `AITERM_DB2_SIDECAR_DIR` 指定別的資料夾，改完要重新啟動 server）。資料夾裡要有 `db2sidecar.jar`；可以再附 `jre/`（有附就用它），沒附就用 server 主機 PATH 上的 `java`。sidecar 資料夾可以在 AITerm 原始碼用 `scripts/setup-db2-linux.sh`（或 mac／win 版）建出來。分享 DB2 連線後按「測試」，缺 sidecar 時會直接告訴你缺什麼、要放哪裡。
+6. SQL Server 的連線**不加密**（跟桌面版一樣），請只在內網使用；唯讀判定另外擋 `OPENROWSET`、`OPENQUERY`、`OPENDATASOURCE`、`WAITFOR`、`DBCC` 與鎖定提示（`UPDLOCK` 等）。
 
 **權限（在 server 這邊擋，不靠提示詞）**
 - 唯讀查詢（SELECT／WITH／SHOW／DESCRIBE／EXPLAIN，一次一句）一律可以。寧可錯擋：被擋下的只會讓 Agent 收到訊息改寫。

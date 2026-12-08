@@ -3,6 +3,17 @@
 `aiterm-intake-server` 的更新項目，發版時由 `.github/workflows/release-intake-server.yml`
 放進 GitHub Release。寫給使用者看，只寫實際驗證過的行為。
 
+## v0.13.0
+
+**server 自己處理的題目可以查資料庫；server 新增支援 SQL Server 與 DB2**
+
+- **專案可以預設資料庫連線。** 專案設定開啟「由 server 自動處理」後，可以勾選 server 上已分享的連線（可多個）與權限（只能查詢／寫入要管理員核准／寫入直接放行）。之前只有看板與 Agent 協作的 Agent 設了資料庫技能才查得到，server 自己處理的題目查不到。預設不勾，升級後行為不變。
+- **外部提問者一律只能查詢。** 不管專案選哪個權限，外部來源的題目都只能查；內部提問者才套用選的權限。
+- **支援 SQL Server。** 可以分享、測試與查詢；連線不加密（與桌面版相同），請只在內網使用。唯讀判定另外擋 `OPENROWSET`、`OPENQUERY`、`OPENDATASOURCE`、`WAITFOR`、`DBCC` 與鎖定提示。
+- **支援 DB2，但要 server 上有 Java sidecar。** 把 `db2sidecar.jar` 放到資料目錄的 `db2-sidecar/`（或用環境變數 `AITERM_DB2_SIDECAR_DIR` 指定），沒附 `jre/` 就需要主機上有 Java。沒裝時按「測試」會說明缺什麼、放哪裡。細節見 `docs/intake-server.md`。
+- **要搭配桌面 v1.75.1 以上**才有專案設定的勾選畫面與 SQL Server／DB2 的分享。
+- **尚未實機驗證：** 只有自動化測試。SQL Server 只驗證了「連不上時回錯誤」與唯讀判定，沒有連過真的 SQL Server；DB2 用假的 JVM 驗證協定，沒有連過真的 DB2 與真的 `db2sidecar.jar`；專案預設連線用假的 Claude 驗證，沒用真實 Claude Code 測過。
+
 ## v0.12.4
 
 **LINE 一對一與 Teams 收到圖片、檔案時存成附件**
