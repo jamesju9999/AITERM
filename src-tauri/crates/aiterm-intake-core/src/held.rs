@@ -162,7 +162,7 @@ fn note(received_at: i64) -> String {
 /// 這個位址剛被加進 `project_id` 的白名單：把暫存的訊息依時間先後補開成那個專案的項目。
 /// 走既有的路由（規則、等級、去重、頻率限制全部照舊）；處理過的（不論開成或被擋）都從暫存刪除，
 /// 專案沒開該管道（`not_for_us`）的留著，等過期。只有資料庫錯誤才回 `Err`，呼叫端應只記日誌、不讓「加入白名單」失敗。
-pub async fn release(pool: &SqlitePool, project_id: &str, project_name: &str, address: &str, attach_root: &std::path::Path, now: i64) -> Result<Released, sqlx::Error> {
+pub async fn release(pool: &SqlitePool, project_id: &str, address: &str, attach_root: &std::path::Path, now: i64) -> Result<Released, sqlx::Error> {
     use crate::queue::Ingested;
     let rows = take(pool, address).await?;
     if rows.is_empty() {
@@ -170,7 +170,7 @@ pub async fn release(pool: &SqlitePool, project_id: &str, project_name: &str, ad
     }
     let cfg = crate::config::load(pool, project_id).await;
     let global = crate::config::load_global(pool).await;
-    let cand = [crate::telegram_source::Candidate { id: project_id.to_string(), name: project_name.to_string(), cfg }];
+    let cand = [crate::telegram_source::Candidate { id: project_id.to_string(), name: project_id.to_string(), cfg }];
     let mut out = Released::default();
     let mut done = Vec::new();
     for (id, h) in rows {
@@ -215,6 +215,17 @@ pub async fn release(pool: &SqlitePool, project_id: &str, project_name: &str, ad
     }
     delete(pool, &done).await?;
     Ok(out)
+}
+
+/// 宿主在「加入白名單」成功後呼叫：補開暫存訊息，錯誤只記日誌（不讓加入白名單失敗）。回傳開成項目的則數。
+pub async fn release_logged(pool: &SqlitePool, project_id: &str, address: &str, attach_root: &std::path::Path) -> usize {
+    match release(pool, project_id, &crate::rules::normalize(address), attach_root, chrono::Utc::now().timestamp()).await {
+        Ok(r) => r.opened,
+        Err(e) => {
+            log::warn!("intake: 補開暫存訊息失敗：{e}");
+            0
+        }
+    }
 }
 
 #[cfg(test)]
@@ -338,7 +349,7 @@ mod tests {
         hold(&p, &teams_held("teams:a", "2", 200, true)).await.unwrap();
         allow(&p, "p1", "teams:a").await;
         let d = tmp();
-        let r = release(&p, "p1", "專案一", "teams:a", d.path(), NOW).await.unwrap();
+        let r = release(&p, "p1", "teams:a", d.path(), NOW).await.unwrap();
         assert_eq!(r, Released { opened: 2, dropped: 0 });
         let items = crate::store::list_items(&p, "p1", None).await.unwrap();
         assert_eq!(items.len(), 2);
@@ -362,7 +373,7 @@ mod tests {
         hold(&p, &h).await.unwrap();
         allow(&p, "p1", addr).await;
         let d = tmp();
-        assert_eq!(release(&p, "p1", "專案一", addr, d.path(), NOW).await.unwrap(), Released { opened: 1, dropped: 0 });
+        assert_eq!(release(&p, "p1", addr, d.path(), NOW).await.unwrap(), Released { opened: 1, dropped: 0 });
         let items = crate::store::list_items(&p, "p1", None).await.unwrap();
         assert_eq!((items.len(), items[0].source.as_str()), (1, "line"));
         assert!(items[0].body.contains("我想問帳單") && items[0].body.contains("補收"));
@@ -382,7 +393,7 @@ mod tests {
         hold(&p, &h).await.unwrap();
         allow(&p, "p1", addr).await;
         let d = tmp();
-        assert_eq!(release(&p, "p1", "專案一", addr, d.path(), NOW).await.unwrap().opened, 1);
+        assert_eq!(release(&p, "p1", addr, d.path(), NOW).await.unwrap().opened, 1);
         assert_eq!(crate::store::list_items(&p, "p1", None).await.unwrap().len(), 1);
     }
 
@@ -400,7 +411,7 @@ mod tests {
         };
         crate::teams_server::route(&p, &[crate::telegram_source::Candidate { id: "p1".into(), name: "p1".into(), cfg: crate::config::load(&p, "p1").await }], &m, d.path(), NOW).await.unwrap();
         hold(&p, &h).await.unwrap();
-        let r = release(&p, "p1", "專案一", "teams:a", d.path(), NOW).await.unwrap();
+        let r = release(&p, "p1", "teams:a", d.path(), NOW).await.unwrap();
         assert_eq!(r, Released { opened: 0, dropped: 1 });
         assert_eq!(crate::store::list_items(&p, "p1", None).await.unwrap().len(), 1, "沒有重複開題");
         assert_eq!(count_for(&p, "teams:a").await.unwrap(), 0);
@@ -418,7 +429,7 @@ mod tests {
         hold(&p, &teams_held("teams:a", "2", 200, true)).await.unwrap();
         allow(&p, "p1", "teams:a").await;
         let d = tmp();
-        let r = release(&p, "p1", "專案一", "teams:a", d.path(), NOW).await.unwrap();
+        let r = release(&p, "p1", "teams:a", d.path(), NOW).await.unwrap();
         assert_eq!((r.opened, r.dropped), (1, 1));
         assert_eq!(count_for(&p, "teams:a").await.unwrap(), 0);
     }
@@ -429,7 +440,7 @@ mod tests {
         hold(&p, &teams_held("teams:a", "1", 100, true)).await.unwrap();
         allow(&p, "p1", "teams:a").await; // teams_enabled 預設為關
         let d = tmp();
-        assert_eq!(release(&p, "p1", "專案一", "teams:a", d.path(), NOW).await.unwrap(), Released::default());
+        assert_eq!(release(&p, "p1", "teams:a", d.path(), NOW).await.unwrap(), Released::default());
         assert_eq!(count_for(&p, "teams:a").await.unwrap(), 1, "沒開 Teams 的專案不動它，等過期");
         assert!(crate::store::list_items(&p, "p1", None).await.unwrap().is_empty());
     }
@@ -438,6 +449,6 @@ mod tests {
     async fn releasing_with_nothing_held_is_a_quiet_no_op() {
         let p = pool().await;
         let d = tmp();
-        assert_eq!(release(&p, "p1", "專案一", "teams:nobody", d.path(), NOW).await.unwrap(), Released::default());
+        assert_eq!(release(&p, "p1", "teams:nobody", d.path(), NOW).await.unwrap(), Released::default());
     }
 }

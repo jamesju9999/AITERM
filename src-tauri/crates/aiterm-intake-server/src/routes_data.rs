@@ -162,6 +162,11 @@ async fn upsert_sender(State(st): St, Admin(me): Admin, Path(pid): Path<String>,
         return bad(&e);
     }
     crate::audit::record(&st.pools.server, &me.name, "sender.upsert", &addr).await;
+    // 這個人之前傳過、被暫存的訊息，現在補開成項目。
+    let opened = aiterm_intake_core::held::release_logged(&st.pools.intake, &pid, &addr, &st.data_dir.join("attachments")).await;
+    if opened > 0 {
+        crate::audit::record(&st.pools.server, &me.name, "sender.release", &format!("{addr}（補開 {opened} 則）")).await;
+    }
     st.events.changed();
     StatusCode::NO_CONTENT.into_response()
 }

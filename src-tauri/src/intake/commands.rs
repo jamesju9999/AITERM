@@ -164,9 +164,15 @@ pub async fn intake_senders(db: State<'_, IntakeDb>, project_id: String, rs: Sta
 }
 
 #[tauri::command]
-pub async fn intake_upsert_sender(db: State<'_, IntakeDb>, project_id: String, sender: SenderDto, rs: State<'_, Arc<RemoteState>>) -> Result<(), String> {
+pub async fn intake_upsert_sender(app: AppHandle, db: State<'_, IntakeDb>, project_id: String, sender: SenderDto, rs: State<'_, Arc<RemoteState>>) -> Result<(), String> {
     remote_or!(rs, api => super::remote::upsert_sender(&api, &project_id, &sender));
-    aiterm_intake_core::ops::upsert_sender(&db.pool, &project_id, sender).await
+    let address = sender.address.clone();
+    aiterm_intake_core::ops::upsert_sender(&db.pool, &project_id, sender).await?;
+    // 這個人之前傳過、被暫存的訊息，現在補開成項目（連到 server 時由 server 做，不會走到這裡）。
+    if aiterm_intake_core::held::release_logged(&db.pool, &project_id, &address, &super::attach::root()).await > 0 {
+        changed(&app);
+    }
+    Ok(())
 }
 
 /// 設定（或清除）白名單項目的備註名稱。

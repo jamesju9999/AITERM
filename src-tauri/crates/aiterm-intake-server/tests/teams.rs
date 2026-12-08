@@ -248,6 +248,23 @@ async fn strangers_are_listed_for_review_and_only_admins_manage_credentials() {
     assert!(member.teams_unknown().await.unwrap().is_empty());
 }
 
+/// 陌生人先傳了訊息被擋下；管理員之後把他加進白名單，那則訊息就補開成項目（不必請對方重傳）。
+#[tokio::test]
+async fn a_stranger_s_earlier_message_opens_an_item_once_an_admin_allows_them() {
+    let f = teams_server("internal").await;
+    let svc = f.ms.uri();
+    assert_eq!(post_teams(f.port, Some(&bearer(KEY_A, &svc)), &activity("m1", "stranger-9", &svc)).await, 200);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let member = f.srv.paired("小明", Role::Member).await;
+    assert!(member.get::<Vec<IntakeItem>>(&format!("/v1/projects/{}/items", f.pid)).await.unwrap().is_empty(), "加入之前不開題");
+    assert!(member.request(Method::PUT, &format!("/v1/projects/{}/senders", f.pid), Some(json!({"address": "teams:stranger-9", "level": "external", "skip_auth": false, "label": ""}))).await.is_err(), "成員不能加白名單");
+    f.admin.request(Method::PUT, &format!("/v1/projects/{}/senders", f.pid), Some(json!({"address": "teams:stranger-9", "level": "external", "skip_auth": false, "label": ""}))).await.unwrap();
+    let items = wait_items(&member, &f.pid, 1).await;
+    assert_eq!(items.len(), 1);
+    assert_eq!((items[0].sender.as_str(), items[0].source.as_str()), ("teams:stranger-9", "teams"));
+    assert!(items[0].body.contains("VPN 連不上") && items[0].body.contains("補收"), "{}", items[0].body);
+}
+
 #[tokio::test]
 async fn the_install_package_can_be_downloaded_by_members() {
     let f = teams_server("internal").await;
