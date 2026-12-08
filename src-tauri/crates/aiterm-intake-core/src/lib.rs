@@ -8,6 +8,7 @@ pub mod refs;
 pub mod line_text;
 pub mod config;
 pub mod held;
+pub mod sender_io;
 pub mod queue;
 pub mod line_store;
 pub mod line_channels;
