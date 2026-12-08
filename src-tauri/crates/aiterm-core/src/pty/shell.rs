@@ -155,23 +155,25 @@ Set-PSReadLineKeyHandler -Chord Enter -ScriptBlock {
 }
 
 # ── AITerm: Claude subagent 協作側欄 ──
-# 使用者自己已有 claude 函式／別名就不覆蓋；沒有 AITERM_CLAUDE_SETTINGS 時原樣轉交。
-if ($env:AITERM_CLAUDE_SETTINGS -and -not (Get-Command claude -CommandType Function,Alias -ErrorAction SilentlyContinue)) {
+# 使用者自己已有 claude 函式／別名就不覆蓋；沒有 AITERM_CLAUDE_SETTINGS／AITERM_CLAUDE_MCP 時原樣轉交。
+if (($env:AITERM_CLAUDE_SETTINGS -or $env:AITERM_CLAUDE_MCP) -and -not (Get-Command claude -CommandType Function,Alias -ErrorAction SilentlyContinue)) {
     function global:claude {
         $real = Get-Command claude -CommandType Application,ExternalScript -ErrorAction SilentlyContinue | Select-Object -First 1
         if (-not $real) { Write-Error "claude: command not found"; return }
         $hasSettings = $false
+        $hasMcp = $false
         foreach ($a in $args) {
             if ($a -is [string] -and ($a -eq '--settings' -or $a -like '--settings=*')) { $hasSettings = $true }
+            if ($a -is [string] -and ($a -eq '--mcp-config' -or $a -like '--mcp-config=*')) { $hasMcp = $true }
         }
+        # 分頁登記給問題處理時才有 MCP 設定檔：檔案在才帶入。使用者自己帶了就不重複。
+        $extra = @()
+        if ($env:AITERM_CLAUDE_SETTINGS -and -not $hasSettings) { $extra += @('--settings', $env:AITERM_CLAUDE_SETTINGS) }
+        if ($env:AITERM_CLAUDE_MCP -and -not $hasMcp -and (Test-Path -LiteralPath $env:AITERM_CLAUDE_MCP -PathType Leaf)) { $extra += @('--mcp-config', $env:AITERM_CLAUDE_MCP) }
         # 啟動／結束各送一個標記（OSC 7771）：問題收集靠它確定這個分頁裡真的有 Claude Code 在跑。
         [Console]::Write("$([char]27)]7771;claude=1$([char]7)")
         try {
-            if ($hasSettings -or -not $env:AITERM_CLAUDE_SETTINGS) {
-                & $real.Source @args
-            } else {
-                & $real.Source --settings $env:AITERM_CLAUDE_SETTINGS @args
-            }
+            & $real.Source @extra @args
         } finally {
             [Console]::Write("$([char]27)]7771;claude=0$([char]7)")
         }
@@ -443,15 +445,15 @@ add-zsh-hook precmd __aiterm_precmd
 # 沒有 AITERM_CLAUDE_SETTINGS（例如 aiterm-host）時原樣轉交。
 if (( ! ${+aliases[claude]} )) && (( ! ${+functions[claude]} )); then
   function __aiterm_claude_run {
-    local a
-    if [[ -n "$AITERM_CLAUDE_SETTINGS" ]]; then
-      for a in "$@"; do
-        case "$a" in --settings|--settings=*) command claude "$@"; return;; esac
-      done
-      command claude --settings "$AITERM_CLAUDE_SETTINGS" "$@"
-    else
-      command claude "$@"
-    fi
+    # 補上 --settings（協作側欄）與 --mcp-config（分頁登記給問題處理時才有檔案）。使用者自己帶了就不重複。
+    local a __s=1 __m=1
+    local -a __x=()
+    for a in "$@"; do
+      case "$a" in --settings|--settings=*) __s=0;; --mcp-config|--mcp-config=*) __m=0;; esac
+    done
+    if [[ $__s == 1 && -n "$AITERM_CLAUDE_SETTINGS" ]]; then __x+=(--settings "$AITERM_CLAUDE_SETTINGS"); fi
+    if [[ $__m == 1 && -n "$AITERM_CLAUDE_MCP" && -f "$AITERM_CLAUDE_MCP" ]]; then __x+=(--mcp-config "$AITERM_CLAUDE_MCP"); fi
+    command claude ${__x[@]+"${__x[@]}"} "$@"
   }
   # 啟動／結束各送一個標記（OSC 7771）：問題收集靠它確定這個分頁裡「真的有 Claude Code 在跑」，
   # 才敢把提問打進去——否則提問會被 shell 當指令執行。
@@ -532,15 +534,15 @@ PROMPT_COMMAND="__aiterm_precmd${PROMPT_COMMAND:+;$PROMPT_COMMAND};__aiterm_appe
 # 使用者自己已有 claude 別名／函式就不覆蓋；沒有 AITERM_CLAUDE_SETTINGS 時原樣轉交。
 if ! alias claude >/dev/null 2>&1 && ! declare -F claude >/dev/null 2>&1; then
   function __aiterm_claude_run {
-    local a
-    if [[ -n "$AITERM_CLAUDE_SETTINGS" ]]; then
-      for a in "$@"; do
-        case "$a" in --settings|--settings=*) command claude "$@"; return;; esac
-      done
-      command claude --settings "$AITERM_CLAUDE_SETTINGS" "$@"
-    else
-      command claude "$@"
-    fi
+    # 補上 --settings（協作側欄）與 --mcp-config（分頁登記給問題處理時才有檔案）。使用者自己帶了就不重複。
+    local a __s=1 __m=1
+    local -a __x=()
+    for a in "$@"; do
+      case "$a" in --settings|--settings=*) __s=0;; --mcp-config|--mcp-config=*) __m=0;; esac
+    done
+    if [[ $__s == 1 && -n "$AITERM_CLAUDE_SETTINGS" ]]; then __x+=(--settings "$AITERM_CLAUDE_SETTINGS"); fi
+    if [[ $__m == 1 && -n "$AITERM_CLAUDE_MCP" && -f "$AITERM_CLAUDE_MCP" ]]; then __x+=(--mcp-config "$AITERM_CLAUDE_MCP"); fi
+    command claude ${__x[@]+"${__x[@]}"} "$@"
   }
   # 啟動／結束各送一個標記（OSC 7771）：問題收集靠它確定這個分頁裡「真的有 Claude Code 在跑」，
   # 才敢把提問打進去——否則提問會被 shell 當指令執行。
@@ -948,6 +950,13 @@ mod tests {
     /// 用 AITerm 實際產生的整合設定啟動一個互動式 shell 跑 `line`，回傳假 claude 收到的參數。
     #[cfg(not(windows))]
     fn run_claude_line(shell: &str, line: &str, settings_env: Option<&str>) -> Option<Vec<String>> {
+        let envs: Vec<(&str, &str)> = settings_env.map(|s| ("AITERM_CLAUDE_SETTINGS", s)).into_iter().collect();
+        run_claude_line_env(shell, line, &envs)
+    }
+
+    /// 同 `run_claude_line`，環境變數由呼叫端指定（例如 `AITERM_CLAUDE_MCP`）。
+    #[cfg(not(windows))]
+    fn run_claude_line_env(shell: &str, line: &str, extra_env: &[(&str, &str)]) -> Option<Vec<String>> {
         use std::process::Command;
         if !std::path::Path::new(shell).exists() {
             return None;
@@ -966,8 +975,8 @@ mod tests {
         for (k, v) in &spec.envs {
             cmd.env(k, v);
         }
-        if let Some(s) = settings_env {
-            cmd.env("AITERM_CLAUDE_SETTINGS", s);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
         }
         let status = cmd.status().unwrap();
         assert!(status.success(), "{shell} exited with {status}");
@@ -1058,6 +1067,60 @@ mod tests {
             "使用者自己的 claude 別名／函式優先"
         );
         assert!(s.contains("--settings"));
+    }
+
+    /// 建一個 MCP 設定檔（內容不重要，函式只看檔案在不在）。
+    #[cfg(not(windows))]
+    fn mcp_file() -> String {
+        let d = std::env::temp_dir().join(format!("aiterm-mcp-env-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("s p.mcp.json");
+        std::fs::write(&p, "{}").unwrap();
+        p.to_string_lossy().into_owned()
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn claude_function_adds_mcp_config_only_when_the_file_exists() {
+        for shell in ["/bin/bash", "/bin/zsh"] {
+            let f = mcp_file();
+            let Some(args) = run_claude_line_env(shell, "claude -p hi", &[("AITERM_CLAUDE_SETTINGS", "/tmp/x.json"), ("AITERM_CLAUDE_MCP", &f)]) else { continue };
+            assert_eq!(args, ["--settings", "/tmp/x.json", "--mcp-config", f.as_str(), "-p", "hi"], "{shell}");
+            let missing = format!("{f}.missing");
+            let args = run_claude_line_env(shell, "claude -p hi", &[("AITERM_CLAUDE_SETTINGS", "/tmp/x.json"), ("AITERM_CLAUDE_MCP", &missing)]).unwrap();
+            assert_eq!(args, ["--settings", "/tmp/x.json", "-p", "hi"], "{shell}：檔案不存在（沒登記給問題處理）就不能帶入");
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn claude_function_adds_mcp_config_even_without_a_settings_env() {
+        for shell in ["/bin/bash", "/bin/zsh"] {
+            let f = mcp_file();
+            let Some(args) = run_claude_line_env(shell, "claude hi", &[("AITERM_CLAUDE_MCP", &f)]) else { continue };
+            assert_eq!(args, ["--mcp-config", f.as_str(), "hi"], "{shell}");
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn claude_function_does_not_duplicate_an_explicit_mcp_config() {
+        for shell in ["/bin/bash", "/bin/zsh"] {
+            let f = mcp_file();
+            for line in ["claude --mcp-config /d/m.json hi", "claude --mcp-config=/d/m.json hi"] {
+                let Some(args) = run_claude_line_env(shell, line, &[("AITERM_CLAUDE_MCP", &f)]) else { continue };
+                assert!(!args.contains(&f), "{shell} {line}: {args:?}");
+                assert_eq!(args.last().map(String::as_str), Some("hi"), "{shell} {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn powershell_script_adds_mcp_config_only_when_the_file_exists() {
+        let s = POWERSHELL_INTEGRATION_SCRIPT;
+        assert!(s.contains("$env:AITERM_CLAUDE_MCP"));
+        assert!(s.contains("Test-Path -LiteralPath $env:AITERM_CLAUDE_MCP"));
+        assert!(s.contains("--mcp-config"));
     }
 
     #[cfg(not(windows))]
