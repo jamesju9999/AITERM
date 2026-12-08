@@ -40,13 +40,16 @@ export function ComputerApprovalDialog() {
     setQueue((q) => q.slice(1));
   };
 
-  if (current.kind === "command") {
-    // 終端機指令：顯示完整指令與風險；沒有「永遠允許」（每個指令都要各自判斷）。
+  if (current.kind === "command" || current.kind === "db_write") {
+    // 終端機指令與資料庫寫入：顯示完整內容與風險；沒有「永遠允許」（每次都要各自判斷）。
+    const isDb = current.kind === "db_write";
+    const title = isDb ? t.db_write_approval_title : t.terminal_approval_title;
     return (
-      <div className="aiterm-close-overlay" role="dialog" aria-modal="true" aria-label={t.terminal_approval_title}>
+      <div className="aiterm-close-overlay" role="dialog" aria-modal="true" aria-label={title}>
         <div className="aiterm-close-dialog">
-          <h3 className="aiterm-close-dialog-title">{t.terminal_approval_title}</h3>
+          <h3 className="aiterm-close-dialog-title">{title}</h3>
           <div className="aiterm-close-dialog-body">
+            {isDb && <p style={{ margin: "0 0 8px" }}>{t.db_write_approval_conn.replace("{name}", current.app)}</p>}
             <pre style={{ whiteSpace: "pre-wrap", wordBreak: "break-all", margin: 0 }}>{current.detail}</pre>
           </div>
           <div className="aiterm-close-dialog-actions">

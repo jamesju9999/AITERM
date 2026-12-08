@@ -20,7 +20,7 @@ export function CrossDbSqlEditor({ databases }: Props) {
     if (!sql.trim() || !selectedDbId) return;
     setRunning(true);
     try {
-      const r = await dbExecuteQuery(selectedDbId, sql, selectedDb?.schema || undefined);
+      const r = await dbExecuteQuery(selectedDbId, sql, selectedDb?.schema || undefined, { source: "manual" });
       setResult(r);
     } catch (e: unknown) {
       setResult({ columns: [], rows: [], affected_rows: null, execution_time_ms: 0, error: String(e) });

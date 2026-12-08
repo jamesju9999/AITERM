@@ -19,6 +19,7 @@ import { ComputerApprovalDialog } from "./index";
 
 const first: ComputerApprovalRequest = { id: "r1", kind: "first_use", app: "Notes", action: "點擊", detail: "" };
 const cmdReq: ComputerApprovalRequest = { id: "r3", kind: "command", app: "終端機", action: "執行指令", detail: "sudo rm -rf /tmp/x\n風險：危險（含 sudo）" };
+const dbReq: ComputerApprovalRequest = { id: "r4", kind: "db_write", app: "正式庫", action: "執行 SQL", detail: "DELETE FROM t\n風險：破壞性" };
 const danger: ComputerApprovalRequest = { id: "r2", kind: "destructive", app: "Mail", action: "點擊", detail: "按鈕「Delete」" };
 
 async function mount() {
@@ -87,5 +88,24 @@ describe("ComputerApprovalDialog", () => {
     act(() => emit!(cmdReq));
     await userEvent.click(screen.getByRole("button", { name: "拒絕" }));
     expect(resolveMock).toHaveBeenCalledWith("r3", "deny");
+  });
+
+  it("資料庫寫入：顯示連線名稱與完整 SQL，沒有「永遠允許」，允許回 allow_once", async () => {
+    await mount();
+    act(() => emit!(dbReq));
+    expect(screen.getByRole("dialog", { name: /資料庫/ })).toBeInTheDocument();
+    expect(screen.getByText(/連線：正式庫/)).toBeInTheDocument();
+    expect(screen.getByText(/DELETE FROM t/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "永遠允許此 App" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "允許" }));
+    expect(resolveMock).toHaveBeenCalledWith("r4", "allow_once");
+  });
+
+  it("資料庫寫入：拒絕回 deny 並關閉", async () => {
+    await mount();
+    act(() => emit!(dbReq));
+    await userEvent.click(screen.getByRole("button", { name: "拒絕" }));
+    expect(resolveMock).toHaveBeenCalledWith("r4", "deny");
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 });

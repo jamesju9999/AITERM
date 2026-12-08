@@ -17,7 +17,7 @@ export function DatabaseSqlEditor({ connectionId, schema }: Props) {
     if (!sql.trim()) return;
     setRunning(true);
     try {
-      const r = await dbExecuteQuery(connectionId, sql, schema || undefined);
+      const r = await dbExecuteQuery(connectionId, sql, schema || undefined, { source: "manual" });
       setResult(r);
     } catch (e: unknown) {
       setResult({ columns: [], rows: [], affected_rows: null, execution_time_ms: 0, error: String(e) });

@@ -599,6 +599,36 @@ pub struct DbConnection {
     pub username: String,
     #[serde(default)]
     pub default_schema: Option<String>,
+    /// 寫入管控等級（見 `db_guard`）。舊設定檔沒有這欄，預設「寫入需確認」。
+    #[serde(default)]
+    pub write_guard: DbGuardLevel,
+}
+
+/// 資料庫連線的寫入管控等級。由嚴到寬：唯讀 < 寫入需確認 < 分級 < 全開。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DbGuardLevel {
+    /// 只能讀取；寫入與破壞性一律拒絕。
+    ReadOnly,
+    /// 一般寫入與破壞性都要問（預設）。
+    #[default]
+    ConfirmWrites,
+    /// 一般寫入直接跑，破壞性要問。
+    Graded,
+    /// 全部直接跑。
+    Unrestricted,
+}
+
+impl DbGuardLevel {
+    /// 企業政策設定的上限字串；認不得的值當最嚴格（唯讀）。
+    pub fn parse_policy(s: &str) -> Self {
+        match s {
+            "confirm_writes" => Self::ConfirmWrites,
+            "graded" => Self::Graded,
+            "unrestricted" => Self::Unrestricted,
+            _ => Self::ReadOnly,
+        }
+    }
 }
 
 /// VCS backend type.
@@ -715,6 +745,10 @@ pub struct EnterprisePolicy {
     pub max_agent_steps: Option<u32>,
     /// VCS push branch pattern (informational, enforced by server).
     pub vcs_push_pattern: Option<String>,
+    /// 資料庫連線寫入管控的最寬鬆上限（`read_only`／`confirm_writes`／`graded`／`unrestricted`）。
+    /// 連線設得比上限寬時，執行時降到上限。
+    #[serde(default)]
+    pub db_write_guard_max: Option<String>,
 }
 
 /// Transport protocol for an MCP server.

@@ -454,6 +454,13 @@ pub async fn db_import_connections(
             database: e.database.clone(),
             username: e.username.clone(),
             default_schema: e.default_schema.clone(),
+            // 匯入不從檔案帶入管控等級：一律用預設，避免檔案夾帶「全開」。
+            // 覆蓋既有連線時，沿用既有的等級。
+            write_guard: existing
+                .iter()
+                .find(|c| c.id == r.target_id)
+                .map(|c| c.write_guard)
+                .unwrap_or_default(),
         };
         let applied = match r.kind {
             ConflictKind::Overwrite => config.update_db_connection(conn),

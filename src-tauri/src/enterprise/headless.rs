@@ -145,6 +145,7 @@ async fn handle_response(
                 };
             }
             if let Some(s) = policy.max_agent_steps { ep.max_agent_steps = Some(s); }
+            if let Some(m) = &policy.db_write_guard_max { ep.db_write_guard_max = Some(m.clone()); }
         });
     }
 

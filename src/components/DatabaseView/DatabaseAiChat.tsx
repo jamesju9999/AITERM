@@ -337,7 +337,7 @@ function DatabaseAiChatInner({ connectionId, schema, sendRemoteResponse }: Props
 
         let result: QueryResult;
         try {
-          result = await dbExecuteQuery(connectionId, sql, schema || undefined);
+          result = await dbExecuteQuery(connectionId, sql, schema || undefined, { source: "ai", locale });
         } catch (e: unknown) {
           result = { columns: [], rows: [], affected_rows: null, execution_time_ms: 0, error: errorText(e) };
         }

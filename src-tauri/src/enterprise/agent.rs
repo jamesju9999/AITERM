@@ -186,6 +186,9 @@ async fn apply_policy_update(app: &AppHandle, policy: super::types::PolicyUpdate
             ep.max_agent_steps = Some(s);
         }
         ep.vcs_push_pattern = policy.vcs_push_pattern.clone();
+        if let Some(m) = &policy.db_write_guard_max {
+            ep.db_write_guard_max = Some(m.clone());
+        }
     });
 
     if let Err(e) = result {

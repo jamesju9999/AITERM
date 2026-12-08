@@ -99,9 +99,187 @@ pub fn is_read_only(sql: &str) -> bool {
     }
 }
 
+/// 一句 SQL 的風險類別（桌面版資料庫寫入管控用）。
+/// 順序即嚴重度：`Read` < `Write` < `Destructive`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SqlClass {
+    /// 唯讀查詢。
+    Read,
+    /// 一般寫入：INSERT、有 WHERE 的 UPDATE／DELETE、CREATE 等。
+    Write,
+    /// 破壞性或判斷不了：DROP／TRUNCATE／ALTER／權限、沒有 WHERE 的 UPDATE／DELETE、
+    /// 多語句、程序呼叫、不認得的開頭、註解或字串沒結束。
+    Destructive,
+}
+
+/// 這些字出現在任何位置都是破壞性。
+const DESTRUCTIVE_ANYWHERE: &[&str] = &["DROP", "TRUNCATE", "ALTER", "GRANT", "REVOKE"];
+/// 這些字當開頭是破壞性（程序呼叫，看不出做什麼）。
+const DESTRUCTIVE_STARTS: &[&str] = &["EXEC", "EXECUTE", "CALL", "DO"];
+/// 當開頭算一般寫入的字。
+const WRITE_STARTS: &[&str] = &[
+    "INSERT", "UPDATE", "DELETE", "MERGE", "UPSERT", "REPLACE", "CREATE", "COPY", "LOAD", "IMPORT", "RENAME", "SET",
+    "USE", "BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "PRAGMA", "VACUUM", "REINDEX", "ANALYZE", "REFRESH", "LOCK",
+    "ATTACH", "DETACH", "OPTIMIZE", "CLUSTER", "PREPARE", "DEALLOCATE", "DISCARD", "RESET", "LISTEN", "NOTIFY",
+];
+
+enum Tok {
+    Word(String),
+    Open,
+    Close,
+}
+
+fn tokens(segment: &str) -> Vec<Tok> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut Vec<Tok>| {
+        if !word.is_empty() {
+            out.push(Tok::Word(word.to_ascii_uppercase()));
+            word.clear();
+        }
+    };
+    for c in segment.chars() {
+        if c.is_alphanumeric() || c == '_' {
+            word.push(c);
+        } else {
+            flush(&mut word, &mut out);
+            match c {
+                '(' => out.push(Tok::Open),
+                ')' => out.push(Tok::Close),
+                _ => {}
+            }
+        }
+    }
+    flush(&mut word, &mut out);
+    out
+}
+
+/// 有沒有「沒有 WHERE 的 UPDATE／DELETE」。WHERE 要跟動詞在同一層括號。
+/// `ON DELETE CASCADE`、`ON DUPLICATE KEY UPDATE`、`DO UPDATE`、`FOR UPDATE` 不是動詞。
+fn has_unfiltered_dml(toks: &[Tok]) -> bool {
+    let mut depth: i32 = 0;
+    for (i, t) in toks.iter().enumerate() {
+        match t {
+            Tok::Open => depth += 1,
+            Tok::Close => depth -= 1,
+            Tok::Word(w) if w == "DELETE" || w == "UPDATE" => {
+                let prev = if i > 0 { if let Tok::Word(p) = &toks[i - 1] { p.as_str() } else { "" } } else { "" };
+                if matches!(prev, "ON" | "KEY" | "DO" | "FOR") {
+                    continue;
+                }
+                let mut d = depth;
+                let mut found = false;
+                for t2 in &toks[i + 1..] {
+                    match t2 {
+                        Tok::Open => d += 1,
+                        Tok::Close => {
+                            d -= 1;
+                            if d < depth {
+                                break;
+                            }
+                        }
+                        Tok::Word(x) if x == "WHERE" && d == depth => {
+                            found = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if !found {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// 把一句 SQL 分成讀取／一般寫入／破壞性。判斷不了就往高風險放。
+pub fn classify(sql: &str) -> SqlClass {
+    if is_read_only(sql) {
+        return SqlClass::Read;
+    }
+    let Some(body) = strip(sql) else { return SqlClass::Destructive };
+    let segments: Vec<&str> = body.split(';').filter(|s| !s.trim().is_empty()).collect();
+    match segments.len() {
+        0 => return SqlClass::Read, // 空白或只有註解：不會執行任何東西
+        1 => {}
+        _ => return SqlClass::Destructive,
+    }
+    let toks = tokens(segments[0]);
+    let words: Vec<&str> = toks
+        .iter()
+        .filter_map(|t| if let Tok::Word(w) = t { Some(w.as_str()) } else { None })
+        .collect();
+    let first = words.first().copied().unwrap_or("");
+    if DESTRUCTIVE_STARTS.contains(&first) || words.iter().any(|w| DESTRUCTIVE_ANYWHERE.contains(w)) {
+        return SqlClass::Destructive;
+    }
+    if has_unfiltered_dml(&toks) {
+        return SqlClass::Destructive;
+    }
+    if WRITE_STARTS.contains(&first) || READ_STARTS.contains(&first) {
+        // 讀取開頭但被判成非唯讀（SELECT … INTO、FOR UPDATE、帶寫入的 WITH）一律算一般寫入。
+        return SqlClass::Write;
+    }
+    SqlClass::Destructive
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classify_covers_the_three_classes() {
+        use SqlClass::*;
+        let cases: &[(&str, SqlClass)] = &[
+            ("SELECT * FROM t", Read),
+            ("  with x as (select 1) select * from x;", Read),
+            ("SELECT 'DROP TABLE x'", Read),
+            ("/* DROP */ SELECT 1", Read),
+            ("", Read),
+            ("-- 只有註解", Read),
+            ("INSERT INTO t VALUES (1)", Write),
+            ("UPDATE t SET a = 1 WHERE id = 2", Write),
+            ("DELETE FROM t WHERE id = 2", Write),
+            ("CREATE TABLE t (a int)", Write),
+            ("CREATE TABLE c (id int REFERENCES p(id) ON DELETE CASCADE)", Write),
+            ("INSERT INTO t VALUES (1) ON DUPLICATE KEY UPDATE a = 2", Write),
+            ("INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 2", Write),
+            ("SELECT * FROM t FOR UPDATE", Write),
+            ("SELECT * INTO backup FROM t", Write),
+            ("UPDATE t SET a = (SELECT x FROM u WHERE id = 1) WHERE id = 2", Write),
+            ("SET search_path = x", Write),
+            ("BEGIN", Write),
+            ("DROP TABLE t", Destructive),
+            ("truncate t", Destructive),
+            ("ALTER TABLE t ADD c int", Destructive),
+            ("GRANT ALL ON t TO u", Destructive),
+            ("DELETE FROM t", Destructive),
+            ("UPDATE t SET a = 1", Destructive),
+            ("UPDATE t SET a = (SELECT x FROM u WHERE id = 1)", Destructive),
+            ("DELETE FROM t WHERE id IN (SELECT id FROM u); DROP TABLE t", Destructive),
+            ("SELECT 1; SELECT 2", Destructive),
+            ("WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d", Destructive),
+            ("EXPLAIN ANALYZE DELETE FROM t", Destructive),
+            ("MERGE INTO t USING s ON 1=1 WHEN MATCHED THEN DELETE", Destructive),
+            ("EXEC sp_who", Destructive),
+            ("CALL do_things()", Destructive),
+            ("DO $$ BEGIN PERFORM 1; END $$", Destructive),
+            ("SELECT 1 /* 沒關的註解; DELETE FROM t", Destructive),
+            ("SELECT 'unterminated", Destructive),
+            ("FROBNICATE t", Destructive),
+        ];
+        for (sql, want) in cases {
+            assert_eq!(classify(sql), *want, "{sql}");
+        }
+    }
+
+    #[test]
+    fn classes_are_ordered_by_severity() {
+        assert!(SqlClass::Read < SqlClass::Write && SqlClass::Write < SqlClass::Destructive);
+    }
 
     #[test]
     fn plain_reads_pass() {

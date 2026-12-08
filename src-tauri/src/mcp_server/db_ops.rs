@@ -128,6 +128,7 @@ mod tests {
             database: String::new(),
             username: String::new(),
             default_schema: None,
+            write_guard: Default::default(),
         }
     }
 

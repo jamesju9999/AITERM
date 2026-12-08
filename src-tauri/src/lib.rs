@@ -12,6 +12,7 @@ pub mod architecture;
 pub mod commands;
 pub mod config;
 pub mod db;
+pub mod db_guard;
 pub mod document_convert;
 pub mod enterprise;
 pub mod guard;

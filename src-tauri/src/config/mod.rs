@@ -316,6 +316,7 @@ mod tests {
             database: "mydb".into(),
             username: "postgres".into(),
             default_schema: Some("public".into()),
+            write_guard: Default::default(),
         };
 
         store.add_db_connection(conn.clone()).unwrap();

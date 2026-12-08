@@ -30,6 +30,8 @@ pub enum ApprovalKind {
     Destructive,
     /// AI 要在終端機執行指令（對話模式的 `run_command` 工具），每次都問。
     Command,
+    /// AI 要在資料庫連線上執行寫入或破壞性 SQL，每次都問。
+    DbWrite,
 }
 
 #[derive(Debug, Clone, Serialize)]

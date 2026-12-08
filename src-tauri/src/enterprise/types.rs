@@ -41,6 +41,9 @@ pub struct PolicyUpdate {
     pub execution_mode: Option<String>,
     pub max_agent_steps: Option<u32>,
     pub vcs_push_pattern: Option<String>,
+    /// 資料庫寫入管控的最寬鬆上限；舊 server 沒有這欄。
+    #[serde(default)]
+    pub db_write_guard_max: Option<String>,
 }
 
 /// Skill update from Management Server.

@@ -48,6 +48,8 @@ export interface EnterprisePolicy {
   execution_mode: ExecutionMode | null;
   max_agent_steps: number | null;
   vcs_push_pattern: string | null;
+  /** 資料庫連線寫入管控的最寬鬆上限；null 代表沒限制。 */
+  db_write_guard_max?: string | null;
 }
 
 export interface AppConfig {

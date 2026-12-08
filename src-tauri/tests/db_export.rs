@@ -195,6 +195,7 @@ fn existing(id: &str, name: &str) -> DbConnection {
         database: "db".into(),
         username: "u".into(),
         default_schema: None,
+        write_guard: Default::default(),
     }
 }
 

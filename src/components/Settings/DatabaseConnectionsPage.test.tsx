@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { StrictMode } from "react";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { vi } from "vitest";
 import { DatabaseConnectionsPage } from "./DatabaseConnectionsPage";
 import { LocaleProvider } from "../../contexts/LocaleContext";
@@ -29,14 +29,20 @@ vi.mock("../../ipc/db", () => ({
   dbImportConnections: vi.fn(),
   DB_TYPE_LABELS: { postgresql: "PostgreSQL", mysql: "MySQL", sqlite: "SQLite", mssql: "MSSQL", db2: "DB2" },
   DB_DEFAULT_PORTS: { postgresql: 5432, mysql: 3306, sqlite: 0, mssql: 1433, db2: 50000 },
+  DB_GUARD_LEVELS: ["read_only", "confirm_writes", "graded", "unrestricted"],
+}));
+
+vi.mock("../../ipc/config", () => ({
+  getConfig: vi.fn().mockResolvedValue({ enterprise_policy: null }),
 }));
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({ save: vi.fn(), open: vi.fn() }));
 
 import { open } from "@tauri-apps/plugin-dialog";
 import {
-  dbListConnections, dbCheckImportFile, dbPreviewImport, dbImportConnections,
+  dbListConnections, dbCheckImportFile, dbPreviewImport, dbImportConnections, dbAddConnection,
 } from "../../ipc/db";
+import { getConfig } from "../../ipc/config";
 
 const ONE_CONN = [{
   id: "a", name: "總行LBOTHODB", db_type: "db2" as const, host: "172.19.2.83", port: 25000,
@@ -58,7 +64,7 @@ describe("DatabaseConnectionsPage", () => {
   it("shows DB2 ODBC notice when DB2 selected", async () => {
     renderPage();
     await waitFor(() => fireEvent.click(screen.getByText("+ 新增連線")));
-    const select = screen.getByRole("combobox");
+    const select = screen.getAllByRole("combobox")[0];
     fireEvent.change(select, { target: { value: "db2" } });
     expect(screen.getByText(/IBM DB2 ODBC Driver/)).toBeInTheDocument();
   });
@@ -163,5 +169,60 @@ describe("DatabaseConnectionsPage transfer buttons", () => {
     fireEvent.click(screen.getByRole("button", { name: "匯入" }));
     await waitFor(() => expect(screen.getByLabelText("加密密碼")).toBeInTheDocument());
     expect(open).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("DatabaseConnectionsPage write guard", () => {
+  const guardSelect = () => screen.getByLabelText("寫入管控") as HTMLSelectElement;
+
+  async function openNewForm() {
+    renderPage();
+    await waitFor(() => fireEvent.click(screen.getByText("+ 新增連線")));
+  }
+
+  it("defaults a new connection to 'confirm writes'", async () => {
+    await openNewForm();
+    expect(guardSelect().value).toBe("confirm_writes");
+  });
+
+  it("sends the chosen level when saving", async () => {
+    await openNewForm();
+    fireEvent.change(guardSelect(), { target: { value: "graded" } });
+    fireEvent.click(screen.getByRole("button", { name: "儲存" }));
+    await waitFor(() => expect(dbAddConnection).toHaveBeenCalledWith(expect.objectContaining({ write_guard: "graded" })));
+  });
+
+  it("does not switch to unrestricted until the warning is confirmed", async () => {
+    await openNewForm();
+    fireEvent.change(guardSelect(), { target: { value: "unrestricted" } });
+    expect(screen.getByRole("alert")).toHaveTextContent("DROP");
+    expect(guardSelect().value).toBe("confirm_writes");
+    fireEvent.click(screen.getByRole("button", { name: "我了解，開成全開" }));
+    expect(guardSelect().value).toBe("unrestricted");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("cancelling the warning keeps the previous level", async () => {
+    await openNewForm();
+    fireEvent.change(guardSelect(), { target: { value: "unrestricted" } });
+    fireEvent.click(within(screen.getByRole("alert")).getByRole("button", { name: "取消" }));
+    expect(guardSelect().value).toBe("confirm_writes");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("marks an unrestricted connection in the list", async () => {
+    vi.mocked(dbListConnections).mockResolvedValue([
+      { ...ONE_CONN[0], id: "u", write_guard: "unrestricted" as const },
+    ]);
+    renderPage();
+    const badge = await screen.findByTestId("db-guard-badge-u");
+    expect(badge).toHaveTextContent("全開");
+  });
+
+  it("greys out levels wider than the enterprise cap", async () => {
+    vi.mocked(getConfig).mockResolvedValue({ enterprise_policy: { db_write_guard_max: "graded" } } as never);
+    await openNewForm();
+    await waitFor(() => expect(screen.getByRole("option", { name: /全開/ })).toBeDisabled());
+    expect(screen.getByRole("option", { name: /分級/ })).toBeEnabled();
   });
 });

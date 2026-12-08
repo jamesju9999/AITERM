@@ -3,9 +3,10 @@ import { open } from "@tauri-apps/plugin-dialog";
 import {
   dbListConnections, dbAddConnection, dbUpdateConnection, dbRemoveConnection,
   dbTestConnection, dbCheckImportFile,
-  type DbConnectionInfo, type DbConnectionInput, type DbType,
-  DB_TYPE_LABELS, DB_DEFAULT_PORTS,
+  type DbConnectionInfo, type DbConnectionInput, type DbType, type DbGuardLevel,
+  DB_TYPE_LABELS, DB_DEFAULT_PORTS, DB_GUARD_LEVELS,
 } from "../../ipc/db";
+import { getConfig } from "../../ipc/config";
 import { useLocale } from "../../contexts/LocaleContext";
 import { DbExportPanel, DbImportPanel, translateDbTransferError } from "./DbConnectionTransfer";
 
@@ -14,6 +15,7 @@ type FormState = Omit<DbConnectionInput, "id"> & { id?: string };
 const EMPTY_FORM: FormState = {
   name: "", db_type: "postgresql", host: "localhost",
   port: 5432, database: "", default_schema: "", username: "", password: "",
+  write_guard: "confirm_writes",
 };
 
 export function DatabaseConnectionsPage() {
@@ -30,9 +32,45 @@ export function DatabaseConnectionsPage() {
   >(null);
   const [notice, setNotice] = useState("");
   const [transferError, setTransferError] = useState("");
+  // 要開「全開」時先擋下來，等使用者在表單內按確認才真的套用。
+  const [confirmingUnrestricted, setConfirmingUnrestricted] = useState(false);
+  // 企業政策限制的最寬鬆等級（沒有政策就是 null）。
+  const [guardCap, setGuardCap] = useState<DbGuardLevel | null>(null);
 
   const load = () => dbListConnections().then(setConnections).catch(console.error);
   useEffect(() => { load(); }, []);
+  useEffect(() => {
+    getConfig()
+      .then((cfg) => {
+        const cap = cfg.enterprise_policy?.db_write_guard_max;
+        // 認不得的上限字串在後端當最嚴格（唯讀），這裡一致。
+        setGuardCap(cap ? (DB_GUARD_LEVELS.includes(cap as DbGuardLevel) ? (cap as DbGuardLevel) : "read_only") : null);
+      })
+      .catch(() => {});
+  }, []);
+
+  const guardLabel = (l: DbGuardLevel) => ({
+    read_only: t.db_guard_read_only,
+    confirm_writes: t.db_guard_confirm_writes,
+    graded: t.db_guard_graded,
+    unrestricted: t.db_guard_unrestricted,
+  })[l];
+  const guardShort = (l: DbGuardLevel) => ({
+    read_only: t.db_guard_short_read_only,
+    confirm_writes: t.db_guard_short_confirm_writes,
+    graded: t.db_guard_short_graded,
+    unrestricted: t.db_guard_short_unrestricted,
+  })[l];
+  const overCap = (l: DbGuardLevel) => guardCap !== null && DB_GUARD_LEVELS.indexOf(l) > DB_GUARD_LEVELS.indexOf(guardCap);
+
+  const handleGuardChange = (l: DbGuardLevel) => {
+    if (l === "unrestricted") {
+      setConfirmingUnrestricted(true);
+      return;
+    }
+    setConfirmingUnrestricted(false);
+    setForm((f) => ({ ...f, write_guard: l }));
+  };
 
   const handleDbTypeChange = (db_type: DbType) => {
     setForm((f) => ({ ...f, db_type, port: DB_DEFAULT_PORTS[db_type] }));
@@ -75,7 +113,9 @@ export function DatabaseConnectionsPage() {
       host: conn.host, port: conn.port, database: conn.database,
       default_schema: conn.default_schema ?? "",
       username: conn.username, password: "",
+      write_guard: conn.write_guard ?? "confirm_writes",
     });
+    setConfirmingUnrestricted(false);
     setShowForm(true);
     setTestStatus("idle");
   };
@@ -168,6 +208,13 @@ export function DatabaseConnectionsPage() {
                 </div>
               </div>
               <div style={{ display: "flex", gap: 8, alignItems: "center", flexShrink: 0, marginLeft: 12 }}>
+                <span
+                  data-testid={`db-guard-badge-${conn.id}`}
+                  title={t.db_guard_label}
+                  style={{ fontSize: 11, color: conn.write_guard === "unrestricted" ? "#f87171" : "#888" }}
+                >
+                  {guardShort(conn.write_guard ?? "confirm_writes")}
+                </span>
                 {conn.is_connected && <span style={{ color: "#34d399", fontSize: 11 }}>{t.connected}</span>}
                 <button onClick={() => handleEdit(conn)} className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm">{t.edit}</button>
                 {confirmingDelete === conn.id ? (
@@ -263,6 +310,38 @@ export function DatabaseConnectionsPage() {
               </>
             )}
           </div>
+
+          <div style={{ display: "grid", gridTemplateColumns: "120px 1fr", gap: "10px 12px", alignItems: "center", marginTop: 10 }}>
+            <label style={labelStyle} htmlFor="db-write-guard">{t.db_guard_label}</label>
+            <select
+              id="db-write-guard"
+              value={form.write_guard ?? "confirm_writes"}
+              onChange={(e) => handleGuardChange(e.target.value as DbGuardLevel)}
+              style={inputStyle}
+            >
+              {DB_GUARD_LEVELS.map((l) => (
+                <option key={l} value={l} disabled={overCap(l)}>{guardLabel(l)}</option>
+              ))}
+            </select>
+          </div>
+          <div style={{ color: "#666", fontSize: 11, marginTop: 6 }}>
+            {t.db_guard_desc}
+            {guardCap && ` ${t.db_guard_policy_note}`}
+          </div>
+          {confirmingUnrestricted && (
+            <div role="alert" style={{ background: "#2a0f0f", border: "1px solid #f87171", borderRadius: 5, padding: "10px 14px", marginTop: 10, fontSize: 12, color: "#f87171" }}>
+              {t.db_guard_unrestricted_confirm}
+              <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+                <button onClick={() => setConfirmingUnrestricted(false)} className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm">{t.cancel}</button>
+                <button
+                  onClick={() => { setForm((f) => ({ ...f, write_guard: "unrestricted" })); setConfirmingUnrestricted(false); }}
+                  className="aiterm-btn aiterm-btn--danger-solid aiterm-btn--sm"
+                >
+                  {t.db_guard_unrestricted_confirm_btn}
+                </button>
+              </div>
+            </div>
+          )}
 
           {form.db_type === "db2" && (
             <div style={{ background: "#2a1a00", border: "1px solid #f9a825", borderRadius: 5, padding: "10px 14px", marginTop: 12, fontSize: 12, color: "#f9a825" }}>

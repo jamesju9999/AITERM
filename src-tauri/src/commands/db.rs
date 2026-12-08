@@ -8,7 +8,7 @@ use tauri::State;
 use tokio::time::timeout;
 
 use crate::config::{
-    types::{DbConnection, DbType},
+    types::{DbConnection, DbGuardLevel, DbType},
     ConfigStore,
 };
 use crate::db::{
@@ -35,6 +35,9 @@ pub struct DbConnectionInput {
     pub username: String,
     pub password: String,
     pub default_schema: Option<String>,
+    /// 寫入管控等級；舊前端沒帶時用預設（寫入需確認）。
+    #[serde(default)]
+    pub write_guard: Option<DbGuardLevel>,
 }
 
 /// Connection info returned to the frontend (no password).
@@ -48,6 +51,7 @@ pub struct DbConnectionInfo {
     pub database: String,
     pub username: String,
     pub default_schema: Option<String>,
+    pub write_guard: DbGuardLevel,
     pub is_connected: bool,
 }
 
@@ -185,6 +189,7 @@ pub async fn db_list_connections(
             database: c.database,
             username: c.username,
             default_schema: c.default_schema,
+            write_guard: c.write_guard,
             is_connected,
         });
     }
@@ -207,6 +212,7 @@ pub async fn db_add_connection(
         database: input.database,
         username: input.username,
         default_schema: normalize_optional_string(input.default_schema),
+        write_guard: input.write_guard.unwrap_or_default(),
     };
     config.add_db_connection(conn).map_err(|e| e.to_string())?;
     secrets
@@ -231,6 +237,7 @@ pub async fn db_update_connection(
         database: input.database,
         username: input.username,
         default_schema: normalize_optional_string(input.default_schema),
+        write_guard: input.write_guard.unwrap_or_default(),
     };
     config
         .update_db_connection(conn)
@@ -287,6 +294,7 @@ pub async fn db_test_connection(
         database: input.database.clone(),
         username: input.username.clone(),
         default_schema: normalize_optional_string(input.default_schema.clone()),
+        write_guard: input.write_guard.unwrap_or_default(),
     };
 
     let first_attempt = timeout(
@@ -409,19 +417,55 @@ pub async fn db_get_table_schema(
         .map_err(|e| e.to_string())
 }
 
+/// 執行前的寫入管控：找到連線、套用企業政策上限、過閘門。通過就回傳連線設定。
+/// 找不到連線一律拒絕（不是「沒設定就放行」）。
+pub(crate) async fn guard_sql(
+    cfg: &crate::config::AppConfig,
+    approver: &dyn crate::computer::approval::Approver,
+    connection_id: &str,
+    source: crate::db_guard::Source,
+    sql: &str,
+    locale: crate::ai::Locale,
+) -> Result<DbConnection, String> {
+    let conn = cfg
+        .db_connections
+        .iter()
+        .find(|c| c.id == connection_id)
+        .cloned()
+        .ok_or_else(|| format!("找不到資料庫連線：{connection_id}"))?;
+    let level = crate::db_guard::effective_level(
+        conn.write_guard,
+        cfg.enterprise_policy.as_ref().and_then(|p| p.db_write_guard_max.as_deref()),
+    );
+    let verdict = crate::db_guard::gate(approver, level, source, &conn.name, sql, locale).await;
+    if verdict.allowed {
+        Ok(conn)
+    } else {
+        Err(verdict.reason.unwrap_or_else(|| "SQL 未被允許執行。".to_string()))
+    }
+}
+
 #[tauri::command]
 pub async fn db_execute_query(
     connection_id: String,
     sql: String,
     schema: Option<String>,
+    // "ai"（AI 對話產生的 SQL，預設）或 "manual"（使用者在 SQL 編輯器自己下的）。
+    source: Option<String>,
+    locale: Option<crate::ai::Locale>,
     config: State<'_, Arc<ConfigStore>>,
     manager: State<'_, DbManager>,
+    approver: State<'_, Arc<crate::computer::approval::TauriApprover>>,
 ) -> Result<QueryResult, String> {
-    if let Some(conn) = config
-        .get()
-        .db_connections
-        .into_iter()
-        .find(|c| c.id == connection_id)
+    let conn = guard_sql(
+        &config.get(),
+        approver.inner().as_ref(),
+        &connection_id,
+        crate::db_guard::Source::parse(source.as_deref()),
+        &sql,
+        locale.unwrap_or(crate::ai::Locale::ZhTw),
+    )
+    .await?;
     {
         if conn.db_type == DbType::Db2 {
             if let Some(schema_name) = schema.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
@@ -502,6 +546,7 @@ mod ensure_connected_tests {
             database: String::new(),
             username: String::new(),
             default_schema: None,
+            write_guard: Default::default(),
         }
     }
 
@@ -556,5 +601,177 @@ mod ensure_connected_tests {
             .await
             .unwrap_err();
         assert!(err.contains("connection not found"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod write_guard_tests {
+    use super::*;
+    use crate::ai::Locale;
+    use crate::computer::approval::{ApprovalKind, ApprovalRequest, Approver, Decision};
+    use crate::db_guard::Source;
+    use crate::secret::SecretStore;
+    use async_trait::async_trait;
+    use parking_lot::Mutex;
+
+    struct Scripted {
+        answer: Decision,
+        asked: Mutex<Vec<ApprovalRequest>>,
+    }
+
+    #[async_trait]
+    impl Approver for Scripted {
+        async fn ask(&self, req: &ApprovalRequest) -> Decision {
+            self.asked.lock().push(req.clone());
+            self.answer
+        }
+    }
+
+    fn approver(answer: Decision) -> Scripted {
+        Scripted { answer, asked: Mutex::new(vec![]) }
+    }
+
+    struct Rig {
+        _dir: tempfile::TempDir,
+        config: ConfigStore,
+        manager: DbManager,
+    }
+
+    /// 一個真的 SQLite 檔案，裡面有 t(id) 兩列；連線的等級由 `level` 決定。
+    async fn rig(level: DbGuardLevel) -> Rig {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("g.db");
+        std::fs::File::create(&path).unwrap();
+        let config = ConfigStore::new_at(dir.path().join("config.toml"));
+        config
+            .add_db_connection(DbConnection {
+                id: "c1".into(),
+                name: "正式庫".into(),
+                db_type: DbType::Sqlite,
+                host: path.to_string_lossy().into_owned(),
+                port: 0,
+                database: String::new(),
+                username: String::new(),
+                default_schema: None,
+                write_guard: level,
+            })
+            .unwrap();
+        let manager = DbManager::new();
+        let sidecar = Db2SidecarState::new(dir.path().to_path_buf());
+        ensure_connected("c1", &config, &SecretStore::new(), &manager, &sidecar).await.unwrap();
+        manager.execute("c1", "CREATE TABLE t (id INTEGER)").await.unwrap();
+        manager.execute("c1", "INSERT INTO t VALUES (1), (2)").await.unwrap();
+        Rig { _dir: dir, config, manager }
+    }
+
+    /// 跟 `db_execute_query` 同一段流程：先過閘門，通過才執行。
+    async fn run(r: &Rig, a: &Scripted, source: Source, sql: &str) -> Result<(), String> {
+        guard_sql(&r.config.get(), a, "c1", source, sql, Locale::ZhTw).await?;
+        r.manager.execute("c1", sql).await.map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    async fn rows(r: &Rig) -> i64 {
+        let q = r.manager.execute("c1", "SELECT COUNT(*) AS n FROM t").await.unwrap();
+        q.rows[0][0].to_string().trim_matches('"').parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_new_connection_defaults_to_confirm_writes() {
+        assert_eq!(DbGuardLevel::default(), DbGuardLevel::ConfirmWrites);
+        let old: DbConnection = serde_json::from_str(
+            r#"{"id":"x","name":"n","db_type":"sqlite","host":"h","port":0,"database":"","username":""}"#,
+        )
+        .unwrap();
+        assert_eq!(old.write_guard, DbGuardLevel::ConfirmWrites, "舊設定檔沒有這欄也要能讀");
+    }
+
+    #[tokio::test]
+    async fn a_declined_delete_leaves_the_data_untouched() {
+        let r = rig(DbGuardLevel::ConfirmWrites).await;
+        let a = approver(Decision::Deny);
+        let err = run(&r, &a, Source::Ai, "DELETE FROM t").await.unwrap_err();
+        assert!(err.contains("不要重試"), "{err}");
+        assert_eq!(rows(&r).await, 2, "被拒絕的 DELETE 不可以送進資料庫");
+        let asked = a.asked.lock();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].kind, ApprovalKind::DbWrite);
+        assert_eq!(asked[0].app, "正式庫");
+    }
+
+    #[tokio::test]
+    async fn an_approved_delete_runs() {
+        let r = rig(DbGuardLevel::ConfirmWrites).await;
+        run(&r, &approver(Decision::AllowOnce), Source::Ai, "DELETE FROM t").await.unwrap();
+        assert_eq!(rows(&r).await, 0);
+    }
+
+    #[tokio::test]
+    async fn reads_never_ask() {
+        let r = rig(DbGuardLevel::ConfirmWrites).await;
+        let a = approver(Decision::Deny);
+        run(&r, &a, Source::Ai, "SELECT * FROM t").await.unwrap();
+        assert!(a.asked.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_only_refuses_writes_from_both_sources() {
+        let r = rig(DbGuardLevel::ReadOnly).await;
+        let a = approver(Decision::AllowOnce);
+        for source in [Source::Ai, Source::Manual] {
+            assert!(run(&r, &a, source, "INSERT INTO t VALUES (3)").await.is_err());
+        }
+        assert_eq!(rows(&r).await, 2);
+        assert!(a.asked.lock().is_empty(), "唯讀不問，直接拒絕");
+    }
+
+    #[tokio::test]
+    async fn graded_runs_a_filtered_delete_but_asks_for_an_unfiltered_one() {
+        let r = rig(DbGuardLevel::Graded).await;
+        let a = approver(Decision::Deny);
+        run(&r, &a, Source::Ai, "DELETE FROM t WHERE id = 1").await.unwrap();
+        assert_eq!(rows(&r).await, 1);
+        assert!(run(&r, &a, Source::Ai, "DELETE FROM t").await.is_err());
+        assert_eq!(rows(&r).await, 1);
+        assert_eq!(a.asked.lock().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn manual_sql_is_not_asked_even_in_confirm_writes() {
+        let r = rig(DbGuardLevel::ConfirmWrites).await;
+        let a = approver(Decision::Deny);
+        run(&r, &a, Source::Manual, "DELETE FROM t").await.unwrap();
+        assert_eq!(rows(&r).await, 0);
+        assert!(a.asked.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unrestricted_drops_without_asking() {
+        let r = rig(DbGuardLevel::Unrestricted).await;
+        let a = approver(Decision::Deny);
+        run(&r, &a, Source::Ai, "DROP TABLE t").await.unwrap();
+        assert!(a.asked.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_enterprise_cap_lowers_an_unrestricted_connection() {
+        let r = rig(DbGuardLevel::Unrestricted).await;
+        r.config
+            .update(|c| {
+                let p = c.enterprise_policy.get_or_insert_with(Default::default);
+                p.db_write_guard_max = Some("read_only".into());
+            })
+            .unwrap();
+        let a = approver(Decision::AllowOnce);
+        assert!(run(&r, &a, Source::Ai, "INSERT INTO t VALUES (3)").await.is_err());
+        assert_eq!(rows(&r).await, 2);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_connection_is_refused_not_waved_through() {
+        let r = rig(DbGuardLevel::Unrestricted).await;
+        let err = guard_sql(&r.config.get(), &approver(Decision::AllowOnce), "nope", Source::Ai, "SELECT 1", Locale::ZhTw)
+            .await
+            .unwrap_err();
+        assert!(err.contains("nope"), "{err}");
     }
 }

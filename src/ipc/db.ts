@@ -1,4 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { Locale } from "../lib/i18n";
+
+/** 寫入管控等級，由嚴到寬。與 Rust `DbGuardLevel` 相同。 */
+export type DbGuardLevel = "read_only" | "confirm_writes" | "graded" | "unrestricted";
+export const DB_GUARD_LEVELS: DbGuardLevel[] = ["read_only", "confirm_writes", "graded", "unrestricted"];
 
 export type DbType = "postgresql" | "mysql" | "sqlite" | "mssql" | "db2";
 
@@ -11,6 +16,7 @@ export interface DbConnectionInfo {
   database: string;
   username: string;
   default_schema?: string | null;
+  write_guard?: DbGuardLevel;
   is_connected: boolean;
 }
 
@@ -24,6 +30,7 @@ export interface DbConnectionInput {
   username: string;
   password: string;
   default_schema?: string | null;
+  write_guard?: DbGuardLevel;
 }
 
 export interface TableInfo {
@@ -102,8 +109,17 @@ export function dbGetTableSchema(connectionId: string, schema: string, table: st
   return invoke("db_get_table_schema", { connectionId, schema, table });
 }
 
-export function dbExecuteQuery(connectionId: string, sql: string, schema?: string): Promise<QueryResult> {
-  return invoke("db_execute_query", { connectionId, sql, schema });
+/**
+ * `source`：AI 對話產生的 SQL 要用 "ai"（預設，走寫入管控）；使用者在 SQL 編輯器自己下的用 "manual"。
+ * `locale` 決定授權框與拒絕原因的語言。
+ */
+export function dbExecuteQuery(
+  connectionId: string,
+  sql: string,
+  schema?: string,
+  opts?: { source?: "ai" | "manual"; locale?: Locale },
+): Promise<QueryResult> {
+  return invoke("db_execute_query", { connectionId, sql, schema, source: opts?.source, locale: opts?.locale });
 }
 
 export function dbPreviewTable(connectionId: string, schema: string, table: string, page: number, pageSize: number): Promise<QueryResult> {
