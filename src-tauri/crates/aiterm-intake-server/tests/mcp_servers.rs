@@ -231,3 +231,33 @@ async fn deleting_a_server_removes_it_from_project_selections_and_audits_without
         let _ = BTreeMap::<String, String>::new();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_disabled_after_it_was_selected_can_stay_selected_but_cannot_be_newly_selected() {
+    let r = rig().await;
+    r.post(stdio("fs")).await.unwrap();
+    r.post(http("remote")).await.unwrap();
+    r.post(http("other")).await.unwrap();
+    r.select(&["fs", "remote"], &[]).await.unwrap();
+    r.admin.request(Method::PATCH, "/v1/mcp-servers/remote", Some(json!({"enabled": false}))).await.unwrap();
+    r.admin.request(Method::PATCH, "/v1/mcp-servers/other", Some(json!({"enabled": false}))).await.unwrap();
+    let pools = &r.srv.state().pools.intake;
+    // 原本勾選的停用伺服器保留：專案其他設定照常存得進去。
+    r.select(&["fs", "remote"], &["database"]).await.expect("保留已勾選的停用 id 不能擋住儲存");
+    let c = config::load(pools, &r.pid).await;
+    assert_eq!((c.mcp_servers, c.mcp_tools_scope), (vec!["fs".to_string(), "remote".to_string()], vec!["database".to_string()]));
+    // 新勾選一個停用的仍然拒絕，且沒存進去。
+    let e = r.select(&["fs", "remote", "other"], &["database"]).await.unwrap_err();
+    assert!(is_400(&e), "{e:?}");
+    assert_eq!(config::load(pools, &r.pid).await.mcp_servers, vec!["fs".to_string(), "remote".to_string()]);
+    // 不存在的 id 一律拒絕，即使它「原本」就在設定裡（例如舊資料）。
+    let mut c = config::load(pools, &r.pid).await;
+    c.mcp_servers.push("ghost".into());
+    config::save(pools, &r.pid, &c).await.unwrap();
+    let e = r.select(&["fs", "remote", "ghost"], &[]).await.unwrap_err();
+    assert!(is_400(&e), "{e:?}");
+    // 取消勾選後（拿掉停用的）可以存。
+    c.mcp_servers = vec!["fs".into()];
+    config::save(pools, &r.pid, &c).await.unwrap();
+    r.select(&["fs"], &[]).await.unwrap();
+}

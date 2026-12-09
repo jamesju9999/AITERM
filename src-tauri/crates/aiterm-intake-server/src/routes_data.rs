@@ -139,10 +139,10 @@ async fn set_config(State(st): St, Admin(me): Admin, Path(pid): Path<String>, Js
     if !project_exists(&st, &pid).await {
         return not_found();
     }
-    if let Err(e) = crate::routes_mcp::check_project_selection(&st, &b.config).await {
+    let before = config::load(&st.pools.intake, &pid).await.mcp_servers;
+    if let Err(e) = crate::routes_mcp::check_project_selection(&st, &b.config, &before).await {
         return bad(&e);
     }
-    let before = config::load(&st.pools.intake, &pid).await.mcp_servers;
     let after = b.config.mcp_servers.clone();
     let projects: Vec<(String, String)> = project_list(&st).await.into_iter().map(|p| (p.id, p.name)).collect();
     if let Err(e) = ops::set_config(&st.pools.intake, &pid, b.config, b.telegram_default, &projects).await {

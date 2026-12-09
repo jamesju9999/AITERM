@@ -138,8 +138,10 @@ async fn set_secrets(State(st): St, Admin(me): Admin, Path(id): Path<String>, Js
     Json(view(&st, &def)).into_response()
 }
 
-/// 專案設定儲存前的檢查：`mcp_servers` 每個 id 必須存在、啟用、不重複；`mcp_tools_scope` 只接受已知類別。
-pub async fn check_project_selection(st: &AppState, cfg: &Config) -> Result<(), String> {
+/// 專案設定儲存前的檢查：`mcp_servers` 每個 id 必須存在、不重複；停用的 id 只有「新勾選」時才拒絕
+/// （`current` ＝ 目前已存的勾選；原本就勾著、後來被停用的可以保留，執行時 `select` 本來就不會附掛停用者）；
+/// `mcp_tools_scope` 只接受已知類別。
+pub async fn check_project_selection(st: &AppState, cfg: &Config, current: &[String]) -> Result<(), String> {
     let all = mcpreg::list(st).await;
     let mut seen: Vec<&String> = Vec::new();
     for id in &cfg.mcp_servers {
@@ -149,7 +151,7 @@ pub async fn check_project_selection(st: &AppState, cfg: &Config) -> Result<(), 
         seen.push(id);
         match all.iter().find(|d| &d.id == id) {
             None => return Err(format!("找不到 MCP 伺服器「{id}」，請先到 MCP 伺服器清單新增")),
-            Some(d) if !d.enabled => return Err(format!("MCP 伺服器「{id}」已停用，請先啟用或取消勾選")),
+            Some(d) if !d.enabled && !current.contains(id) => return Err(format!("MCP 伺服器「{id}」已停用，請先啟用或取消勾選")),
             Some(_) => {}
         }
     }

@@ -137,6 +137,79 @@ pub fn intake_db_mode(setting: &str, internal: bool) -> aiterm_db::skill::DbMode
     }
 }
 
+/// 這次執行附掛的第三方 MCP 伺服器（`run/<id>/mcp-3p.json` 與要追加的允許／禁止工具）。
+#[derive(Debug, Default)]
+pub struct ThirdParty {
+    pub config_path: PathBuf,
+    pub allow: Vec<String>,
+    pub disallow: Vec<String>,
+    pub ids: Vec<String>,
+    /// 缺祕密等警告（只含伺服器 id 與鍵名，不含值）。
+    pub warnings: Vec<String>,
+}
+
+/// 這個提問者該用哪些第三方伺服器：外部提問者在專案沒開 `mcp_external` 時一律不附掛
+/// （外部內容可能含提示詞注入，不能讓外人的一句話觸發第三方伺服器的寫入類工具）。
+pub fn selection_for(cfg: &aiterm_intake_core::config::Config, internal: bool) -> Vec<String> {
+    if !internal && !cfg.mcp_external {
+        return Vec::new();
+    }
+    cfg.mcp_servers.clone()
+}
+
+/// 把選到、存在且啟用的伺服器寫成 `<run>/mcp-3p.json`（Unix 0600，含祕密）；沒有要附掛（或檔案寫不出來）回 `None`。
+/// 解析不到的祕密鍵略過並記進 `warnings`（只有伺服器 id 與鍵名）；每次附掛寫一行稽核（只有 `owner` 與伺服器 id）。
+pub async fn third_party(st: &AppState, selected: &[String], run: &Path, owner: &str) -> Option<ThirdParty> {
+    use aiterm_intake_core::mcp_servers as mcp;
+    if selected.is_empty() {
+        return None;
+    }
+    let all = crate::mcpreg::list(st).await;
+    let chosen: Vec<mcp::McpServerDef> = mcp::select(&all, selected).into_iter().cloned().collect();
+    if chosen.is_empty() {
+        return None;
+    }
+    let resolve = crate::mcpreg::resolver(st);
+    let mut warnings = Vec::new();
+    for d in &chosen {
+        for (kind, keys) in [("env", &d.env_keys), ("header", &d.header_keys)] {
+            for k in keys {
+                if resolve(&d.id, kind, k).is_none() {
+                    warnings.push(format!("MCP 伺服器「{}」的{}「{k}」沒有設定值，已略過", d.id, if kind == "env" { "環境變數" } else { "標頭" }));
+                }
+            }
+        }
+    }
+    let json = mcp::claude_config_json(&chosen, &resolve);
+    std::fs::create_dir_all(run).ok()?;
+    let config_path = run.join("mcp-3p.json");
+    if let Err(e) = write_private(&config_path, &json) {
+        log::warn!("寫第三方 MCP 設定檔失敗：{e}");
+        return None;
+    }
+    let (allow, disallow) = mcp::allow_args(&chosen);
+    let ids: Vec<String> = chosen.iter().map(|d| d.id.clone()).collect();
+    crate::audit::record(&st.pools.server, "server", "mcp.attach", &format!("{owner} [{}]", ids.join(","))).await;
+    for w in &warnings {
+        log::warn!("{owner}：{w}");
+    }
+    Some(ThirdParty { config_path, allow, disallow, ids, warnings })
+}
+
+/// 含祕密的檔案：Unix 上建立時就是 0600（沒有先 0644 再改的空窗）。
+fn write_private(path: &Path, body: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    let mut f = o.open(path)?;
+    f.write_all(body.as_bytes())
+}
+
 /// 一張卡這次執行用的技能：副本資料夾（`--add-dir`）與提示詞附註。被丟掉時副本一併刪除。
 #[derive(Debug, Default)]
 pub struct SkillCtx {
@@ -149,6 +222,8 @@ pub struct SkillCtx {
     has_sys: bool,
     /// 這張卡能不能用 `ask_human`（驗收卡不能：驗收是自動閘門，不該停下來等人）。
     has_ask: bool,
+    /// 第三方 MCP 伺服器（與資料庫技能各自獨立）。
+    tp: Option<ThirdParty>,
 }
 
 impl SkillCtx {
@@ -177,7 +252,17 @@ impl SkillCtx {
             }
             a.env.push((crate::dbmcp::TOOL_TIMEOUT_ENV.0.to_string(), crate::dbmcp::TOOL_TIMEOUT_ENV.1.to_string()));
         }
+        if let Some(t) = &self.tp {
+            a.mcp_configs.push(t.config_path.to_string_lossy().into_owned());
+            a.allow.extend(t.allow.iter().cloned());
+            a.disallow.extend(t.disallow.iter().cloned());
+        }
         a
+    }
+
+    /// 第三方 MCP 附掛時的警告（缺祕密等），沒有就是空的。
+    pub fn warnings(&self) -> &[String] {
+        self.tp.as_ref().map(|t| t.warnings.as_slice()).unwrap_or(&[])
     }
 
     /// 要接在提示詞後面的說明；沒有技能就是空字串。
@@ -193,6 +278,18 @@ impl SkillCtx {
     /// 同 `prepare`；`ask` 為假時不開放（也不提）`ask_human`。
     pub async fn prepare_with(st: &Arc<AppState>, agent: &BoardAgent, card_id: &str, ask: bool) -> Self {
         let mut ctx = Self::prepare_custom(st, agent, card_id).await;
+        // 第三方 MCP 伺服器：Agent 卡片沒有提問者等級，視同內部，依 Agent 所屬專案的選擇附掛。
+        {
+            let run = st.data_dir.join("run").join(card_id);
+            let cfg = aiterm_intake_core::config::load(&st.pools.intake, &agent.project_id).await;
+            if let Some(tp) = third_party(st, &selection_for(&cfg, true), &run, card_id).await {
+                for w in &tp.warnings {
+                    let _ = bs::add_comment(&st.pools.intake, card_id, "server", w).await;
+                }
+                ctx.tp = Some(tp);
+                ctx.run_root.get_or_insert_with(|| run.join("skills"));
+            }
+        }
         // 資料庫與系統連線技能：發一個只屬於這張卡的 token，工具由 server 內建的 MCP 端點提供。
         let skill = aiterm_db::skill::parse(agent.db_skill.as_deref());
         let systems: Vec<aiterm_intake_core::board_store::BoardSystem> = bs::agent_systems(&st.pools.intake, agent).await.unwrap_or_default().into_iter().filter(|s| s.enabled).collect();
@@ -230,17 +327,26 @@ impl SkillCtx {
                 connections.push(id.clone());
             }
         }
-        if connections.is_empty() {
-            return Self::none();
-        }
-        let skill = aiterm_db::skill::DbSkill { connections, mode: intake_db_mode(&cfg.db_mode, item.sender_level == "internal") };
         let run = st.data_dir.join("run").join(&item.id);
-        let mctx = crate::dbmcp::McpCtx { card_id: item.id.clone(), agent_id: None, project_id: item.project_id.clone(), skill: Some(skill.clone()), systems: Vec::new() };
-        let Some(guard) = crate::dbmcp::register(st, mctx, &run) else { return Self::none() };
         let mut ctx = Self::none();
-        ctx.note.push_str(&crate::dbmcp::prompt_note(st, &skill).await);
-        ctx.has_db = true;
-        ctx.db = Some(guard);
+        let tp = third_party(st, &selection_for(cfg, item.sender_level == "internal"), &run, &item.id).await;
+        if connections.is_empty() && tp.is_none() {
+            return ctx;
+        }
+        if !connections.is_empty() {
+            let skill = aiterm_db::skill::DbSkill { connections, mode: intake_db_mode(&cfg.db_mode, item.sender_level == "internal") };
+            let mctx = crate::dbmcp::McpCtx { card_id: item.id.clone(), agent_id: None, project_id: item.project_id.clone(), skill: Some(skill.clone()), systems: Vec::new() };
+            // MCP 端點沒啟動時沒有資料庫技能，但第三方伺服器照常附掛。
+            if let Some(guard) = crate::dbmcp::register(st, mctx, &run) {
+                ctx.note.push_str(&crate::dbmcp::prompt_note(st, &skill).await);
+                ctx.has_db = true;
+                ctx.db = Some(guard);
+            }
+        }
+        for w in tp.iter().flat_map(|t| &t.warnings) {
+            log::warn!("題目 {}：{w}", item.id);
+        }
+        ctx.tp = tp;
         // 結束時把 `run/<題目 id>` 一併清掉（裡面有 MCP 設定檔）。
         ctx.run_root = Some(run.join("skills"));
         ctx
@@ -265,7 +371,7 @@ impl SkillCtx {
         })
         .await
         .unwrap_or_default();
-        let mut ctx = Self { dirs: Vec::new(), note: String::new(), run_root: Some(run_root), db: None, has_db: false, has_sys: false, has_ask: false };
+        let mut ctx = Self { dirs: Vec::new(), note: String::new(), run_root: Some(run_root), db: None, has_db: false, has_sys: false, has_ask: false, tp: None };
         ctx.note.push_str("\n\n你有這些技能可以用。需要時先用 Read 讀那個 SKILL.md 的全文並照做（不需要就不用讀）：\n");
         for (s, r) in &copied {
             match r {
@@ -430,5 +536,184 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("run/old")).unwrap();
         cleanup_stale(dir.path());
         assert!(!dir.path().join("skills/.tmp-abc").exists() && !dir.path().join("run").exists());
+    }
+
+    // ---- 第三方 MCP 伺服器附掛 ----
+    use crate::mcpreg;
+    use aiterm_intake_core::config;
+    use aiterm_intake_core::host::Secrets;
+    use aiterm_intake_core::mcp_servers::{McpServerDef, ToolsMode, ToolsPolicy, Transport};
+    use aiterm_intake_core::store::IntakeItem;
+
+    fn def(id: &str, tr: Transport) -> McpServerDef {
+        McpServerDef {
+            id: id.into(), name: id.into(), enabled: true, transport: tr,
+            command: if tr == Transport::Stdio { "npx".into() } else { String::new() }, args: if tr == Transport::Stdio { vec!["-y".into(), "pkg".into()] } else { vec![] },
+            env_keys: if tr == Transport::Stdio { vec!["API_KEY".into()] } else { vec![] },
+            url: if tr == Transport::Stdio { String::new() } else { "https://x.example/mcp".into() },
+            header_keys: if tr == Transport::Stdio { vec![] } else { vec!["Authorization".into()] },
+            tools: ToolsPolicy::default(),
+        }
+    }
+
+    async fn add(st: &AppState, d: McpServerDef, secret: Option<(&str, &str, &str)>) {
+        mcpreg::upsert(st, d, true).await.unwrap();
+        if let Some((kind, key, v)) = secret {
+            let id = mcpreg::list(st).await.last().unwrap().id.clone();
+            st.secrets.set(&mcpreg::secret_key(&id, kind, key), v).unwrap();
+        }
+    }
+
+    fn item(level: &str) -> IntakeItem {
+        IntakeItem { id: "q1".into(), sender_level: level.into(), project_id: "P".into(), ..Default::default() }
+    }
+
+    fn cfg(ids: &[&str], external: bool) -> config::Config {
+        config::Config { mcp_servers: ids.iter().map(|s| s.to_string()).collect(), mcp_external: external, ..Default::default() }
+    }
+
+    fn cfg_path(ctx: &SkillCtx) -> Option<String> {
+        ctx.attach().mcp_configs.into_iter().find(|p| p.ends_with("mcp-3p.json"))
+    }
+
+    #[tokio::test]
+    async fn nothing_selected_means_the_attachment_is_the_empty_one_and_no_run_dir_appears() {
+        let (st, dir) = state().await;
+        add(&st, def("gh", Transport::Http), None).await;
+        let ctx = SkillCtx::for_intake(&st, &item("internal"), &cfg(&[], false)).await;
+        assert_eq!(ctx.attach(), crate::runner::Attach::default());
+        assert!(ctx.note().is_empty() && !ctx.has_db);
+        assert!(!dir.path().join("run").exists());
+    }
+
+    #[tokio::test]
+    async fn selected_servers_are_attached_for_an_internal_asker_even_without_a_database() {
+        let (st, dir) = state().await;
+        let mut d = def("gh", Transport::Http);
+        d.tools = ToolsPolicy { mode: ToolsMode::Deny, names: vec!["push".into()] };
+        add(&st, d, Some(("header", "Authorization", "Bearer s3cr3t"))).await;
+        let ctx = SkillCtx::for_intake(&st, &item("internal"), &cfg(&["gh"], false)).await;
+        let a = ctx.attach();
+        let p = cfg_path(&ctx).expect("要附掛");
+        assert_eq!(p, dir.path().join("run/q1/mcp-3p.json").to_string_lossy());
+        assert_eq!((a.allow, a.disallow), (vec!["mcp__gh".to_string()], vec!["mcp__gh__push".to_string()]));
+        assert!(!ctx.has_db && !ctx.has_sys && !ctx.has_ask, "旗標語意不變");
+        assert!(a.env.is_empty(), "只有第三方時不加資料庫逾時環境變數");
+    }
+
+    #[tokio::test]
+    async fn disabled_or_missing_servers_are_not_attached() {
+        let (st, _dir) = state().await;
+        let mut off = def("off", Transport::Http);
+        off.enabled = false;
+        add(&st, off, None).await;
+        let ctx = SkillCtx::for_intake(&st, &item("internal"), &cfg(&["off", "ghost"], false)).await;
+        assert_eq!(ctx.attach(), crate::runner::Attach::default());
+        assert!(!st.data_dir.join("run").exists());
+    }
+
+    #[tokio::test]
+    async fn external_askers_get_nothing_unless_the_project_opts_in() {
+        let (st, _dir) = state().await;
+        add(&st, def("gh", Transport::Http), None).await;
+        for level in ["external", "unknown", ""] {
+            let ctx = SkillCtx::for_intake(&st, &item(level), &cfg(&["gh"], false)).await;
+            assert_eq!(ctx.attach(), crate::runner::Attach::default(), "level={level}");
+        }
+        let ctx = SkillCtx::for_intake(&st, &item("external"), &cfg(&["gh"], true)).await;
+        assert!(cfg_path(&ctx).is_some(), "mcp_external=true 時外部也附掛");
+        let ctx = SkillCtx::for_intake(&st, &item("internal"), &cfg(&["gh"], false)).await;
+        assert!(cfg_path(&ctx).is_some(), "內部一律附掛");
+    }
+
+    #[test]
+    fn selection_for_follows_the_asker_level() {
+        let c = cfg(&["a", "b"], false);
+        assert!(selection_for(&c, false).is_empty());
+        assert_eq!(selection_for(&c, true), vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(selection_for(&cfg(&["a"], true), false), vec!["a".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn the_config_file_has_each_transport_in_claude_format_with_resolved_secrets() {
+        let (st, _dir) = state().await;
+        add(&st, def("fs", Transport::Stdio), Some(("env", "API_KEY", "env-val"))).await;
+        add(&st, def("web", Transport::Http), Some(("header", "Authorization", "Bearer h"))).await;
+        add(&st, def("ev", Transport::Sse), Some(("header", "Authorization", "Bearer e"))).await;
+        let ctx = SkillCtx::for_intake(&st, &item("internal"), &cfg(&["fs", "web", "ev"], false)).await;
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(cfg_path(&ctx).unwrap()).unwrap()).unwrap();
+        let m = &v["mcpServers"];
+        assert_eq!(m["fs"], serde_json::json!({"command": "npx", "args": ["-y", "pkg"], "env": {"API_KEY": "env-val"}}));
+        assert_eq!(m["web"], serde_json::json!({"type": "http", "url": "https://x.example/mcp", "headers": {"Authorization": "Bearer h"}}));
+        assert_eq!(m["ev"], serde_json::json!({"type": "sse", "url": "https://x.example/mcp", "headers": {"Authorization": "Bearer e"}}));
+        assert_eq!(ctx.attach().allow, vec!["mcp__fs", "mcp__web", "mcp__ev"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_config_file_is_private_and_goes_away_with_the_run_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let (st, dir) = state().await;
+        add(&st, def("gh", Transport::Http), Some(("header", "Authorization", "Bearer s"))).await;
+        let path;
+        {
+            let ctx = SkillCtx::for_intake(&st, &item("internal"), &cfg(&["gh"], false)).await;
+            path = std::path::PathBuf::from(cfg_path(&ctx).unwrap());
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert!(!path.exists() && !dir.path().join("run/q1").exists(), "結束時隨 run/<id> 刪除");
+    }
+
+    #[tokio::test]
+    async fn a_missing_secret_is_skipped_with_a_warning_that_has_names_but_no_values_and_the_run_goes_on() {
+        let (st, _dir) = state().await;
+        let mut d = def("web", Transport::Http);
+        d.header_keys = vec!["Authorization".into(), "X-Gone".into()];
+        add(&st, d, Some(("header", "Authorization", "Bearer topsecret"))).await;
+        let run = st.data_dir.join("run/q1");
+        let tp = third_party(&st, &["web".to_string()], &run, "q1").await.expect("缺祕密不讓整個附掛失敗");
+        assert_eq!(tp.warnings.len(), 1);
+        let w = &tp.warnings[0];
+        assert!(w.contains("web") && w.contains("X-Gone") && !w.contains("topsecret"), "{w}");
+        let body = std::fs::read_to_string(&tp.config_path).unwrap();
+        assert!(body.contains("Authorization") && !body.contains("X-Gone"), "缺的鍵略過：{body}");
+    }
+
+    #[tokio::test]
+    async fn every_attachment_is_audited_with_ids_only() {
+        let (st, _dir) = state().await;
+        add(&st, def("gh", Transport::Http), Some(("header", "Authorization", "Bearer topsecret"))).await;
+        add(&st, def("fs", Transport::Stdio), Some(("env", "API_KEY", "envsecret"))).await;
+        let _ctx = SkillCtx::for_intake(&st, &item("internal"), &cfg(&["gh", "fs"], false)).await;
+        let rows: Vec<(String, String)> = sqlx::query_as("SELECT action, target FROM audit").fetch_all(&st.pools.server).await.unwrap();
+        let hit: Vec<_> = rows.iter().filter(|(a, _)| a == "mcp.attach").collect();
+        assert_eq!(hit.len(), 1, "{rows:?}");
+        assert!(hit[0].1.contains("q1") && hit[0].1.contains("gh") && hit[0].1.contains("fs"));
+        assert!(rows.iter().all(|(a, t)| !a.contains("secret") && !t.contains("secret")));
+        // 沒附掛就不記。
+        let before = rows.len();
+        let _none = SkillCtx::for_intake(&st, &item("external"), &cfg(&["gh"], false)).await;
+        let after: Vec<(String,)> = sqlx::query_as("SELECT action FROM audit").fetch_all(&st.pools.server).await.unwrap();
+        assert_eq!(after.len(), before);
+    }
+
+    #[tokio::test]
+    async fn agent_cards_use_their_projects_selection_and_get_the_secret_warning_in_the_card_log() {
+        let (st, _dir) = state().await;
+        let mut d = def("web", Transport::Http);
+        d.header_keys = vec!["Authorization".into()];
+        add(&st, d, None).await; // 沒設祕密
+        config::save(&st.pools.intake, "P", &cfg(&["web"], false)).await.unwrap();
+        let ctx = SkillCtx::prepare_with(&st, &agent_with(None), "card9", false).await;
+        let p = cfg_path(&ctx).expect("Agent 卡片視同內部，依專案附掛");
+        assert!(p.ends_with("run/card9/mcp-3p.json"));
+        let log = bs::list_comments(&st.pools.intake, "card9").await.unwrap();
+        assert!(log.len() == 1 && log[0].text.contains("web") && log[0].text.contains("Authorization"), "{log:?}");
+        drop(ctx);
+        assert!(!st.data_dir.join("run/card9").exists());
+        // 專案沒選＝與現在相同。
+        config::save(&st.pools.intake, "P", &cfg(&[], false)).await.unwrap();
+        let ctx = SkillCtx::prepare_with(&st, &agent_with(None), "card10", false).await;
+        assert_eq!(ctx.attach(), crate::runner::Attach::default());
     }
 }

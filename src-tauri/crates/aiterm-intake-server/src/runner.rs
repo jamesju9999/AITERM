@@ -232,6 +232,8 @@ pub struct Attach {
     pub mcp_configs: Vec<String>,
     /// 追加到 `--allowedTools` 的項目（例如 `mcp__aiterm-db`）。
     pub allow: Vec<String>,
+    /// 追加到 `--disallowedTools` 的項目（例如第三方 MCP 伺服器 `deny` 模式排除的工具）。
+    pub disallow: Vec<String>,
     pub env: Vec<(String, String)>,
 }
 
@@ -247,7 +249,7 @@ pub fn claude_args_with(s: &RunnerSettings, mode: &Mode, extra_dirs: &[String], 
 
 pub fn claude_args_attached(s: &RunnerSettings, mode: &Mode, attach: &Attach, session: &SessionUse) -> Vec<String> {
     let extra_dirs = &attach.dirs;
-    let (mut allowed, disallowed) = match mode {
+    let (mut allowed, mut disallowed) = match mode {
         Mode::ReadOnly => ("Read,Grep,Glob".to_string(), "Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch,Task".to_string()),
         Mode::Edit { verify_command } => {
             let mut a = "Read,Grep,Glob,Edit,Write,MultiEdit".to_string();
@@ -273,6 +275,10 @@ pub fn claude_args_attached(s: &RunnerSettings, mode: &Mode, attach: &Attach, se
     for a in &attach.allow {
         allowed.push(',');
         allowed.push_str(a);
+    }
+    for d in &attach.disallow {
+        disallowed.push(',');
+        disallowed.push_str(d);
     }
     args.extend(["--max-turns".into(), s.max_turns.to_string(), "--allowedTools".into(), allowed, "--disallowedTools".into(), disallowed]);
     for d in extra_dirs {
@@ -689,5 +695,66 @@ mod env_tests {
         for k in ["AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "AITERM_SERVER_KEY", "OPENAI_API_KEY", "DATABASE_URL", "SSH_AUTH_SOCK"] {
             assert!(!env_passes(k), "{k} 不能帶給子行程");
         }
+    }
+}
+
+#[cfg(test)]
+mod third_party_args_tests {
+    use super::*;
+    use aiterm_intake_core::mcp_servers::{allow_args, McpServerDef, ToolsMode, ToolsPolicy, Transport};
+
+    fn def(id: &str, mode: ToolsMode, names: &[&str]) -> McpServerDef {
+        McpServerDef {
+            id: id.into(), name: id.into(), enabled: true, transport: Transport::Http, command: String::new(), args: vec![], env_keys: vec![],
+            url: "https://x.example/mcp".into(), header_keys: vec![], tools: ToolsPolicy { mode, names: names.iter().map(|s| s.to_string()).collect() },
+        }
+    }
+
+    fn attach_for(defs: &[McpServerDef]) -> Attach {
+        let (allow, disallow) = allow_args(defs);
+        Attach { mcp_configs: vec!["/run/x/mcp-3p.json".into()], allow, disallow, ..Attach::default() }
+    }
+
+    fn value_after(args: &[String], flag: &str) -> String {
+        args[args.iter().position(|a| a == flag).unwrap() + 1].clone()
+    }
+
+    #[test]
+    fn without_any_attachment_the_read_only_arguments_are_exactly_the_old_ones() {
+        let s = RunnerSettings::default();
+        let got = claude_args_attached(&s, &Mode::ReadOnly, &Attach::default(), &SessionUse::None);
+        let want: Vec<String> = [
+            "-p", "--output-format", "json", "--no-session-persistence", "--permission-mode", "dontAsk", "--max-turns", &s.max_turns.to_string(),
+            "--allowedTools", "Read,Grep,Glob", "--disallowedTools", "Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch,Task",
+        ].iter().map(|x| x.to_string()).collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn all_mode_allows_the_whole_server_and_disallows_nothing_extra() {
+        let s = RunnerSettings::default();
+        let a = attach_for(&[def("gh", ToolsMode::All, &[])]);
+        let args = claude_args_attached(&s, &Mode::ReadOnly, &a, &SessionUse::None);
+        assert_eq!(value_after(&args, "--allowedTools"), "Read,Grep,Glob,mcp__gh");
+        assert_eq!(value_after(&args, "--disallowedTools"), "Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch,Task");
+        assert!(args.windows(2).any(|w| w[0] == "--mcp-config" && w[1] == "/run/x/mcp-3p.json") && args.contains(&"--strict-mcp-config".to_string()));
+    }
+
+    #[test]
+    fn allow_mode_lists_only_the_named_tools() {
+        let s = RunnerSettings::default();
+        let a = attach_for(&[def("gh", ToolsMode::Allow, &["list_issues", "get_issue"])]);
+        let args = claude_args_attached(&s, &Mode::ReadOnly, &a, &SessionUse::None);
+        assert_eq!(value_after(&args, "--allowedTools"), "Read,Grep,Glob,mcp__gh__list_issues,mcp__gh__get_issue");
+        assert!(!value_after(&args, "--disallowedTools").contains("mcp__"));
+    }
+
+    #[test]
+    fn deny_mode_allows_the_server_and_disallows_the_named_tools() {
+        let s = RunnerSettings::default();
+        let a = attach_for(&[def("gh", ToolsMode::Deny, &["delete_repo", "push"])]);
+        let args = claude_args_attached(&s, &Mode::Edit { verify_command: String::new() }, &a, &SessionUse::None);
+        assert_eq!(value_after(&args, "--allowedTools"), "Read,Grep,Glob,Edit,Write,MultiEdit,mcp__gh");
+        assert_eq!(value_after(&args, "--disallowedTools"), "WebFetch,WebSearch,NotebookEdit,mcp__gh__delete_repo,mcp__gh__push");
     }
 }
