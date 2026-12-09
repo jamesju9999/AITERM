@@ -6,7 +6,8 @@
 //! without going through the MCP protocol layer.
 
 use crate::commands::db::ensure_connected;
-use crate::config::ConfigStore;
+use crate::config::types::ToolMode;
+use crate::config::{ConfigStore, DbGuardLevel};
 use crate::db::db2_sidecar::Db2SidecarState;
 use crate::db::manager::DbManager;
 use crate::knowledge_base::tools::safe_truncate;
@@ -106,14 +107,55 @@ pub(crate) async fn guarded_execute_query(
     manager: &DbManager,
     sidecar: &Db2SidecarState,
 ) -> Result<String, String> {
+    guarded_execute_query_with_mode(connection_id, sql, ToolMode::Standard, approver, config, secrets, manager, sidecar).await
+}
+
+/// 依有效模式走連線寫入管控。`Auto`：非唯讀連線視為「全開」；唯讀連線維持唯讀。
+/// 企業政策上限由 `guard_sql` 內的 `effective_level` 再取較嚴者，所以 auto 永遠不會超過上限。
+async fn guarded_execute_query_with_mode(
+    connection_id: &str,
+    sql: &str,
+    mode: ToolMode,
+    approver: Option<&dyn crate::computer::approval::Approver>,
+    config: &ConfigStore,
+    secrets: &SecretStore,
+    manager: &DbManager,
+    sidecar: &Db2SidecarState,
+) -> Result<String, String> {
     let none = NoApprover(std::sync::atomic::AtomicBool::new(false));
     let ap: &dyn crate::computer::approval::Approver = approver.unwrap_or(&none);
-    let verdict = crate::commands::db::guard_sql(&config.get(), ap, connection_id, crate::db_guard::Source::Ai, sql, crate::ai::Locale::ZhTw).await;
+    let mut cfg = config.get();
+    if mode == ToolMode::Auto {
+        if let Some(c) = cfg.db_connections.iter_mut().find(|c| c.id == connection_id) {
+            if c.write_guard != DbGuardLevel::ReadOnly {
+                c.write_guard = DbGuardLevel::Unrestricted;
+            }
+        }
+    }
+    let verdict = crate::commands::db::guard_sql(&cfg, ap, connection_id, crate::db_guard::Source::Ai, sql, crate::ai::Locale::ZhTw).await;
     if let Err(msg) = verdict {
         let asked_without_ui = none.0.load(std::sync::atomic::Ordering::SeqCst);
         return Err(if asked_without_ui { HEADLESS_DENIED.to_string() } else { msg });
     }
     execute_query(connection_id, sql, config, secrets, manager, sidecar).await
+}
+
+/// MCP 的 `execute_query` 完整入口：先依工具模式過 `pre_gate`（停用／每次詢問／稽核），
+/// 再依模式走連線寫入管控。只有 MCP 入口走這裡；其他呼叫端（Agent 技能等）不受模式影響。
+pub(crate) async fn mcp_execute_query(
+    connection_id: &str,
+    sql: &str,
+    approver: Option<&dyn crate::computer::approval::Approver>,
+    audit: &crate::computer::audit::AuditLog,
+    config: &ConfigStore,
+    secrets: &SecretStore,
+    manager: &DbManager,
+    sidecar: &Db2SidecarState,
+) -> Result<String, String> {
+    let cfg = config.get();
+    let summary: String = sql.chars().take(500).collect();
+    let mode = crate::mcp_server::modes::pre_gate(approver, &cfg.mcp_tool_server, "execute_query", &summary, audit).await?;
+    guarded_execute_query_with_mode(connection_id, sql, mode, approver, config, secrets, manager, sidecar).await
 }
 
 /// 同 `execute_query`，另外回傳列數（Agent 資料庫技能的活動記錄要用）。
@@ -282,5 +324,177 @@ mod tests {
         let (_dir, config, secrets, manager, sidecar) = setup("sq1");
         let r = guarded_execute_query("nope", "SELECT 1", None, &config, &secrets, &manager, &sidecar).await;
         assert!(r.unwrap_err().contains("nope"));
+    }
+
+    // ── 工具模式（Task 4）──
+
+    use crate::computer::audit::AuditLog;
+    use crate::config::types::{EnterprisePolicy, ToolMode};
+
+    async fn moded(
+        mode: ToolMode,
+        level: DbGuardLevel,
+        policy_max: Option<&str>,
+        sql: &str,
+        approver: Option<&dyn Approver>,
+    ) -> (Result<String, String>, DbManager, AuditLog, tempfile::TempDir) {
+        let (dir, config, secrets, manager, sidecar) = setup("sq1");
+        config
+            .update(|c| {
+                c.db_connections[0].write_guard = level;
+                c.mcp_tool_server.tool_modes.insert("execute_query".to_string(), mode);
+                if let Some(m) = policy_max {
+                    c.enterprise_policy = Some(EnterprisePolicy { db_write_guard_max: Some(m.to_string()), ..Default::default() });
+                }
+            })
+            .unwrap();
+        let audit = AuditLog::new(dir.path().join("mcp_audit.jsonl"));
+        let r = mcp_execute_query("sq1", sql, approver, &audit, &config, &secrets, &manager, &sidecar).await;
+        (r, manager, audit, dir)
+    }
+
+    #[tokio::test]
+    async fn auto_writes_directly_on_a_confirm_writes_connection_without_asking() {
+        let ap = Scripted(Decision::Deny, Default::default());
+        let (r, m, _a, _d) = moded(ToolMode::Auto, DbGuardLevel::ConfirmWrites, None, "CREATE TABLE t(a)", Some(&ap)).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(*ap.1.lock(), 0);
+        assert!(m.is_connected("sq1").await);
+    }
+
+    #[tokio::test]
+    async fn auto_runs_destructive_directly_on_a_graded_connection() {
+        let ap = Scripted(Decision::Deny, Default::default());
+        let (r, _m, _a, _d) = moded(ToolMode::Auto, DbGuardLevel::Graded, None, "DROP TABLE IF EXISTS t", Some(&ap)).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(*ap.1.lock(), 0);
+    }
+
+    #[tokio::test]
+    async fn auto_without_a_gui_also_writes_directly_on_a_confirm_writes_connection() {
+        let (r, _m, _a, _d) = moded(ToolMode::Auto, DbGuardLevel::ConfirmWrites, None, "CREATE TABLE t(a)", None).await;
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn auto_still_refuses_writes_on_a_read_only_connection() {
+        let ap = Scripted(Decision::AllowOnce, Default::default());
+        let (r, m, _a, _d) = moded(ToolMode::Auto, DbGuardLevel::ReadOnly, None, "CREATE TABLE t(a)", Some(&ap)).await;
+        assert!(r.unwrap_err().contains("唯讀"));
+        assert_eq!(*ap.1.lock(), 0);
+        assert!(!m.is_connected("sq1").await, "被拒絕就不該連上去執行");
+    }
+
+    #[tokio::test]
+    async fn auto_never_exceeds_the_enterprise_policy_cap() {
+        // 政策上限唯讀：連線寫 unrestricted 也一樣，auto 不可突破。
+        let (r, _m, _a, _d) = moded(ToolMode::Auto, DbGuardLevel::ConfirmWrites, Some("read_only"), "CREATE TABLE t(a)", None).await;
+        assert!(r.unwrap_err().contains("唯讀"));
+        // 上限 confirm_writes：auto 的寫入仍要問；拒絕就不執行。
+        let deny = Scripted(Decision::Deny, Default::default());
+        let (r, m, _a, _d) = moded(ToolMode::Auto, DbGuardLevel::Unrestricted, Some("confirm_writes"), "CREATE TABLE t(a)", Some(&deny)).await;
+        assert!(r.is_err(), "{r:?}");
+        assert_eq!(*deny.1.lock(), 1);
+        assert!(!m.is_connected("sq1").await);
+        // 上限較寬時不影響 auto。
+        let (r, _m, _a, _d) = moded(ToolMode::Auto, DbGuardLevel::ConfirmWrites, Some("unrestricted"), "CREATE TABLE t(a)", None).await;
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn always_confirm_asks_even_for_a_select_and_does_not_run_when_denied() {
+        let deny = Scripted(Decision::Deny, Default::default());
+        let (r, m, _a, _d) = moded(ToolMode::AlwaysConfirm, DbGuardLevel::Unrestricted, None, "SELECT 1", Some(&deny)).await;
+        assert!(r.is_err());
+        assert_eq!(*deny.1.lock(), 1);
+        assert!(!m.is_connected("sq1").await, "拒絕就不能執行");
+        let allow = Scripted(Decision::AllowOnce, Default::default());
+        let (r, _m, _a, _d) = moded(ToolMode::AlwaysConfirm, DbGuardLevel::Unrestricted, None, "SELECT 5 AS n", Some(&allow)).await;
+        assert!(r.unwrap().contains('5'));
+        assert_eq!(*allow.1.lock(), 1);
+    }
+
+    #[tokio::test]
+    async fn always_confirm_then_still_applies_the_connection_guard() {
+        // 通過詢問後，read_only 連線仍拒絕寫入。
+        let ap = Scripted(Decision::AllowOnce, Default::default());
+        let (r, _m, _a, _d) = moded(ToolMode::AlwaysConfirm, DbGuardLevel::ReadOnly, None, "CREATE TABLE t(a)", Some(&ap)).await;
+        assert!(r.unwrap_err().contains("唯讀"));
+        // confirm_writes 連線的寫入會再問一次（共兩次）。
+        let ap = Scripted(Decision::AllowOnce, Default::default());
+        let (r, _m, _a, _d) = moded(ToolMode::AlwaysConfirm, DbGuardLevel::ConfirmWrites, None, "CREATE TABLE t(a)", Some(&ap)).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(*ap.1.lock(), 2);
+    }
+
+    #[tokio::test]
+    async fn always_confirm_without_a_gui_always_refuses() {
+        let (r, m, _a, _d) = moded(ToolMode::AlwaysConfirm, DbGuardLevel::Unrestricted, None, "SELECT 1", None).await;
+        assert!(r.is_err());
+        assert!(!m.is_connected("sq1").await);
+    }
+
+    #[tokio::test]
+    async fn standard_behaves_exactly_like_before() {
+        let ap = Scripted(Decision::Deny, Default::default());
+        let (r, _m, a, _d) = moded(ToolMode::Standard, DbGuardLevel::ConfirmWrites, None, "CREATE TABLE t(a)", Some(&ap)).await;
+        assert!(r.unwrap_err().contains("拒絕"));
+        assert_eq!(*ap.1.lock(), 1);
+        assert!(a.tail(10).is_empty(), "standard 不寫稽核");
+        let (r, _m, _a, _d) = moded(ToolMode::Standard, DbGuardLevel::ConfirmWrites, None, "CREATE TABLE t(a)", None).await;
+        assert!(r.unwrap_err().contains("分級"), "沒有 GUI 時沿用 HEADLESS_DENIED");
+    }
+
+    #[tokio::test]
+    async fn disabled_returns_an_error_and_never_executes() {
+        let ap = Scripted(Decision::AllowOnce, Default::default());
+        let (r, m, _a, _d) = moded(ToolMode::Disabled, DbGuardLevel::Unrestricted, None, "SELECT 1", Some(&ap)).await;
+        assert!(r.unwrap_err().contains("停用"));
+        assert_eq!(*ap.1.lock(), 0);
+        assert!(!m.is_connected("sq1").await);
+    }
+
+    #[tokio::test]
+    async fn modes_are_audited_with_the_shared_outcome_words() {
+        let outcomes = |a: &AuditLog| a.tail(10).into_iter().map(|e| (e.tool, e.outcome, e.detail)).collect::<Vec<_>>();
+        let (_r, _m, a, _d) = moded(ToolMode::Auto, DbGuardLevel::ConfirmWrites, None, "CREATE TABLE t(a)", None).await;
+        assert_eq!(outcomes(&a), vec![("execute_query".to_string(), "auto".to_string(), "CREATE TABLE t(a)".to_string())]);
+        let (_r, _m, a, _d) = moded(ToolMode::Disabled, DbGuardLevel::ConfirmWrites, None, "SELECT 1", None).await;
+        assert_eq!(outcomes(&a)[0].1, "disabled");
+        let allow = Scripted(Decision::AllowOnce, Default::default());
+        let (_r, _m, a, _d) = moded(ToolMode::AlwaysConfirm, DbGuardLevel::Unrestricted, None, "SELECT 1", Some(&allow)).await;
+        assert_eq!(outcomes(&a)[0].1, "confirmed");
+        let deny = Scripted(Decision::Deny, Default::default());
+        let (_r, _m, a, _d) = moded(ToolMode::AlwaysConfirm, DbGuardLevel::Unrestricted, None, "SELECT 1", Some(&deny)).await;
+        assert_eq!(outcomes(&a)[0].1, "denied");
+    }
+
+    #[tokio::test]
+    async fn the_audit_summary_is_the_first_500_chars_of_the_sql() {
+        let sql = format!("SELECT '{}'", "x".repeat(600));
+        let (_r, _m, a, _d) = moded(ToolMode::Auto, DbGuardLevel::Unrestricted, None, &sql, None).await;
+        assert_eq!(a.tail(1)[0].detail.chars().count(), 500);
+    }
+
+    #[tokio::test]
+    async fn non_mcp_callers_ignore_the_tool_mode() {
+        // execute_query／execute_query_counted（Agent 資料庫技能等）不看 tool_modes，連 disabled 也照跑；
+        // guarded_execute_query 沒帶模式時就是 standard。
+        let (_dir, config, secrets, manager, sidecar) = setup("sq1");
+        config
+            .update(|c| {
+                c.db_connections[0].write_guard = DbGuardLevel::ConfirmWrites;
+                c.mcp_tool_server.tool_modes.insert("execute_query".to_string(), ToolMode::Disabled);
+            })
+            .unwrap();
+        assert!(execute_query("sq1", "SELECT 1", &config, &secrets, &manager, &sidecar).await.is_ok());
+        assert!(execute_query_counted("sq1", "SELECT 2", &config, &secrets, &manager, &sidecar).await.is_ok());
+        config.update(|c| {
+            c.mcp_tool_server.tool_modes.insert("execute_query".to_string(), ToolMode::Auto);
+        }).unwrap();
+        let deny = Scripted(Decision::Deny, Default::default());
+        let r = guarded_execute_query("sq1", "CREATE TABLE t(a)", Some(&deny), &config, &secrets, &manager, &sidecar).await;
+        assert!(r.is_err(), "沒帶模式的 guarded 入口仍依連線 guard，不吃 auto");
+        assert_eq!(*deny.1.lock(), 1);
     }
 }

@@ -426,7 +426,7 @@ impl AiTermTools {
         // 取得 GUI 核准介面；沒有（headless）就傳 None，由 db_ops 只拒絕「本來要問」的情況。
         let approver = self.app.as_ref().and_then(|a| a.try_state::<Arc<crate::computer::approval::TauriApprover>>());
         let approver_ref: Option<&dyn crate::computer::approval::Approver> = approver.as_ref().map(|s| s.inner().as_ref() as &dyn crate::computer::approval::Approver);
-        to_call_result(db_ops::guarded_execute_query(&connection_id, &sql, approver_ref, &self.config, &self.secrets, &self.db_manager, &self.sidecar).await)
+        to_call_result(db_ops::mcp_execute_query(&connection_id, &sql, approver_ref, &self.audit, &self.config, &self.secrets, &self.db_manager, &self.sidecar).await)
     }
 
     #[tool(description = "List notebooks in AITerm's knowledge base.")]
