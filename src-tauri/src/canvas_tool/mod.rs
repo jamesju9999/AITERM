@@ -15,7 +15,9 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::oneshot;
 
-use crate::config::{AppConfig, ConfigStore};
+use crate::computer::audit::AuditLog;
+use crate::config::{AppConfig, ConfigStore, ToolMode};
+use crate::mcp_server::modes::mode_for;
 use crate::mcp::types::{decode_tool_name, encode_tool_name, McpToolInfo, McpToolResult};
 use crate::projects::ProjectRegistry;
 use crate::tasks::agents;
@@ -92,7 +94,7 @@ pub fn tool_infos(cfg: &AppConfig) -> Vec<McpToolInfo> {
         input_schema: schema,
     };
     let project = json!({ "type": "string", "description": "專案名稱或 id；只有一個專案開著時可省略" });
-    vec![
+    let all = vec![
         mk(
             "canvas_list_projects",
             "List the projects currently open in AITerm's Agent canvas (name, id, folder).",
@@ -128,7 +130,14 @@ pub fn tool_infos(cfg: &AppConfig) -> Vec<McpToolInfo> {
             "Read a card's result: status, error, summary and the end of its conversation log. Says so when the card is not finished yet.",
             json!({ "type": "object", "properties": { "project": project, "card_id": { "type": "string" } }, "required": ["card_id"], "additionalProperties": false }),
         ),
-    ]
+    ];
+    // 個別設為「停用」的工具不給模型看。
+    all.into_iter()
+        .filter(|t| {
+            let name = builtin_tool_name(&t.name).unwrap_or("");
+            mode_for(&cfg.mcp_tool_server, name) != ToolMode::Disabled
+        })
+        .collect()
 }
 
 /// 若 `encoded_name` 屬於這個內建伺服器，回傳原始工具名。
@@ -143,17 +152,28 @@ fn arg<'a>(args: &'a Value, key: &str) -> &'a str {
 
 /// Ask AI 的入口。錯誤一律包成 `is_error` 的結果，讓模型讀得到原因。
 pub async fn call<R: tauri::Runtime>(app: &AppHandle<R>, tool: &str, args: Value) -> McpToolResult {
-    let enabled = app.state::<Arc<ConfigStore>>().get().mcp_tool_server.agent_canvas_enabled;
-    if !enabled {
+    call_with_audit(app, tool, args, &crate::mcp_server::audit::open()).await
+}
+
+/// 同 `call`，稽核寫到指定的紀錄（測試用）。
+pub async fn call_with_audit<R: tauri::Runtime>(app: &AppHandle<R>, tool: &str, args: Value, audit: &AuditLog) -> McpToolResult {
+    let server_cfg = app.state::<Arc<ConfigStore>>().get().mcp_tool_server;
+    // 分類總開關優先於工具模式。
+    if !server_cfg.agent_canvas_enabled {
         return McpToolResult { content: "Agent 協作工具已停用，請使用者到設定 → MCP 工具伺服器開啟。".into(), is_error: true };
     }
-    match run(app, tool, &args).await {
+    let mode = mode_for(&server_cfg, tool);
+    if mode == ToolMode::Disabled {
+        audit.append(tool, "MCP", "", "disabled");
+        return McpToolResult { content: format!("工具 {tool} 已被停用。可到 AITerm 設定頁的「MCP 工具」調整它的執行模式。"), is_error: true };
+    }
+    match run(app, tool, &args, mode, audit).await {
         Ok(content) => McpToolResult { content, is_error: false },
         Err(content) => McpToolResult { content, is_error: true },
     }
 }
 
-async fn run<R: tauri::Runtime>(app: &AppHandle<R>, tool: &str, args: &Value) -> Result<String, String> {
+async fn run<R: tauri::Runtime>(app: &AppHandle<R>, tool: &str, args: &Value, mode: ToolMode, audit: &AuditLog) -> Result<String, String> {
     let reg = app.state::<ProjectRegistry>();
     let projects = reg.all();
     if tool == "canvas_list_projects" {
@@ -174,15 +194,32 @@ async fn run<R: tauri::Runtime>(app: &AppHandle<R>, tool: &str, args: &Value) ->
             }
             let head_sha = if agent.kind == "verifier" { crate::tasks::scheduler::schedule_head_sha(pool).await } else { None };
 
-            let confirm = app.state::<Arc<CanvasConfirm>>();
-            let handle = app.clone();
-            let decision = confirm
-                .ask(move |name, payload| { let _ = handle.emit(name, payload); }, ops::confirm_payload(&project.name, agent, &title, &instruction), CONFIRM_TIMEOUT)
-                .await?;
-            match decision {
-                Decision::Approved => {}
-                Decision::Rejected => return Err("使用者拒絕了這次派工。請告訴使用者，不要重試。".into()),
-                Decision::TimedOut => return Err("使用者沒有在時限內回應，已取消派工。請告訴使用者，不要重試。".into()),
+            if mode == ToolMode::Auto {
+                // 使用者在設定頁把派工設成「自動」：略過確認框，但留稽核。
+                audit.append(tool, "MCP", &title, "auto");
+            } else {
+                let confirm = app.state::<Arc<CanvasConfirm>>();
+                let handle = app.clone();
+                let decision = confirm
+                    .ask(move |name, payload| { let _ = handle.emit(name, payload); }, ops::confirm_payload(&project.name, agent, &title, &instruction), CONFIRM_TIMEOUT)
+                    .await?;
+                // standard 維持既有行為不寫稽核；always_confirm 的結果要記（與其他 MCP 工具一致）。
+                let record = |outcome: &str| {
+                    if mode == ToolMode::AlwaysConfirm {
+                        audit.append(tool, "MCP", &title, outcome);
+                    }
+                };
+                match decision {
+                    Decision::Approved => record("confirmed"),
+                    Decision::Rejected => {
+                        record("denied");
+                        return Err("使用者拒絕了這次派工。請告訴使用者，不要重試。".into());
+                    }
+                    Decision::TimedOut => {
+                        record("denied");
+                        return Err("使用者沒有在時限內回應，已取消派工。請告訴使用者，不要重試。".into());
+                    }
+                }
             }
             let id = ops::dispatch(pool, &project.path, agent, &title, &instruction, head_sha.as_deref()).await?;
             app.state::<SchedulerHandle>().poke();
@@ -273,9 +310,13 @@ mod tests {
 
     /// `answer`：模擬前端對確認框的回覆（None＝不回應）。
     async fn rig(enabled: bool, answer: Option<bool>) -> Rig {
+        rig_cfg(cfg(enabled), answer).await
+    }
+
+    async fn rig_cfg(config: AppConfig, answer: Option<bool>) -> Rig {
         let app = tauri::test::mock_app();
         let h = app.handle().clone();
-        h.manage(Arc::new(ConfigStore::from_config(cfg(enabled))));
+        h.manage(Arc::new(ConfigStore::from_config(config)));
         let confirm = Arc::new(CanvasConfirm::default());
         h.manage(confirm.clone());
         h.manage(SchedulerHandle { wake: Arc::new(tokio::sync::Notify::new()), cancels: Arc::new(Mutex::new(HashMap::new())) });
@@ -352,5 +393,116 @@ mod tests {
         assert!(bad_project.is_error && bad_project.content.contains("找不到專案"), "{}", bad_project.content);
         let projects = call(h, "canvas_list_projects", json!({})).await;
         assert!(!projects.is_error && projects.content.contains("請假專案"));
+    }
+
+    // ── 工具模式 ──
+
+    use crate::config::ToolMode;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn cfg_mode(tool: &str, mode: ToolMode) -> AppConfig {
+        let mut c = cfg(true);
+        c.mcp_tool_server.tool_modes.insert(tool.into(), mode);
+        c
+    }
+
+    fn audit_log() -> (tempfile::TempDir, AuditLog) {
+        let d = tempfile::tempdir().unwrap();
+        let l = AuditLog::new(d.path().join("mcp_audit.jsonl"));
+        (d, l)
+    }
+
+    /// 統計確認事件發出幾次（與回覆用的監聽器分開）。
+    fn count_confirms(r: &Rig) -> Arc<AtomicUsize> {
+        let n = Arc::new(AtomicUsize::new(0));
+        let n2 = n.clone();
+        r.app.handle().listen(CONFIRM_EVENT, move |_| { n2.fetch_add(1, Ordering::SeqCst); });
+        n
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_dispatch_skips_the_confirmation_and_is_audited() {
+        let r = rig_cfg(cfg_mode("canvas_dispatch", ToolMode::Auto), Some(false)).await; // 若真的問了，回覆是拒絕→測試會紅
+        let asked = count_confirms(&r);
+        let (_d, log) = audit_log();
+        let res = call_with_audit(r.app.handle(), "canvas_dispatch", dispatch_args(), &log).await;
+        assert!(!res.is_error, "{}", res.content);
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "auto 不應發出確認事件");
+        assert_eq!(store::list_tasks(&r.project_pool).await.unwrap().len(), 1);
+        let rows = log.tail(10);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].tool.as_str(), rows[0].outcome.as_str()), ("canvas_dispatch", "auto"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn standard_dispatch_still_asks_and_writes_no_audit() {
+        let r = rig_cfg(cfg(true), Some(true)).await;
+        let asked = count_confirms(&r);
+        let (_d, log) = audit_log();
+        let res = call_with_audit(r.app.handle(), "canvas_dispatch", dispatch_args(), &log).await;
+        assert!(!res.is_error, "{}", res.content);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert!(log.tail(10).is_empty(), "standard 維持既有行為，不新增稽核");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn always_confirm_dispatch_asks_exactly_once_and_audits_the_outcome() {
+        for (answer, outcome) in [(true, "confirmed"), (false, "denied")] {
+            let r = rig_cfg(cfg_mode("canvas_dispatch", ToolMode::AlwaysConfirm), Some(answer)).await;
+            let asked = count_confirms(&r);
+            let (_d, log) = audit_log();
+            let res = call_with_audit(r.app.handle(), "canvas_dispatch", dispatch_args(), &log).await;
+            assert_eq!(res.is_error, !answer, "{}", res.content);
+            assert_eq!(asked.load(Ordering::SeqCst), 1, "不可再多問第二次");
+            let rows = log.tail(10);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].outcome, outcome);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disabled_tools_are_filtered_out_refused_and_audited() {
+        let c = cfg_mode("canvas_dispatch", ToolMode::Disabled);
+        let names: Vec<String> = tool_infos(&c).into_iter().map(|t| t.name).collect();
+        assert_eq!(names.len(), 4);
+        assert!(!names.iter().any(|n| n.ends_with("canvas_dispatch")));
+        let r = rig_cfg(c, Some(true)).await;
+        let asked = count_confirms(&r);
+        let (_d, log) = audit_log();
+        let res = call_with_audit(r.app.handle(), "canvas_dispatch", dispatch_args(), &log).await;
+        assert!(res.is_error && res.content.contains("停用"), "{}", res.content);
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+        assert!(store::list_tasks(&r.project_pool).await.unwrap().is_empty());
+        assert_eq!(log.tail(10)[0].outcome, "disabled");
+
+        // 低風險工具也能停用。
+        let c = cfg_mode("canvas_list_cards", ToolMode::Disabled);
+        assert!(!tool_infos(&c).iter().any(|t| t.name.ends_with("canvas_list_cards")));
+        let r = rig_cfg(c, None).await;
+        let res = call_with_audit(r.app.handle(), "canvas_list_cards", json!({}), &log).await;
+        assert!(res.is_error && res.content.contains("停用"), "{}", res.content);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_master_switch_wins_over_the_mode() {
+        let mut c = cfg_mode("canvas_dispatch", ToolMode::Auto);
+        c.mcp_tool_server.agent_canvas_enabled = false;
+        assert!(tool_infos(&c).is_empty());
+        let r = rig_cfg(c, Some(true)).await;
+        let (_d, log) = audit_log();
+        let res = call_with_audit(r.app.handle(), "canvas_dispatch", dispatch_args(), &log).await;
+        assert!(res.is_error && res.content.contains("已停用") && !res.content.contains("工具 canvas_dispatch"), "{}", res.content);
+        assert!(store::list_tasks(&r.project_pool).await.unwrap().is_empty());
+        assert!(log.tail(10).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn low_risk_tools_set_to_auto_behave_as_standard() {
+        let r = rig_cfg(cfg_mode("canvas_list_projects", ToolMode::Auto), None).await;
+        let (_d, log) = audit_log();
+        let res = call_with_audit(r.app.handle(), "canvas_list_projects", json!({}), &log).await;
+        assert!(!res.is_error && res.content.contains("請假專案"), "{}", res.content);
+        assert!(log.tail(10).is_empty());
+        assert_eq!(tool_infos(&cfg_mode("canvas_list_projects", ToolMode::Auto)).len(), 5);
     }
 }
