@@ -147,7 +147,7 @@ pub async fn upsert_sender(pool: &SqlitePool, project_id: &str, sender: SenderDt
         if let Some(id) = key.strip_prefix("line:") {
             label = line_store::get_name(pool, id).await.map_err(e)?.or(line_store::unknown_name(pool, id).await.map_err(e)?).unwrap_or_default();
         } else if key.starts_with("teams:") {
-            label = crate::teams_store::unknown_name(pool, &key).await.map_err(e)?.unwrap_or_default();
+            label = crate::teams_store::unknown_name(pool, "default", &key).await.map_err(e)?.unwrap_or_default();
         }
     }
     if !label.trim().is_empty() {
@@ -298,7 +298,7 @@ mod tests {
     #[tokio::test]
     async fn adding_a_known_teams_stranger_takes_their_display_name_as_the_label() {
         let p = pool().await;
-        crate::teams_store::note_unknown(&p, "teams:aad-9", "王小明", "你好", 1).await.unwrap();
+        crate::teams_store::note_unknown(&p, "default", "teams:aad-9", "王小明", "你好", 1).await.unwrap();
         upsert_sender(&p, "p1", SenderDto { address: "teams:AAD-9".into(), level: Level::External, skip_auth: false, label: String::new() }).await.unwrap();
         assert_eq!(list_senders(&p, "p1").await.unwrap()[0].label, "王小明");
     }

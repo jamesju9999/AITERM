@@ -93,7 +93,7 @@ pub async fn restart<R: Runtime>(app: &AppHandle<R>) {
     let configs: Vec<super::config::Config> = super::all_configs(app, &db.pool).await.into_iter().map(|(_, _, c)| c).collect();
     let global = super::config::load_global(&db.pool).await;
     let line_wanted = configs.iter().any(|c| c.line_enabled && runtimes.contains_key(lc::channel_of(c)));
-    let teams_wanted = aiterm_intake_core::teams_server::wanted(&global, &configs.iter().collect::<Vec<_>>());
+    let teams_wanted = aiterm_intake_core::teams_server::wanted(&aiterm_intake_core::teams_bots::list(&db.pool).await, &configs.iter().collect::<Vec<_>>());
     if !line_wanted && !teams_wanted {
         return;
     }

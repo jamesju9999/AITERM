@@ -211,9 +211,9 @@ pub fn status(g: &GlobalConfig, has_secret: bool, listening: bool, stats: StatsV
     }
 }
 
-/// 監聽要不要為 Teams 開：有專案接 Teams，且設了 App ID（入站驗證只需要 App ID；回覆才需要 secret）。
-pub fn wanted(g: &GlobalConfig, configs: &[&Config]) -> bool {
-    !g.teams_app_id.trim().is_empty() && configs.iter().any(|c| c.teams_enabled)
+/// 監聽要不要為 Teams 開：有已啟用、設了 App ID 的 Bot，且有專案接 Teams 並選了這個 Bot（入站驗證只需要 App ID；回覆才需要 secret）。
+pub fn wanted(bots: &[crate::teams_bots::TeamsBot], configs: &[&Config]) -> bool {
+    bots.iter().any(|b| b.enabled && !b.app_id.trim().is_empty() && configs.iter().any(|c| c.teams_enabled && crate::teams_bots::bot_of(c) == b.id))
 }
 
 /// 背景建立項目；有新題或未知寄件者清單有變動就通知畫面。
@@ -227,9 +227,10 @@ async fn ingest(st: Arc<TeamsState>, m: TeamsInbound, now: i64) {
     }
 }
 
-/// 這個寄件者在不在任何已啟用 Teams 的專案白名單（不在的人不下載任何附件）。
-async fn sender_allowed(pool: &SqlitePool, cands: &[Candidate], key: &str) -> Result<bool, sqlx::Error> {
-    for c in cands.iter().filter(|c| c.cfg.teams_enabled) {
+/// 這個寄件者在不在任何接這個 Bot 且已啟用 Teams 的專案白名單（不在的人不下載任何附件）。
+async fn sender_allowed(pool: &SqlitePool, cands: &[Candidate], bot: &str, key: &str) -> Result<bool, sqlx::Error> {
+    let bot = if bot.is_empty() { crate::teams_bots::DEFAULT_BOT } else { bot };
+    for c in cands.iter().filter(|c| c.cfg.teams_enabled && crate::teams_bots::bot_of(&c.cfg) == bot) {
         if store::list_senders(pool, &c.id).await?.iter().any(|s| rules::normalize(&s.address) == key) {
             return Ok(true);
         }
@@ -243,7 +244,7 @@ async fn fetch_attachments(st: &TeamsState, cands: &[Candidate], mut m: TeamsInb
     if m.attachments.is_empty() {
         return (m, Vec::new());
     }
-    if !sender_allowed(&st.pool, cands, &m.address()).await.unwrap_or(false) {
+    if !sender_allowed(&st.pool, cands, &m.bot, &m.address()).await.unwrap_or(false) {
         if m.text.is_empty() {
             m.text = "（傳來圖片／檔案）".into(); // 只有附件也要走一般流程，才會被記成未知寄件者
         }
@@ -282,7 +283,9 @@ pub async fn route(pool: &SqlitePool, cands: &[Candidate], m: &TeamsInbound, att
 
 pub async fn route_with_files(pool: &SqlitePool, cands: &[Candidate], m: &TeamsInbound, attach_root: &Path, now: i64, files: Vec<crate::attach::Raw>) -> Result<Ingested, sqlx::Error> {
     let text = m.text.trim();
-    let enabled: Vec<&Candidate> = cands.iter().filter(|c| c.cfg.teams_enabled).collect();
+    let bot = if m.bot.is_empty() { crate::teams_bots::DEFAULT_BOT } else { m.bot.as_str() };
+    // 只看接這個 Bot 的專案：同一個人在兩個專案、兩個 Bot 時各進各的，不算歧義。
+    let enabled: Vec<&Candidate> = cands.iter().filter(|c| c.cfg.teams_enabled && crate::teams_bots::bot_of(&c.cfg) == bot).collect();
     if enabled.is_empty() || text.is_empty() {
         return Ok(Ingested::Dropped("not_for_us"));
     }
@@ -297,10 +300,10 @@ pub async fn route_with_files(pool: &SqlitePool, cands: &[Candidate], m: &TeamsI
         [] => {
             let pid = if enabled.len() == 1 { enabled[0].id.as_str() } else { "" };
             store::bump_dropped(pool, pid, "not_allowed").await?;
-            teams_store::note_unknown(pool, &key, &m.sender_name, text, now).await?;
+            teams_store::note_unknown(pool, bot, &key, &m.sender_name, text, now).await?;
             // 先留著：之後這個人被加進白名單時，把這些訊息補開成項目（暫存失敗不影響原流程）。
             let h = crate::held::Held {
-                source: "teams".into(), address: key.clone(), channel: String::new(),
+                source: "teams".into(), address: key.clone(), channel: bot.to_string(),
                 message_id: format!("teams:{}:{}", m.conv.conversation_id, m.activity_id),
                 name: m.sender_name.clone(), text: text.to_string(), chat: String::new(), user_id: String::new(),
                 mentioned: false, conv: Some(m.conv.clone()), received_at: now,
@@ -478,6 +481,58 @@ mod tests {
         allow(&p, "p1", Level::Internal).await;
         assert!(matches!(go(&p, &[cand("p1", true)], &msg("1700000000000", TeamsKind::Channel)).await, Ingested::Queued(_)));
         assert!(matches!(go(&p, &[cand("p1", true)], &msg("1700000000000", TeamsKind::Personal)).await, Ingested::Queued(_)), "activity id 只在對話內唯一");
+    }
+
+    fn cand_on(id: &str, bot: &str) -> Candidate {
+        Candidate { id: id.into(), name: id.into(), cfg: Config { teams_enabled: true, teams_bot: bot.into(), ..Config::default() } }
+    }
+    fn msg_on(activity: &str, bot: &str) -> TeamsInbound {
+        TeamsInbound { bot: bot.into(), ..msg(activity, TeamsKind::Channel) }
+    }
+
+    #[tokio::test]
+    async fn the_same_person_in_two_projects_on_two_bots_goes_to_each_projects_own_bot() {
+        let p = pool().await;
+        allow(&p, "p1", Level::Internal).await;
+        allow(&p, "p2", Level::Internal).await;
+        let cands = [cand_on("p1", ""), cand_on("p2", "b2")];
+        let Ingested::Queued(a) = go(&p, &cands, &msg_on("a1", "default")).await else { panic!("default 的訊息應開在 p1") };
+        let Ingested::Queued(b) = go(&p, &cands, &msg_on("a2", "b2")).await else { panic!("b2 的訊息應開在 p2") };
+        assert_eq!(store::get_item(&p, &a).await.unwrap().unwrap().project_id, "p1");
+        assert_eq!(store::get_item(&p, &b).await.unwrap().unwrap().project_id, "p2");
+        assert!(store::dropped_counts(&p, "").await.unwrap().is_empty(), "不是 ambiguous_project");
+        let c = go(&p, &cands, &msg_on("a3", "")).await;
+        assert!(matches!(c, Ingested::Queued(_)), "空 bot 視為 default：{c:?}");
+    }
+
+    #[tokio::test]
+    async fn two_projects_on_the_same_bot_with_the_same_person_are_still_ambiguous() {
+        let p = pool().await;
+        allow(&p, "p1", Level::Internal).await;
+        allow(&p, "p2", Level::Internal).await;
+        let cands = [cand_on("p1", "b2"), cand_on("p2", "b2")];
+        assert_eq!(go(&p, &cands, &msg_on("a1", "b2")).await, Ingested::Dropped("ambiguous_project"));
+    }
+
+    #[tokio::test]
+    async fn a_bot_with_no_project_drops_as_not_for_us_and_notes_nothing() {
+        let p = pool().await;
+        allow(&p, "p1", Level::Internal).await;
+        assert_eq!(go(&p, &[cand_on("p1", "")], &msg_on("a1", "b9")).await, Ingested::Dropped("not_for_us"));
+        assert!(teams_store::list_unknown(&p).await.unwrap().is_empty());
+        assert!(crate::held::counts_by_bot(&p).await.unwrap().is_empty(), "也不暫存");
+        assert!(store::dropped_counts(&p, "p1").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stranger_is_noted_and_held_under_the_bot_that_received_them() {
+        let p = pool().await;
+        let cands = [cand_on("p1", ""), cand_on("p2", "b2")];
+        go(&p, &cands, &msg_on("a1", "b2")).await;
+        let u = teams_store::list_unknown(&p).await.unwrap();
+        assert_eq!(u.iter().map(|x| x.bot.as_str()).collect::<Vec<_>>(), vec!["b2"]);
+        let key = format!("teams:{}", AAD.to_lowercase());
+        assert_eq!(crate::held::counts_by_bot(&p).await.unwrap(), vec![("b2".to_string(), key, 1)]);
     }
 }
 
@@ -797,13 +852,31 @@ mod reply_tests {
         assert_eq!(status(&GlobalConfig::default(), false, false, StatsView::default()).endpoint_url, "", "沒填公開網址");
     }
 
+    fn bot(id: &str, enabled: bool, app_id: &str) -> crate::teams_bots::TeamsBot {
+        crate::teams_bots::TeamsBot { id: id.into(), name: id.into(), enabled, app_id: app_id.into(), tenant_id: "t".into() }
+    }
+
     #[test]
     fn the_listener_is_wanted_for_teams_only_with_an_app_id_and_a_project_using_teams() {
-        let g = GlobalConfig { teams_app_id: "app-1".into(), ..GlobalConfig::default() };
+        let bots = [bot("default", true, "app-1")];
         let on = Config { teams_enabled: true, ..Config::default() };
         let off = Config::default();
-        assert!(wanted(&g, &[&off, &on]));
-        assert!(!wanted(&g, &[&off]));
-        assert!(!wanted(&GlobalConfig::default(), &[&on]));
+        assert!(wanted(&bots, &[&off, &on]));
+        assert!(!wanted(&bots, &[&off]));
+        assert!(!wanted(&[bot("default", true, "")], &[&on]));
+    }
+
+    #[test]
+    fn wanted_needs_an_enabled_bot_with_an_app_id_and_a_project_on_it() {
+        let on_default = Config { teams_enabled: true, ..Config::default() };
+        let on_b2 = Config { teams_enabled: true, teams_bot: "b2".into(), ..Config::default() };
+        let b2_off_project = Config { teams_bot: "b2".into(), ..Config::default() };
+        let bots = [bot("default", true, "app-1"), bot("b2", true, "app-2")];
+        assert!(wanted(&bots, &[&on_b2]), "只有 b2 的專案也要聽");
+        assert!(!wanted(&bots, &[&b2_off_project]), "專案沒啟用 Teams");
+        assert!(!wanted(&[bot("default", true, "app-1"), bot("b2", false, "app-2")], &[&on_b2]), "Bot 停用");
+        assert!(!wanted(&[bot("default", true, "app-1"), bot("b2", true, "")], &[&on_b2]), "Bot 沒 App ID");
+        assert!(!wanted(&[bot("default", true, "app-1")], &[&on_b2]), "專案接的 Bot 不存在");
+        assert!(wanted(&bots, &[&on_default]));
     }
 }

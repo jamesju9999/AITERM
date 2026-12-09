@@ -12,11 +12,35 @@ pub async fn init(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         "CREATE TABLE IF NOT EXISTS teams_seen (activity_id TEXT PRIMARY KEY NOT NULL, seen_at INTEGER NOT NULL)",
         "CREATE INDEX IF NOT EXISTS idx_teams_seen_at ON teams_seen(seen_at)",
         "CREATE TABLE IF NOT EXISTS teams_conv (item_id TEXT PRIMARY KEY NOT NULL, conv TEXT NOT NULL)",
-        "CREATE TABLE IF NOT EXISTS teams_unknown (address TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL DEFAULT '', last_text TEXT NOT NULL DEFAULT '', last_at INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS teams_unknown (bot TEXT NOT NULL DEFAULT 'default', address TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', last_text TEXT NOT NULL DEFAULT '', last_at INTEGER NOT NULL, PRIMARY KEY (bot, address))",
     ] {
         sqlx::query(q).execute(pool).await?;
     }
-    Ok(())
+    migrate_unknown_to_per_bot(pool).await
+}
+
+/// 舊表沒有 `bot` 欄（主鍵只有 address）：重建成 `(bot, address)` 主鍵，舊資料歸 `default`。已是新表就什麼都不做。
+async fn migrate_unknown_to_per_bot(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let has_bot: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info('teams_unknown') WHERE name = 'bot'").fetch_one(pool).await?;
+    if has_bot > 0 {
+        return Ok(());
+    }
+    let mut tx = pool.begin().await?;
+    for q in [
+        "CREATE TABLE teams_unknown_new (bot TEXT NOT NULL DEFAULT 'default', address TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', last_text TEXT NOT NULL DEFAULT '', last_at INTEGER NOT NULL, PRIMARY KEY (bot, address))",
+        "INSERT INTO teams_unknown_new (bot, address, name, last_text, last_at) SELECT 'default', address, name, last_text, last_at FROM teams_unknown",
+        "DROP TABLE teams_unknown",
+        "ALTER TABLE teams_unknown_new RENAME TO teams_unknown",
+    ] {
+        sqlx::query(q).execute(&mut *tx).await?;
+    }
+    tx.commit().await
+}
+
+/// 空字串（舊資料、尚未設定）視為 default。
+fn bot_id(bot: &str) -> &str {
+    let b = bot.trim();
+    if b.is_empty() { crate::teams_bots::DEFAULT_BOT } else { b }
 }
 
 /// 記下這個 activity id；第一次看到回 `true`，重送回 `false`。
@@ -57,22 +81,30 @@ pub async fn get_conv(pool: &SqlitePool, item_id: &str) -> Result<Option<ConvRef
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
 pub struct TeamsUnknown {
+    /// 哪個 Bot 收到的（`teams_bots` 的 id）；舊版 server 的回應沒有這欄，視為 default。
+    #[serde(default = "default_bot_id")]
+    pub bot: String,
     pub address: String,
     pub name: String,
     pub last_text: String,
     pub last_at: i64,
 }
 
+fn default_bot_id() -> String {
+    crate::teams_bots::DEFAULT_BOT.to_string()
+}
+
 /// 記下（或更新）一個還沒在白名單的寄件者。空白名稱不覆蓋已知名稱。
-pub async fn note_unknown(pool: &SqlitePool, address: &str, name: &str, text: &str, now: i64) -> Result<(), sqlx::Error> {
+pub async fn note_unknown(pool: &SqlitePool, bot: &str, address: &str, name: &str, text: &str, now: i64) -> Result<(), sqlx::Error> {
     let text: String = text.chars().take(500).collect();
     sqlx::query(
-        "INSERT INTO teams_unknown (address, name, last_text, last_at) VALUES (?, ?, ?, ?)
-         ON CONFLICT(address) DO UPDATE SET
+        "INSERT INTO teams_unknown (bot, address, name, last_text, last_at) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(bot, address) DO UPDATE SET
            name = CASE WHEN TRIM(excluded.name) = '' THEN teams_unknown.name ELSE excluded.name END,
            last_text = excluded.last_text,
            last_at = excluded.last_at",
     )
+    .bind(bot_id(bot))
     .bind(address)
     .bind(name.trim())
     .bind(text)
@@ -84,19 +116,19 @@ pub async fn note_unknown(pool: &SqlitePool, address: &str, name: &str, text: &s
 
 /// 最近出現的在前。
 pub async fn list_unknown(pool: &SqlitePool) -> Result<Vec<TeamsUnknown>, sqlx::Error> {
-    sqlx::query_as("SELECT address, name, last_text, last_at FROM teams_unknown ORDER BY last_at DESC, address").fetch_all(pool).await
+    sqlx::query_as("SELECT bot, address, name, last_text, last_at FROM teams_unknown ORDER BY last_at DESC, address, bot").fetch_all(pool).await
 }
 
 /// 未知寄件者記下的顯示名稱（空白視為沒有）。
-pub async fn unknown_name(pool: &SqlitePool, address: &str) -> Result<Option<String>, sqlx::Error> {
-    let n: Option<String> = sqlx::query_scalar("SELECT name FROM teams_unknown WHERE address = ?").bind(address).fetch_optional(pool).await?;
+pub async fn unknown_name(pool: &SqlitePool, bot: &str, address: &str) -> Result<Option<String>, sqlx::Error> {
+    let n: Option<String> = sqlx::query_scalar("SELECT name FROM teams_unknown WHERE bot = ? AND address = ?").bind(bot_id(bot)).bind(address).fetch_optional(pool).await?;
     Ok(n.filter(|n| !n.trim().is_empty()))
 }
 
-pub async fn forget_unknown(pool: &SqlitePool, address: &str) -> Result<bool, sqlx::Error> {
+pub async fn forget_unknown(pool: &SqlitePool, bot: &str, address: &str) -> Result<bool, sqlx::Error> {
     // 忽略這個人，也把他被暫存的訊息一起清掉（表不存在的單元測試環境忽略錯誤）。
-    let _ = crate::held::clear(pool, Some(address)).await;
-    Ok(sqlx::query("DELETE FROM teams_unknown WHERE address = ?").bind(address).execute(pool).await?.rows_affected() > 0)
+    let _ = crate::held::clear_for(pool, bot_id(bot), address).await;
+    Ok(sqlx::query("DELETE FROM teams_unknown WHERE bot = ? AND address = ?").bind(bot_id(bot)).bind(address).execute(pool).await?.rows_affected() > 0)
 }
 
 #[cfg(test)]
@@ -152,33 +184,65 @@ mod tests {
     #[tokio::test]
     async fn unknown_senders_are_upserted_listed_newest_first_and_forgotten() {
         let p = pool().await;
-        note_unknown(&p, "teams:a", "Alice", "第一則", 10).await.unwrap();
-        note_unknown(&p, "teams:b", "Bob", "嗨", 20).await.unwrap();
-        note_unknown(&p, "teams:a", "", "第二則", 30).await.unwrap();
+        note_unknown(&p, "default", "teams:a", "Alice", "第一則", 10).await.unwrap();
+        note_unknown(&p, "default", "teams:b", "Bob", "嗨", 20).await.unwrap();
+        note_unknown(&p, "default", "teams:a", "", "第二則", 30).await.unwrap();
         let l = list_unknown(&p).await.unwrap();
         assert_eq!(
             l,
             vec![
-                TeamsUnknown { address: "teams:a".into(), name: "Alice".into(), last_text: "第二則".into(), last_at: 30 },
-                TeamsUnknown { address: "teams:b".into(), name: "Bob".into(), last_text: "嗨".into(), last_at: 20 },
+                TeamsUnknown { bot: "default".into(), address: "teams:a".into(), name: "Alice".into(), last_text: "第二則".into(), last_at: 30 },
+                TeamsUnknown { bot: "default".into(), address: "teams:b".into(), name: "Bob".into(), last_text: "嗨".into(), last_at: 20 },
             ],
             "空白名稱不覆蓋已知名稱；最近的在前"
         );
-        assert!(forget_unknown(&p, "teams:a").await.unwrap());
-        assert!(!forget_unknown(&p, "teams:a").await.unwrap());
+        assert!(forget_unknown(&p, "default", "teams:a").await.unwrap());
+        assert!(!forget_unknown(&p, "default", "teams:a").await.unwrap());
         assert_eq!(list_unknown(&p).await.unwrap().len(), 1);
     }
 
     #[tokio::test]
     async fn ignoring_an_unknown_sender_also_drops_what_was_held_for_them() {
         let p = full_pool().await;
-        note_unknown(&p, "teams:a", "A", "hi", 1).await.unwrap();
+        note_unknown(&p, "default", "teams:a", "A", "hi", 1).await.unwrap();
         let h = crate::held::Held { source: "teams".into(), address: "teams:a".into(), channel: String::new(), message_id: "m".into(), name: "A".into(), text: "hi".into(), chat: String::new(), user_id: String::new(), mentioned: false, conv: Some(conv()), received_at: 1 };
         crate::held::hold(&p, &h).await.unwrap();
         crate::held::hold(&p, &crate::held::Held { address: "teams:b".into(), message_id: "n".into(), ..h.clone() }).await.unwrap();
-        assert!(forget_unknown(&p, "teams:a").await.unwrap());
+        assert!(forget_unknown(&p, "default", "teams:a").await.unwrap());
         assert_eq!(crate::held::count_for(&p, "teams:a").await.unwrap(), 0);
         assert_eq!(crate::held::count_for(&p, "teams:b").await.unwrap(), 1, "別人的不受影響");
+    }
+
+    #[tokio::test]
+    async fn unknown_senders_are_kept_per_bot() {
+        let p = full_pool().await;
+        note_unknown(&p, "default", "teams:a", "A", "d", 1).await.unwrap();
+        note_unknown(&p, "b2", "teams:a", "A", "b", 2).await.unwrap();
+        let l = list_unknown(&p).await.unwrap();
+        assert_eq!(l.iter().map(|u| (u.bot.as_str(), u.last_text.as_str())).collect::<Vec<_>>(), vec![("b2", "b"), ("default", "d")]);
+        assert_eq!(unknown_name(&p, "b2", "teams:a").await.unwrap().as_deref(), Some("A"));
+        assert_eq!(unknown_name(&p, "b3", "teams:a").await.unwrap(), None);
+        let h = crate::held::Held { source: "teams".into(), address: "teams:a".into(), channel: "b2".into(), message_id: "m1".into(), name: "A".into(), text: "hi".into(), chat: String::new(), user_id: String::new(), mentioned: false, conv: Some(conv()), received_at: 1 };
+        crate::held::hold(&p, &h).await.unwrap();
+        crate::held::hold(&p, &crate::held::Held { channel: "default".into(), message_id: "m2".into(), ..h.clone() }).await.unwrap();
+        assert!(forget_unknown(&p, "b2", "teams:a").await.unwrap());
+        let l = list_unknown(&p).await.unwrap();
+        assert_eq!(l.iter().map(|u| u.bot.as_str()).collect::<Vec<_>>(), vec!["default"], "只刪 b2 那筆");
+        assert_eq!(crate::held::counts_by_bot(&p).await.unwrap(), vec![("default".to_string(), "teams:a".to_string(), 1)], "只清 b2 的暫存");
+    }
+
+    #[tokio::test]
+    async fn the_old_unknown_table_migrates_keeping_rows_under_default() {
+        let p = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE teams_unknown (address TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL DEFAULT '', last_text TEXT NOT NULL DEFAULT '', last_at INTEGER NOT NULL)").execute(&p).await.unwrap();
+        sqlx::query("INSERT INTO teams_unknown VALUES ('teams:a','Alice','x',10), ('teams:b','Bob','y',20)").execute(&p).await.unwrap();
+        init(&p).await.unwrap();
+        let l = list_unknown(&p).await.unwrap();
+        assert_eq!(l.iter().map(|u| (u.bot.as_str(), u.address.as_str(), u.name.as_str(), u.last_at)).collect::<Vec<_>>(), vec![("default", "teams:b", "Bob", 20), ("default", "teams:a", "Alice", 10)]);
+        init(&p).await.unwrap();
+        assert_eq!(list_unknown(&p).await.unwrap().len(), 2, "再跑一次不壞");
+        note_unknown(&p, "b2", "teams:a", "A", "z", 30).await.unwrap();
+        assert_eq!(list_unknown(&p).await.unwrap().len(), 3, "遷移後主鍵是 (bot, address)");
     }
 
     async fn full_pool() -> SqlitePool {
@@ -197,7 +261,7 @@ mod tests {
         let p = full_pool().await;
         assert!(mark_seen(&p, "x", 1).await.unwrap());
         put_conv(&p, "i", &conv()).await.unwrap();
-        note_unknown(&p, "teams:a", "A", "hi", 1).await.unwrap();
+        note_unknown(&p, "default", "teams:a", "A", "hi", 1).await.unwrap();
     }
 
     #[tokio::test]

@@ -143,7 +143,7 @@ pub async fn reload(st: &Arc<AppState>) {
     // LINE 與 Teams 共用同一個監聽（同一埠，使用者既有的隧道不必改）：任何一個要用就開。
     let global = config::load_global(&st.pools.intake).await;
     let line_wanted = cands.iter().any(|c| c.cfg.line_enabled && runtimes.contains_key(line_channels::channel_of(&c.cfg)));
-    let teams_wanted = teams_server::wanted(&global, &cands.iter().map(|c| &c.cfg).collect::<Vec<_>>());
+    let teams_wanted = teams_server::wanted(&aiterm_intake_core::teams_bots::list(&st.pools.intake).await, &cands.iter().map(|c| &c.cfg).collect::<Vec<_>>());
     if !line_wanted && !teams_wanted {
         return;
     }

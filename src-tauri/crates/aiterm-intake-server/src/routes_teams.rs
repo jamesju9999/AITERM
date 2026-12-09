@@ -59,7 +59,7 @@ async fn unknown(State(st): St) -> Response {
 }
 
 async fn forget_unknown(State(st): St, Admin(_): Admin, Path(address): Path<String>) -> Response {
-    match teams_store::forget_unknown(&st.pools.intake, &address.trim().to_lowercase()).await {
+    match teams_store::forget_unknown(&st.pools.intake, "default", &address.trim().to_lowercase()).await {
         Ok(r) => {
             st.events.changed();
             Json(r).into_response()

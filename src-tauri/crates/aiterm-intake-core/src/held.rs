@@ -13,7 +13,7 @@ pub struct Held {
     pub source: String,
     /// 已 normalize 的寄件者位址，與白名單同一格式。
     pub address: String,
-    /// LINE 頻道 id；Teams 為空。
+    /// LINE 頻道 id；Teams 為 Bot id（舊資料的空字串視為 default）。
     pub channel: String,
     pub message_id: String,
     pub name: String,
@@ -131,6 +131,24 @@ pub async fn counts(pool: &SqlitePool) -> Result<Vec<(String, i64)>, sqlx::Error
     sqlx::query_as("SELECT address, COUNT(*) FROM intake_held GROUP BY address").fetch_all(pool).await
 }
 
+/// Teams 暫存各 (Bot, 位址) 目前幾則（設定頁依 Bot 分組顯示用）。舊資料的空 channel 視為 default。
+pub async fn counts_by_bot(pool: &SqlitePool) -> Result<Vec<(String, String, i64)>, sqlx::Error> {
+    sqlx::query_as("SELECT CASE WHEN channel = '' THEN 'default' ELSE channel END AS bot, address, COUNT(*) FROM intake_held WHERE source = 'teams' GROUP BY 1, 2 ORDER BY 1, 2")
+        .fetch_all(pool)
+        .await
+}
+
+/// 只清某個 channel（Teams 為 Bot id；空字串與 default 視為同一個）底下某位址的暫存。回傳刪除筆數。
+pub async fn clear_for(pool: &SqlitePool, channel: &str, address: &str) -> Result<u64, sqlx::Error> {
+    let channel = if channel.is_empty() { "default" } else { channel };
+    let r = sqlx::query("DELETE FROM intake_held WHERE address = ? AND CASE WHEN channel = '' THEN 'default' ELSE channel END = ?")
+        .bind(address)
+        .bind(channel)
+        .execute(pool)
+        .await?;
+    Ok(r.rows_affected())
+}
+
 /// 清掉暫存：給位址就只清那一位，否則全部。回傳刪除筆數。
 pub async fn clear(pool: &SqlitePool, address: Option<&str>) -> Result<u64, sqlx::Error> {
     let r = match address {
@@ -189,7 +207,8 @@ pub async fn release(pool: &SqlitePool, project_id: &str, address: &str, attach_
                 let kind = if conv.channel_id.is_some() { crate::teams_source::TeamsKind::Channel } else { crate::teams_source::TeamsKind::Personal };
                 let m = crate::teams_source::TeamsInbound {
                     activity_id: conv.activity_id.clone(), kind, sender_aad: address.trim_start_matches("teams:").to_string(),
-                    sender_name: h.name.clone(), text, tenant: conv.tenant.clone(), conv, attachments: Vec::new(), bot: String::new(),
+                    sender_name: h.name.clone(), text, tenant: conv.tenant.clone(), conv, attachments: Vec::new(),
+                    bot: if h.channel.is_empty() { crate::teams_bots::DEFAULT_BOT.to_string() } else { h.channel.clone() },
                 };
                 crate::teams_server::route_with_files(pool, &cand, &m, attach_root, now, Vec::new()).await?
             }
@@ -267,6 +286,58 @@ mod tests {
         assert_eq!(got.iter().map(|(_, h)| h.message_id.as_str()).collect::<Vec<_>>(), vec!["1", "2"]);
         assert_eq!(got[1].1.conv, Some(conv));
         assert_eq!(count_for(&p, "teams:b").await.unwrap(), 1, "別的位址互不影響");
+    }
+
+    async fn teams_conv(p: &SqlitePool) -> ConvRef {
+        let _ = p;
+        ConvRef { service_url: "https://s/".into(), conversation_id: "c1".into(), channel_id: None, reply_chain_id: None, activity_id: "a1".into(), tenant: "t".into() }
+    }
+
+    #[tokio::test]
+    async fn released_held_messages_only_open_for_the_same_bot() {
+        let p = pool().await;
+        for (id, bot) in [("p1", ""), ("p2", "b2")] {
+            let mut c = crate::config::load(&p, id).await;
+            c.teams_enabled = true;
+            c.teams_bot = bot.into();
+            crate::config::save(&p, id, &c).await.unwrap();
+        }
+        let mut h = held("teams:a", "1", 10);
+        h.channel = "b2".into();
+        h.conv = Some(teams_conv(&p).await);
+        hold(&p, &h).await.unwrap();
+        let d = tempfile::tempdir().unwrap();
+        for id in ["p1", "p2"] {
+            crate::store::upsert_sender(&p, id, &crate::rules::Sender { address: "teams:a".into(), level: crate::rules::Level::External, skip_auth: false }).await.unwrap();
+        }
+        let r = release(&p, "p1", "teams:a", d.path(), 100).await.unwrap();
+        assert_eq!((r.opened, r.dropped), (0, 0), "p1 接 default，不補開 b2 的");
+        assert_eq!(count_for(&p, "teams:a").await.unwrap(), 1, "暫存保留");
+        let r = release(&p, "p2", "teams:a", d.path(), 100).await.unwrap();
+        assert_eq!(r.opened, 1);
+        assert_eq!(count_for(&p, "teams:a").await.unwrap(), 0);
+        assert_eq!(crate::store::list_items(&p, "p2", None).await.unwrap().len(), 1);
+        assert!(crate::store::list_items(&p, "p1", None).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_empty_channel_in_old_held_rows_means_default() {
+        let p = pool().await;
+        let mut c = crate::config::load(&p, "p1").await;
+        c.teams_enabled = true;
+        crate::config::save(&p, "p1", &c).await.unwrap();
+        let mut h = held("teams:a", "1", 10);
+        h.conv = Some(teams_conv(&p).await);
+        hold(&p, &h).await.unwrap(); // channel 空字串＝舊資料列
+        assert_eq!(counts_by_bot(&p).await.unwrap(), vec![("default".to_string(), "teams:a".to_string(), 1)]);
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM intake_held WHERE channel = ''").fetch_one(&p).await.unwrap();
+        assert_eq!(n, 1, "讀取時正規化，不改舊資料列");
+        assert_eq!(clear_for(&p, "b2", "teams:a").await.unwrap(), 0);
+        assert_eq!(clear_for(&p, "default", "teams:a").await.unwrap(), 1, "default 清得到舊的空 channel");
+        hold(&p, &h).await.unwrap();
+        crate::store::upsert_sender(&p, "p1", &crate::rules::Sender { address: "teams:a".into(), level: crate::rules::Level::External, skip_auth: false }).await.unwrap();
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(release(&p, "p1", "teams:a", d.path(), 100).await.unwrap().opened, 1, "空 channel 的舊暫存補開給接 default 的專案");
     }
 
     #[tokio::test]
