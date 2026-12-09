@@ -56,7 +56,7 @@ use commands::{
         openai_server_apply, openai_server_regenerate_key, openai_server_set_config,
         openai_server_status,
     },
-    mcp_server::{mcp_tool_server_apply, mcp_tool_server_set_config, mcp_tool_server_status},
+    mcp_server::{mcp_tool_catalog, mcp_tool_server_apply, mcp_tool_server_set_config, mcp_tool_server_status},
     claude_notif::{claude_notif_enable_bell, claude_notif_needs_prompt},
     code_assistant::code_assistant_chat,
     knowledge_base::{
@@ -825,6 +825,7 @@ pub fn run() {
             openai_server_regenerate_key,
             mcp_tool_server_status,
             mcp_tool_server_apply,
+            mcp_tool_catalog,
             mcp_tool_server_set_config,
             // Remote terminal sharing
             share_start,

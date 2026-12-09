@@ -34,3 +34,25 @@ describe("兩個語系的字典要對齊", () => {
     expect(en.filter((k) => !zh.has(k))).toEqual([]);
   });
 });
+
+describe("MCP 工具權限字串", () => {
+  // 與後端 mcp_server/modes.rs 的 HIGH_RISK + LOW_RISK 對齊；新增工具忘了補說明時這裡會紅。
+  const TOOLS = [
+    "computer_click", "computer_click_text", "computer_click_icon", "computer_type", "computer_key",
+    "computer_batch", "computer_open_app", "computer_open_url", "execute_query", "spawn_tab",
+    "send_input", "canvas_dispatch", "computer_list_apps", "computer_snapshot", "computer_find",
+    "computer_read_screen", "computer_find_icons", "computer_screenshot", "computer_scroll",
+    "list_connections", "list_schemas", "list_tables", "get_table_schema", "list_notebooks",
+    "search_documents", "read_document", "get_tab_status", "wait_for_idle", "canvas_list_projects",
+    "canvas_list_agents", "canvas_list_cards", "canvas_read_card",
+  ];
+  it("每個工具在 zh-TW 與 en 都有一行說明", () => {
+    for (const tool of TOOLS) {
+      for (const loc of ["zh-TW", "en"] as const) {
+        const v = (localeSources[loc] as unknown as Record<string, string>)[`mcp_tool_desc_${tool}`];
+        expect(v, `${loc} 缺 ${tool}`).toBeTruthy();
+      }
+    }
+  });
+});
+

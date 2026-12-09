@@ -108,4 +108,24 @@ describe("ComputerApprovalDialog", () => {
     expect(resolveMock).toHaveBeenCalledWith("r4", "deny");
     expect(screen.queryByRole("dialog")).toBeNull();
   });
+
+  it("MCP 工具詢問：標題、工具名與摘要，只有允許這次／拒絕，沒有永遠允許", async () => {
+    await mount();
+    act(() => emit!({ id: "r5", kind: "tool", app: "MCP", action: "spawn_tab", detail: "cwd=/tmp\nclaude" }));
+    expect(screen.getByRole("dialog", { name: "MCP 工具詢問" })).toBeInTheDocument();
+    expect(screen.getByText(/spawn_tab/)).toBeInTheDocument();
+    expect(screen.getByText(/cwd=\/tmp/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /永遠允許/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "僅此一次" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "允許這次" }));
+    expect(resolveMock).toHaveBeenCalledWith("r5", "allow_once");
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("MCP 工具詢問：拒絕回 deny", async () => {
+    await mount();
+    act(() => emit!({ id: "r6", kind: "tool", app: "MCP", action: "execute_query", detail: "DROP TABLE t" }));
+    await userEvent.click(screen.getByRole("button", { name: "拒絕" }));
+    expect(resolveMock).toHaveBeenCalledWith("r6", "deny");
+  });
 });

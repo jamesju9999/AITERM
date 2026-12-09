@@ -112,6 +112,53 @@ pub fn category(tool: &str) -> &'static str {
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CatalogEntry {
+    pub name: &'static str,
+    pub category: &'static str,
+    /// "low" | "high"
+    pub danger: &'static str,
+    pub allowed_modes: Vec<ToolMode>,
+}
+
+/// 設定畫面用的工具目錄：依類別（電腦操作、資料庫、知識庫、協作、Canvas）排序。
+pub fn catalog() -> Vec<CatalogEntry> {
+    const ORDER: [&str; 5] = ["computer", "database", "knowledge", "coordination", "canvas"];
+    let mut v: Vec<CatalogEntry> = HIGH_RISK
+        .iter()
+        .chain(LOW_RISK)
+        .map(|&name| CatalogEntry {
+            name,
+            category: category(name),
+            danger: match danger(name) {
+                Danger::High => "high",
+                Danger::Low => "low",
+            },
+            allowed_modes: allowed_modes(name).to_vec(),
+        })
+        .collect();
+    // 穩定排序：類別順序優先，同類別維持高風險在前、表內順序。
+    v.sort_by_key(|e| ORDER.iter().position(|c| *c == e.category).unwrap_or(ORDER.len()));
+    v
+}
+
+/// 新舊設定的模式差異，每項一行 `<工具或default>: 舊 → 新`。
+pub fn mode_changes(old: &McpToolServerConfig, new: &McpToolServerConfig) -> Vec<String> {
+    let mut out = Vec::new();
+    if old.default_mode != new.default_mode {
+        out.push(format!("default: {:?} → {:?}", old.default_mode, new.default_mode));
+    }
+    let names: std::collections::BTreeSet<&String> =
+        old.tool_modes.keys().chain(new.tool_modes.keys()).collect();
+    for n in names {
+        let (a, b) = (mode_for(old, n), mode_for(new, n));
+        if a != b {
+            out.push(format!("{n}: {a:?} → {b:?}"));
+        }
+    }
+    out
+}
+
 /// 每個工具方法的第一步。disabled → Err；always_confirm → 用 approver 問
 /// （允許這次或「一律允許」都只當這次；拒絕／逾時／沒有 approver → Err）；standard／auto → Ok。
 /// 回傳有效模式。非電腦工具在非 standard 時記一行 `mcp_audit.jsonl`（`computer_*` 由電腦操作自己記）。
@@ -296,6 +343,51 @@ mod tests {
         for t in HIGH_RISK.iter().chain(LOW_RISK) {
             assert!(names.iter().any(|n| n == t), "分類表有不存在的工具 {t}");
         }
+    }
+
+    #[test]
+    fn catalog_lists_every_tool_once_with_risk_and_allowed_modes() {
+        let c = catalog();
+        assert_eq!(c.len(), HIGH_RISK.len() + LOW_RISK.len());
+        let spawn = c.iter().find(|e| e.name == "spawn_tab").unwrap();
+        assert_eq!(spawn.category, "coordination");
+        assert_eq!(spawn.danger, "high");
+        assert_eq!(spawn.allowed_modes.len(), 4);
+        let kb = c.iter().find(|e| e.name == "list_notebooks").unwrap();
+        assert_eq!(kb.danger, "low");
+        assert_eq!(kb.allowed_modes, vec![ToolMode::Standard, ToolMode::Disabled]);
+        let json = serde_json::to_value(spawn).unwrap();
+        assert_eq!(json["allowed_modes"][1], "always_confirm");
+        // 類別順序：電腦操作、資料庫、知識庫、協作、Canvas
+        let order: Vec<&str> = {
+            let mut v: Vec<&str> = Vec::new();
+            for e in &c {
+                if v.last() != Some(&e.category) {
+                    v.push(e.category);
+                }
+            }
+            v
+        };
+        assert_eq!(order, ["computer", "database", "knowledge", "coordination", "canvas"]);
+    }
+
+    #[test]
+    fn mode_changes_reports_each_difference_and_nothing_when_equal() {
+        let a = cfg_with(ToolMode::Standard, &[("spawn_tab", ToolMode::AlwaysConfirm)]);
+        assert!(mode_changes(&a, &a.clone()).is_empty());
+        let b = cfg_with(
+            ToolMode::Auto,
+            &[("spawn_tab", ToolMode::Disabled), ("list_tables", ToolMode::Disabled)],
+        );
+        let ch = mode_changes(&a, &b);
+        assert_eq!(ch.len(), 3, "{ch:?}");
+        assert!(ch.contains(&"default: Standard → Auto".to_string()), "{ch:?}");
+        assert!(ch.contains(&"spawn_tab: AlwaysConfirm → Disabled".to_string()), "{ch:?}");
+        assert!(ch.contains(&"list_tables: Standard → Disabled".to_string()), "{ch:?}");
+        // 移除個別設定 = 回到預設（有效模式沒變時不算變更）
+        let c = cfg_with(ToolMode::Standard, &[]);
+        let ch = mode_changes(&a, &c);
+        assert_eq!(ch, vec!["spawn_tab: AlwaysConfirm → Standard".to_string()]);
     }
 
     // ── pre_gate ──

@@ -151,3 +151,109 @@
   border-color: #2d5aab;
   color: #e6e6e6;
 }
+
+/* 工具權限 */
+.mcp-perm-default {
+  margin: 0 0 16px;
+}
+
+.mcp-perm select {
+  background: #1a1a1a;
+  border: 1px solid #2e2e2e;
+  border-radius: 6px;
+  color: #e6e6e6;
+  font-size: 12px;
+  padding: 4px 8px;
+}
+
+.mcp-perm select:disabled {
+  cursor: not-allowed;
+}
+
+.mcp-perm-default label {
+  align-items: center;
+  display: flex;
+  gap: 10px;
+}
+
+.mcp-perm-group--off {
+  opacity: 0.45;
+}
+
+.mcp-perm-need {
+  color: #fbbf24;
+  font-size: 12px;
+  margin: 0 0 8px;
+}
+
+.mcp-perm-tool {
+  border-bottom: 1px solid #1f1f1f;
+  padding: 6px 0;
+}
+
+.mcp-perm-tool-row {
+  align-items: center;
+  display: flex;
+  gap: 10px;
+}
+
+.mcp-perm-tool-info {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.mcp-perm-tool-info code {
+  color: #e6e6e6;
+  font-size: 12px;
+}
+
+.mcp-perm-tool-desc {
+  color: #777;
+  font-size: 11px;
+}
+
+.mcp-perm-badge {
+  background: rgba(45, 90, 171, 0.25);
+  border-radius: 4px;
+  color: #8fb4ff;
+  flex-shrink: 0;
+  font-size: 11px;
+  padding: 1px 6px;
+}
+
+.mcp-perm-tool-row button {
+  background: transparent;
+  border: 1px solid #2e2e2e;
+  border-radius: 4px;
+  color: #ccc;
+  cursor: pointer;
+  flex-shrink: 0;
+  font-size: 11px;
+  padding: 2px 8px;
+}
+
+.mcp-perm-tool-row button:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+
+.mcp-perm-warn {
+  background: rgba(248, 113, 113, 0.1);
+  border: 1px solid rgba(248, 113, 113, 0.4);
+  border-radius: 6px;
+  color: #f87171;
+  font-size: 12px;
+  margin: 6px 0 2px;
+  padding: 6px 10px;
+}
+
+.mcp-perm-default .mcp-perm-warn {
+  margin-top: 8px;
+}
+
+.mcp-perm-floor {
+  margin: 14px 0 0;
+}

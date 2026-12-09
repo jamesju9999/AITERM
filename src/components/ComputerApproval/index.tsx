@@ -65,6 +65,29 @@ export function ComputerApprovalDialog() {
     );
   }
 
+  if (current.kind === "tool") {
+    // 使用者把某個 MCP 工具設成「每次詢問」：只有允許這次／拒絕，沒有「永遠允許」。
+    return (
+      <div className="aiterm-close-overlay" role="dialog" aria-modal="true" aria-label={t.mcp_tool_approval_title}>
+        <div className="aiterm-close-dialog">
+          <h3 className="aiterm-close-dialog-title">{t.mcp_tool_approval_title}</h3>
+          <div className="aiterm-close-dialog-body">
+            <p style={{ margin: "0 0 8px" }}>{t.mcp_tool_approval_body.replace("{tool}", current.action)}</p>
+            <pre style={{ whiteSpace: "pre-wrap", wordBreak: "break-all", margin: 0 }}>{current.detail}</pre>
+          </div>
+          <div className="aiterm-close-dialog-actions">
+            <button type="button" className="aiterm-btn aiterm-btn--secondary" onClick={() => answer("deny")}>
+              {t.computer_approval_deny}
+            </button>
+            <button type="button" className="aiterm-btn aiterm-btn--danger-solid" onClick={() => answer("allow_once")}>
+              {t.mcp_tool_approval_allow}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   const destructive = current.kind === "destructive";
   const title = (destructive ? t.computer_approval_destructive_title : t.computer_approval_first_title)
     .replace("{app}", current.app);

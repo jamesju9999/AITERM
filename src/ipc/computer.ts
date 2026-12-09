@@ -5,7 +5,7 @@ import type { Locale } from "../lib/i18n";
 /** 與 Rust `computer::approval::APPROVAL_REQUEST_EVENT` 相同。 */
 export const COMPUTER_APPROVAL_EVENT = "computer://approval-request";
 
-export type ApprovalKind = "first_use" | "destructive" | "command" | "db_write";
+export type ApprovalKind = "first_use" | "destructive" | "command" | "db_write" | "tool";
 export type ApprovalDecision = "allow_once" | "allow_always" | "deny";
 
 export interface ComputerApprovalRequest {
