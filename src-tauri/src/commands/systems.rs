@@ -104,6 +104,7 @@ pub async fn ensure_endpoint(
         env: Default::default(),
         url: Some(format!("http://127.0.0.1:{DEFAULT_PORT}/systems/mcp")),
         headers: [("Authorization".to_string(), format!("Bearer {token}"))].into_iter().collect(),
+        tools: Default::default(),
     };
     let current = config.get().mcp_servers.into_iter().find(|s| s.id == MCP_SERVER_ID);
     let same = current.as_ref().is_some_and(|c| c.url == desired.url && c.headers == desired.headers && c.enabled);

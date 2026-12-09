@@ -46,6 +46,8 @@ pub async fn intake_get_config(db: State<'_, IntakeDb>, project_id: String, rs: 
 pub async fn intake_set_config(app: AppHandle, db: State<'_, IntakeDb>, project_id: String, config: Config, telegram_default: bool, rs: State<'_, Arc<RemoteState>>) -> Result<(), String> {
     remote_or!(rs, api => super::remote::set_config(&api, &project_id, &config, telegram_default));
     aiterm_intake_core::ops::set_config(&db.pool, &project_id, config, telegram_default, &super::open_projects(&app)).await?;
+    // 專案改選第三方 MCP 伺服器：已登記的分頁重寫設定檔（已在跑的 claude 要重啟才會生效）。
+    super::mcp_inject::resync_project(&app, &project_id).await;
     // 網頁表單的開關／埠號可能變了。
     super::web::restart(&app).await;
     super::line_server::restart(&app).await;
@@ -294,6 +296,48 @@ pub async fn intake_send_reply(app: AppHandle, db: State<'_, IntakeDb>, id: Stri
     r
 }
 
+/// 問題處理可用的第三方 MCP 伺服器清單（定義＋每個 env／header 鍵是否已設定，不含值）。
+/// 連 server 時是 server 的清單；本機模式是「設定 → MCP 伺服器」那份。
+#[tauri::command]
+pub async fn intake_mcp_servers(config: State<'_, Arc<crate::config::ConfigStore>>, rs: State<'_, Arc<RemoteState>>) -> Result<Vec<serde_json::Value>, String> {
+    remote_or!(rs, api => api.mcp_servers());
+    Ok(super::mcp_inject::local_views(&config.get().mcp_servers))
+}
+
+const MCP_LOCAL_HINT: &str = "本機模式請到「設定 → MCP 伺服器」編輯；這裡只在連線到 server 時管理 server 的伺服器清單。";
+
+/// 連 server 時才能用的管理命令：本機模式回提示，避免兩個編輯入口。
+fn mcp_admin_api(rs: &RemoteState) -> Result<aiterm_intake_client::api::Api, String> {
+    rs.active().ok_or_else(|| MCP_LOCAL_HINT.to_string())
+}
+
+/// 新增（`create`＝true）或修改一個 server 上的 MCP 伺服器定義（管理員）。回傳含 `env_set`／`header_set` 的清單形狀。
+#[tauri::command]
+pub async fn intake_mcp_server_upsert(def: aiterm_intake_core::mcp_servers::McpServerDef, create: bool, rs: State<'_, Arc<RemoteState>>) -> Result<serde_json::Value, String> {
+    let api = mcp_admin_api(&rs)?;
+    if create {
+        api.mcp_server_add(&def).await
+    } else {
+        let mut patch = serde_json::to_value(&def).unwrap_or_default();
+        if let Some(o) = patch.as_object_mut() {
+            o.remove("id");
+        }
+        api.mcp_server_update(&def.id, &patch).await
+    }
+    .map_err(|e| super::remote::fail(&rs, e))
+}
+
+#[tauri::command]
+pub async fn intake_mcp_server_remove(id: String, rs: State<'_, Arc<RemoteState>>) -> Result<(), String> {
+    mcp_admin_api(&rs)?.mcp_server_remove(&id).await.map_err(|e| super::remote::fail(&rs, e))
+}
+
+/// 設定 env／header 的祕密值：鍵名 → 值，空字串＝清除。值只送往 server，不會回傳。
+#[tauri::command]
+pub async fn intake_mcp_server_secrets(id: String, env: std::collections::BTreeMap<String, String>, header: std::collections::BTreeMap<String, String>, rs: State<'_, Arc<RemoteState>>) -> Result<serde_json::Value, String> {
+    mcp_admin_api(&rs)?.mcp_server_set_secrets(&id, &env, &header).await.map_err(|e| super::remote::fail(&rs, e))
+}
+
 /// 這個分頁開始接收問題。
 #[tauri::command]
 pub async fn intake_tab_start(app: AppHandle, rt: State<'_, Arc<IntakeRuntime>>, tab_id: String, project_id: String, rs: State<'_, Arc<RemoteState>>) -> Result<TabStartInfo, String> {
@@ -301,6 +345,7 @@ pub async fn intake_tab_start(app: AppHandle, rt: State<'_, Arc<IntakeRuntime>>,
     let _ = &rs;
     rt.registry.register(&tab_id, &project_id);
     // 讓這個分頁之後啟動的 claude 帶入 aiterm-tools（資料庫工具）。已經在跑的 claude 要重啟才會生效。
+    super::mcp_inject::load_selection(&app, &tab_id, &project_id).await;
     let db_tools = super::mcp_inject::sync_tab(&app, &tab_id);
     let claude_running = rt.registry.claude_up(&tab_id);
     changed(&app);

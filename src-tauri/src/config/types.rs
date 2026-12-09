@@ -817,6 +817,9 @@ pub struct McpServerConfig {
     /// 額外標頭（例如 `Authorization`）。http/sse only。
     #[serde(default)]
     pub headers: HashMap<String, String>,
+    /// 問題處理 server 端的工具允許／排除。桌面版互動式 Claude 不套用（見 intake 規格）。
+    #[serde(default)]
+    pub tools: aiterm_intake_core::mcp_servers::ToolsPolicy,
 }
 
 #[cfg(test)]
@@ -1154,6 +1157,7 @@ mod tests {
                 },
                 url: None,
                 headers: Default::default(),
+                tools: Default::default(),
             },
         };
         let s = toml::to_string(&w).unwrap();
@@ -1163,6 +1167,17 @@ mod tests {
         assert_eq!(d.s.command.as_deref(), Some("npx"));
         assert_eq!(d.s.args.len(), 2);
         assert_eq!(d.s.env["FOO"], "bar");
+    }
+
+    #[test]
+    fn mcp_server_config_without_tools_in_old_toml_loads_with_default_policy() {
+        #[derive(Serialize, Deserialize, Debug)]
+        struct W { s: McpServerConfig }
+        let old = "[s]\nid = \"fs\"\nname = \"Filesystem\"\ncommand = \"npx\"\n";
+        let w: W = toml::from_str(old).unwrap();
+        assert_eq!(w.s.tools, aiterm_intake_core::mcp_servers::ToolsPolicy::default());
+        let with: W = toml::from_str(&format!("{old}[s.tools]\nmode = \"deny\"\nnames = [\"rm\"]\n")).unwrap();
+        assert_eq!(with.s.tools.names, ["rm"]);
     }
 
     #[test]

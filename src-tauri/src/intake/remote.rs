@@ -1161,6 +1161,74 @@ mod tests {
         assert_eq!(store::list_items(&local, &pid, None).await.unwrap().len(), 1, "本機資料庫沒被動到");
     }
 
+    fn local_mcp(id: &str) -> crate::config::types::McpServerConfig {
+        crate::config::types::McpServerConfig {
+            id: id.into(), name: id.into(), enabled: true, transport: crate::config::types::McpTransport::Http, command: None, args: vec![], env: Default::default(),
+            url: Some("https://local.example/mcp".into()), headers: [("Authorization".to_string(), "Bearer local-secret".to_string())].into_iter().collect(), tools: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_server_list_and_admin_commands_go_to_the_server_while_connected() {
+        let srv = TestServer::start().await;
+        let (app, _local, _rs) = connected(&srv, Role::Admin).await;
+        let cfg = Arc::new(crate::config::ConfigStore::new_at(std::env::temp_dir().join(format!("aiterm-mcp-cmd-{}.json", uuid::Uuid::new_v4()))));
+        cfg.update(|a| a.mcp_servers = vec![local_mcp("local-only")]).unwrap();
+        app.manage(cfg);
+        let cmds = super::super::commands::intake_mcp_servers;
+        assert!(cmds(app.state(), app.state()).await.unwrap().is_empty(), "連線時看的是 server 的清單，不是本機的");
+
+        let def: aiterm_intake_core::mcp_servers::McpServerDef = serde_json::from_value(json!({"id": "docs", "name": "文件", "transport": "http", "url": "https://srv.example/mcp", "header_keys": ["Authorization"]})).unwrap();
+        let added = super::super::commands::intake_mcp_server_upsert(def.clone(), true, app.state()).await.unwrap();
+        assert_eq!(added["id"], "docs");
+        super::super::commands::intake_mcp_server_secrets("docs".into(), Default::default(), [("Authorization".to_string(), "Bearer srv-secret".to_string())].into(), app.state()).await.unwrap();
+        let list = cmds(app.state(), app.state()).await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["header_set"], json!({"Authorization": true}));
+        assert!(!serde_json::to_string(&list).unwrap().contains("srv-secret"), "清單不回祕密值");
+
+        let mut edited = def;
+        edited.name = "改名".into();
+        let upd = super::super::commands::intake_mcp_server_upsert(edited, false, app.state()).await.unwrap();
+        assert_eq!(upd["name"], "改名");
+        super::super::commands::intake_mcp_server_remove("docs".into(), app.state()).await.unwrap();
+        assert!(cmds(app.state(), app.state()).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mcp_server_admin_commands_are_refused_in_local_mode_and_the_local_list_hides_values() {
+        let app = tauri::test::mock_app();
+        app.manage(Arc::new(RemoteState::default()));
+        let cfg = Arc::new(crate::config::ConfigStore::new_at(std::env::temp_dir().join(format!("aiterm-mcp-cmd-{}.json", uuid::Uuid::new_v4()))));
+        cfg.update(|a| a.mcp_servers = vec![local_mcp("local-only")]).unwrap();
+        app.manage(cfg);
+
+        let list = super::super::commands::intake_mcp_servers(app.state(), app.state()).await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["id"], "local-only");
+        assert_eq!(list[0]["header_set"], json!({"Authorization": true}));
+        assert!(!serde_json::to_string(&list).unwrap().contains("local-secret"));
+
+        let def: aiterm_intake_core::mcp_servers::McpServerDef = serde_json::from_value(json!({"id": "x1", "name": "x", "transport": "stdio", "command": "c"})).unwrap();
+        for e in [
+            super::super::commands::intake_mcp_server_upsert(def, true, app.state()).await.map(|_| ()).unwrap_err(),
+            super::super::commands::intake_mcp_server_remove("local-only".into(), app.state()).await.unwrap_err(),
+            super::super::commands::intake_mcp_server_secrets("local-only".into(), Default::default(), Default::default(), app.state()).await.map(|_| ()).unwrap_err(),
+        ] {
+            assert!(e.contains("設定 → MCP 伺服器"), "{e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn while_connected_a_desktop_tab_does_not_attach_local_servers_for_a_server_project() {
+        let srv = TestServer::start().await;
+        let (app, local, _rs) = connected(&srv, Role::Admin).await;
+        app.manage(Arc::new(super::super::mcp_inject::TabSelections::default()));
+        crate::intake::config::save(&local, "p1", &crate::intake::config::Config { mcp_servers: vec!["a".into()], ..Default::default() }).await.unwrap();
+        super::super::mcp_inject::load_selection(app.handle(), "tab1", "p1").await;
+        assert!(app.state::<Arc<super::super::mcp_inject::TabSelections>>().get("tab1").is_empty());
+    }
+
     #[tokio::test]
     async fn the_servers_change_notifications_become_local_changed_events() {
         let srv = TestServer::start().await;

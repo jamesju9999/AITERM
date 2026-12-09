@@ -107,6 +107,7 @@ pub async fn add_mcp_server(
         env: input.env,
         url: input.url,
         headers: Default::default(),
+        tools: Default::default(),
     };
 
     config.update(|cfg| {
@@ -145,6 +146,7 @@ pub async fn update_mcp_server(
         .unwrap_or_default();
     let env = if input.env.is_empty() { existing_env } else { input.env };
     let existing_headers = config.get().mcp_servers.iter().find(|s| s.id == id).map(|s| s.headers.clone()).unwrap_or_default();
+    let existing_tools = config.get().mcp_servers.iter().find(|s| s.id == id).map(|s| s.tools.clone()).unwrap_or_default();
 
     let server_cfg = McpServerConfig {
         id: id.clone(),
@@ -156,6 +158,7 @@ pub async fn update_mcp_server(
         env,
         url: input.url,
         headers: existing_headers,
+        tools: existing_tools,
     };
 
     config.update(|cfg| {
@@ -262,6 +265,7 @@ pub async fn import_claude_desktop_mcp() -> Result<Vec<McpServerConfig>, String>
                 .unwrap_or_default(),
             url: None,
             headers: Default::default(),
+            tools: Default::default(),
         }
     }).collect();
 
