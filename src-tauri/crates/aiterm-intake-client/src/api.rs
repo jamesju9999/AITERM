@@ -146,7 +146,57 @@ impl Api {
     }
 
     pub async fn teams_unknown(&self) -> Result<Vec<aiterm_intake_core::teams_store::TeamsUnknown>, ClientError> {
-        self.get("/v1/teams/unknown").await
+        self.get("/v1/teams/unknown").await.map_err(too_old)
+    }
+
+    // ---- Teams 多 Bot（`/v1/teams/bots`）。寫入限管理員；回應不含 client secret。
+
+    pub async fn teams_bots(&self) -> Result<Vec<aiterm_intake_core::teams_server::BotStatus>, ClientError> {
+        self.get("/v1/teams/bots").await.map_err(too_old)
+    }
+
+    pub async fn teams_bot_add(&self, id: &str, name: &str) -> Result<(), ClientError> {
+        self.request(reqwest::Method::POST, "/v1/teams/bots", Some(serde_json::json!({ "id": id, "name": name }))).await.map(|_| ()).map_err(too_old)
+    }
+
+    /// 改名與／或啟用停用；沒給的欄位不變。
+    pub async fn teams_bot_rename_enable(&self, id: &str, name: Option<&str>, enabled: Option<bool>) -> Result<(), ClientError> {
+        self.request(reqwest::Method::PATCH, &format!("/v1/teams/bots/{}", enc(id)), Some(serde_json::json!({ "name": name, "enabled": enabled }))).await.map(|_| ()).map_err(too_old)
+    }
+
+    /// 刪除 Bot；仍有專案接著或是 default 時 server 回 400（訊息帶專案名稱）。
+    pub async fn teams_bot_remove(&self, id: &str) -> Result<(), ClientError> {
+        self.request(reqwest::Method::DELETE, &format!("/v1/teams/bots/{}", enc(id)), None).await.map(|_| ()).map_err(too_old)
+    }
+
+    pub async fn teams_bot_set_credentials(&self, id: &str, c: &aiterm_intake_core::teams_server::Credentials) -> Result<(), ClientError> {
+        self.request(reqwest::Method::PUT, &format!("/v1/teams/bots/{}/credentials", enc(id)), Some(serde_json::to_value(c).unwrap_or_default())).await.map(|_| ()).map_err(too_old)
+    }
+
+    pub async fn teams_bot_clear_credentials(&self, id: &str) -> Result<(), ClientError> {
+        self.request(reqwest::Method::DELETE, &format!("/v1/teams/bots/{}/credentials", enc(id)), None).await.map(|_| ()).map_err(too_old)
+    }
+
+    pub async fn teams_bot_test(&self, id: &str) -> Result<aiterm_intake_core::teams_server::TestResult, ClientError> {
+        self.typed(reqwest::Method::POST, &format!("/v1/teams/bots/{}/test", enc(id)), None).await.map_err(too_old)
+    }
+
+    /// 某個 Bot 的安裝包（zip 位元組）；`icon`（PNG）有給才走 POST。
+    pub async fn teams_bot_manifest(&self, id: &str, name_short: &str, name_full: &str, description: &str, icon: Option<&[u8]>) -> Result<Vec<u8>, ClientError> {
+        let base = format!("/v1/teams/bots/{}/manifest", enc(id));
+        if let Some(icon) = icon {
+            use base64::Engine;
+            let body = serde_json::json!({ "name_short": name_short, "name_full": name_full, "description": description, "icon_base64": base64::engine::general_purpose::STANDARD.encode(icon) });
+            let res = self.http.post(format!("{}{}", self.base, base)).bearer_auth(&self.token).json(&body).send().await.map_err(map_send_error)?;
+            return match res.status().as_u16() {
+                401 => Err(ClientError::Revoked),
+                403 => Err(ClientError::Forbidden),
+                400 => Err(ClientError::Server(res.text().await.unwrap_or_default())),
+                s if !(200..300).contains(&s) => Err(too_old(ClientError::Server(format!("HTTP {s}")))),
+                _ => res.bytes().await.map(|b| b.to_vec()).map_err(|e| ClientError::Offline(e.to_string())),
+            };
+        }
+        self.download(&format!("{base}?name_short={}&name_full={}&description={}", enc(name_short), enc(name_full), enc(description))).await.map_err(too_old)
     }
 
     /// 匯出專案白名單（管理員限定）；回傳檔案內容的 base64。`format` 是 `csv` 或 `json`。
@@ -174,8 +224,10 @@ impl Api {
         self.typed(reqwest::Method::DELETE, "/v1/held", Some(serde_json::json!({ "address": address }))).await.map_err(too_old)
     }
 
-    pub async fn teams_forget_unknown(&self, address: &str) -> Result<bool, ClientError> {
-        self.typed(reqwest::Method::DELETE, &format!("/v1/teams/unknown/{}", enc(address)), None).await
+    /// 忽略一個未知寄件者；`bot` 沒給＝default。
+    pub async fn teams_forget_unknown(&self, address: &str, bot: Option<&str>) -> Result<bool, ClientError> {
+        let q = bot.map(|b| format!("?bot={}", enc(b))).unwrap_or_default();
+        self.typed(reqwest::Method::DELETE, &format!("/v1/teams/unknown/{}{}", enc(address), q), None).await.map_err(too_old)
     }
 
     /// Teams 應用程式安裝包（zip 位元組）。
@@ -366,5 +418,39 @@ mod too_old_tests {
         assert!(matches!(too_old(ClientError::Server("HTTP 404 Not Found".into())), ClientError::Server(m) if m.contains("升級")));
         assert!(matches!(too_old(ClientError::Server("位址不對".into())), ClientError::Server(m) if m == "位址不對"));
         assert!(matches!(too_old(ClientError::Forbidden), ClientError::Forbidden));
+    }
+
+    /// 每個新方法都要真的接上 too_old（舊 server 404 → 升級提示，而不是裸的「HTTP 404」）。
+    #[tokio::test]
+    async fn the_teams_bot_methods_turn_an_old_servers_404_into_the_upgrade_hint() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // 舊 server 的樣子：任何新路由都回 404（明文 HTTP，Api 的 base 改指向它）。
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = l.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
+                });
+            }
+        });
+        let mut api = Api::new("127.0.0.1:1", "tok", None).unwrap();
+        api.base = format!("http://127.0.0.1:{port}");
+        let hint = |e: ClientError| matches!(e, ClientError::Server(m) if m.contains("升級"));
+        let c = aiterm_intake_core::teams_server::Credentials::default();
+        assert!(hint(api.teams_bots().await.unwrap_err()), "teams_bots");
+        assert!(hint(api.teams_bot_add("b2", "二").await.unwrap_err()), "add");
+        assert!(hint(api.teams_bot_rename_enable("b2", Some("x"), None).await.unwrap_err()), "rename");
+        assert!(hint(api.teams_bot_remove("b2").await.unwrap_err()), "remove");
+        assert!(hint(api.teams_bot_set_credentials("b2", &c).await.unwrap_err()), "set_credentials");
+        assert!(hint(api.teams_bot_clear_credentials("b2").await.unwrap_err()), "clear_credentials");
+        assert!(hint(api.teams_bot_test("b2").await.unwrap_err()), "test");
+        assert!(hint(api.teams_bot_manifest("b2", "a", "", "d", None).await.unwrap_err()), "manifest get");
+        assert!(hint(api.teams_bot_manifest("b2", "a", "", "d", Some(b"png")).await.unwrap_err()), "manifest post");
+        assert!(hint(api.teams_unknown().await.unwrap_err()), "unknown");
+        assert!(hint(api.teams_forget_unknown("teams:x", Some("b2")).await.unwrap_err()), "forget");
     }
 }

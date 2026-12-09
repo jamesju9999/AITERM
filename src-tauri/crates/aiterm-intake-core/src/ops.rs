@@ -82,6 +82,10 @@ pub async fn set_config(pool: &SqlitePool, project_id: &str, config: Config, tel
         return Err(format!("資料庫權限只能是 {}", config::DB_MODES.join("、")));
     }
     config.db_conns = config::clean_db_conns(&config.db_conns);
+    // 專案接的 Teams Bot 必須存在（空字串＝default，一律合法）。
+    if !config.teams_bot.trim().is_empty() && crate::teams_bots::get(pool, config.teams_bot.trim()).await.is_none() {
+        return Err(format!("找不到 Teams Bot「{}」，請先新增這個 Bot 或改選別的", config.teams_bot.trim()));
+    }
     resolve_conflicts(pool, project_id, &config, projects).await?;
     let mut global = config::load_global(pool).await;
     global.web_port = config.web_port;

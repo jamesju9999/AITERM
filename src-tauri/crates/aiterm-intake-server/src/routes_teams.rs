@@ -4,7 +4,8 @@ use crate::routes::Admin;
 use crate::routes_data::{bad, internal};
 use crate::state::AppState;
 use aiterm_intake_core::host::Notifier;
-use aiterm_intake_core::teams_server::{self, Credentials};
+use aiterm_intake_core::teams_bots::{self, TeamsBot, DEFAULT_BOT};
+use aiterm_intake_core::teams_server::{self, BotStatus, Credentials};
 use aiterm_intake_core::{config, teams_api, teams_manifest, teams_store};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
@@ -16,39 +17,133 @@ use std::sync::Arc;
 
 type St = State<Arc<AppState>>;
 
-fn api(st: &AppState, g: &config::GlobalConfig) -> Arc<dyn teams_api::TeamsApi> {
-    teams_server::api_for(g, teams_api::teams_secret(st.secrets.as_ref()).as_deref(), &st.teams_login_base.lock().clone())
+fn api(st: &AppState, bot: &TeamsBot) -> Arc<dyn teams_api::TeamsApi> {
+    teams_server::api_for_bot(bot, teams_bots::secret_of(st.secrets.as_ref(), &bot.id).as_deref(), &st.teams_login_base.lock().clone())
 }
 
+fn no_such_bot() -> Response {
+    crate::routes::api_error(StatusCode::NOT_FOUND, "找不到這個 Teams Bot")
+}
+
+/// 寫入後的共同收尾：稽核（帶 Bot id）、重載監聽、通知畫面。
+async fn changed(st: &Arc<AppState>, who: &str, action: &str, bot: &str) {
+    crate::audit::record(&st.pools.server, who, action, bot).await;
+    crate::channels::reload(st).await;
+    st.events.changed();
+}
+
+async fn ambiguous_dropped(st: &AppState) -> i64 {
+    aiterm_intake_core::store::dropped_counts(&st.pools.intake, "").await.unwrap_or_default().into_iter().find(|(k, _)| k == "ambiguous_project").map(|(_, n)| n).unwrap_or(0)
+}
+
+async fn bot_status(st: &AppState, g: &config::GlobalConfig, b: &TeamsBot, configs: &[(String, config::Config)]) -> BotStatus {
+    let cfgs: Vec<&config::Config> = configs.iter().map(|(_, c)| c).collect();
+    let listening = crate::channels::teams_listening(st) && teams_server::wanted(std::slice::from_ref(b), &cfgs);
+    teams_server::bot_status(b, g, teams_bots::secret_of(st.secrets.as_ref(), &b.id).is_some(), listening, st.teams_stats.snapshot())
+}
+
+/// 舊的 `/v1/teams/status`：等同 default Bot，另帶 `ambiguous_dropped`。
 async fn status(State(st): St) -> Response {
     let g = config::load_global(&st.pools.intake).await;
-    let has_secret = teams_api::teams_secret(st.secrets.as_ref()).is_some();
-    Json(teams_server::status(&g, has_secret, crate::channels::teams_listening(&st), st.teams_stats.snapshot())).into_response()
+    let has_secret = teams_bots::secret_of(st.secrets.as_ref(), DEFAULT_BOT).is_some();
+    let mut s = teams_server::status(&g, has_secret, crate::channels::teams_listening(&st), st.teams_stats.snapshot());
+    s.ambiguous_dropped = ambiguous_dropped(&st).await;
+    Json(s).into_response()
 }
 
-async fn set_credentials(State(st): St, Admin(me): Admin, Json(c): Json<Credentials>) -> Response {
-    if let Err(e) = teams_server::set_credentials(&st.pools.intake, st.secrets.as_ref(), &c).await {
+async fn bots(State(st): St) -> Response {
+    let g = config::load_global(&st.pools.intake).await;
+    let configs = crate::routes_line::project_configs(&st).await;
+    let mut out = Vec::new();
+    for b in teams_bots::list(&st.pools.intake).await {
+        out.push(bot_status(&st, &g, &b, &configs).await);
+    }
+    Json(out).into_response()
+}
+
+#[derive(Deserialize)]
+struct AddBody {
+    id: String,
+    #[serde(default)]
+    name: String,
+}
+
+async fn add_bot(State(st): St, Admin(me): Admin, Json(b): Json<AddBody>) -> Response {
+    if let Err(e) = teams_bots::add(&st.pools.intake, &b.id, &b.name).await {
         return bad(&e);
     }
-    crate::audit::record(&st.pools.server, &me.name, "teams.credentials.set", "").await;
-    crate::channels::reload(&st).await;
-    st.events.changed();
+    changed(&st, &me.name, "teams.bot.add", &b.id).await;
     StatusCode::NO_CONTENT.into_response()
 }
 
-async fn clear_credentials(State(st): St, Admin(me): Admin) -> Response {
-    if let Err(e) = teams_server::clear_credentials(&st.pools.intake, st.secrets.as_ref()).await {
-        return internal(e);
+#[derive(Deserialize)]
+struct PatchBody {
+    name: Option<String>,
+    enabled: Option<bool>,
+}
+
+async fn patch_bot(State(st): St, Admin(me): Admin, Path(id): Path<String>, Json(b): Json<PatchBody>) -> Response {
+    if teams_bots::get(&st.pools.intake, &id).await.is_none() {
+        return no_such_bot();
     }
-    crate::audit::record(&st.pools.server, &me.name, "teams.credentials.clear", "").await;
-    crate::channels::reload(&st).await;
-    st.events.changed();
+    if let Some(n) = &b.name {
+        if let Err(e) = teams_bots::rename(&st.pools.intake, &id, n).await {
+            return bad(&e);
+        }
+        changed(&st, &me.name, "teams.bot.rename", &id).await;
+    }
+    if let Some(on) = b.enabled {
+        if let Err(e) = teams_bots::set_enabled(&st.pools.intake, &id, on).await {
+            return bad(&e);
+        }
+        changed(&st, &me.name, if on { "teams.bot.enable" } else { "teams.bot.disable" }, &id).await;
+    }
     StatusCode::NO_CONTENT.into_response()
 }
 
-async fn test(State(st): St, Admin(_): Admin) -> Response {
-    let g = config::load_global(&st.pools.intake).await;
-    Json(teams_server::test_credentials(api(&st, &g).as_ref()).await).into_response()
+async fn remove_bot(State(st): St, Admin(me): Admin, Path(id): Path<String>) -> Response {
+    let using: Vec<String> = crate::routes_line::project_configs(&st).await.into_iter().filter(|(_, c)| c.teams_enabled && teams_bots::bot_of(c) == id).map(|(n, _)| n).collect();
+    if let Err(e) = teams_bots::remove(&st.pools.intake, &id, &using).await {
+        return bad(&e);
+    }
+    // 連它的 client secret 一起刪：同名 Bot 之後再建，不會撿到舊 secret。
+    let _ = aiterm_intake_core::host::Secrets::delete(st.secrets.as_ref(), &teams_bots::secret_id(&id));
+    changed(&st, &me.name, "teams.bot.remove", &id).await;
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn set_bot_credentials(State(st): St, Admin(me): Admin, Path(id): Path<String>, Json(c): Json<Credentials>) -> Response {
+    if let Err(e) = teams_bots::set_credentials(&st.pools.intake, st.secrets.as_ref(), &id, &c).await {
+        return bad(&e);
+    }
+    changed(&st, &me.name, "teams.credentials.set", &id).await;
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn clear_bot_credentials(State(st): St, Admin(me): Admin, Path(id): Path<String>) -> Response {
+    if let Err(e) = teams_bots::clear_credentials(&st.pools.intake, st.secrets.as_ref(), &id).await {
+        return bad(&e);
+    }
+    changed(&st, &me.name, "teams.credentials.clear", &id).await;
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn test_bot(State(st): St, Admin(_): Admin, Path(id): Path<String>) -> Response {
+    let Some(bot) = teams_bots::get(&st.pools.intake, &id).await else { return no_such_bot() };
+    Json(teams_server::test_credentials(api(&st, &bot).as_ref()).await).into_response()
+}
+
+// 舊端點（沒有 Bot 路徑）：等同 default。
+async fn set_credentials(st: St, me: Admin, c: Json<Credentials>) -> Response {
+    set_bot_credentials(st, me, Path(DEFAULT_BOT.into()), c).await
+}
+
+async fn clear_credentials(st: St, me: Admin) -> Response {
+    clear_bot_credentials(st, me, Path(DEFAULT_BOT.into())).await
+}
+
+async fn test(st: St, me: Admin) -> Response {
+    test_bot(st, me, Path(DEFAULT_BOT.into())).await
 }
 
 async fn unknown(State(st): St) -> Response {
@@ -58,8 +153,16 @@ async fn unknown(State(st): St) -> Response {
     }
 }
 
-async fn forget_unknown(State(st): St, Admin(_): Admin, Path(address): Path<String>) -> Response {
-    match teams_store::forget_unknown(&st.pools.intake, "default", &address.trim().to_lowercase()).await {
+#[derive(Deserialize, Default)]
+struct ForgetQuery {
+    /// 沒帶＝default。
+    #[serde(default)]
+    bot: String,
+}
+
+async fn forget_unknown(State(st): St, Admin(_): Admin, Path(address): Path<String>, Query(q): Query<ForgetQuery>) -> Response {
+    let bot = if q.bot.trim().is_empty() { DEFAULT_BOT } else { q.bot.trim() };
+    match teams_store::forget_unknown(&st.pools.intake, bot, &address.trim().to_lowercase()).await {
         Ok(r) => {
             st.events.changed();
             Json(r).into_response()
@@ -79,9 +182,9 @@ struct ManifestQuery {
 }
 
 /// 安裝包（zip）。內容只有 App ID 與名稱，沒有任何祕密。
-async fn manifest(State(st): St, Query(q): Query<ManifestQuery>) -> Response {
-    let g = config::load_global(&st.pools.intake).await;
-    match teams_manifest::build_package(&g.teams_app_id, &q.name_short, &q.name_full, &q.description, None) {
+async fn bot_manifest(State(st): St, Path(id): Path<String>, Query(q): Query<ManifestQuery>) -> Response {
+    let Some(bot) = teams_bots::get(&st.pools.intake, &id).await else { return no_such_bot() };
+    match teams_manifest::build_package(&bot.app_id, &q.name_short, &q.name_full, &q.description, None) {
         Ok(bytes) => ([(header::CONTENT_TYPE, "application/zip"), (header::CONTENT_DISPOSITION, "attachment; filename=\"aiterm-teams-app.zip\"")], bytes).into_response(),
         Err(e) => bad(&e),
     }
@@ -101,26 +204,40 @@ struct ManifestBody {
 }
 
 /// 帶自訂圖示的安裝包（圖示走 body，不放網址）。
-async fn manifest_with_icon(State(st): St, Json(b): Json<ManifestBody>) -> Response {
+async fn bot_manifest_with_icon(State(st): St, Path(id): Path<String>, Json(b): Json<ManifestBody>) -> Response {
     use base64::Engine;
     let icon = match b.icon_base64.as_deref().filter(|s| !s.is_empty()).map(|s| base64::engine::general_purpose::STANDARD.decode(s)) {
         Some(Ok(v)) => Some(v),
         Some(Err(_)) => return bad("圖示資料不是合法的 base64"),
         None => None,
     };
-    let g = config::load_global(&st.pools.intake).await;
-    match teams_manifest::build_package(&g.teams_app_id, &b.name_short, &b.name_full, &b.description, icon.as_deref()) {
+    let Some(bot) = teams_bots::get(&st.pools.intake, &id).await else { return no_such_bot() };
+    match teams_manifest::build_package(&bot.app_id, &b.name_short, &b.name_full, &b.description, icon.as_deref()) {
         Ok(bytes) => ([(header::CONTENT_TYPE, "application/zip"), (header::CONTENT_DISPOSITION, "attachment; filename=\"aiterm-teams-app.zip\"")], bytes).into_response(),
         Err(e) => bad(&e),
     }
 }
 
+async fn manifest(st: St, q: Query<ManifestQuery>) -> Response {
+    bot_manifest(st, Path(DEFAULT_BOT.into()), q).await
+}
+
+async fn manifest_with_icon(st: St, b: Json<ManifestBody>) -> Response {
+    bot_manifest_with_icon(st, Path(DEFAULT_BOT.into()), b).await
+}
+
 pub fn routes() -> Router<Arc<AppState>> {
+    let body_limit = || axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024);
     Router::new()
         .route("/v1/teams/status", get(status))
         .route("/v1/teams/credentials", axum::routing::put(set_credentials).delete(clear_credentials))
         .route("/v1/teams/test", post(test))
         .route("/v1/teams/unknown", get(unknown))
         .route("/v1/teams/unknown/{address}", delete(forget_unknown))
-        .route("/v1/teams/manifest", get(manifest).post(manifest_with_icon).layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)))
+        .route("/v1/teams/manifest", get(manifest).post(manifest_with_icon).layer(body_limit()))
+        .route("/v1/teams/bots", get(bots).post(add_bot))
+        .route("/v1/teams/bots/{id}", axum::routing::patch(patch_bot).delete(remove_bot))
+        .route("/v1/teams/bots/{id}/credentials", axum::routing::put(set_bot_credentials).delete(clear_bot_credentials))
+        .route("/v1/teams/bots/{id}/test", post(test_bot))
+        .route("/v1/teams/bots/{id}/manifest", get(bot_manifest).post(bot_manifest_with_icon).layer(body_limit()))
 }

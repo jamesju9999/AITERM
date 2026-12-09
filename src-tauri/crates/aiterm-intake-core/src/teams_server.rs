@@ -7,7 +7,7 @@ use crate::queue::{self, Ingested};
 use crate::rules::{self, Level};
 use crate::teams_api::{HttpTeamsApi, NoCredentialsApi, TeamsApi, TEAMS_SECRET_ID};
 use crate::teams_auth::{Clock, KeySource};
-use crate::teams_inbound::{self, InboundOutcome, TeamsSettings};
+use crate::teams_inbound::{self, InboundOutcome};
 use crate::teams_source::TeamsInbound;
 use crate::telegram_source::{subject_of, Candidate};
 use crate::{config, store, teams_store};
@@ -75,12 +75,14 @@ pub struct TeamsState {
 pub type ApiFuture = Pin<Box<dyn Future<Output = Arc<dyn TeamsApi>> + Send>>;
 
 /// `POST /teams/messages`：驗證、去重後**立即**回 200，建立項目在背景做（Teams 要求 25 秒內回應）。
-/// 被拒時回 `Rejection::http_status()`，原因寫日誌（`handle_inbound` 已寫）並記進統計。
+/// 被拒時回 `Rejection::http_status()`，原因寫日誌（`handle_inbound_multi` 已寫）並記進統計。
 async fn webhook(State(st): State<Arc<TeamsState>>, headers: HeaderMap, body: Bytes) -> StatusCode {
     let now = (st.clock)();
-    let settings = TeamsSettings::from(&config::load_global(&st.pool).await);
+    // 每次請求重新載入：增刪 Bot、存憑證、改租戶／issuer 都不必重啟。
+    let g = config::load_global(&st.pool).await;
+    let bots: Vec<teams_inbound::BotSettings> = crate::teams_bots::active(&st.pool).await.into_iter().map(|b| teams_inbound::BotSettings { bot: b.id, app_id: b.app_id, tenant_id: b.tenant_id }).collect();
     let auth = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
-    match teams_inbound::handle_inbound(&st.pool, auth, &body, &settings, st.keys.as_ref(), now).await {
+    match teams_inbound::handle_inbound_multi(&st.pool, auth, &body, &bots, &g.teams_allowed_tenants, &g.teams_issuers, st.keys.as_ref(), now).await {
         Ok(outcome) => {
             st.stats.inbound(now);
             if let InboundOutcome::Accepted(m) = outcome {
@@ -213,6 +215,48 @@ pub struct TeamsStatus {
     pub listening: bool,
     #[serde(flatten)]
     pub stats: StatsView,
+    /// 同一個 Bot 下多個專案的白名單都有同一個人、訊息被擋下的累計數（`ambiguous_project`）。舊 server 的回應沒有這欄。
+    #[serde(default)]
+    pub ambiguous_dropped: i64,
+}
+
+/// 管理畫面的單一 Bot 狀態。不含 client secret（只有 `has_secret`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotStatus {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub app_id: String,
+    pub tenant_id: String,
+    pub has_secret: bool,
+    /// App ID、租戶 ID、client secret 都有。
+    pub configured: bool,
+    pub public_url: String,
+    /// 公開網址是全域的，所有 Bot 的端點相同。
+    pub endpoint_url: String,
+    pub port: u16,
+    /// 這個 Bot 此刻收得到訊息：監聽在跑、Bot 已啟用有 App ID，而且有專案接它。
+    pub listening: bool,
+    #[serde(flatten)]
+    pub stats: StatsView,
+}
+
+pub fn bot_status(b: &crate::teams_bots::TeamsBot, g: &GlobalConfig, has_secret: bool, listening: bool, stats: StatsView) -> BotStatus {
+    let public_url = g.teams_public_url.trim().trim_end_matches('/').to_string();
+    BotStatus {
+        id: b.id.clone(),
+        name: b.name.clone(),
+        enabled: b.enabled,
+        app_id: b.app_id.trim().to_string(),
+        tenant_id: b.tenant_id.trim().to_string(),
+        has_secret,
+        configured: !b.app_id.trim().is_empty() && !b.tenant_id.trim().is_empty() && has_secret,
+        endpoint_url: if public_url.is_empty() { String::new() } else { format!("{public_url}{WEBHOOK_PATH}") },
+        public_url,
+        port: g.line_port,
+        listening,
+        stats,
+    }
 }
 
 pub fn status(g: &GlobalConfig, has_secret: bool, listening: bool, stats: StatsView) -> TeamsStatus {
@@ -227,6 +271,7 @@ pub fn status(g: &GlobalConfig, has_secret: bool, listening: bool, stats: StatsV
         port: g.line_port,
         listening,
         stats,
+        ambiguous_dropped: 0,
     }
 }
 

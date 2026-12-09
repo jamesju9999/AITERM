@@ -241,10 +241,10 @@ async fn strangers_are_listed_for_review_and_only_admins_manage_credentials() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert_eq!((unknown[0].address.as_str(), unknown[0].name.as_str()), ("teams:stranger-9", "王小明"));
-    assert!(member.teams_forget_unknown("teams:stranger-9").await.is_err(), "成員不能刪");
+    assert!(member.teams_forget_unknown("teams:stranger-9", None).await.is_err(), "成員不能刪");
     assert!(member.teams_set_credentials(&Credentials { app_id: "x".into(), tenant_id: "y".into(), ..Default::default() }).await.is_err());
     assert!(member.teams_clear_credentials().await.is_err());
-    assert!(f.admin.teams_forget_unknown("teams:stranger-9").await.unwrap());
+    assert!(f.admin.teams_forget_unknown("teams:stranger-9", None).await.unwrap());
     assert!(member.teams_unknown().await.unwrap().is_empty());
 }
 
@@ -280,7 +280,7 @@ async fn only_admins_can_clear_held_messages_and_ignoring_a_stranger_clears_thei
     let member = f.srv.paired("小明", Role::Member).await;
     assert!(member.held_clear(None).await.is_err(), "成員不能清暫存");
     // 忽略（forget）之後，再加入白名單就不會補開出舊訊息。
-    assert!(f.admin.teams_forget_unknown("teams:stranger-9").await.unwrap());
+    assert!(f.admin.teams_forget_unknown("teams:stranger-9", None).await.unwrap());
     f.admin.request(Method::PUT, &format!("/v1/projects/{}/senders", f.pid), Some(json!({"address": "teams:stranger-9", "level": "external", "skip_auth": false, "label": ""}))).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert!(member.get::<Vec<IntakeItem>>(&format!("/v1/projects/{}/items", f.pid)).await.unwrap().is_empty(), "忽略時暫存已清掉，不會補開");
@@ -420,4 +420,248 @@ async fn a_stranger_s_attachment_is_never_downloaded() {
     assert_eq!(post_teams(f.port, Some(&bearer(KEY_A, &svc)), &v.to_string()).await, 200);
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     assert!(wait_items(&f.admin, &f.pid, 1).await.is_empty(), "不在白名單：不開題");
+}
+
+// ───────── 多 Bot（每個專案接自己的 Bot）─────────
+
+const APP2: &str = "aaaa1111-2222-3333-4444-555566667777";
+const BOT2_SECRET: &str = "BOT2-SECRET-do-not-leak";
+
+fn bearer_for(app: &str, key: &str, service_url: &str) -> String {
+    let now = chrono::Utc::now().timestamp();
+    let t = sign(key, &json!({"alg":"RS256","kid":"k"}), &json!({"iss": DEFAULT_ISSUER, "aud": app, "exp": now + 600, "nbf": now - 5, "serviceurl": service_url}));
+    format!("Bearer {t}")
+}
+
+async fn edit_config(api: &aiterm_intake_client::api::Api, pid: &str, f: impl FnOnce(&mut Config)) -> Result<serde_json::Value, aiterm_intake_client::ClientError> {
+    let mut cfg: Config = serde_json::from_value(api.request(Method::GET, &format!("/v1/projects/{pid}/config"), None).await.unwrap()["config"].clone()).unwrap();
+    f(&mut cfg);
+    api.request(Method::PUT, &format!("/v1/projects/{pid}/config"), Some(json!({"config": cfg, "telegram_default": false}))).await
+}
+
+async fn allow(api: &aiterm_intake_client::api::Api, pid: &str, who: &str) {
+    api.request(Method::PUT, &format!("/v1/projects/{pid}/senders"), Some(json!({"address": format!("teams:{who}"), "level": "internal", "skip_auth": false, "label": ""}))).await.unwrap();
+}
+
+/// P1 接 default（APP）、P2 接 b2（APP2），兩邊白名單都有同一個 AAD。
+async fn two_bots() -> (Fx, String) {
+    let f = teams_server("internal").await;
+    f.admin.teams_bot_add("b2", "第二個 Bot").await.unwrap();
+    f.admin.teams_bot_set_credentials("b2", &Credentials { app_id: APP2.into(), tenant_id: TENANT.into(), secret: BOT2_SECRET.into(), public_url: String::new() }).await.unwrap();
+    let p2 = f.srv.project("第二專案").await;
+    let port = f.port;
+    edit_config(&f.admin, &p2, |c| {
+        c.teams_enabled = true;
+        c.teams_bot = "b2".into();
+        c.line_port = port;
+    })
+    .await
+    .unwrap();
+    allow(&f.admin, &p2, AAD).await;
+    (f, p2)
+}
+
+#[tokio::test]
+async fn two_bots_on_one_port_each_reach_their_own_project() {
+    let (f, p2) = two_bots().await;
+    let svc = f.ms.uri();
+    assert_eq!(post_teams(f.port, Some(&bearer_for(APP, KEY_A, &svc)), &activity("d1", AAD, &svc)).await, 200);
+    assert_eq!(post_teams(f.port, Some(&bearer_for(APP2, KEY_A, &svc)), &activity("b1", AAD, &svc)).await, 200);
+    let (i1, i2) = (wait_items(&f.admin, &f.pid, 1).await, wait_items(&f.admin, &p2, 1).await);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let (i1, i2) = (wait_items(&f.admin, &f.pid, 1).await.len().max(i1.len()), wait_items(&f.admin, &p2, 1).await.len().max(i2.len()));
+    assert_eq!((i1, i2), (1, 1), "各專案各 1 個項目，沒有歧義丟棄");
+    assert_eq!(f.admin.teams_status().await.unwrap().ambiguous_dropped, 0);
+    // 認不得的 aud：401
+    assert_eq!(post_teams(f.port, Some(&bearer_for("ffff0000-0000-0000-0000-000000000000", KEY_A, &svc)), &activity("x1", AAD, &svc)).await, 401);
+    // 兩個 Bot 都標示在監聽
+    let bots = f.admin.teams_bots().await.unwrap();
+    assert!(bots.iter().all(|b| b.listening && b.configured), "{bots:?}");
+}
+
+#[tokio::test]
+async fn unknown_senders_are_listed_with_their_bot_and_forgotten_per_bot() {
+    let (f, _p2) = two_bots().await;
+    let svc = f.ms.uri();
+    assert_eq!(post_teams(f.port, Some(&bearer_for(APP, KEY_A, &svc)), &activity("u1", "stranger-9", &svc)).await, 200);
+    assert_eq!(post_teams(f.port, Some(&bearer_for(APP2, KEY_A, &svc)), &activity("u2", "stranger-9", &svc)).await, 200);
+    let mut list = Vec::new();
+    for _ in 0..400 {
+        list = f.admin.teams_unknown().await.unwrap();
+        if list.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let mut bots: Vec<&str> = list.iter().map(|u| u.bot.as_str()).collect();
+    bots.sort();
+    assert_eq!(bots, vec!["b2", "default"]);
+    assert!(f.admin.teams_forget_unknown("teams:stranger-9", Some("b2")).await.unwrap());
+    let left = f.admin.teams_unknown().await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].bot, "default", "只忘了 b2 那筆");
+    assert!(f.admin.teams_forget_unknown("teams:stranger-9", None).await.unwrap(), "沒帶 bot＝default");
+    assert!(f.admin.teams_unknown().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn bots_api_requires_admin_for_writes_and_never_returns_secrets() {
+    let (f, _p2) = two_bots().await;
+    let member = f.srv.paired("小明", Role::Member).await;
+    let creds = Credentials { app_id: "x".into(), tenant_id: "y".into(), ..Default::default() };
+    assert!(member.teams_bot_add("b3", "三").await.is_err());
+    assert!(member.teams_bot_rename_enable("b2", Some("改名"), None).await.is_err());
+    assert!(member.teams_bot_rename_enable("b2", None, Some(false)).await.is_err());
+    // 沒人用的 Bot：若權限擋不住，刪除會成功（用 b2 測會因「使用中」被拒而掩蓋權限問題）。
+    f.admin.teams_bot_add("spare", "備用").await.unwrap();
+    assert!(member.teams_bot_remove("spare").await.is_err());
+    assert!(f.admin.teams_bots().await.unwrap().iter().any(|b| b.id == "spare"), "成員的刪除沒生效");
+    assert!(member.teams_bot_set_credentials("b2", &creds).await.is_err());
+    assert!(member.teams_bot_clear_credentials("b2").await.is_err());
+    assert!(member.teams_bot_test("b2").await.is_err());
+    // 成員唯讀：清單、狀態可看，而且不含任何 secret。
+    let raw = member.request(Method::GET, "/v1/teams/bots", None).await.unwrap();
+    let text = raw.to_string();
+    assert!(!text.contains(BOT_SECRET) && !text.contains(BOT2_SECRET), "清單不可含 secret：{text}");
+    let b2 = member.teams_bots().await.unwrap().into_iter().find(|b| b.id == "b2").unwrap();
+    assert_eq!((b2.has_secret, b2.configured, b2.app_id.as_str(), b2.name.as_str()), (true, true, APP2, "第二個 Bot"));
+    assert_eq!(b2.endpoint_url, "https://bot.example.com/teams/messages");
+    // 管理員的寫入都進稽核，帶 bot id。
+    f.admin.teams_bot_rename_enable("b2", Some("新名字"), None).await.unwrap();
+    f.admin.teams_bot_rename_enable("b2", None, Some(false)).await.unwrap();
+    f.admin.teams_bot_rename_enable("b2", None, Some(true)).await.unwrap();
+    f.admin.teams_bot_rename_enable("b2", None, Some(false)).await.unwrap();
+    f.admin.teams_bot_clear_credentials("b2").await.unwrap();
+    let audit = f.admin.request(Method::GET, "/v1/audit", None).await.unwrap().to_string();
+    for a in ["teams.bot.add", "teams.bot.rename", "teams.bot.enable", "teams.bot.disable", "teams.credentials.set", "teams.credentials.clear"] {
+        assert!(audit.contains(a), "稽核缺 {a}：{audit}");
+    }
+    assert!(audit.contains("b2"));
+    let b2 = f.admin.teams_bots().await.unwrap().into_iter().find(|b| b.id == "b2").unwrap();
+    assert_eq!((b2.name.as_str(), b2.enabled, b2.has_secret, b2.app_id.as_str()), ("新名字", false, false, ""));
+}
+
+#[tokio::test]
+async fn deleting_a_bot_in_use_is_refused_with_project_names_and_default_cannot_be_deleted() {
+    let (f, p2) = two_bots().await;
+    let e = f.admin.teams_bot_remove("b2").await.unwrap_err().to_string();
+    assert!(e.contains("第二專案"), "要列出使用中的專案名稱：{e}");
+    assert!(f.admin.teams_bots().await.unwrap().iter().any(|b| b.id == "b2"), "沒刪掉");
+    let e = f.admin.teams_bot_remove("default").await.unwrap_err().to_string();
+    assert!(!e.is_empty());
+    assert!(f.admin.teams_bots().await.unwrap().iter().any(|b| b.id == "default"));
+    // 專案改接回 default 後就能刪。
+    edit_config(&f.admin, &p2, |c| c.teams_bot = String::new()).await.unwrap();
+    f.admin.teams_bot_remove("b2").await.unwrap();
+    assert!(!f.admin.teams_bots().await.unwrap().iter().any(|b| b.id == "b2"));
+}
+
+#[tokio::test]
+async fn saving_credentials_reloads_the_listener_without_restart() {
+    let srv = TestServer::start().await;
+    *srv.state().teams_keys.lock() = Arc::new(StaticKeys(vec![jwk(KEY_A, "k")]));
+    let admin = srv.paired("小華", Role::Admin).await;
+    let pid = srv.project("範例科技").await;
+    let port = free_port();
+    admin.teams_bot_add("b2", "二").await.unwrap();
+    edit_config(&admin, &pid, |c| {
+        c.teams_enabled = true;
+        c.teams_bot = "b2".into();
+        c.line_port = port;
+    })
+    .await
+    .unwrap();
+    allow(&admin, &pid, AAD).await;
+    let svc = "https://smba.example.com";
+    // b2 還沒有 App ID：Teams 路徑不在。
+    let r = reqwest::Client::new().post(format!("http://127.0.0.1:{port}/teams/messages")).body("{}").send().await;
+    assert!(r.is_err(), "沒有可用的 Bot 時不監聽");
+    assert!(!admin.teams_bots().await.unwrap().iter().any(|b| b.listening));
+    // 存憑證：不重啟，監聽就起來、而且認得這個 Bot 的 aud。
+    admin.teams_bot_set_credentials("b2", &Credentials { app_id: APP2.into(), tenant_id: TENANT.into(), secret: BOT2_SECRET.into(), public_url: String::new() }).await.unwrap();
+    assert_eq!(post_teams(port, Some(&bearer_for(APP2, KEY_A, svc)), &activity("r1", AAD, svc)).await, 200);
+    assert_eq!(wait_items(&admin, &pid, 1).await.len(), 1);
+    assert!(admin.teams_bots().await.unwrap().iter().any(|b| b.id == "b2" && b.listening));
+    // 停用：不重啟，立刻不收。
+    admin.teams_bot_rename_enable("b2", None, Some(false)).await.unwrap();
+    for _ in 0..200 {
+        if reqwest::Client::new().post(format!("http://127.0.0.1:{port}/teams/messages")).body("{}").send().await.is_err() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("停用 Bot 後監聽應該關掉");
+}
+
+#[tokio::test]
+async fn the_legacy_credentials_endpoints_still_work_as_default() {
+    let f = teams_server("internal").await;
+    let bots = f.admin.teams_bots().await.unwrap();
+    let d = bots.iter().find(|b| b.id == "default").unwrap();
+    assert_eq!((d.app_id.as_str(), d.has_secret, d.configured), (APP, true, true), "舊端點存的憑證就是 default");
+    let st = f.admin.teams_status().await.unwrap();
+    assert_eq!((st.app_id.as_str(), st.has_secret), (APP, true));
+    // 新端點對 default 寫入，舊端點讀得到。
+    f.admin.teams_bot_set_credentials("default", &Credentials { app_id: "dddd0000-0000-0000-0000-000000000000".into(), tenant_id: TENANT.into(), secret: String::new(), public_url: "https://bot.example.com".into() }).await.unwrap();
+    assert_eq!(f.admin.teams_status().await.unwrap().app_id, "dddd0000-0000-0000-0000-000000000000");
+    f.admin.teams_clear_credentials().await.unwrap();
+    let d = f.admin.teams_bots().await.unwrap().into_iter().find(|b| b.id == "default").unwrap();
+    assert_eq!((d.has_secret, d.app_id.as_str()), (false, ""));
+}
+
+#[tokio::test]
+async fn a_duplicate_app_id_is_refused_with_the_message() {
+    let (f, _p2) = two_bots().await;
+    f.admin.teams_bot_add("b3", "三").await.unwrap();
+    let e = f.admin.teams_bot_set_credentials("b3", &Credentials { app_id: APP2.into(), tenant_id: TENANT.into(), ..Default::default() }).await.unwrap_err().to_string();
+    assert!(e.contains("第二個 Bot"), "{e}");
+}
+
+#[tokio::test]
+async fn a_project_pointing_at_a_missing_bot_is_rejected() {
+    let f = teams_server("internal").await;
+    let e = edit_config(&f.admin, &f.pid, |c| c.teams_bot = "ghost".into()).await.unwrap_err().to_string();
+    assert!(e.contains("ghost") || e.contains("Bot"), "{e}");
+    edit_config(&f.admin, &f.pid, |c| c.teams_bot = String::new()).await.expect("空字串＝default 合法");
+    edit_config(&f.admin, &f.pid, |c| c.teams_bot = "default".into()).await.expect("明寫 default 也合法");
+}
+
+#[tokio::test]
+async fn status_reports_ambiguous_drops() {
+    let f = teams_server("internal").await;
+    let p2 = f.srv.project("第二專案").await;
+    let port = f.port;
+    edit_config(&f.admin, &p2, |c| {
+        c.teams_enabled = true;
+        c.line_port = port;
+    })
+    .await
+    .unwrap();
+    allow(&f.admin, &p2, AAD).await;
+    let svc = f.ms.uri();
+    assert_eq!(f.admin.teams_status().await.unwrap().ambiguous_dropped, 0);
+    assert_eq!(post_teams(f.port, Some(&bearer(KEY_A, &svc)), &activity("a1", AAD, &svc)).await, 200);
+    for _ in 0..200 {
+        if f.admin.teams_status().await.unwrap().ambiguous_dropped == 1 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("同一個 Bot 下兩個專案白名單都有這個人：要記一筆 ambiguous 丟棄，got {:?}", f.admin.teams_status().await.unwrap());
+}
+
+#[tokio::test]
+async fn each_bot_has_its_own_install_package_and_test() {
+    let (f, _p2) = two_bots().await;
+    let member = f.srv.paired("小明", Role::Member).await;
+    let zip = member.teams_bot_manifest("b2", "客服二號", "", "問問題", None).await.unwrap();
+    let text = String::from_utf8_lossy(&zip);
+    assert!(text.contains(APP2) && !text.contains(APP), "b2 的安裝包用 b2 的 App ID");
+    assert!(member.teams_bot_manifest("ghost", "x", "", "d", None).await.is_err());
+    // 測試連線用 b2 的 client_id 取 token（只取 token）。
+    mock_token(&f.ms).await;
+    assert!(f.admin.teams_bot_test("b2").await.unwrap().ok);
+    let bodies: Vec<String> = f.ms.received_requests().await.unwrap().iter().map(|r| String::from_utf8_lossy(&r.body).to_string()).collect();
+    assert!(bodies.iter().any(|b| b.contains(APP2)), "{bodies:?}");
+    assert!(f.admin.teams_bot_test("ghost").await.is_err());
 }

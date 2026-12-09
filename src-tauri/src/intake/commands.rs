@@ -757,7 +757,7 @@ pub async fn intake_held_clear(db: State<'_, IntakeDb>, address: Option<String>,
 
 #[tauri::command]
 pub async fn intake_teams_forget_unknown(app: AppHandle, db: State<'_, IntakeDb>, address: String, rs: State<'_, Arc<RemoteState>>) -> Result<bool, String> {
-    remote_or!(rs, api => api.teams_forget_unknown(&address));
+    remote_or!(rs, api => api.teams_forget_unknown(&address, None));
     let r = aiterm_intake_core::teams_store::forget_unknown(&db.pool, "default", &address.trim().to_lowercase()).await.map_err(e)?;
     changed(&app);
     Ok(r)
