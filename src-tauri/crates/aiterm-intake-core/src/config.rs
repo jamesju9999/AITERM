@@ -195,6 +195,8 @@ pub struct Config {
     pub held_max_per_sender: u32,
     /// 是否接收 Teams 機器人來的問題（每專案）。
     pub teams_enabled: bool,
+    /// 這個專案接哪個 Teams Bot；空字串＝default（沿用既有憑證）。每專案欄位，不屬於全域設定。
+    pub teams_bot: String,
     /// 以下 Teams 欄位是全域設定的鏡像（存在 `GlobalConfig`）。App ID／租戶 ID／公開網址是唯讀鏡像，只由
     /// `teams_server::set_credentials` 寫入；允許租戶與 issuer 由 `ops::set_config` 同步。client secret 不在這裡，在祕密庫。
     pub teams_app_id: String,
@@ -265,6 +267,7 @@ impl Default for Config {
             held_days: 7,
             held_max_per_sender: 20,
             teams_enabled: false,
+            teams_bot: String::new(),
             teams_app_id: String::new(),
             teams_tenant_id: String::new(),
             teams_public_url: String::new(),
@@ -526,6 +529,17 @@ mod tests {
         let cc = Config { line_push_after_secs: 1, line_ack_with_button: true, line_skip_chitchat: false, ..Config::default() };
         let back: Config = serde_json::from_str(&serde_json::to_string(&cc).unwrap()).unwrap();
         assert_eq!((back.line_push_after_secs, back.line_ack_with_button, back.line_skip_chitchat), (1, true, false));
+    }
+
+    #[test]
+    fn config_bot_of_defaults_to_default() {
+        assert_eq!(Config::default().teams_bot, "");
+        let old: Config = serde_json::from_str(r#"{"enabled":true,"teams_enabled":true}"#).unwrap();
+        assert_eq!(old.teams_bot, "");
+        assert_eq!(crate::teams_bots::bot_of(&old), "default");
+        let c = Config { teams_bot: "b2".into(), ..Config::default() };
+        let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!((back.teams_bot.as_str(), crate::teams_bots::bot_of(&back)), ("b2", "b2"));
     }
 
     #[test]
