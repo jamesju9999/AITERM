@@ -27,6 +27,8 @@ pub mod syscore;
 pub mod syslive;
 pub mod routes_sys;
 pub mod routes_db;
+pub mod routes_mcp;
+pub mod mcpreg;
 pub mod orchestrator;
 pub mod scheduler;
 pub mod state;

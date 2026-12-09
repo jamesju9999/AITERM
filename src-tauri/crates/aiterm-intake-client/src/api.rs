@@ -149,6 +149,30 @@ impl Api {
         self.get("/v1/teams/unknown").await.map_err(too_old)
     }
 
+    // ---- 問題處理可用的第三方 MCP 伺服器（`/v1/mcp-servers`）。寫入限管理員；回應只有定義與每個 env／header 鍵「是否已設定」，永遠不含值。
+
+    pub async fn mcp_servers(&self) -> Result<Vec<serde_json::Value>, ClientError> {
+        self.get("/v1/mcp-servers").await.map_err(too_old)
+    }
+
+    pub async fn mcp_server_add(&self, def: &aiterm_intake_core::mcp_servers::McpServerDef) -> Result<serde_json::Value, ClientError> {
+        self.request(reqwest::Method::POST, "/v1/mcp-servers", Some(serde_json::to_value(def).unwrap_or_default())).await.map_err(too_old)
+    }
+
+    /// `patch` 只放要改的欄位（name／enabled／command／args／env_keys／url／header_keys／tools）。
+    pub async fn mcp_server_update(&self, id: &str, patch: &serde_json::Value) -> Result<serde_json::Value, ClientError> {
+        self.request(reqwest::Method::PATCH, &format!("/v1/mcp-servers/{}", enc(id)), Some(patch.clone())).await.map_err(too_old)
+    }
+
+    pub async fn mcp_server_remove(&self, id: &str) -> Result<(), ClientError> {
+        self.request(reqwest::Method::DELETE, &format!("/v1/mcp-servers/{}", enc(id)), None).await.map(|_| ()).map_err(too_old)
+    }
+
+    /// `env`／`header`：鍵名 → 值；空字串＝刪除該鍵的已存值。只接受定義裡宣告的鍵。
+    pub async fn mcp_server_set_secrets(&self, id: &str, env: &std::collections::BTreeMap<String, String>, header: &std::collections::BTreeMap<String, String>) -> Result<serde_json::Value, ClientError> {
+        self.request(reqwest::Method::PUT, &format!("/v1/mcp-servers/{}/secrets", enc(id)), Some(serde_json::json!({ "env": env, "header": header }))).await.map_err(too_old)
+    }
+
     // ---- Teams 多 Bot（`/v1/teams/bots`）。寫入限管理員；回應不含 client secret。
 
     pub async fn teams_bots(&self) -> Result<Vec<aiterm_intake_core::teams_server::BotStatus>, ClientError> {
@@ -451,6 +475,14 @@ mod too_old_tests {
         assert!(hint(api.teams_bot_manifest("b2", "a", "", "d", None).await.unwrap_err()), "manifest get");
         assert!(hint(api.teams_bot_manifest("b2", "a", "", "d", Some(b"png")).await.unwrap_err()), "manifest post");
         assert!(hint(api.teams_unknown().await.unwrap_err()), "unknown");
+        let def: aiterm_intake_core::mcp_servers::McpServerDef = serde_json::from_value(serde_json::json!({"id": "x1", "name": "x", "transport": "stdio", "command": "c"})).unwrap();
+        let none = std::collections::BTreeMap::new();
+        assert!(hint(api.mcp_servers().await.unwrap_err()), "mcp_servers");
+        assert!(hint(api.mcp_server_add(&def).await.unwrap_err()), "mcp add");
+        assert!(hint(api.mcp_server_update("x1", &serde_json::json!({"enabled": false})).await.unwrap_err()), "mcp update");
+        assert!(hint(api.mcp_server_remove("x1").await.unwrap_err()), "mcp remove");
+        assert!(hint(api.mcp_server_set_secrets("x1", &none, &none).await.unwrap_err()), "mcp secrets");
+
         assert!(hint(api.teams_forget_unknown("teams:x", Some("b2")).await.unwrap_err()), "forget");
     }
 }
