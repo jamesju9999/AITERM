@@ -112,7 +112,9 @@ pub async fn status<R: Runtime>(app: &AppHandle<R>) -> TeamsStatus {
     let server = app.try_state::<Arc<LineServer>>();
     let listening = server.as_ref().is_some_and(|s| s.teams_listening());
     let stats = server.map(|s| s.teams_stats.snapshot()).unwrap_or_default();
-    teams_server::status(&g, secret(app).is_some(), listening, stats)
+    let mut s = teams_server::status(&g, secret(app).is_some(), listening, stats);
+    s.ambiguous_dropped = teams_server::ambiguous_dropped(&db.pool).await;
+    s
 }
 
 /// 命令參數的 Bot：None／空白＝default。

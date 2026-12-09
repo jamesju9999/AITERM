@@ -275,6 +275,11 @@ pub fn status(g: &GlobalConfig, has_secret: bool, listening: bool, stats: StatsV
     }
 }
 
+/// 因為「同一個人在同一個 Bot 下多個專案的白名單」而被擋下的累計訊息數（`ambiguous_project`）。桌面本機與 server 共用同一個查詢。
+pub async fn ambiguous_dropped(pool: &sqlx::SqlitePool) -> i64 {
+    crate::store::dropped_counts(pool, "").await.unwrap_or_default().into_iter().find(|(k, _)| k == "ambiguous_project").map(|(_, n)| n).unwrap_or(0)
+}
+
 /// 監聽要不要為 Teams 開：有已啟用、設了 App ID 的 Bot，且有專案接 Teams 並選了這個 Bot（入站驗證只需要 App ID；回覆才需要 secret）。
 pub fn wanted(bots: &[crate::teams_bots::TeamsBot], configs: &[&Config]) -> bool {
     bots.iter().any(|b| b.enabled && !b.app_id.trim().is_empty() && configs.iter().any(|c| c.teams_enabled && crate::teams_bots::bot_of(c) == b.id))
@@ -529,6 +534,19 @@ mod tests {
         assert!(store::list_items(&p, "p1", None).await.unwrap().is_empty() && store::list_items(&p, "p2", None).await.unwrap().is_empty());
         assert_eq!(store::dropped_counts(&p, "").await.unwrap(), vec![("ambiguous_project".to_string(), 1)]);
         assert!(teams_store::list_unknown(&p).await.unwrap().is_empty(), "在白名單裡就不是未知");
+    }
+
+    #[tokio::test]
+    async fn the_ambiguous_drop_count_comes_from_the_dropped_counter() {
+        let p = pool().await;
+        assert_eq!(ambiguous_dropped(&p).await, 0);
+        allow(&p, "p1", Level::Internal).await;
+        allow(&p, "p2", Level::External).await;
+        for id in ["a1", "a2"] {
+            go(&p, &[cand("p1", true), cand("p2", true)], &msg(id, TeamsKind::Channel)).await;
+        }
+        store::bump_dropped(&p, "", "aaa_other").await.unwrap();
+        assert_eq!(ambiguous_dropped(&p).await, 2, "只算 ambiguous_project，不含其他原因");
     }
 
     #[tokio::test]

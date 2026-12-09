@@ -368,8 +368,9 @@ export function TeamsBotCard({ canEdit, onError }: { canEdit: boolean; onError: 
                 <strong>{t.intake_teams_status_title}</strong>
                 <p className={st.listening ? "intake__meta" : "intake__meta intake__warn"}>{st.listening ? t.intake_teams_listening : t.intake_teams_not_listening}</p>
                 <p className="intake__meta">{st.last_inbound_at ? t.intake_teams_last_inbound.replace("{time}", when(st.last_inbound_at)) : t.intake_teams_no_inbound}</p>
-                {!!st.ambiguous_dropped && st.ambiguous_dropped > 0 && (
-                  <p className="intake__meta intake__warn">{t.intake_teams_ambiguous.replace("{n}", String(st.ambiguous_dropped))}</p>
+                {/* 丟棄統計是全域一份，所以不管選哪個 Bot 都從 default 的狀態讀（Bot 清單的項目不帶這欄）。 */}
+                {!!defaultSt?.ambiguous_dropped && defaultSt.ambiguous_dropped > 0 && (
+                  <p className="intake__meta intake__warn">{t.intake_teams_ambiguous.replace("{n}", String(defaultSt.ambiguous_dropped))}</p>
                 )}
                 {st.last_reject_reason && (
                   <p className="intake__meta intake__warn">

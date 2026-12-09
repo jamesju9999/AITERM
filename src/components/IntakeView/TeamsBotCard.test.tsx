@@ -374,6 +374,15 @@ describe("TeamsBotCard", () => {
       expect(w).toHaveClass("intake__warn");
       expect(t.intake_teams_ambiguous).toContain("同一個 Bot 下有多個專案的白名單都有這個人");
     });
+    it("the count is global, so it still shows after selecting a non-default bot", async () => {
+      vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue({ ...SAVED, ambiguous_dropped: 4 });
+      vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([DEFAULT_BOT, SALES]);
+      wrap();
+      const list = await screen.findByRole("list", { name: t.intake_teams_bots_title });
+      fireEvent.click(within(list).getByRole("button", { name: `${t.intake_teams_bot_select} 銷售庫` }));
+      await waitFor(() => expect(screen.getByLabelText(t.intake_teams_app_id)).toHaveValue("app-2"));
+      expect(screen.getByText(t.intake_teams_ambiguous.replace("{n}", "4"))).toBeInTheDocument();
+    });
     it("shows nothing when none were dropped", async () => {
       vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue({ ...SAVED, ambiguous_dropped: 0 });
       wrap();

@@ -33,7 +33,7 @@ async fn changed(st: &Arc<AppState>, who: &str, action: &str, bot: &str) {
 }
 
 async fn ambiguous_dropped(st: &AppState) -> i64 {
-    aiterm_intake_core::store::dropped_counts(&st.pools.intake, "").await.unwrap_or_default().into_iter().find(|(k, _)| k == "ambiguous_project").map(|(_, n)| n).unwrap_or(0)
+    teams_server::ambiguous_dropped(&st.pools.intake).await
 }
 
 async fn bot_status(st: &AppState, g: &config::GlobalConfig, b: &TeamsBot, configs: &[(String, config::Config)]) -> BotStatus {
