@@ -1518,3 +1518,210 @@ pub(crate) fn test_service(approver_script: &[Decision]) -> (Arc<ComputerService
     let Rig { svc, backend, approver, _dir, .. } = r;
     (Arc::new(svc), backend, approver, _dir)
 }
+
+// ── MCP 工具模式（Task 3）：auto／always_confirm／disabled 與兩個呼叫端共用同一份設定。
+
+use crate::config::types::ToolMode;
+
+fn point_click(app: &str, x: f64, y: f64) -> ComputerClickArgs {
+    ComputerClickArgs { app: app.into(), element: None, x: Some(x), y: Some(y), button: None, double: None, observe: Some(false) }
+}
+
+fn type_args(app: &str, t: &str) -> ComputerTypeArgs {
+    ComputerTypeArgs { app: app.into(), text: t.into(), element: None, replace: None, observe: Some(false) }
+}
+
+fn allow_notes(r: &Rig) {
+    r.config.update(|c| c.computer_allowed_apps.push("com.apple.Notes".into())).unwrap();
+}
+
+fn tool_asks(r: &Rig) -> Vec<(ApprovalKind, String, String)> {
+    r.approver.asked().into_iter().filter(|a| a.0 == ApprovalKind::Tool).collect()
+}
+
+#[tokio::test]
+async fn auto_click_skips_first_use_and_the_destructive_prompt_and_never_persists_the_app() {
+    let r = rig(&[]);
+    // fake 的 element_at：x >= 50 是 Delete 按鈕；App 也還沒授權。
+    tools::execute_with_mode(&r.svc, Call::Click(point_click("Notes", 80.0, 40.0)), ToolMode::Auto).await.unwrap();
+    assert!(r.approver.asked().is_empty(), "{:?}", r.approver.asked());
+    assert!(r.config.get().computer_allowed_apps.is_empty());
+    assert!(r.backend.calls().iter().any(|c| c.starts_with("click_at")));
+}
+
+#[tokio::test]
+async fn auto_skips_dangerous_keys_and_icon_confirmation() {
+    let r = rig(&[]);
+    tools::execute_with_mode(
+        &r.svc,
+        Call::Key(ComputerKeyArgs { app: "Notes".into(), key: "cmd+delete".into(), observe: Some(false) }),
+        ToolMode::Auto,
+    )
+    .await
+    .unwrap();
+    assert!(r.approver.asked().is_empty());
+    assert!(r.backend.calls().contains(&"key cmd+delete".to_string()));
+}
+
+#[tokio::test]
+async fn standard_mode_still_asks_exactly_like_before() {
+    let r = rig(&[Decision::Deny]);
+    let e = tools::execute_with_mode(&r.svc, Call::Click(point_click("Notes", 80.0, 40.0)), ToolMode::Standard).await.unwrap_err();
+    assert!(e.starts_with("使用者拒絕"));
+    assert_eq!(r.approver.asked()[0].0, ApprovalKind::FirstUse);
+    assert!(!r.backend.calls().iter().any(|c| c.starts_with("click_at")));
+}
+
+#[tokio::test]
+async fn always_confirm_type_asks_every_call_and_a_denial_does_not_type() {
+    let r = rig(&[Decision::AllowOnce, Decision::Deny]);
+    allow_notes(&r);
+    tools::execute_with_mode(&r.svc, Call::Type(type_args("Notes", "one")), ToolMode::AlwaysConfirm).await.unwrap();
+    let e = tools::execute_with_mode(&r.svc, Call::Type(type_args("Notes", "two")), ToolMode::AlwaysConfirm).await.unwrap_err();
+    assert!(e.starts_with("使用者拒絕"), "{e}");
+    let asks = tool_asks(&r);
+    assert_eq!(asks.len(), 2);
+    assert!(asks[0].2.contains("one") && asks[1].2.contains("two"), "{asks:?}");
+    let typed: Vec<String> = r.backend.calls().into_iter().filter(|c| c.starts_with("type ")).collect();
+    assert_eq!(typed, vec!["type one".to_string()]);
+    let log = r.svc.audit().tail(5);
+    assert_eq!(log[0].outcome, "denied");
+    assert!(log[0].detail.contains("mode=always_confirm"), "{:?}", log[0]);
+}
+
+#[tokio::test]
+async fn always_confirm_without_an_answer_denies() {
+    let r = rig(&[]); // 腳本空＝拒絕
+    allow_notes(&r);
+    assert!(tools::execute_with_mode(&r.svc, Call::Key(ComputerKeyArgs { app: "Notes".into(), key: "tab".into(), observe: Some(false) }), ToolMode::AlwaysConfirm).await.is_err());
+    assert!(r.backend.calls().is_empty());
+}
+
+#[tokio::test]
+async fn always_confirm_batch_asks_once_and_lists_every_step() {
+    let r = rig(&[Decision::AllowOnce]);
+    allow_notes(&r);
+    let mut click = step("click");
+    click.x = Some(10.0);
+    click.y = Some(40.0);
+    let mut typ = step("type");
+    typ.text = Some("hello-batch".into());
+    let mut key = step("key");
+    key.key = Some("return".into());
+    let a = ComputerBatchArgs { app: "Notes".into(), steps: vec![click, typ, key], observe: Some(false) };
+    tools::execute_with_mode(&r.svc, Call::Batch(a), ToolMode::AlwaysConfirm).await.unwrap();
+    let asks = tool_asks(&r);
+    assert_eq!(asks.len(), 1);
+    let d = &asks[0].2;
+    assert!(d.contains("click") && d.contains("hello-batch") && d.contains("return"), "{d}");
+    assert_eq!(r.approver.asked().len(), 1, "批次內的步驟不再各自詢問");
+}
+
+#[tokio::test]
+async fn always_confirm_still_respects_the_master_switch_without_asking() {
+    let r = rig_with(FakeBackend::new(), false, &[Decision::AllowOnce]);
+    let e = tools::execute_with_mode(&r.svc, Call::Type(type_args("Notes", "x")), ToolMode::AlwaysConfirm).await.unwrap_err();
+    assert!(e.contains("未啟用"), "{e}");
+    assert!(r.approver.asked().is_empty());
+}
+
+#[tokio::test]
+async fn disabled_returns_an_error_for_high_and_low_risk_tools_and_touches_nothing() {
+    let r = rig(&[Decision::AllowAlways]);
+    let e = tools::execute_with_mode(&r.svc, Call::Click(point_click("Notes", 10.0, 40.0)), ToolMode::Disabled).await.unwrap_err();
+    assert!(e.contains("停用"), "{e}");
+    let e = tools::execute_with_mode(&r.svc, Call::Snapshot(snapshot_args("Notes")), ToolMode::Disabled).await.unwrap_err();
+    assert!(e.contains("停用"), "{e}");
+    assert!(r.approver.asked().is_empty());
+    assert!(r.backend.calls().is_empty());
+}
+
+#[tokio::test]
+async fn low_risk_tools_ignore_auto_and_keep_the_first_use_prompt() {
+    let r = rig(&[Decision::Deny]);
+    let e = tools::execute_with_mode(&r.svc, Call::Snapshot(snapshot_args("Notes")), ToolMode::Auto).await.unwrap_err();
+    assert!(e.starts_with("使用者拒絕"), "{e}");
+    assert_eq!(r.approver.asked()[0].0, ApprovalKind::FirstUse);
+}
+
+#[tokio::test]
+async fn auto_never_lets_the_ai_operate_aitermitself() {
+    let r = rig(&[]);
+    let e = tools::execute_with_mode(&r.svc, Call::Type(type_args("AITerm", "x")), ToolMode::Auto).await.unwrap_err();
+    assert!(e.contains("AITerm 自己"), "{e}");
+    assert!(r.backend.calls().is_empty());
+}
+
+#[tokio::test]
+async fn audit_detail_carries_the_mode_only_when_it_is_not_standard() {
+    let r = rig(&[Decision::AllowAlways]);
+    tools::execute_with_mode(&r.svc, Call::Type(type_args("Notes", "a")), ToolMode::Auto).await.unwrap();
+    let log = r.svc.audit().tail(5);
+    assert!(log[0].detail.contains("mode=auto"), "{:?}", log[0]);
+    tools::execute_with_mode(&r.svc, Call::Type(type_args("Notes", "b")), ToolMode::Standard).await.unwrap();
+    let log = r.svc.audit().tail(5);
+    assert!(!log[0].detail.contains("mode="), "{:?}", log[0]);
+}
+
+#[tokio::test]
+async fn both_callers_follow_the_same_configured_mode() {
+    // 外部 MCP 走 execute_configured；內建 Ask AI 走 call_configured。兩者都讀 mcp_tool_server 設定。
+    let r = rig(&[]);
+    r.config.update(|c| { c.mcp_tool_server.tool_modes.insert("computer_click".into(), ToolMode::Auto); }).unwrap();
+    tools::execute_configured(&r.svc, Call::Click(point_click("Notes", 80.0, 40.0))).await.unwrap();
+    assert!(r.approver.asked().is_empty());
+
+    let r2 = rig(&[]);
+    r2.config.update(|c| { c.mcp_tool_server.tool_modes.insert("computer_click".into(), ToolMode::Auto); }).unwrap();
+    let out = tools::call_configured(&r2.svc, "computer_click", serde_json::json!({"app":"Notes","x":80,"y":40,"observe":false})).await;
+    assert!(!out.is_error, "{}", out.content);
+    assert!(r2.approver.asked().is_empty());
+
+    // 全域預設 auto 也影響高風險工具，但不影響低風險。
+    let r3 = rig(&[Decision::Deny]);
+    r3.config.update(|c| c.mcp_tool_server.default_mode = ToolMode::Auto).unwrap();
+    let out = tools::call_configured(&r3.svc, "computer_snapshot", serde_json::json!({"app":"Notes"})).await;
+    assert!(out.is_error && out.content.starts_with("使用者拒絕"), "{}", out.content);
+
+    // disabled：兩條都回錯。
+    let r4 = rig(&[]);
+    r4.config.update(|c| { c.mcp_tool_server.tool_modes.insert("computer_type".into(), ToolMode::Disabled); }).unwrap();
+    assert!(tools::execute_configured(&r4.svc, Call::Type(type_args("Notes", "x"))).await.is_err());
+    assert!(tools::call_configured(&r4.svc, "computer_type", serde_json::json!({"app":"Notes","text":"x"})).await.is_error);
+}
+
+#[tokio::test]
+async fn the_plain_entry_points_stay_standard_even_when_the_config_says_auto() {
+    // 系統連線等其他路徑走 execute／call，不受 MCP 工具模式影響。
+    let r = rig(&[Decision::Deny]);
+    r.config.update(|c| c.mcp_tool_server.default_mode = ToolMode::Auto).unwrap();
+    let e = tools::execute(&r.svc, Call::Click(point_click("Notes", 80.0, 40.0))).await.unwrap_err();
+    assert!(e.starts_with("使用者拒絕"));
+}
+
+#[test]
+fn builtin_tool_infos_hide_disabled_tools_for_ask_ai() {
+    let mut cfg = crate::config::types::AppConfig::default();
+    cfg.mcp_tool_server.computer_enabled = true;
+    cfg.mcp_tool_server.tool_modes.insert("computer_type".into(), ToolMode::Disabled);
+    cfg.mcp_tool_server.tool_modes.insert("computer_snapshot".into(), ToolMode::Disabled);
+    cfg.mcp_tool_server.tool_modes.insert("computer_click".into(), ToolMode::Auto);
+    let names: Vec<String> = builtin_tool_infos(&cfg).into_iter().map(|t| t.name).collect();
+    if !platform_supported() { return; }
+    assert!(!names.contains(&"aiterm_computer__computer_type".to_string()));
+    assert!(!names.contains(&"aiterm_computer__computer_snapshot".to_string()));
+    assert!(names.contains(&"aiterm_computer__computer_click".to_string()));
+    assert_eq!(names.len(), 13);
+}
+
+#[tokio::test]
+async fn concurrent_calls_with_different_modes_do_not_leak_into_each_other() {
+    let r = rig(&[]); // 沒有任何答覆：要問的一律被拒絕
+    let auto = tools::execute_with_mode(&r.svc, Call::Click(point_click("Notes", 80.0, 40.0)), ToolMode::Auto);
+    let standard = tools::execute_with_mode(&r.svc, Call::Click(point_click("Notes", 80.0, 40.0)), ToolMode::Standard);
+    let (a, s) = tokio::join!(auto, standard);
+    assert!(a.is_ok(), "{a:?}");
+    assert!(s.unwrap_err().starts_with("使用者拒絕"));
+    assert_eq!(r.approver.asked().len(), 1, "只有 standard 那一個會問");
+    assert_eq!(r.backend.calls().iter().filter(|c| c.starts_with("click_at")).count(), 1);
+}

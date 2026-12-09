@@ -7,7 +7,9 @@ use rmcp::schemars;
 use serde_json::Value;
 
 use super::backend::MouseButton;
+use super::approval::{ApprovalKind, ApprovalRequest, Decision};
 use super::{ClickTarget, ComputerService, ToolOutput};
+use crate::config::types::ToolMode;
 use crate::mcp::types::{decode_tool_name, encode_tool_name, McpToolInfo, McpToolResult};
 
 /// 內建虛擬伺服器的 id／顯示名稱（工具名編碼成 `aiterm_computer__computer_click`）。
@@ -533,6 +535,126 @@ pub async fn execute(service: &ComputerService, call: Call) -> Result<ToolOutput
     }
 }
 
+impl Call {
+    /// 對應 MCP 工具名（`computer_click`…），模式設定與稽核都用這個名字。
+    pub fn tool_name(&self) -> &'static str {
+        match self {
+            Call::ListApps => "computer_list_apps",
+            Call::Snapshot(_) => "computer_snapshot",
+            Call::Find(_) => "computer_find",
+            Call::ReadScreen(_) => "computer_read_screen",
+            Call::ClickText(_) => "computer_click_text",
+            Call::OpenApp(_) => "computer_open_app",
+            Call::OpenUrl(_) => "computer_open_url",
+            Call::FindIcons(_) => "computer_find_icons",
+            Call::ClickIcon(_) => "computer_click_icon",
+            Call::Screenshot(_) => "computer_screenshot",
+            Call::Click(_) => "computer_click",
+            Call::Type(_) => "computer_type",
+            Call::Key(_) => "computer_key",
+            Call::Scroll(_) => "computer_scroll",
+            Call::Batch(_) => "computer_batch",
+        }
+    }
+}
+
+/// 詢問用的摘要：(目標 App, 說明)。打字內容截短；`computer_batch` 列出每一步，使用者一次看全。
+fn summarize(call: &Call) -> (String, String) {
+    fn short(t: &str) -> String {
+        let head: String = t.chars().take(200).collect();
+        if t.chars().count() > 200 { format!("{head}…") } else { head }
+    }
+    fn step_line(i: usize, s: &BatchStep) -> String {
+        let what = match s.action.as_str() {
+            "click" => match (&s.element, s.x, s.y) {
+                (Some(e), _, _) => format!("click 元件 {e}"),
+                (None, Some(x), Some(y)) => format!("click 座標 ({x:.0},{y:.0})"),
+                _ => "click".to_string(),
+            },
+            "click_text" => format!("click_text「{}」", short(s.text.as_deref().unwrap_or(""))),
+            "click_icon" => format!(
+                "click_icon {} #{}{}",
+                s.region.as_deref().unwrap_or("top"),
+                s.index.unwrap_or(0),
+                if s.from.as_deref() == Some("right") { "（從右數）" } else { "" }
+            ),
+            "type" => format!("type「{}」", short(s.text.as_deref().unwrap_or(""))),
+            "key" => format!("key {}", s.key.as_deref().unwrap_or("")),
+            other => other.to_string(),
+        };
+        format!("{}. {what}", i + 1)
+    }
+    match call {
+        Call::Click(a) => {
+            let target = match (&a.element, a.x, a.y) {
+                (Some(e), _, _) => format!("元件 {e}"),
+                (None, Some(x), Some(y)) => format!("座標 ({x:.0},{y:.0})"),
+                _ => "?".to_string(),
+            };
+            (a.app.clone(), format!("在 {} 點擊 {target}", a.app))
+        }
+        Call::ClickText(a) => (a.app.clone(), format!("在 {} 點擊文字「{}」", a.app, short(&a.text))),
+        Call::ClickIcon(a) => (
+            a.app.clone(),
+            format!("在 {} 點擊 {} 區域第 {} 個圖示", a.app, a.region.as_deref().unwrap_or("top"), a.index),
+        ),
+        Call::Type(a) => (a.app.clone(), format!("在 {} 輸入「{}」", a.app, short(&a.text))),
+        Call::Key(a) => (a.app.clone(), format!("在 {} 按鍵 {}", a.app, a.key)),
+        Call::OpenApp(a) => (a.app.clone(), format!("開啟 App {}", a.app)),
+        Call::OpenUrl(a) => (a.app.clone().unwrap_or_default(), format!("開啟網址 {}", short(&a.url))),
+        Call::Batch(a) => {
+            let lines: Vec<String> = a.steps.iter().enumerate().map(|(i, s)| step_line(i, s)).collect();
+            (a.app.clone(), format!("在 {} 依序執行 {} 步：{}", a.app, a.steps.len(), lines.join("；")))
+        }
+        _ => (String::new(), call.tool_name().to_string()),
+    }
+}
+
+/// 依有效模式執行。低風險工具只認 `Disabled`，其餘一律視為 Standard（防止設定被寫成 auto 時放寬）。
+/// - `Disabled`：回錯。
+/// - `AlwaysConfirm`：總開關開著才問；每次呼叫問一次（批次也只問一次），拒絕就不執行。
+/// - `Auto`：略過首次授權與破壞性確認（在 `ComputerService` 內以 task-local 判斷，併發呼叫互不影響）。
+///
+/// 不可操作 AITerm 自己的視窗、密碼欄位不回傳等底線與模式無關，照舊在 `ComputerService` 內執行。
+pub async fn execute_with_mode(service: &ComputerService, call: Call, mode: ToolMode) -> Result<ToolOutput, String> {
+    let tool = call.tool_name();
+    let mode = if mode != ToolMode::Disabled && crate::mcp_server::modes::danger(tool) == crate::mcp_server::modes::Danger::Low {
+        ToolMode::Standard
+    } else {
+        mode
+    };
+    let tag = format!("mode={}", super::mode_label(mode));
+    match mode {
+        ToolMode::Disabled => {
+            let e = format!("工具 {tool} 已被停用。可到 AITerm 設定頁的「MCP 工具」調整它的執行模式。");
+            service.audit().append(tool, "", &tag, &format!("error: {e}"));
+            return Err(e);
+        }
+        ToolMode::AlwaysConfirm => {
+            service.require_enabled()?;
+            let (app, summary) = summarize(&call);
+            let req = ApprovalRequest {
+                kind: ApprovalKind::Tool,
+                app: "MCP".to_string(),
+                action: tool.to_string(),
+                detail: summary,
+            };
+            if service.approver.ask(&req).await == Decision::Deny {
+                service.audit().append(tool, &app, &tag, "denied");
+                return Err(format!("使用者拒絕了工具 {tool} 的這次呼叫（或沒有可以詢問使用者的介面、逾時）。"));
+            }
+        }
+        ToolMode::Standard | ToolMode::Auto => {}
+    }
+    super::with_tool_mode(mode, execute(service, call)).await
+}
+
+/// 兩個對外呼叫端（外部 MCP 與內建 Ask AI）共用：有效模式取自 `mcp_tool_server` 設定。
+pub async fn execute_configured(service: &ComputerService, call: Call) -> Result<ToolOutput, String> {
+    let mode = crate::mcp_server::modes::mode_for(&service.config.get().mcp_tool_server, call.tool_name());
+    execute_with_mode(service, call, mode).await
+}
+
 const NO_ARGS: &str = r#"{"type":"object","properties":{}}"#;
 
 fn schema<T: schemars::JsonSchema>() -> Value {
@@ -655,6 +777,15 @@ fn to_result(r: Result<ToolOutput, String>) -> McpToolResult {
 /// Ask AI 的入口：把工具名與 JSON 參數轉成 [`Call`] 並執行。錯誤一律包成 `is_error` 的結果，
 /// 讓模型讀得到原因（授權被拒、權限缺少、參數錯誤…）。
 pub async fn call(service: &ComputerService, tool: &str, args: Value) -> McpToolResult {
+    call_inner(service, tool, args, false).await
+}
+
+/// 內建 Ask AI 對外的入口：同 [`call`]，但有效模式取自設定。
+pub async fn call_configured(service: &ComputerService, tool: &str, args: Value) -> McpToolResult {
+    call_inner(service, tool, args, true).await
+}
+
+async fn call_inner(service: &ComputerService, tool: &str, args: Value, configured: bool) -> McpToolResult {
     let r: Result<ToolOutput, String> = async {
         let call = match tool {
             "computer_list_apps" => Call::ListApps,
@@ -674,7 +805,7 @@ pub async fn call(service: &ComputerService, tool: &str, args: Value) -> McpTool
             "computer_batch" => Call::Batch(parse(args)?),
             other => return Err(format!("未知的電腦操作工具「{other}」")),
         };
-        execute(service, call).await
+        if configured { execute_configured(service, call).await } else { execute(service, call).await }
     }
     .await;
     to_result(r)

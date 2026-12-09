@@ -54,7 +54,17 @@ pub enum ClickTarget {
 /// 內建 Ask AI 可用的電腦操作工具；總開關關閉時一個都不給（模型根本看不到）。
 pub fn builtin_tool_infos(cfg: &crate::config::AppConfig) -> Vec<crate::mcp::McpToolInfo> {
     // 不支援的平台不給模型看工具：看得到卻每個都失敗，只會浪費它的回合。
-    if cfg.mcp_tool_server.computer_enabled && platform_supported() { tools::tool_infos() } else { vec![] }
+    if !(cfg.mcp_tool_server.computer_enabled && platform_supported()) {
+        return vec![];
+    }
+    // 個別設為「停用」的工具也不給模型看。
+    tools::tool_infos()
+        .into_iter()
+        .filter(|t| {
+            let name = tools::builtin_tool_name(&t.name).unwrap_or(&t.name);
+            crate::mcp_server::modes::mode_for(&cfg.mcp_tool_server, name) != crate::config::types::ToolMode::Disabled
+        })
+        .collect()
 }
 
 /// 這個作業系統有沒有電腦操作後端。
@@ -64,6 +74,16 @@ pub fn os_supported(os: &str) -> bool {
 
 pub fn platform_supported() -> bool {
     os_supported(std::env::consts::OS)
+}
+
+pub(crate) fn mode_label(mode: crate::config::types::ToolMode) -> &'static str {
+    use crate::config::types::ToolMode::*;
+    match mode {
+        Standard => "standard",
+        AlwaysConfirm => "always_confirm",
+        Auto => "auto",
+        Disabled => "disabled",
+    }
 }
 
 const DENIED_PREFIX: &str = "使用者拒絕";
@@ -79,6 +99,21 @@ tokio::task_local! {
 /// 在這個範圍內執行的動作，破壞性確認視為已完成。只有系統連線的閘門在自己放行後才可以用。
 pub async fn with_pre_confirmed<F: std::future::Future>(fut: F) -> F::Output {
     PRE_CONFIRMED.scope(true, fut).await
+}
+
+tokio::task_local! {
+    /// 這次呼叫的有效工具模式（由 `tools::execute_with_mode` 設定）。task-local 只在該呼叫的 future
+    /// 內可見，併發的呼叫各有各的值，不會互相污染；沒設定＝Standard（原本行為）。
+    static TOOL_MODE: crate::config::types::ToolMode;
+}
+
+/// 在這個範圍內執行的動作採用指定的工具模式（Auto 略過首次授權與破壞性確認）。
+pub(crate) async fn with_tool_mode<F: std::future::Future>(mode: crate::config::types::ToolMode, fut: F) -> F::Output {
+    TOOL_MODE.scope(mode, fut).await
+}
+
+fn tool_mode() -> crate::config::types::ToolMode {
+    TOOL_MODE.try_with(|m| *m).unwrap_or_default()
 }
 
 fn pre_confirmed() -> bool {
@@ -223,7 +258,15 @@ impl ComputerService {
             Err(e) if e.starts_with(DENIED_PREFIX) => "denied".to_string(),
             Err(e) => format!("error: {e}"),
         };
-        self.audit.append(tool, app, detail, &outcome);
+        // 只有非 standard 才標模式，既有紀錄格式不變。
+        let mode = tool_mode();
+        let detail = if mode == crate::config::types::ToolMode::Standard {
+            detail.to_string()
+        } else {
+            let tag = format!("mode={}", mode_label(mode));
+            if detail.is_empty() { tag } else { format!("{detail} {tag}") }
+        };
+        self.audit.append(tool, app, &detail, &outcome);
         r
     }
 
@@ -301,6 +344,10 @@ impl ComputerService {
     /// `keys` 任何一個已在「永遠允許」清單裡就放行；選「永遠允許」時存第一個。
     /// 同一個 App 可能用 bundle id、行程名稱、系統語言名稱被指到，所以要接受多個別名。
     async fn authorize_any(&self, keys: Vec<String>, display: &str, action: &str) -> Result<(), String> {
+        // 使用者把這個工具設成 auto：視為已明確放行，不問、也不寫入永遠允許清單。
+        if tool_mode() == crate::config::types::ToolMode::Auto {
+            return Ok(());
+        }
         let allowed = self.config.get().computer_allowed_apps;
         if keys.iter().any(|k| allowed.contains(k)) {
             return Ok(());
@@ -345,7 +392,7 @@ impl ComputerService {
     }
 
     async fn confirm_destructive(&self, app: &AppInfo, action: &str, detail: &str) -> Result<(), String> {
-        if pre_confirmed() {
+        if pre_confirmed() || tool_mode() == crate::config::types::ToolMode::Auto {
             return Ok(());
         }
         let req = ApprovalRequest {

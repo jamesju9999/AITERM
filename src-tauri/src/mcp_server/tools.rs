@@ -25,7 +25,7 @@ use crate::pty::PtyManager;
 use crate::secret::SecretStore;
 
 use crate::computer::tools::{
-    execute, Call, ComputerBatchArgs, ComputerClickArgs, ComputerClickIconArgs, ComputerClickTextArgs, ComputerFindArgs, ComputerFindIconsArgs, ComputerOpenAppArgs, ComputerOpenUrlArgs, ComputerReadScreenArgs, ComputerKeyArgs, ComputerScreenshotArgs,
+    execute_configured, Call, ComputerBatchArgs, ComputerClickArgs, ComputerClickIconArgs, ComputerClickTextArgs, ComputerFindArgs, ComputerFindIconsArgs, ComputerOpenAppArgs, ComputerOpenUrlArgs, ComputerReadScreenArgs, ComputerKeyArgs, ComputerScreenshotArgs,
     ComputerScrollArgs, ComputerSnapshotArgs, ComputerTypeArgs,
 };
 use crate::computer::{ComputerService, ToolOutput};
@@ -254,7 +254,7 @@ impl AiTermTools {
     /// 所有 computer_* 工具的共同出口：交給 `computer::tools::execute`（授權、確認、稽核都在裡面）。
     async fn run_computer(&self, call: Call) -> Result<CallToolResult, McpError> {
         match self.computer() {
-            Ok(c) => computer_result(execute(&c, call).await),
+            Ok(c) => computer_result(execute_configured(&c, call).await),
             Err(e) => computer_result(Err(e)),
         }
     }

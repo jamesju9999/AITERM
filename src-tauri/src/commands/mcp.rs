@@ -213,7 +213,7 @@ pub async fn execute_mcp_tool(
     }
     // 內建的電腦操作工具不是真的 MCP 連線，直接交給 ComputerService（授權與稽核都在裡面）。
     if let Some(tool) = crate::computer::tools::builtin_tool_name(&encoded_name) {
-        return Ok(crate::computer::tools::call(&computer, tool, args).await);
+        return Ok(crate::computer::tools::call_configured(&computer, tool, args).await);
     }
     // 兩段式：先短暫鎖住 manager 查出是哪個連線，**放掉鎖之後**才送請求。
     //
