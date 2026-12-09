@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TeamsBotCard } from "./TeamsBotCard";
 import { LocaleProvider } from "../../contexts/LocaleContext";
@@ -26,7 +26,13 @@ vi.mock("../../ipc/intake", async (orig) => ({
 import * as ipc from "../../ipc/intake";
 
 const t = translations["zh-TW"];
-const wrap = (canEdit = true) => render(<LocaleProvider><TeamsBotCard canEdit={canEdit} onError={vi.fn()} /></LocaleProvider>);
+const bind = vi.fn((_id: string) => Promise.resolve());
+const wrap = (canEdit = true, over: { botId?: string; name?: string; onError?: (m: string | null) => void } = {}) =>
+  render(
+    <LocaleProvider>
+      <TeamsBotCard canEdit={canEdit} onError={over.onError ?? vi.fn()} projectId="p1" projectName={over.name ?? "Sales Project"} botId={over.botId ?? "default"} onBind={bind} />
+    </LocaleProvider>,
+  );
 
 function status(over: Partial<IntakeTeamsStatus> = {}): IntakeTeamsStatus {
   return {
@@ -84,7 +90,8 @@ describe("TeamsBotCard", () => {
     await waitFor(() => expect(ipc.intakeTeamsClearCredentials).toHaveBeenCalled());
   });
 
-  it("saves the typed credentials and clears the secret box afterwards", async () => {
+  it("saves the typed credentials and clears the secret box afterwards (a legacy backend without bots edits the default directly)", async () => {
+    vi.mocked(ipc.intakeTeamsBots).mockRejectedValue(new Error("unknown command"));
     wrap();
     fireEvent.change(await screen.findByLabelText(t.intake_teams_app_id), { target: { value: " app-1 " } });
     fireEvent.change(screen.getByLabelText(t.intake_teams_tenant_id), { target: { value: "tid-1" } });
@@ -97,6 +104,8 @@ describe("TeamsBotCard", () => {
     await waitFor(() =>
       expect(ipc.intakeTeamsSetCredentials).toHaveBeenCalledWith({ appId: "app-1", tenantId: "tid-1", secret: "s3cret", publicUrl: "https://bot.example.com/" }),
     );
+    expect(ipc.intakeTeamsBotAdd).not.toHaveBeenCalled();
+    expect(bind).not.toHaveBeenCalled();
     await waitFor(() => expect(screen.getByLabelText(t.intake_teams_secret)).toHaveValue(""));
   });
 
@@ -108,7 +117,7 @@ describe("TeamsBotCard", () => {
     fireEvent.change(screen.getByLabelText(t.intake_teams_public_url), { target: { value: "http://bot.example.com" } });
     expect(screen.getByText(t.intake_teams_url_https)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: t.intake_teams_save })).toBeDisabled();
-    expect(screen.queryByText(/\/teams\/messages/)).toBeNull();
+    expect(document.querySelector("code"), "不是 https 就不顯示端點").toBeNull();
   });
 
   it("shows the computed messaging endpoint and copies it", async () => {
@@ -213,7 +222,7 @@ describe("TeamsBotCard", () => {
   it("refuses a non-PNG icon right away with a message", async () => {
     vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
     const onError = vi.fn();
-    render(<LocaleProvider><TeamsBotCard canEdit onError={onError} /></LocaleProvider>);
+    wrap(true, { onError });
     await screen.findByRole("button", { name: t.intake_teams_pkg_btn });
     const jpg = new File([new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0, 0, 0])], "logo.jpg", { type: "image/jpeg" });
     fireEvent.change(screen.getByLabelText(t.intake_teams_pkg_icon_pick), { target: { files: [jpg] } });
@@ -259,47 +268,138 @@ describe("TeamsBotCard", () => {
     await screen.findByText(t.intake_teams_step1_title);
     expect(screen.queryByText(t.intake_teams_readonly)).toBeNull();
   });
-  describe("multiple bots", () => {
-    const multi = () => {
-      vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
-      vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([DEFAULT_BOT, SALES, SUPPORT]);
+  describe("project-owned bot", () => {
+    const typeCreds = async (secretValue = "s3cret") => {
+      fireEvent.change(await screen.findByLabelText(t.intake_teams_app_id), { target: { value: "app-9" } });
+      fireEvent.change(screen.getByLabelText(t.intake_teams_tenant_id), { target: { value: "tid-9" } });
+      fireEvent.change(screen.getByLabelText(t.intake_teams_secret), { target: { value: secretValue } });
     };
+    const order = () => [ipc.intakeTeamsBotAdd, bind, ipc.intakeTeamsSetCredentials].map((f) => vi.mocked(f as (...a: never[]) => unknown).mock.invocationCallOrder[0]);
 
-    it("with only the default bot there is no bot list, just an add entry (same screen as before)", async () => {
+    it("has no bot list, no select and no add-bot button on the project page", async () => {
+      vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([DEFAULT_BOT, SALES, SUPPORT]);
+      vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
+      wrap(true, { botId: "sales" });
+      await waitFor(() => expect(screen.getByLabelText(t.intake_teams_app_id)).toHaveValue("app-2"));
+      expect(screen.queryByRole("button", { name: /新增 Bot/ })).toBeNull();
+      expect(screen.queryByRole("combobox")).toBeNull();
+    });
+
+    it("a project with no bot yet: the first save creates a bot named after the project, binds it, then stores the credentials (in that order)", async () => {
+      wrap();
+      expect(await screen.findByText(t.intake_teams_own_fresh.replace("{name}", "Sales Project"))).toBeInTheDocument();
+      await typeCreds();
+      fireEvent.change(screen.getByLabelText(t.intake_teams_public_url), { target: { value: "https://bot.example.com" } });
+      fireEvent.click(screen.getByRole("button", { name: t.intake_teams_save }));
+      await waitFor(() =>
+        expect(ipc.intakeTeamsSetCredentials).toHaveBeenCalledWith({ bot: "sales-project", appId: "app-9", tenantId: "tid-9", secret: "s3cret", publicUrl: "https://bot.example.com" }),
+      );
+      expect(ipc.intakeTeamsBotAdd).toHaveBeenCalledWith("sales-project", "Sales Project");
+      expect(bind).toHaveBeenCalledWith("sales-project");
+      const [add, bnd, cred] = order();
+      expect(add).toBeLessThan(bnd);
+      expect(bnd).toBeLessThan(cred);
+    });
+
+    it("the generated id avoids existing bot ids", async () => {
+      vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([bot("sales-project", "別的")]);
+      wrap();
+      await typeCreds();
+      fireEvent.click(screen.getByRole("button", { name: t.intake_teams_save }));
+      await waitFor(() => expect(ipc.intakeTeamsBotAdd).toHaveBeenCalledWith("sales-project-2", "Sales Project"));
+    });
+
+    it("when the bot cannot be created (e.g. the 10-bot limit) the error is shown and nothing is bound or saved", async () => {
+      vi.mocked(ipc.intakeTeamsBotAdd).mockRejectedValueOnce("最多 10 個 Bot");
+      const onError = vi.fn();
+      wrap(true, { onError });
+      await typeCreds();
+      fireEvent.click(screen.getByRole("button", { name: t.intake_teams_save }));
+      await waitFor(() => expect(onError).toHaveBeenCalledWith("最多 10 個 Bot"));
+      expect(bind).not.toHaveBeenCalled();
+      expect(ipc.intakeTeamsSetCredentials).not.toHaveBeenCalled();
+      expect(screen.getByLabelText(t.intake_teams_app_id), "輸入的內容要留著").toHaveValue("app-9");
+    });
+
+    it("a failed credential save after the bot exists is retried on the same bot (no second bot is created) and keeps what was typed", async () => {
+      vi.mocked(ipc.intakeTeamsSetCredentials).mockRejectedValueOnce("這個 App ID 已被 Bot「銷售庫」使用");
+      const onError = vi.fn();
+      wrap(true, { onError });
+      await typeCreds();
+      fireEvent.click(screen.getByRole("button", { name: t.intake_teams_save }));
+      await waitFor(() => expect(onError).toHaveBeenCalledWith("這個 App ID 已被 Bot「銷售庫」使用"));
+      expect(screen.getByLabelText(t.intake_teams_app_id)).toHaveValue("app-9");
+      fireEvent.click(screen.getByRole("button", { name: t.intake_teams_save }));
+      await waitFor(() => expect(ipc.intakeTeamsSetCredentials).toHaveBeenCalledTimes(2));
+      expect(ipc.intakeTeamsBotAdd).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(ipc.intakeTeamsSetCredentials).mock.calls[1][0]).toMatchObject({ bot: "sales-project" });
+    });
+
+    it("a failed bind does not store credentials on a bot nobody uses", async () => {
+      bind.mockRejectedValueOnce(new Error("儲存專案設定失敗"));
+      const onError = vi.fn();
+      wrap(true, { onError });
+      await typeCreds();
+      fireEvent.click(screen.getByRole("button", { name: t.intake_teams_save }));
+      await waitFor(() => expect(onError).toHaveBeenCalledWith("儲存專案設定失敗"));
+      expect(ipc.intakeTeamsSetCredentials).not.toHaveBeenCalled();
+    });
+
+    it("a project on the configured default bot keeps working and says the bot is shared; nothing is created", async () => {
       vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
       vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([DEFAULT_BOT]);
       wrap();
-      await screen.findByText(t.intake_teams_step1_title);
-      expect(screen.getByRole("button", { name: t.intake_teams_bot_add_btn })).toBeInTheDocument();
-      expect(screen.queryByRole("list", { name: t.intake_teams_bots_title })).toBeNull();
-      expect(screen.queryByRole("button", { name: new RegExp(t.intake_teams_bot_delete) })).toBeNull();
+      await waitFor(() => expect(screen.getByLabelText(t.intake_teams_app_id)).toHaveValue("app-1"));
+      expect(screen.getByText(t.intake_teams_own_shared)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: t.intake_teams_own_switch })).toBeInTheDocument();
+      fireEvent.change(screen.getByLabelText(t.intake_teams_secret), { target: { value: "rotated" } });
+      fireEvent.click(screen.getByRole("button", { name: t.intake_teams_save }));
+      await waitFor(() =>
+        expect(ipc.intakeTeamsSetCredentials).toHaveBeenCalledWith({ appId: "app-1", tenantId: "tid-1", secret: "rotated", publicUrl: "https://bot.example.com" }),
+      );
+      expect(ipc.intakeTeamsBotAdd).not.toHaveBeenCalled();
+      expect(bind).not.toHaveBeenCalled();
     });
 
-    it("an old backend without the bots command still renders the single-bot screen", async () => {
-      vi.mocked(ipc.intakeTeamsBots).mockRejectedValue(new Error("unknown command"));
+    it("switching to an own bot starts blank, changes nothing until saved, and can be cancelled", async () => {
+      vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
+      vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([DEFAULT_BOT]);
       wrap();
-      expect(await screen.findByText(t.intake_teams_step1_title)).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: t.intake_teams_bot_add_btn })).toBeInTheDocument();
+      await waitFor(() => expect(screen.getByLabelText(t.intake_teams_app_id)).toHaveValue("app-1"));
+      fireEvent.click(screen.getByRole("button", { name: t.intake_teams_own_switch }));
+      expect(screen.getByText(t.intake_teams_own_switching.replace("{name}", "Sales Project"))).toBeInTheDocument();
+      expect(screen.getByLabelText(t.intake_teams_app_id)).toHaveValue("");
+      expect(screen.getByLabelText(t.intake_teams_tenant_id)).toHaveValue("");
+      expect(ipc.intakeTeamsBotAdd).not.toHaveBeenCalled();
+      expect(bind).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: t.intake_teams_own_switch_cancel }));
+      expect(screen.getByLabelText(t.intake_teams_app_id)).toHaveValue("app-1");
+      expect(screen.getByText(t.intake_teams_own_shared)).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: t.intake_teams_own_switch }));
+      await typeCreds();
+      fireEvent.click(screen.getByRole("button", { name: t.intake_teams_save }));
+      await waitFor(() => expect(ipc.intakeTeamsSetCredentials).toHaveBeenCalledWith(expect.objectContaining({ bot: "sales-project", appId: "app-9" })));
+      expect(bind).toHaveBeenCalledWith("sales-project");
+      expect(ipc.intakeTeamsBotAdd).toHaveBeenCalledWith("sales-project", "Sales Project");
     });
 
-    it("lists every bot; selecting one shows its own App ID and saves/clears/tests/packages with that bot", async () => {
-      multi();
+    it("a project with its own bot edits, tests, clears and packages that bot and no other", async () => {
+      vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
+      vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([DEFAULT_BOT, SALES, SUPPORT]);
       vi.mocked(ipc.intakeTeamsTest).mockResolvedValue({ ok: true, message: "ok" });
       vi.mocked(ipc.intakeTeamsManifest).mockResolvedValue(new Uint8Array([1]));
       saveDialog.mockResolvedValue(null);
-      wrap();
-      const list = await screen.findByRole("list", { name: t.intake_teams_bots_title });
-      expect(within(list).getByText("銷售庫")).toBeInTheDocument();
-      expect(within(list).getByText("客服")).toBeInTheDocument();
-      await waitFor(() => expect(screen.getByLabelText(t.intake_teams_app_id)).toHaveValue("app-1"));
-      fireEvent.click(within(list).getByRole("button", { name: `${t.intake_teams_bot_select} 銷售庫` }));
+      wrap(true, { botId: "sales" });
       await waitFor(() => expect(screen.getByLabelText(t.intake_teams_app_id)).toHaveValue("app-2"));
+      expect(screen.getByText(t.intake_teams_own_own.replace("{name}", "銷售庫"))).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: t.intake_teams_own_switch })).toBeNull();
       expect(screen.getByLabelText(t.intake_teams_tenant_id)).toHaveValue("tid-2");
       fireEvent.change(screen.getByLabelText(t.intake_teams_secret), { target: { value: "new-secret" } });
       fireEvent.click(screen.getByRole("button", { name: t.intake_teams_save }));
       await waitFor(() =>
         expect(ipc.intakeTeamsSetCredentials).toHaveBeenCalledWith({ bot: "sales", appId: "app-2", tenantId: "tid-2", secret: "new-secret", publicUrl: "https://bot.example.com" }),
       );
+      expect(ipc.intakeTeamsBotAdd).not.toHaveBeenCalled();
       fireEvent.click(screen.getByRole("button", { name: t.intake_teams_test }));
       await waitFor(() => expect(ipc.intakeTeamsTest).toHaveBeenCalledWith("sales"));
       fireEvent.click(screen.getByRole("button", { name: t.intake_teams_clear }));
@@ -308,32 +408,65 @@ describe("TeamsBotCard", () => {
       await waitFor(() => expect(ipc.intakeTeamsManifest).toHaveBeenCalledWith(expect.any(String), expect.any(String), expect.any(String), null, "sales"));
     });
 
-    it("every bot shows the same global messaging endpoint", async () => {
-      multi();
-      wrap();
-      const list = await screen.findByRole("list", { name: t.intake_teams_bots_title });
-      expect(screen.getByText("https://bot.example.com/teams/messages")).toBeInTheDocument();
-      fireEvent.click(within(list).getByRole("button", { name: `${t.intake_teams_bot_select} 銷售庫` }));
-      await waitFor(() => expect(screen.getByLabelText(t.intake_teams_app_id)).toHaveValue("app-2"));
-      expect(screen.getByText("https://bot.example.com/teams/messages")).toBeInTheDocument();
-    });
-
-    it("adds a bot from a name (id derived), then refreshes the list", async () => {
-      vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([DEFAULT_BOT]);
+    it("an own bot that has no credentials yet is told so and shows empty fields", async () => {
+      vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([DEFAULT_BOT, bot("sales", "銷售庫")]);
       vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
-      wrap();
-      fireEvent.click(await screen.findByRole("button", { name: t.intake_teams_bot_add_btn }));
-      fireEvent.change(screen.getByLabelText(t.intake_teams_bot_new_name), { target: { value: "Sales" } });
-      vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([DEFAULT_BOT, bot("sales", "Sales")]);
-      fireEvent.click(screen.getByRole("button", { name: t.intake_teams_bot_create }));
-      await waitFor(() => expect(ipc.intakeTeamsBotAdd).toHaveBeenCalledWith("sales", "Sales"));
-      expect(await screen.findByRole("list", { name: t.intake_teams_bots_title })).toBeInTheDocument();
+      wrap(true, { botId: "sales" });
+      expect(await screen.findByText(t.intake_set_teams_bot_need_creds)).toBeInTheDocument();
+      expect(screen.getByLabelText(t.intake_teams_app_id)).toHaveValue("");
     });
 
-    it("deleting needs a second click; default has no delete but can be disabled", async () => {
-      multi();
+    it("the global connection (public URL, endpoint, status) is its own block, not part of the credentials step", async () => {
+      vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue({ ...SAVED, last_inbound_at: 1_700_000_000 });
+      vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([DEFAULT_BOT, SALES]);
+      wrap(true, { botId: "sales" });
+      const shared = await screen.findByRole("group", { name: t.intake_teams_shared_title });
+      expect(within(shared).getByLabelText(t.intake_teams_public_url)).toBeInTheDocument();
+      expect(within(shared).getByText("https://bot.example.com/teams/messages")).toBeInTheDocument();
+      expect(within(shared).getByRole("group", { name: t.intake_teams_status_title })).toBeInTheDocument();
+      expect(within(shared).getByText(t.intake_teams_shared_hint)).toBeInTheDocument();
+      const creds = screen.getByRole("group", { name: t.intake_teams_step2_title });
+      expect(within(creds).queryByLabelText(t.intake_teams_public_url)).toBeNull();
+      expect(within(creds).getByLabelText(t.intake_teams_app_id)).toBeInTheDocument();
+    });
+
+    it("the public URL can be saved on its own with the saved credentials of this project's bot", async () => {
+      vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
+      vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([DEFAULT_BOT, SALES]);
+      wrap(true, { botId: "sales" });
+      await waitFor(() => expect(screen.getByLabelText(t.intake_teams_app_id)).toHaveValue("app-2"));
+      const shared = screen.getByRole("group", { name: t.intake_teams_shared_title });
+      const btn = within(shared).getByRole("button", { name: t.intake_teams_shared_save });
+      expect(btn, "網址沒改就不能存").toBeDisabled();
+      fireEvent.change(within(shared).getByLabelText(t.intake_teams_public_url), { target: { value: "https://new.example.com/" } });
+      expect(btn).not.toBeDisabled();
+      fireEvent.click(btn);
+      await waitFor(() =>
+        expect(ipc.intakeTeamsSetCredentials).toHaveBeenCalledWith({ bot: "sales", appId: "app-2", tenantId: "tid-2", secret: "", publicUrl: "https://new.example.com/" }),
+      );
+    });
+
+    it("the Azure guide and the app package are collapsed once credentials exist, and open before that", async () => {
+      vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
+      vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([DEFAULT_BOT]);
+      const { unmount } = wrap();
+      await waitFor(() => expect(screen.getByLabelText(t.intake_teams_app_id)).toHaveValue("app-1"));
+      expect(screen.getByText(t.intake_teams_step1_body).closest("details")).not.toHaveAttribute("open");
+      expect(screen.getByText(t.intake_teams_step3_title).closest("details")).not.toHaveAttribute("open");
+      unmount();
+      vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(status());
+      vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([]);
       wrap();
+      await screen.findByText(t.intake_teams_step1_title);
+      expect(screen.getByText(t.intake_teams_step1_body).closest("details")).toHaveAttribute("open");
+    });
+
+    it("every bot can still be renamed, disabled or deleted from a collapsed manage list; deleting needs a second click", async () => {
+      vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
+      vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([DEFAULT_BOT, SALES, SUPPORT]);
+      wrap(true, { botId: "sales" });
       const list = await screen.findByRole("list", { name: t.intake_teams_bots_title });
+      expect(list.closest("details")).not.toHaveAttribute("open");
       expect(within(list).queryByRole("button", { name: `${t.intake_teams_bot_delete} 預設` })).toBeNull();
       fireEvent.click(within(list).getByRole("checkbox", { name: `${t.intake_teams_bot_enabled} 預設` }));
       await waitFor(() => expect(ipc.intakeTeamsBotRenameEnable).toHaveBeenCalledWith("default", undefined, false));
@@ -341,31 +474,37 @@ describe("TeamsBotCard", () => {
       expect(ipc.intakeTeamsBotRemove).not.toHaveBeenCalled();
       fireEvent.click(within(list).getByRole("button", { name: `${t.intake_teams_bot_delete} 客服` }));
       await waitFor(() => expect(ipc.intakeTeamsBotRemove).toHaveBeenCalledWith("support"));
-    });
-
-    it("a refused delete shows the backend error with the project name", async () => {
-      multi();
-      vi.mocked(ipc.intakeTeamsBotRemove).mockRejectedValue("Bot「sales」還有專案在用：銷售庫專案");
-      wrap();
-      const list = await screen.findByRole("list", { name: t.intake_teams_bots_title });
-      const del = within(list).getByRole("button", { name: `${t.intake_teams_bot_delete} 銷售庫` });
-      fireEvent.click(del);
-      fireEvent.click(del);
-      const alert = await screen.findByRole("alert");
-      expect(alert.textContent).toContain("銷售庫專案");
-    });
-
-    it("renames a bot", async () => {
-      multi();
-      wrap();
-      const list = await screen.findByRole("list", { name: t.intake_teams_bots_title });
       fireEvent.click(within(list).getByRole("button", { name: `${t.intake_teams_bot_rename} 客服` }));
       fireEvent.change(within(list).getByLabelText(t.intake_teams_bot_new_name), { target: { value: "客服二線" } });
       fireEvent.click(within(list).getByRole("button", { name: t.intake_teams_bot_rename_save }));
       await waitFor(() => expect(ipc.intakeTeamsBotRenameEnable).toHaveBeenCalledWith("support", "客服二線", undefined));
     });
-  });
 
+    it("a refused delete shows the backend error with the project name", async () => {
+      vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
+      vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([DEFAULT_BOT, SALES]);
+      vi.mocked(ipc.intakeTeamsBotRemove).mockRejectedValue("Bot「sales」還有專案在用：銷售庫專案");
+      wrap(true, { botId: "sales" });
+      const list = await screen.findByRole("list", { name: t.intake_teams_bots_title });
+      const del = within(list).getByRole("button", { name: `${t.intake_teams_bot_delete} 銷售庫` });
+      fireEvent.click(del);
+      fireEvent.click(del);
+      expect((await screen.findByRole("alert")).textContent).toContain("銷售庫專案");
+    });
+
+    it("a server member cannot create or switch bots: save and switch are disabled", async () => {
+      wrap(false);
+      await screen.findByText(t.intake_teams_readonly);
+      expect(screen.getByRole("button", { name: t.intake_teams_save })).toBeDisabled();
+      cleanup();
+      vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
+      vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([DEFAULT_BOT]);
+      wrap(false);
+      await waitFor(() => expect(screen.getByLabelText(t.intake_teams_app_id)).toHaveValue("app-1"));
+      expect(screen.getByRole("button", { name: t.intake_teams_own_switch })).toBeDisabled();
+      expect(ipc.intakeTeamsBotAdd).not.toHaveBeenCalled();
+    });
+  });
   describe("ambiguous drops", () => {
     it("warns with the reason when messages were dropped because several projects allow the same person", async () => {
       vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue({ ...SAVED, ambiguous_dropped: 4 });
@@ -374,12 +513,10 @@ describe("TeamsBotCard", () => {
       expect(w).toHaveClass("intake__warn");
       expect(t.intake_teams_ambiguous).toContain("同一個 Bot 下有多個專案的白名單都有這個人");
     });
-    it("the count is global, so it still shows after selecting a non-default bot", async () => {
+    it("the count is global, so it still shows on a project that has its own bot", async () => {
       vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue({ ...SAVED, ambiguous_dropped: 4 });
       vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([DEFAULT_BOT, SALES]);
-      wrap();
-      const list = await screen.findByRole("list", { name: t.intake_teams_bots_title });
-      fireEvent.click(within(list).getByRole("button", { name: `${t.intake_teams_bot_select} 銷售庫` }));
+      wrap(true, { botId: "sales" });
       await waitFor(() => expect(screen.getByLabelText(t.intake_teams_app_id)).toHaveValue("app-2"));
       expect(screen.getByText(t.intake_teams_ambiguous.replace("{n}", "4"))).toBeInTheDocument();
     });
@@ -392,8 +529,8 @@ describe("TeamsBotCard", () => {
   });
 
   it("every new multi-bot string exists in both languages", () => {
-    const keys = Object.keys(translations["zh-TW"]).filter((k) => /^intake_(teams_bot|teams_ambiguous|set_teams_bot)/.test(k) || k === "intake_teams_bots_title");
-    expect(keys.length).toBeGreaterThanOrEqual(15);
+    const keys = Object.keys(translations["zh-TW"]).filter((k) => /^intake_(teams_bot|teams_ambiguous|set_teams_bot|teams_own|teams_shared)/.test(k) || k === "intake_teams_bots_title");
+    expect(keys.length).toBeGreaterThanOrEqual(20);
     for (const k of keys) {
       expect((translations.en as Record<string, unknown>)[k], k).toBeTruthy();
       expect((translations["zh-TW"] as Record<string, unknown>)[k], k).toBeTruthy();

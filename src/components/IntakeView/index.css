@@ -436,6 +436,13 @@
 .intake__test-result--fail { background: rgba(248, 113, 113, 0.12); border-color: rgba(248, 113, 113, 0.35); color: #f87171; }
 
 /* Teams 多 Bot：清單列與新增面板 */
+.intake__teams-own { margin: 8px 0; padding: 10px 12px; border-left: 3px solid var(--accent, #a855f7); background: rgba(255, 255, 255, .04); border-radius: 4px; max-width: 78ch; }
+.intake__teams-card .intake__lc-step-body > .intake__more { margin-left: 0; max-width: none; }
+.intake__teams-card .intake__lc-step-body > .intake__more > summary { font-size: 15px; line-height: 26px; color: var(--text-primary, #eee); }
+.intake__teams-card .intake__lc-step-body > .intake__more > :not(summary) { margin-top: 12px; }
+.intake__teams-shared { display: flex; flex-direction: column; gap: 12px; margin-top: 26px; padding-top: 18px; border-top: 1px solid rgba(255, 255, 255, .08); }
+.intake__teams-shared .intake__card-title { margin: 0; }
+.intake__teams-card > .intake__more { margin: 18px 0 0; max-width: none; }
 .intake__teams-bots { display: flex; flex-direction: column; gap: 8px; margin-bottom: 8px; }
 .intake__settings .intake__teams-bots .intake__meta, .intake__settings .intake__teams-bots .intake__hint, .intake__settings .intake__teams-bots .intake__error { margin: 0; }
 .intake__teams-bot-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }

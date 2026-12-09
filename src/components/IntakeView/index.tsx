@@ -1594,6 +1594,17 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
     setCfg({ ...cfg, [k]: v });
   };
 
+  /**
+   * Teams Bot 卡替專案建立專屬 Bot 後立刻綁定：只改已存設定裡的 teams_bot（使用者在畫面上還沒按儲存的其他修改不會被順便存走），
+   * 畫面上的設定也同步，之後按「儲存設定」才不會把綁定蓋回去。
+   */
+  async function bindTeamsBot(id: string) {
+    const v = await intakeGetConfig(projectId);
+    await intakeSetConfig(projectId, { ...v.config, teams_bot: id }, v.telegram_default);
+    setCfg((c) => (c ? { ...c, teams_bot: id } : c));
+    setHasOwn(true);
+  }
+
   async function save() {
     try {
       // Teams 進階清單在編輯時保留原始行（才打得出換行），存檔前去掉空白行；空清單＝後端用預設。
@@ -2082,25 +2093,7 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
         {t.intake_set_teams}
       </label>
       {hint(t.intake_set_teams_hint)}
-      {group(t.intake_grp_connect, <TeamsBotCard canEdit={!readOnly} onError={onError} />)}
-      {teamsBots.length > 1 && (() => {
-        const cur = cfg.teams_bot || "default";
-        const picked = teamsBots.find((b) => b.id === cur);
-        return (
-          <>
-            <label className="intake__field intake__lc-project">
-              {t.intake_set_teams_bot}
-              <select aria-label={t.intake_set_teams_bot} value={cfg.teams_bot ?? ""} onChange={(e) => set("teams_bot", e.target.value === "default" ? "" : e.target.value)}>
-                {teamsBots.filter((b) => b.enabled || b.id === cur).map((b) => (
-                  <option key={b.id} value={b.id === "default" ? "" : b.id}>{b.name}</option>
-                ))}
-              </select>
-            </label>
-            <p className="intake__meta intake__hint">{t.intake_set_teams_bot_hint}</p>
-            {picked && !picked.configured && <p className="intake__error">{t.intake_set_teams_bot_need_creds}</p>}
-          </>
-        );
-      })()}
+      {group(t.intake_grp_connect, <TeamsBotCard canEdit={!readOnly} onError={onError} projectId={projectId} projectName={projectName} botId={cfg.teams_bot ?? ""} onBind={bindTeamsBot} />)}
       <details className="intake__more">
         <summary>{t.intake_teams_advanced}</summary>
         <label className="intake__field">

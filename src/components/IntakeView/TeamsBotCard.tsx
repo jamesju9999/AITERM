@@ -46,20 +46,15 @@ function pngDataUrl(bytes: Uint8Array): string {
 
 const DEFAULT_BOT = "default";
 
-/** Bot 清單（多 Bot 時才出現）；只有 default 時只剩「新增 Bot」入口，畫面與單 Bot 版相同。 */
-function BotList({ bots, selected, canEdit, onSelect, onChanged }: {
-  bots: IntakeTeamsBot[]; selected: string; canEdit: boolean; onSelect: (id: string) => void; onChanged: () => Promise<void>;
+/** 管理所有 Bot：改名、停用、刪除（沒人用的 Bot 在這裡手動清）。新增 Bot 不在這裡：專案第一次儲存憑證時自動建立。 */
+function BotList({ bots, highlight, canEdit, onChanged }: {
+  bots: IntakeTeamsBot[]; highlight: string | null; canEdit: boolean; onChanged: () => Promise<void>;
 }) {
   const { t } = useLocale();
-  const [open, setOpen] = useState(false);
-  const [newName, setNewName] = useState("");
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameText, setRenameText] = useState("");
   const [armedId, setArmedId] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
-  const ids = bots.map((b) => b.id);
-  const id = newName.trim() ? suggestChannelId(newName, ids) : "";
-  const multi = bots.length > 1;
   const run = async (fn: () => Promise<unknown>) => {
     try {
       await fn();
@@ -69,99 +64,102 @@ function BotList({ bots, selected, canEdit, onSelect, onChanged }: {
       setErr(errText(e));
     }
   };
-  const close = () => { setOpen(false); setNewName(""); };
   const status = (b: IntakeTeamsBot) =>
     !b.enabled ? t.intake_teams_bot_st_disabled : !b.configured ? t.intake_teams_bot_st_need_creds : t.intake_teams_bot_st_ready;
   return (
     <div className="intake__teams-bots">
-      {multi && (
-        <>
-          <strong>{t.intake_teams_bots_title}</strong>
-          <p className="intake__meta intake__hint">{t.intake_teams_bots_intro}</p>
-          <ul className="intake__teams-bot-list" aria-label={t.intake_teams_bots_title}>
-            {bots.map((b) => (
-              <li key={b.id} className={`intake__teams-bot-row${b.id === selected ? " intake__teams-bot-row--on" : ""}`}>
-                {renamingId === b.id ? (
-                  <>
-                    <input aria-label={t.intake_teams_bot_new_name} value={renameText} onChange={(e) => setRenameText(e.target.value)} />
-                    <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" disabled={!renameText.trim()}
-                      onClick={() => void run(async () => { await intakeTeamsBotRenameEnable(b.id, renameText.trim(), undefined); setRenamingId(null); })}>
-                      {t.intake_teams_bot_rename_save}
-                    </button>
-                  </>
-                ) : (
-                  <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" aria-pressed={b.id === selected}
-                    aria-label={`${t.intake_teams_bot_select} ${b.name}`} onClick={() => onSelect(b.id)}>
-                    {b.name}
-                  </button>
-                )}
-                <span className="intake__meta">{b.id === DEFAULT_BOT ? t.intake_teams_bot_default_tag : b.id} · {status(b)}</span>
-                <label className="intake__teams-bot-enabled">
-                  <input type="checkbox" aria-label={`${t.intake_teams_bot_enabled} ${b.name}`} checked={b.enabled} disabled={!canEdit}
-                    onChange={(e) => void run(() => intakeTeamsBotRenameEnable(b.id, undefined, e.target.checked))} />
-                  {t.intake_teams_bot_enabled}
-                </label>
-                {canEdit && renamingId !== b.id && (
-                  <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" aria-label={`${t.intake_teams_bot_rename} ${b.name}`}
-                    onClick={() => { setRenameText(b.name); setRenamingId(b.id); }}>
-                    {t.intake_teams_bot_rename}
-                  </button>
-                )}
-                {canEdit && b.id !== DEFAULT_BOT && (
-                  <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" aria-label={`${t.intake_teams_bot_delete} ${b.name}`}
-                    onClick={() => {
-                      if (armedId !== b.id) { setArmedId(b.id); return; }
-                      setArmedId(null);
-                      void run(() => intakeTeamsBotRemove(b.id));
-                    }}>
-                    {armedId === b.id ? t.intake_action_delete_confirm : t.intake_teams_bot_delete}
-                  </button>
-                )}
-              </li>
-            ))}
-          </ul>
-        </>
-      )}
+      <p className="intake__meta intake__hint">{t.intake_teams_bots_intro}</p>
+      <ul className="intake__teams-bot-list" aria-label={t.intake_teams_bots_title}>
+        {bots.map((b) => (
+          <li key={b.id} className={`intake__teams-bot-row${b.id === highlight ? " intake__teams-bot-row--on" : ""}`}>
+            {renamingId === b.id ? (
+              <>
+                <input aria-label={t.intake_teams_bot_new_name} value={renameText} onChange={(e) => setRenameText(e.target.value)} />
+                <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" disabled={!renameText.trim()}
+                  onClick={() => void run(async () => { await intakeTeamsBotRenameEnable(b.id, renameText.trim(), undefined); setRenamingId(null); })}>
+                  {t.intake_teams_bot_rename_save}
+                </button>
+              </>
+            ) : (
+              <strong>{b.name}</strong>
+            )}
+            <span className="intake__meta">{b.id === DEFAULT_BOT ? t.intake_teams_bot_default_tag : b.id} · {status(b)}</span>
+            <label className="intake__teams-bot-enabled">
+              <input type="checkbox" aria-label={`${t.intake_teams_bot_enabled} ${b.name}`} checked={b.enabled} disabled={!canEdit}
+                onChange={(e) => void run(() => intakeTeamsBotRenameEnable(b.id, undefined, e.target.checked))} />
+              {t.intake_teams_bot_enabled}
+            </label>
+            {canEdit && renamingId !== b.id && (
+              <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" aria-label={`${t.intake_teams_bot_rename} ${b.name}`}
+                onClick={() => { setRenameText(b.name); setRenamingId(b.id); }}>
+                {t.intake_teams_bot_rename}
+              </button>
+            )}
+            {canEdit && b.id !== DEFAULT_BOT && (
+              <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" aria-label={`${t.intake_teams_bot_delete} ${b.name}`}
+                onClick={() => {
+                  if (armedId !== b.id) { setArmedId(b.id); return; }
+                  setArmedId(null);
+                  void run(() => intakeTeamsBotRemove(b.id));
+                }}>
+                {armedId === b.id ? t.intake_action_delete_confirm : t.intake_teams_bot_delete}
+              </button>
+            )}
+          </li>
+        ))}
+      </ul>
       {err && <p role="alert" className="intake__error">{err}</p>}
-      {canEdit && (
-        <div className="intake__field intake__field--inline">
-          <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" aria-expanded={open}
-            onClick={() => (open ? close() : setOpen(true))}>
-            {t.intake_teams_bot_add_btn}
-          </button>
-        </div>
-      )}
-      {open && (
-        <div className="intake__field" role="group" aria-label={t.intake_teams_bot_add_btn}>
-          <label className="intake__field">
-            {t.intake_teams_bot_new_name}
-            <input value={newName} placeholder={t.intake_teams_bot_name_ph} autoFocus onChange={(e) => setNewName(e.target.value)} />
-          </label>
-          {id && <p className="intake__meta intake__hint">{t.intake_teams_bot_id_preview.replace("{id}", id)}</p>}
-          <div className="intake__field intake__field--inline">
-            <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" disabled={!newName.trim()}
-              onClick={() => void run(async () => { await intakeTeamsBotAdd(id, newName.trim()); close(); onSelect(id); })}>
-              {t.intake_teams_bot_create}
-            </button>
-            <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={close}>
-              {t.intake_teams_bot_cancel}
-            </button>
-          </div>
-        </div>
-      )}
     </div>
   );
 }
 
-export function TeamsBotCard({ canEdit, onError }: { canEdit: boolean; onError: (m: string | null) => void }) {
+type Mode = "own" | "shared" | "fresh" | "legacy";
+
+/**
+ * 這個專案的 Bot 卡現在是哪一種：
+ * - own：專案綁了專屬 Bot，直接編輯它；
+ * - shared：還在用已設定好的共用預設 Bot（舊專案），可改為專屬；
+ * - fresh：還沒有 Bot（或正在改為專屬），第一次儲存時自動建立；
+ * - legacy：後端沒有 Bot 清單命令，直接編輯預設 Bot（等同舊版單一 Bot）。
+ */
+function resolveMode(p: { ownId: string | null; supported: boolean; switching: boolean; loaded: boolean; defaultSt: IntakeTeamsStatus | null; bots: IntakeTeamsBot[] }): { mode: Mode; st: IntakeTeamsStatus | null } {
+  if (!p.supported) return { mode: "legacy", st: p.defaultSt };
+  if (p.ownId) {
+    const own = p.bots.find((b) => b.id === p.ownId) ?? null;
+    return own || !p.loaded ? { mode: "own", st: own } : { mode: "fresh", st: null };
+  }
+  const defaultUsed = !!p.defaultSt && (p.defaultSt.configured || !!p.defaultSt.app_id || p.defaultSt.has_secret);
+  if (p.switching || (p.loaded && !defaultUsed)) return { mode: "fresh", st: null };
+  return { mode: "shared", st: p.defaultSt };
+}
+
+export function TeamsBotCard({ canEdit, onError, projectId, projectName, botId, onBind }: {
+  canEdit: boolean;
+  onError: (m: string | null) => void;
+  projectId: string;
+  projectName: string;
+  /** 專案設定裡的 teams_bot（空字串或 "default" ＝ 預設 Bot）。 */
+  botId: string;
+  /** 把專案綁到這個 Bot 並立刻存起來（只動 teams_bot，不能順便存走使用者還沒按儲存的其他設定）。 */
+  onBind: (botId: string) => Promise<void>;
+}) {
   const { t } = useLocale();
   const [defaultSt, setDefaultSt] = useState<IntakeTeamsStatus | null>(null);
   const [bots, setBots] = useState<IntakeTeamsBot[]>([]);
-  const [selected, setSelected] = useState(DEFAULT_BOT);
-  const selectedRef = useRef(DEFAULT_BOT);
-  const st: IntakeTeamsStatus | null = selected === DEFAULT_BOT ? defaultSt : (bots.find((b) => b.id === selected) ?? null);
+  const [supported, setSupported] = useState(true);
+  const [loaded, setLoaded] = useState(false);
+  const [switching, setSwitchingState] = useState(false);
+  const switchingRef = useRef(false);
+  const setSwitching = (v: boolean) => { switchingRef.current = v; setSwitchingState(v); };
+  // 這個畫面剛替專案建立並綁定的 Bot（父層的設定還沒重繪時先用它）；失敗重試沿用同一個，不重複建立。
+  const [bound, setBound] = useState<string | null>(null);
+  const createdRef = useRef<string | null>(null);
+  const ownId = (botId && botId !== DEFAULT_BOT ? botId : null) ?? bound;
+  const ownIdRef = useRef<string | null>(null);
+  useEffect(() => { ownIdRef.current = ownId; }, [ownId]);
+  const { mode, st } = resolveMode({ ownId, supported, switching, loaded, defaultSt, bots });
   // default 以外才帶 bot 參數：default 的呼叫形狀與單 Bot 版完全相同。
-  const botArg: [] | [string] = selected === DEFAULT_BOT ? [] : [selected];
+  const botArg: [] | [string] = mode === "own" && ownId ? [ownId] : [];
   const [appId, setAppId] = useState("");
   const [tenantId, setTenantId] = useState("");
   const [secret, setSecret] = useState("");
@@ -174,36 +172,29 @@ export function TeamsBotCard({ canEdit, onError }: { canEdit: boolean; onError: 
   const [pkgSaved, setPkgSaved] = useState<string | null>(null);
   const [pkgIcon, setPkgIcon] = useState<{ name: string; bytes: Uint8Array; url: string } | null>(null);
   const iconPreview = pkgIcon?.url ?? appIcon;
+  const displayName = projectName.trim() || projectId;
 
-  // 輸入框以後端存的值為準（secret 例外：永遠不回填）。
-  const apply = useCallback((s: IntakeTeamsStatus) => {
-    setAppId(s.app_id);
-    setTenantId(s.tenant_id);
-    setPublicUrl(s.public_url);
+  // 輸入框以後端存的值為準（secret 例外：永遠不回填）。公開網址是全域的，永遠取預設 Bot 那份。
+  const apply = useCallback((target: IntakeTeamsStatus | null, global: IntakeTeamsStatus) => {
+    setAppId(target?.app_id ?? "");
+    setTenantId(target?.tenant_id ?? "");
+    setPublicUrl(global.public_url);
   }, []);
-  // 沒有 Bot 清單命令的舊後端：清單當成空的，畫面等同單 Bot 版。
+  // 沒有 Bot 清單命令的舊後端：清單當成空的、畫面等同單 Bot 版。
   const fetchAll = useCallback(async () => {
-    const [d, list] = await Promise.all([intakeTeamsStatus(), intakeTeamsBots().catch(() => [] as IntakeTeamsBot[])]);
-    return { d, list };
+    let ok = true;
+    const [d, list] = await Promise.all([intakeTeamsStatus(), intakeTeamsBots().catch(() => { ok = false; return [] as IntakeTeamsBot[]; })]);
+    return { d, list, ok };
   }, []);
-  const commit = useCallback(({ d, list }: { d: IntakeTeamsStatus; list: IntakeTeamsBot[] }) => {
+  const commit = useCallback(({ d, list, ok }: { d: IntakeTeamsStatus; list: IntakeTeamsBot[]; ok: boolean }) => {
     setDefaultSt(d);
     setBots(list);
-    const cur = selectedRef.current;
-    const found = cur === DEFAULT_BOT ? d : list.find((b) => b.id === cur);
-    if (!found) { selectedRef.current = DEFAULT_BOT; setSelected(DEFAULT_BOT); }
-    apply(found ?? d);
+    setSupported(ok);
+    setLoaded(true);
+    const r = resolveMode({ ownId: ownIdRef.current, supported: ok, switching: switchingRef.current, loaded: true, defaultSt: d, bots: list });
+    apply(r.st, d);
   }, [apply]);
   const reload = async () => commit(await fetchAll());
-  const choose = (id: string) => {
-    selectedRef.current = id;
-    setSelected(id);
-    setSecret("");
-    setTestResult(null);
-    const target = id === DEFAULT_BOT ? defaultSt : bots.find((b) => b.id === id);
-    // 公開網址是全域的：換 Bot 不動使用者正在編的網址。
-    if (target) { setAppId(target.app_id); setTenantId(target.tenant_id); }
-  };
 
   useEffect(() => {
     let live = true;
@@ -227,12 +218,57 @@ export function TeamsBotCard({ canEdit, onError }: { canEdit: boolean; onError: 
 
   const urlBad = publicUrl.trim() !== "" && !teamsEndpoint(publicUrl);
   const endpoint = teamsEndpoint(publicUrl);
-  const urlUnsaved = !!st && publicUrl.trim().replace(/\/+$/, "") !== st.public_url;
-  const canSave = canEdit && !!appId.trim() && !!tenantId.trim() && (!!secret.trim() || !!st?.has_secret) && !urlBad;
+  const urlUnsaved = !!defaultSt && publicUrl.trim().replace(/\/+$/, "") !== defaultSt.public_url;
+  const canSave = canEdit && !!appId.trim() && !!tenantId.trim() && (!!secret.trim() || !!st?.has_secret);
+  const hasCreds = !!st && (st.configured || !!st.app_id);
 
   const copy = (text: string, which: "endpoint" | "admin") => {
     void navigator.clipboard.writeText(text).then(() => setCopied(which)).catch(() => {});
   };
+
+  async function saveCredentials() {
+    const cred = { appId: appId.trim(), tenantId: tenantId.trim(), secret: secret.trim(), publicUrl: publicUrl.trim() };
+    await run(async () => {
+      if (mode === "fresh") {
+        // 順序：建 Bot → 綁定專案 → 存憑證。中途失敗時，重試沿用已建立的 Bot（不重複建）；
+        // 綁定失敗不會把憑證存在沒人用的 Bot 上。
+        let id = createdRef.current;
+        if (!id) {
+          id = suggestChannelId(displayName, bots.map((b) => b.id));
+          await intakeTeamsBotAdd(id, displayName);
+          createdRef.current = id;
+        }
+        await onBind(id);
+        setBound(id);
+        ownIdRef.current = id;
+        await intakeTeamsSetCredentials({ bot: id, ...cred });
+        createdRef.current = null;
+        setSwitching(false);
+      } else {
+        await intakeTeamsSetCredentials({ ...(botArg.length ? { bot: botArg[0] } : {}), ...cred });
+      }
+      setSecret("");
+      setTestResult(null);
+    });
+  }
+
+  async function saveUrlOnly() {
+    if (!st) return;
+    await run(() => intakeTeamsSetCredentials({ ...(botArg.length ? { bot: botArg[0] } : {}), appId: st.app_id, tenantId: st.tenant_id, secret: "", publicUrl: publicUrl.trim() }));
+  }
+
+  function startSwitching() {
+    setSwitching(true);
+    setAppId("");
+    setTenantId("");
+    setSecret("");
+    setTestResult(null);
+  }
+  function cancelSwitching() {
+    setSwitching(false);
+    setSecret("");
+    if (defaultSt) apply(defaultSt, defaultSt);
+  }
 
   async function test() {
     setTesting(true);
@@ -274,35 +310,61 @@ export function TeamsBotCard({ canEdit, onError }: { canEdit: boolean; onError: 
     }
   }
 
+  const ownName = (ownId && bots.find((b) => b.id === ownId)?.name) || ownId || "";
+  const banner =
+    !loaded || !supported ? null
+    : mode === "own" ? t.intake_teams_own_own.replace("{name}", ownName)
+    : mode === "shared" ? t.intake_teams_own_shared
+    : switching ? t.intake_teams_own_switching.replace("{name}", displayName)
+    : t.intake_teams_own_fresh.replace("{name}", displayName);
+  const statusSt = mode === "fresh" ? null : st;
+
   return (
     <div className="intake__card intake__line-channel-card intake__teams-card" role="group" aria-label={t.intake_teams_title}>
       <h5 className="intake__card-title">{t.intake_teams_title}</h5>
       <p className="intake__meta intake__hint">{t.intake_teams_intro}</p>
       {!canEdit && <p className="intake__meta intake__readonly" role="note">{t.intake_teams_readonly}</p>}
-      <BotList bots={bots} selected={selected} canEdit={canEdit} onSelect={choose} onChanged={async () => { await reload(); onError(null); }} />
+      {banner && <p className="intake__meta intake__teams-own" role="note">{banner}</p>}
+      {loaded && mode === "own" && st && !st.configured && <p className="intake__error">{t.intake_set_teams_bot_need_creds}</p>}
+      {loaded && supported && mode === "shared" && (
+        <div className="intake__field intake__field--inline">
+          <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" disabled={!canEdit} onClick={startSwitching}>
+            {t.intake_teams_own_switch}
+          </button>
+        </div>
+      )}
+      {loaded && supported && mode === "fresh" && switching && (
+        <div className="intake__field intake__field--inline">
+          <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={cancelSwitching}>
+            {t.intake_teams_own_switch_cancel}
+          </button>
+        </div>
+      )}
       <ol className="intake__lc-steps">
         <li className="intake__lc-step">
           <span className="intake__lc-mark intake__lc-mark--arrow" aria-hidden="true">1</span>
           <div className="intake__lc-step-body">
-            <div className="intake__lc-step-head"><strong>{t.intake_teams_step1_title}</strong></div>
-            <p className="intake__meta intake__hint">{t.intake_teams_step1_body}</p>
-            <p className="intake__meta intake__hint">{t.intake_teams_step1_alt}</p>
-            <div className="intake__field intake__field--inline">
-              <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => void openUrl(AZURE_URL).catch(() => {})}>
-                {t.intake_teams_open_azure}
-              </button>
-              <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => void openUrl(PORTAL_URL).catch(() => {})}>
-                {t.intake_teams_open_portal}
-              </button>
-              <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => void openUrl(DOCS_URL).catch(() => {})}>
-                {t.intake_teams_open_docs}
-              </button>
-            </div>
+            <details className="intake__more" open={!hasCreds}>
+              <summary><strong>{t.intake_teams_step1_title}</strong></summary>
+              <p className="intake__meta intake__hint">{t.intake_teams_step1_body}</p>
+              <p className="intake__meta intake__hint">{t.intake_teams_step1_alt}</p>
+              <div className="intake__field intake__field--inline">
+                <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => void openUrl(AZURE_URL).catch(() => {})}>
+                  {t.intake_teams_open_azure}
+                </button>
+                <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => void openUrl(PORTAL_URL).catch(() => {})}>
+                  {t.intake_teams_open_portal}
+                </button>
+                <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => void openUrl(DOCS_URL).catch(() => {})}>
+                  {t.intake_teams_open_docs}
+                </button>
+              </div>
+            </details>
           </div>
         </li>
         <li className="intake__lc-step">
           <span className="intake__lc-mark intake__lc-mark--arrow" aria-hidden="true">2</span>
-          <div className="intake__lc-step-body">
+          <div className="intake__lc-step-body" role="group" aria-label={t.intake_teams_step2_title}>
             <div className="intake__lc-step-head"><strong>{t.intake_teams_step2_title}</strong></div>
             <label className="intake__field">
               {t.intake_teams_app_id}
@@ -318,21 +380,12 @@ export function TeamsBotCard({ canEdit, onError }: { canEdit: boolean; onError: 
                 placeholder={st?.has_secret ? t.intake_teams_secret_set : ""} onChange={(e) => setSecret(e.target.value)} />
             </label>
             {st?.has_secret && <p className="intake__meta">{t.intake_teams_secret_status_set}</p>}
-            <label className="intake__field">
-              {t.intake_teams_public_url}
-              <input value={publicUrl} disabled={!canEdit} placeholder={t.intake_teams_public_url_ph} onChange={(e) => setPublicUrl(e.target.value)} />
-            </label>
-            {urlBad && <p className="intake__error">{t.intake_teams_url_https}</p>}
             <div className="intake__field intake__field--inline">
-              <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" disabled={!canSave}
-                onClick={() => void run(async () => {
-                  await intakeTeamsSetCredentials({ ...(botArg.length ? { bot: selected } : {}), appId: appId.trim(), tenantId: tenantId.trim(), secret: secret.trim(), publicUrl: publicUrl.trim() });
-                  setSecret("");
-                  setTestResult(null);
-                })}>
+              <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" disabled={!canSave || urlBad}
+                onClick={() => void saveCredentials()}>
                 {t.intake_teams_save}
               </button>
-              {(st?.has_secret || !!st?.app_id) && (
+              {mode !== "fresh" && (st?.has_secret || !!st?.app_id) && (
                 <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" disabled={!canEdit}
                   onClick={() => void run(async () => {
                     await intakeTeamsClearCredentials(...botArg);
@@ -350,93 +403,116 @@ export function TeamsBotCard({ canEdit, onError }: { canEdit: boolean; onError: 
             {testResult && (testResult.ok
               ? <p role="status" aria-label={t.intake_teams_test} className="intake__meta">{t.intake_teams_test_ok}：{testResult.message}</p>
               : <p role="alert" className="intake__error">{t.intake_teams_test_fail}：{testResult.message}</p>)}
-            <div className="intake__lc-step-head"><strong>{t.intake_teams_endpoint}</strong></div>
-            {endpoint ? (
-              <p className="intake__meta">
-                <code>{endpoint}</code>{" "}
-                <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => copy(endpoint, "endpoint")}>
-                  {copied === "endpoint" ? t.intake_teams_copied : t.intake_teams_copy}
-                </button>
-                {urlUnsaved && <span className="intake__warn"> {t.intake_teams_endpoint_unsaved}</span>}
-              </p>
-            ) : (
-              <p className="intake__meta">{t.intake_teams_endpoint_none}</p>
-            )}
-            <p className="intake__meta intake__hint">{t.intake_teams_endpoint_hint.replace("{port}", String(st?.port ?? ""))}</p>
-            {st && (
-              <div role="group" aria-label={t.intake_teams_status_title} className="intake__meta">
-                <strong>{t.intake_teams_status_title}</strong>
-                <p className={st.listening ? "intake__meta" : "intake__meta intake__warn"}>{st.listening ? t.intake_teams_listening : t.intake_teams_not_listening}</p>
-                <p className="intake__meta">{st.last_inbound_at ? t.intake_teams_last_inbound.replace("{time}", when(st.last_inbound_at)) : t.intake_teams_no_inbound}</p>
-                {/* 丟棄統計是全域一份，所以不管選哪個 Bot 都從 default 的狀態讀（Bot 清單的項目不帶這欄）。 */}
-                {!!defaultSt?.ambiguous_dropped && defaultSt.ambiguous_dropped > 0 && (
-                  <p className="intake__meta intake__warn">{t.intake_teams_ambiguous.replace("{n}", String(defaultSt.ambiguous_dropped))}</p>
-                )}
-                {st.last_reject_reason && (
-                  <p className="intake__meta intake__warn">
-                    {t.intake_teams_last_reject
-                      .replace("{reason}", st.last_reject_reason)
-                      .replace("{time}", st.last_reject_at ? when(st.last_reject_at) : "—")
-                      .replace("{n}", String(st.reject_count))}
-                  </p>
-                )}
-              </div>
-            )}
           </div>
         </li>
         <li className="intake__lc-step">
           <span className="intake__lc-mark intake__lc-mark--arrow" aria-hidden="true">3</span>
           <div className="intake__lc-step-body">
-            <div className="intake__lc-step-head"><strong>{t.intake_teams_step3_title}</strong></div>
-            <label className="intake__field">
-              {t.intake_teams_pkg_name}
-              <input value={pkgName} maxLength={30} disabled={!canEdit} onChange={(e) => setPkgName(e.target.value)} />
-            </label>
-            <label className="intake__field">
-              {t.intake_teams_pkg_desc}
-              <input value={pkgDesc} maxLength={80} disabled={!canEdit} onChange={(e) => setPkgDesc(e.target.value)} />
-            </label>
-            <div className="intake__teams-icon" role="group" aria-label={t.intake_teams_pkg_icon}>
-              <img className="intake__teams-icon-preview" src={iconPreview} alt={t.intake_teams_pkg_icon_preview_alt} width={72} height={72} />
-              <div className="intake__teams-icon-body">
-                <strong>{t.intake_teams_pkg_icon}</strong>
-                <div className="intake__teams-icon-actions">
-                  <label className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" aria-disabled={!canEdit}>
-                    {t.intake_teams_pkg_icon_pick}
-                    <input type="file" accept="image/png" hidden disabled={!canEdit} aria-label={t.intake_teams_pkg_icon_pick}
-                      onChange={(e) => { void pickIcon(e.target.files?.[0]); e.target.value = ""; }} />
-                  </label>
-                  {pkgIcon && (
-                    <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => setPkgIcon(null)}>
-                      {t.intake_teams_pkg_icon_clear}
-                    </button>
-                  )}
-                  <span className="intake__meta">{pkgIcon?.name ?? t.intake_teams_pkg_icon_default}</span>
+            <details className="intake__more" open={!hasCreds}>
+              <summary><strong>{t.intake_teams_step3_title}</strong></summary>
+              <label className="intake__field">
+                {t.intake_teams_pkg_name}
+                <input value={pkgName} maxLength={30} disabled={!canEdit} onChange={(e) => setPkgName(e.target.value)} />
+              </label>
+              <label className="intake__field">
+                {t.intake_teams_pkg_desc}
+                <input value={pkgDesc} maxLength={80} disabled={!canEdit} onChange={(e) => setPkgDesc(e.target.value)} />
+              </label>
+              <div className="intake__teams-icon" role="group" aria-label={t.intake_teams_pkg_icon}>
+                <img className="intake__teams-icon-preview" src={iconPreview} alt={t.intake_teams_pkg_icon_preview_alt} width={72} height={72} />
+                <div className="intake__teams-icon-body">
+                  <strong>{t.intake_teams_pkg_icon}</strong>
+                  <div className="intake__teams-icon-actions">
+                    <label className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" aria-disabled={!canEdit}>
+                      {t.intake_teams_pkg_icon_pick}
+                      <input type="file" accept="image/png" hidden disabled={!canEdit} aria-label={t.intake_teams_pkg_icon_pick}
+                        onChange={(e) => { void pickIcon(e.target.files?.[0]); e.target.value = ""; }} />
+                    </label>
+                    {pkgIcon && (
+                      <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => setPkgIcon(null)}>
+                        {t.intake_teams_pkg_icon_clear}
+                      </button>
+                    )}
+                    <span className="intake__meta">{pkgIcon?.name ?? t.intake_teams_pkg_icon_default}</span>
+                  </div>
+                  <p className="intake__meta intake__hint">{t.intake_teams_pkg_icon_hint}</p>
                 </div>
-                <p className="intake__meta intake__hint">{t.intake_teams_pkg_icon_hint}</p>
               </div>
-            </div>
-            <div className="intake__field intake__field--inline">
-              <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" disabled={!canEdit || !st?.app_id} onClick={() => void buildPackage()}>
-                {t.intake_teams_pkg_btn}
-              </button>
-            </div>
-            {!st?.app_id && <p className="intake__meta intake__hint">{t.intake_teams_pkg_need_app}</p>}
-            {pkgSaved && <p role="status" className="intake__meta">{t.intake_teams_pkg_saved.replace("{path}", pkgSaved)}</p>}
-            <p className="intake__meta">{t.intake_teams_install_self}</p>
-            <p className="intake__meta">{t.intake_teams_pkg_reupload}</p>
-            <p className="intake__meta">{t.intake_teams_install_admin}</p>
-            <details className="intake__more">
-              <summary>{t.intake_teams_admin_note_label}</summary>
-              <p className="intake__meta intake__hint">{t.intake_teams_admin_note}</p>
-              <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => copy(t.intake_teams_admin_note, "admin")}>
-                {copied === "admin" ? t.intake_teams_copied : t.intake_teams_copy_admin}
-              </button>
+              <div className="intake__field intake__field--inline">
+                <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" disabled={!canEdit || !st?.app_id} onClick={() => void buildPackage()}>
+                  {t.intake_teams_pkg_btn}
+                </button>
+              </div>
+              {!st?.app_id && <p className="intake__meta intake__hint">{t.intake_teams_pkg_need_app}</p>}
+              {pkgSaved && <p role="status" className="intake__meta">{t.intake_teams_pkg_saved.replace("{path}", pkgSaved)}</p>}
+              <p className="intake__meta">{t.intake_teams_install_self}</p>
+              <p className="intake__meta">{t.intake_teams_pkg_reupload}</p>
+              <p className="intake__meta">{t.intake_teams_install_admin}</p>
+              <details className="intake__more">
+                <summary>{t.intake_teams_admin_note_label}</summary>
+                <p className="intake__meta intake__hint">{t.intake_teams_admin_note}</p>
+                <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => copy(t.intake_teams_admin_note, "admin")}>
+                  {copied === "admin" ? t.intake_teams_copied : t.intake_teams_copy_admin}
+                </button>
+              </details>
+              <p className="intake__meta intake__hint">{t.intake_teams_after_install}</p>
             </details>
-            <p className="intake__meta intake__hint">{t.intake_teams_after_install}</p>
           </div>
         </li>
       </ol>
+      <div className="intake__teams-shared" role="group" aria-label={t.intake_teams_shared_title}>
+        <h6 className="intake__card-title">{t.intake_teams_shared_title}</h6>
+        <p className="intake__meta intake__hint">{t.intake_teams_shared_hint}</p>
+        <label className="intake__field">
+          {t.intake_teams_public_url}
+          <input value={publicUrl} disabled={!canEdit} placeholder={t.intake_teams_public_url_ph} onChange={(e) => setPublicUrl(e.target.value)} />
+        </label>
+        {urlBad && <p className="intake__error">{t.intake_teams_url_https}</p>}
+        <div className="intake__field intake__field--inline">
+          <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" disabled={!canEdit || !st?.app_id || urlBad || !urlUnsaved}
+            onClick={() => void saveUrlOnly()}>
+            {t.intake_teams_shared_save}
+          </button>
+        </div>
+        <div className="intake__lc-step-head"><strong>{t.intake_teams_endpoint}</strong></div>
+        {endpoint ? (
+          <p className="intake__meta">
+            <code>{endpoint}</code>{" "}
+            <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => copy(endpoint, "endpoint")}>
+              {copied === "endpoint" ? t.intake_teams_copied : t.intake_teams_copy}
+            </button>
+            {urlUnsaved && <span className="intake__warn"> {t.intake_teams_endpoint_unsaved}</span>}
+          </p>
+        ) : (
+          <p className="intake__meta">{t.intake_teams_endpoint_none}</p>
+        )}
+        <p className="intake__meta intake__hint">{t.intake_teams_endpoint_hint.replace("{port}", String((defaultSt ?? st)?.port ?? ""))}</p>
+        {statusSt && (
+          <div role="group" aria-label={t.intake_teams_status_title} className="intake__meta">
+            <strong>{t.intake_teams_status_title}</strong>
+            <p className={statusSt.listening ? "intake__meta" : "intake__meta intake__warn"}>{statusSt.listening ? t.intake_teams_listening : t.intake_teams_not_listening}</p>
+            <p className="intake__meta">{statusSt.last_inbound_at ? t.intake_teams_last_inbound.replace("{time}", when(statusSt.last_inbound_at)) : t.intake_teams_no_inbound}</p>
+            {/* 丟棄統計是全域一份，所以不管這個專案接哪個 Bot 都從 default 的狀態讀（Bot 清單的項目不帶這欄）。 */}
+            {!!defaultSt?.ambiguous_dropped && defaultSt.ambiguous_dropped > 0 && (
+              <p className="intake__meta intake__warn">{t.intake_teams_ambiguous.replace("{n}", String(defaultSt.ambiguous_dropped))}</p>
+            )}
+            {statusSt.last_reject_reason && (
+              <p className="intake__meta intake__warn">
+                {t.intake_teams_last_reject
+                  .replace("{reason}", statusSt.last_reject_reason)
+                  .replace("{time}", statusSt.last_reject_at ? when(statusSt.last_reject_at) : "—")
+                  .replace("{n}", String(statusSt.reject_count))}
+              </p>
+            )}
+          </div>
+        )}
+      </div>
+      {supported && bots.length > 1 && (
+        <details className="intake__more">
+          <summary>{t.intake_teams_bots_manage}</summary>
+          <BotList bots={bots} highlight={ownId} canEdit={canEdit} onChanged={async () => { await reload(); onError(null); }} />
+        </details>
+      )}
     </div>
   );
 }

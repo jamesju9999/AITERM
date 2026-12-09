@@ -51,6 +51,8 @@ vi.mock("../../ipc/intake", async (orig) => ({
   intakeLineForgetUnknown: vi.fn(() => Promise.resolve(true)),
   intakeTeamsStatus: vi.fn(() => Promise.resolve({ configured: false, has_secret: false, app_id: "", tenant_id: "", public_url: "", endpoint_url: "", port: 8321, listening: false, last_inbound_at: null, last_reject_reason: null, last_reject_at: null, reject_count: 0 })),
   intakeTeamsBots: vi.fn(() => Promise.resolve([])),
+  intakeTeamsBotAdd: vi.fn(() => Promise.resolve()),
+  intakeTeamsSetCredentials: vi.fn(() => Promise.resolve()),
   intakeTeamsUnknown: vi.fn(() => Promise.resolve([])),
   intakeTeamsForgetUnknown: vi.fn(() => Promise.resolve(true)),
   intakeTeamsSyncStatus: vi.fn(() => Promise.resolve({ config: { tenant: "", client_id: "", include_files: false }, login: { state: "needs_login", user_code: null, verification_uri: null, expires_at: null, message: null, error: null, error_codes: [], hint: null, at: null }, root: "/data/teams-kb", sources: [] })),
@@ -1431,20 +1433,34 @@ describe("IntakeView", () => {
       listening: true, last_inbound_at: null, last_reject_reason: null, last_reject_at: null, reject_count: 0, ...over,
     });
 
-    it("picks which Teams bot this project uses; default is saved as empty and an unconfigured bot is flagged in place", async () => {
-      vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([teamsBot("default", "預設"), teamsBot("sales", "銷售庫", { configured: false, has_secret: false })]);
+    it("has no bot picker: the first credentials save creates this project's own bot and binds it, storing only teams_bot (unsaved edits stay unsaved until Save)", async () => {
+      // 前面的測試設過的狀態不能漏進來：這個專案要是「預設 Bot 還沒設定」的全新狀態。
+      const blank = teamsBot("default", "預設", { configured: false, has_secret: false, app_id: "", tenant_id: "", listening: false });
+      vi.mocked(ipc.intakeSetConfig).mockResolvedValue(undefined);
+      vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(blank);
+      vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([blank]);
       await openTeamsTab({ teams_enabled: true });
-      const sel = (await screen.findByLabelText(t.intake_set_teams_bot)) as HTMLSelectElement;
-      await waitFor(() => expect(within(sel).getByRole("option", { name: "銷售庫" })).toBeInTheDocument());
-      expect(sel.value).toBe("");
-      expect(screen.queryByText(t.intake_set_teams_bot_need_creds)).toBeNull();
-      fireEvent.change(sel, { target: { value: "sales" } });
-      expect(screen.getByText(t.intake_set_teams_bot_need_creds)).toBeInTheDocument();
+      await screen.findByLabelText(t.intake_teams_app_id);
+      expect(screen.queryByRole("combobox", { name: /Bot/ })).toBeNull();
+      expect(screen.queryByRole("button", { name: /新增 Bot/ })).toBeNull();
+      // 還沒按儲存的修改：處理模式改成可改檔案。
+      fireEvent.change(screen.getByLabelText(`${t.intake_sec_teams} ${t.intake_handling}`), { target: { value: "edit" } });
+      fireEvent.change(screen.getByLabelText(t.intake_teams_app_id), { target: { value: "app-9" } });
+      fireEvent.change(screen.getByLabelText(t.intake_teams_tenant_id), { target: { value: "tid-9" } });
+      fireEvent.change(screen.getByLabelText(t.intake_teams_secret), { target: { value: "s3cret" } });
+      fireEvent.click(screen.getByRole("button", { name: t.intake_teams_save }));
+      await waitFor(() => expect(ipc.intakeTeamsSetCredentials).toHaveBeenCalled());
+      const id = vi.mocked(ipc.intakeTeamsBotAdd).mock.calls[0][0];
+      expect(ipc.intakeTeamsSetCredentials).toHaveBeenCalledWith(expect.objectContaining({ bot: id, appId: "app-9" }));
+      const bindCall = vi.mocked(ipc.intakeSetConfig).mock.calls[0];
+      expect(bindCall[0]).toBe("p1");
+      expect(bindCall[1]).toMatchObject({ teams_bot: id });
+      expect(bindCall[1].channel_handling?.teams, "綁定時不可把還沒儲存的處理模式一起存走").not.toBe("edit");
+      // 之後按「儲存設定」，綁定要還在、剛才的修改才一起存。
       fireEvent.click(screen.getByText(t.intake_set_save));
-      await waitFor(() => expect(ipc.intakeSetConfig).toHaveBeenCalledWith("p1", expect.objectContaining({ teams_bot: "sales" }), false));
-      fireEvent.change(sel, { target: { value: "" } });
-      fireEvent.click(screen.getByText(t.intake_set_save));
-      await waitFor(() => expect(ipc.intakeSetConfig).toHaveBeenLastCalledWith("p1", expect.objectContaining({ teams_bot: "" }), false));
+      await waitFor(() =>
+        expect(ipc.intakeSetConfig).toHaveBeenLastCalledWith("p1", expect.objectContaining({ teams_bot: id, channel_handling: expect.objectContaining({ teams: "edit" }) }), false),
+      );
     });
 
     it("groups not-yet-listed Teams senders by bot when there are several, and forgetting carries the bot", async () => {
