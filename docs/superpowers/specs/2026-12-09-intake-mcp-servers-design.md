@@ -54,6 +54,16 @@
 4. 啟動失敗（伺服器起不來、網址連不上）：Claude 自己會回報該伺服器不可用，不應讓整張卡失敗；卡片活動記錄寫一行原因。
 5. 稽核：新增／修改／刪除伺服器、專案勾選變更、每次執行附掛了哪些伺服器（只記 id，不記祕密）。
 
+### 外部提問者（重要）
+
+server 現在對資料庫的做法是：**外部等級的提問者一律唯讀**（`skills.rs::intake_db_mode`，理由：外部內容可能含提示詞注入，不能讓外人的一句話觸發寫入）。第三方 MCP 伺服器（預設放行包含寫入類工具）必須遵守同樣原則：
+
+- 專案新增設定 `Config.mcp_external: bool`（預設 **false**）。
+- `false`：**只有內部等級的提問者**才會附掛第三方伺服器；外部提問者的那次執行完全不附掛（和沒選一樣）。
+- `true`：外部提問者也附掛；畫面在這個開關旁用紅色警告說明風險（外人的提問可能讓 Claude 使用這些伺服器的寫入類工具），建議同時用 `tools` 的 allow／deny 限縮。
+- 附掛點：`SkillCtx::for_intake`（server 自己處理題目時）依 `item.sender_level` 決定；Agent 卡片（`prepare_with`）沒有提問者等級，視同內部，依 Agent 所屬專案的選擇附掛。
+- 桌面版：設定檔是「每個分頁」而不是「每個題目」，無法依題目等級切換；桌面分頁是使用者自己的互動式 Claude（有自己的權限詢問），所以桌面版**不套用**此開關，並在畫面註明「只對 server 生效」。
+
 ### 桌面版執行時
 
 - 問題處理分頁登記時，沿用既有的 `AITERM_CLAUDE_MCP` 設定檔，內容除了 `aiterm-tools` 外，**追加專案選到的第三方伺服器**（以 `claude --mcp-config` 的格式：stdio 為 `command/args/env`，http／sse 為 `type/url/headers`）。專案變更選擇時，重寫已登記分頁的檔案（比照換埠重寫）。
@@ -103,7 +113,7 @@ Server 目前有的對等能力（資料庫、系統連線、問人）已經在�
 ## API（Server）
 
 - `GET/POST /v1/mcp-servers`、`PATCH/DELETE /v1/mcp-servers/{id}`（寫入限管理員；回應不含祕密）、`PUT /v1/mcp-servers/{id}/secrets`（設定 env／header 祕密）。
-- 專案設定沿用現有設定端點（`mcp_servers` 欄位；儲存時驗證 id 都存在且啟用、不含保留名）。
+- 專案設定沿用現有設定端點（`mcp_servers`、`mcp_external`、`mcp_tools_scope` 欄位；儲存時驗證 id 都存在且啟用、不含保留名）。
 - 桌面 Tauri 命令對應，連 server 時以 `remote_or!` 轉發。
 
 ## 測試
