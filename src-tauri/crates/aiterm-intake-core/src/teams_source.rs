@@ -43,6 +43,9 @@ pub struct TeamsInbound {
     /// 訊息附的圖片與檔案（只記位置，內容要另外下載）。
     #[serde(default)]
     pub attachments: Vec<TeamsAttachment>,
+    /// 這則訊息是哪個 Bot 收到的（`teams_bots` 的 id）；空字串視為 default。由入站流程依 audience 設定。
+    #[serde(default)]
+    pub bot: String,
 }
 
 /// 附件怎麼下載：`downloadUrl` 本身已含授權（私訊上傳的檔案）；其餘的圖片要帶 Bot 的 token。
@@ -166,6 +169,7 @@ pub fn parse_activity(v: &Value, bot_app_id: &str) -> Result<TeamsInbound, Skip>
         tenant: tenant.clone(),
         conv: ConvRef { service_url, conversation_id, channel_id, reply_chain_id, activity_id, tenant },
         attachments,
+        bot: String::new(),
     })
 }
 

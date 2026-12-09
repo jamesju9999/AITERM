@@ -367,6 +367,7 @@ mod tests {
                 tenant: "tid-1".into(),
             },
             attachments: vec![],
+            bot: String::new(),
         }
     }
     async fn go(p: &SqlitePool, cands: &[Candidate], m: &TeamsInbound) -> Ingested {

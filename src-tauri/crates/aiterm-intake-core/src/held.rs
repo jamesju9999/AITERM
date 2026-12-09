@@ -189,7 +189,7 @@ pub async fn release(pool: &SqlitePool, project_id: &str, address: &str, attach_
                 let kind = if conv.channel_id.is_some() { crate::teams_source::TeamsKind::Channel } else { crate::teams_source::TeamsKind::Personal };
                 let m = crate::teams_source::TeamsInbound {
                     activity_id: conv.activity_id.clone(), kind, sender_aad: address.trim_start_matches("teams:").to_string(),
-                    sender_name: h.name.clone(), text, tenant: conv.tenant.clone(), conv, attachments: Vec::new(),
+                    sender_name: h.name.clone(), text, tenant: conv.tenant.clone(), conv, attachments: Vec::new(), bot: String::new(),
                 };
                 crate::teams_server::route_with_files(pool, &cand, &m, attach_root, now, Vec::new()).await?
             }
@@ -423,7 +423,7 @@ mod tests {
         let h = teams_held("teams:a", "1", 100, true);
         let m = crate::teams_source::TeamsInbound {
             activity_id: "1".into(), kind: crate::teams_source::TeamsKind::Channel, sender_aad: "a".into(), sender_name: "甲".into(),
-            text: h.text.clone(), tenant: "t".into(), conv: h.conv.clone().unwrap(), attachments: vec![],
+            text: h.text.clone(), tenant: "t".into(), conv: h.conv.clone().unwrap(), attachments: vec![], bot: String::new(),
         };
         crate::teams_server::route(&p, &[crate::telegram_source::Candidate { id: "p1".into(), name: "p1".into(), cfg: crate::config::load(&p, "p1").await }], &m, d.path(), NOW).await.unwrap();
         hold(&p, &h).await.unwrap();

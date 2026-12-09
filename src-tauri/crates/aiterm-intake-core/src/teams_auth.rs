@@ -189,6 +189,21 @@ pub fn same_service_url(a: &str, b: &str) -> bool {
     !a.is_empty() && a.eq_ignore_ascii_case(b.trim().trim_end_matches('/'))
 }
 
+/// 不驗簽地讀 JWT payload 的 aud（字串或陣列）。只用來挑 Bot，絕不當作驗證結果。壞格式回空 Vec。
+pub fn peek_audience(auth_header: Option<&str>) -> Vec<String> {
+    let token = match auth_header.map(str::trim).and_then(|h| h.split_once(' ')) {
+        Some((scheme, t)) if scheme.eq_ignore_ascii_case("bearer") => t.trim(),
+        _ => return Vec::new(),
+    };
+    let parts: Vec<&str> = token.split('.').collect();
+    let [_, p64, _] = parts[..] else { return Vec::new() };
+    match decode_json(p64).as_ref().and_then(|p| p.get("aud")) {
+        Some(Value::String(a)) => vec![a.clone()],
+        Some(Value::Array(v)) => v.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn b64u_decode(s: &str) -> Option<Vec<u8>> {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s.trim_end_matches('=')).ok()
 }
@@ -405,6 +420,22 @@ mod tests {
         assert!(e.reason().contains("https://sts.windows.net/tid-1/"), "日誌要記下實際的 iss：{}", e.reason());
         let s = AuthSettings::new(APP, &[DEFAULT_ISSUER.into(), "https://sts.windows.net/tid-1/".into()]);
         assert!(verify(Some(&bearer(&t)), SVC, &s, &keys(), NOW).await.is_ok(), "可設定多個 issuer");
+    }
+
+    #[test]
+    fn peek_audience_reads_string_and_array_and_ignores_garbage() {
+        let tok = |aud: Value| bearer(&sign(KEY_A, &header(), &with(claims(), "aud", aud)));
+        assert_eq!(peek_audience(Some(&tok(json!("app-1")))), vec!["app-1"]);
+        assert_eq!(peek_audience(Some(&tok(json!(["x", "y"])))), vec!["x", "y"]);
+        // 不驗簽：用別把金鑰簽的、過期的 token 也讀得到（它只拿來挑 Bot）。
+        let expired = sign(KEY_B, &header(), &with(claims(), "exp", json!(1)));
+        assert_eq!(peek_audience(Some(&bearer(&expired))), vec![APP]);
+        assert_eq!(peek_audience(Some(&format!("bearer {}", sign(KEY_A, &header(), &claims())))), vec![APP], "scheme 不分大小寫");
+        let no_aud = sign(KEY_A, &header(), &json!({"iss": DEFAULT_ISSUER}));
+        for bad in [None, Some(""), Some("Bearer"), Some("Bearer a.b"), Some("Bearer a.!!!.c"), Some("Basic abc.def.ghi"), Some(bearer(&no_aud).as_str()), Some("Bearer a.bm90anNvbg.c")] {
+            assert!(peek_audience(bad).is_empty(), "{bad:?}");
+        }
+        assert_eq!(peek_audience(Some(&tok(json!(5)))), Vec::<String>::new());
     }
 
     #[tokio::test]
