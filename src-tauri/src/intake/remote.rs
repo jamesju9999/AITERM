@@ -1239,4 +1239,59 @@ mod tests {
         assert!(telegram_chats(&member).await.is_err());
         assert_eq!(telegram_chats(&admin).await.unwrap(), ServerTelegramChats { remaining_secs: 0, chats: vec![] });
     }
+
+    /// 連 server 時，Teams 多 Bot 的命令全部轉發到 server（真的 TestServer），本機資料庫不動。
+    #[tokio::test]
+    async fn while_connected_the_teams_bot_commands_are_forwarded_to_the_server() {
+        use super::super::teams::{self, bot_tests::{creds, MemSecrets}};
+        use aiterm_intake_core::teams_bots;
+        let srv = TestServer::start().await;
+        let (app, local, rs) = connected(&srv, Role::Admin).await;
+        let (h, sec) = (app.handle().clone(), MemSecrets::default());
+        let sdb = srv.state().pools.intake.clone();
+
+        teams::bot_add(&h, &rs, "b2", "二").await.unwrap();
+        assert!(teams_bots::get(&sdb, "b2").await.is_some(), "新增送到 server");
+        assert!(teams_bots::get(&local, "b2").await.is_none(), "本機不動");
+
+        teams::set_credentials(&h, &rs, &sec, Some("b2"), &creds("app-2")).await.unwrap();
+        assert_eq!(teams_bots::get(&sdb, "b2").await.unwrap().app_id, "app-2");
+        teams::set_credentials(&h, &rs, &sec, None, &creds("app-1")).await.unwrap();
+        assert_eq!(aiterm_intake_core::config::load_global(&sdb).await.teams_app_id, "app-1", "None＝default，走舊端點");
+        assert!(sec.0.lock().is_empty(), "連 server 時不寫本機鑰匙圈");
+
+        teams::bot_rename_enable(&h, &rs, "b2", Some("改名"), Some(false)).await.unwrap();
+        let b = teams_bots::get(&sdb, "b2").await.unwrap();
+        assert_eq!((b.name.as_str(), b.enabled), ("改名", false));
+
+        let list = teams::bots(&h, &rs, &sec).await.unwrap();
+        assert_eq!(list.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(), vec!["default", "b2"], "清單來自 server");
+
+        teams::set_credentials(&h, &rs, &sec, Some("b2"), &creds("0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0")).await.unwrap();
+        let zip = teams::manifest(&h, &rs, Some("b2"), "短", "", "d", None).await.unwrap();
+        assert!(zip.starts_with(b"PK"), "安裝包用 server 上 b2 的 App ID 做");
+        let e = teams::test(&h, &rs, Some("nope")).await.unwrap_err();
+        assert!(e.contains("找不到"), "測試連線轉發給 server：{e}");
+
+        aiterm_intake_core::teams_store::note_unknown(&sdb, "b2", "teams:x", "小明", "hi", 1).await.unwrap();
+        aiterm_intake_core::teams_store::note_unknown(&sdb, "default", "teams:x", "小明", "hi", 1).await.unwrap();
+        assert!(teams::forget_unknown(&h, &rs, "teams:x", Some("b2")).await.unwrap());
+        let left = aiterm_intake_core::teams_store::list_unknown(&sdb).await.unwrap();
+        assert_eq!(left.iter().map(|u| u.bot.as_str()).collect::<Vec<_>>(), vec!["default"], "非 default 帶 bot：只忽略 b2 那筆");
+        assert!(teams::forget_unknown(&h, &rs, "teams:x", None).await.unwrap(), "default 不帶 bot");
+
+        teams::bot_remove(&h, &rs, &sec, "b2").await.unwrap();
+        assert!(teams_bots::get(&sdb, "b2").await.is_none());
+        let e = teams::bot_remove(&h, &rs, &sec, "default").await.unwrap_err();
+        assert!(e.contains("預設"), "default 不可刪（server 的訊息原樣轉回）：{e}");
+    }
+
+    /// 寫入類由 server 權限把關：成員新增 Bot 被擋，server 上沒有東西。
+    #[tokio::test]
+    async fn a_member_cannot_add_a_teams_bot_through_the_forwarded_command() {
+        let srv = TestServer::start().await;
+        let (app, _local, rs) = connected(&srv, Role::Member).await;
+        assert!(super::super::teams::bot_add(&app.handle().clone(), &rs, "b2", "二").await.is_err());
+        assert!(aiterm_intake_core::teams_bots::get(&srv.state().pools.intake, "b2").await.is_none());
+    }
 }

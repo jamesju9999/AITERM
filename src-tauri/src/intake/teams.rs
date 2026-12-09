@@ -26,6 +26,14 @@ fn keyring<R: Runtime>(app: &AppHandle<R>) -> Result<Keyring, String> {
     Ok(Keyring(app.try_state::<Arc<crate::secret::SecretStore>>().ok_or("密鑰庫尚未就緒")?.inner().clone()))
 }
 
+/// 命令用的祕密庫：鑰匙圈還沒就緒時退成「讀不到、寫入報錯」（與寄信路徑同樣的說法）。
+pub fn secrets<R: Runtime>(app: &AppHandle<R>) -> Arc<dyn aiterm_intake_core::host::Secrets> {
+    match keyring(app) {
+        Ok(k) => Arc::new(k),
+        Err(_) => Arc::new(NoSecrets),
+    }
+}
+
 /// 鑰匙圈裡的 client secret（空白視為沒有）。
 pub fn secret<R: Runtime>(app: &AppHandle<R>) -> Option<String> {
     app.try_state::<Arc<crate::secret::SecretStore>>()?.get(TEAMS_SECRET_ID).ok().flatten().filter(|s| !s.trim().is_empty())
@@ -107,18 +115,133 @@ pub async fn status<R: Runtime>(app: &AppHandle<R>) -> TeamsStatus {
     teams_server::status(&g, secret(app).is_some(), listening, stats)
 }
 
-pub async fn set_credentials<R: Runtime>(app: &AppHandle<R>, c: &Credentials) -> Result<(), String> {
-    let db = app.try_state::<super::IntakeDb>().ok_or("intake 未就緒")?;
-    teams_server::set_credentials(&db.pool, &keyring(app)?, c).await?;
+/// 命令參數的 Bot：None／空白＝default。
+pub fn bot_id(bot: Option<&str>) -> &str {
+    bot.map(str::trim).filter(|b| !b.is_empty()).unwrap_or(aiterm_intake_core::teams_bots::DEFAULT_BOT)
+}
+
+/// 連 server 時要不要帶 `bot`：只有非 default 才帶。default 走與舊版完全相同的請求，
+/// 舊 server（不認得 `?bot=` 與 `/v1/teams/bots/*`）照常可用；非 default 的 Bot 只會出現在支援多 Bot 的 server。
+pub fn remote_bot(bot: Option<&str>) -> Option<&str> {
+    Some(bot_id(bot)).filter(|b| *b != aiterm_intake_core::teams_bots::DEFAULT_BOT)
+}
+
+fn remote<T>(rs: &super::remote::RemoteState, r: Result<T, aiterm_intake_client::ClientError>) -> Result<T, String> {
+    r.map_err(|e| super::remote::fail(rs, e))
+}
+
+fn db<R: Runtime>(app: &AppHandle<R>) -> Result<sqlx::SqlitePool, String> {
+    Ok(app.try_state::<super::IntakeDb>().ok_or("intake 未就緒")?.pool.clone())
+}
+
+/// Bot 清單與各自的狀態。連 server 時是 server 的清單。
+pub async fn bots<R: Runtime>(app: &AppHandle<R>, rs: &super::remote::RemoteState, secrets: &dyn aiterm_intake_core::host::Secrets) -> Result<Vec<teams_server::BotStatus>, String> {
+    if let Some(api) = rs.active() {
+        return remote(rs, api.teams_bots().await);
+    }
+    let pool = db(app)?;
+    let g = super::config::load_global(&pool).await;
+    let configs: Vec<super::config::Config> = super::all_configs(app, &pool).await.into_iter().map(|(_, _, c)| c).collect();
+    let cfgs: Vec<&super::config::Config> = configs.iter().collect();
+    let server = app.try_state::<Arc<LineServer>>();
+    let on = server.as_ref().is_some_and(|s| s.teams_listening());
+    let stats = server.map(|s| s.teams_stats.snapshot()).unwrap_or_default();
+    Ok(aiterm_intake_core::teams_bots::list(&pool).await.iter().map(|b| teams_server::bot_status(b, &g, aiterm_intake_core::teams_bots::secret_of(secrets, &b.id).is_some(), on && teams_server::wanted(std::slice::from_ref(b), &cfgs), stats.clone())).collect())
+}
+
+pub async fn bot_add<R: Runtime>(app: &AppHandle<R>, rs: &super::remote::RemoteState, id: &str, name: &str) -> Result<(), String> {
+    if let Some(api) = rs.active() {
+        return remote(rs, api.teams_bot_add(id, name).await);
+    }
+    aiterm_intake_core::teams_bots::add(&db(app)?, id, name).await?;
     super::line_server::restart(app).await;
     Ok(())
 }
 
-pub async fn clear_credentials<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
-    let db = app.try_state::<super::IntakeDb>().ok_or("intake 未就緒")?;
-    teams_server::clear_credentials(&db.pool, &keyring(app)?).await?;
+pub async fn bot_rename_enable<R: Runtime>(app: &AppHandle<R>, rs: &super::remote::RemoteState, id: &str, name: Option<&str>, enabled: Option<bool>) -> Result<(), String> {
+    if let Some(api) = rs.active() {
+        return remote(rs, api.teams_bot_rename_enable(id, name, enabled).await);
+    }
+    let pool = db(app)?;
+    if aiterm_intake_core::teams_bots::get(&pool, id).await.is_none() {
+        return Err(format!("找不到 Bot：{id}"));
+    }
+    if let Some(n) = name {
+        aiterm_intake_core::teams_bots::rename(&pool, id, n).await?;
+    }
+    if let Some(on) = enabled {
+        aiterm_intake_core::teams_bots::set_enabled(&pool, id, on).await?;
+    }
     super::line_server::restart(app).await;
     Ok(())
+}
+
+pub async fn bot_remove<R: Runtime>(app: &AppHandle<R>, rs: &super::remote::RemoteState, secrets: &dyn aiterm_intake_core::host::Secrets, id: &str) -> Result<(), String> {
+    if let Some(api) = rs.active() {
+        return remote(rs, api.teams_bot_remove(id).await);
+    }
+    let pool = db(app)?;
+    let using: Vec<String> = super::all_configs(app, &pool).await.into_iter().filter(|(_, _, c)| c.teams_enabled && aiterm_intake_core::teams_bots::bot_of(c) == id).map(|(_, n, _)| n).collect();
+    aiterm_intake_core::teams_bots::remove(&pool, id, &using).await?;
+    // 連它的 client secret 一起刪：同名 Bot 之後再建，不會撿到舊 secret。
+    let _ = secrets.delete(&aiterm_intake_core::teams_bots::secret_id(id));
+    super::line_server::restart(app).await;
+    Ok(())
+}
+
+/// 存憑證。default（含沒給 bot）連 server 時走舊端點，舊版 server 也能用；非 default 走 Bot 端點。
+pub async fn set_credentials<R: Runtime>(app: &AppHandle<R>, rs: &super::remote::RemoteState, secrets: &dyn aiterm_intake_core::host::Secrets, bot: Option<&str>, c: &Credentials) -> Result<(), String> {
+    if let Some(api) = rs.active() {
+        return remote(rs, match remote_bot(bot) {
+            Some(b) => api.teams_bot_set_credentials(b, c).await,
+            None => api.teams_set_credentials(c).await,
+        });
+    }
+    aiterm_intake_core::teams_bots::set_credentials(&db(app)?, secrets, bot_id(bot), c).await?;
+    super::line_server::restart(app).await;
+    Ok(())
+}
+
+pub async fn clear_credentials<R: Runtime>(app: &AppHandle<R>, rs: &super::remote::RemoteState, secrets: &dyn aiterm_intake_core::host::Secrets, bot: Option<&str>) -> Result<(), String> {
+    if let Some(api) = rs.active() {
+        return remote(rs, match remote_bot(bot) {
+            Some(b) => api.teams_bot_clear_credentials(b).await,
+            None => api.teams_clear_credentials().await,
+        });
+    }
+    aiterm_intake_core::teams_bots::clear_credentials(&db(app)?, secrets, bot_id(bot)).await?;
+    super::line_server::restart(app).await;
+    Ok(())
+}
+
+pub async fn test<R: Runtime>(app: &AppHandle<R>, rs: &super::remote::RemoteState, bot: Option<&str>) -> Result<TestResult, String> {
+    if let Some(api) = rs.active() {
+        return remote(rs, match remote_bot(bot) {
+            Some(b) => api.teams_bot_test(b).await,
+            None => api.teams_test().await,
+        });
+    }
+    Ok(test_credentials(app, bot).await)
+}
+
+/// 忽略一個未知寄件者（連帶清掉它被暫存的訊息）。連 server 時只有非 default 才帶 `bot`。
+pub async fn forget_unknown<R: Runtime>(app: &AppHandle<R>, rs: &super::remote::RemoteState, address: &str, bot: Option<&str>) -> Result<bool, String> {
+    if let Some(api) = rs.active() {
+        return remote(rs, api.teams_forget_unknown(address, remote_bot(bot)).await);
+    }
+    aiterm_intake_core::teams_store::forget_unknown(&db(app)?, bot_id(bot), &address.trim().to_lowercase()).await.map_err(|e| e.to_string())
+}
+
+pub async fn manifest<R: Runtime>(app: &AppHandle<R>, rs: &super::remote::RemoteState, bot: Option<&str>, name_short: &str, name_full: &str, description: &str, icon: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    if let Some(api) = rs.active() {
+        return remote(rs, match remote_bot(bot) {
+            Some(b) => api.teams_bot_manifest(b, name_short, name_full, description, icon).await,
+            None => api.teams_manifest(name_short, name_full, description, icon).await,
+        });
+    }
+    let id = bot_id(bot);
+    let b = aiterm_intake_core::teams_bots::get(&db(app)?, id).await.ok_or_else(|| format!("找不到 Bot：{id}"))?;
+    aiterm_intake_core::teams_manifest::build_package(&b.app_id, name_short, name_full, description, icon)
 }
 
 /// 測試某個 Bot 的憑證；`bot` 為 None＝default。
@@ -238,5 +361,164 @@ mod tests {
         assert!(e.contains("尚未設定"), "{e}");
         assert!(ms.received_requests().await.unwrap().is_empty());
         assert_eq!(store::get_item(&pool, "t1").await.unwrap().unwrap().status, store::DRAFT);
+    }
+}
+
+/// 桌面多 Bot 命令的本機路徑測試（連 server 的轉發測試在 `remote.rs`，用真的 TestServer）。
+#[cfg(test)]
+pub(crate) mod bot_tests {
+    use super::*;
+    use crate::intake::remote::RemoteState;
+    use aiterm_intake_core::host::Secrets as _;
+    use aiterm_intake_core::teams_bots;
+
+    /// 以鍵名區分的記憶體祕密庫（像真的鑰匙圈：每個 Bot 一把）。
+    #[derive(Default)]
+    pub(crate) struct MemSecrets(pub parking_lot::Mutex<std::collections::HashMap<String, String>>);
+    impl aiterm_intake_core::host::Secrets for MemSecrets {
+        fn get(&self, id: &str) -> Option<String> {
+            self.0.lock().get(id).cloned()
+        }
+        fn set(&self, id: &str, v: &str) -> Result<(), String> {
+            self.0.lock().insert(id.into(), v.into());
+            Ok(())
+        }
+        fn delete(&self, id: &str) -> Result<(), String> {
+            self.0.lock().remove(id);
+            Ok(())
+        }
+    }
+
+    pub(crate) fn creds(app_id: &str) -> Credentials {
+        Credentials { app_id: app_id.into(), tenant_id: "tid".into(), secret: "sec".into(), public_url: String::new() }
+    }
+
+    async fn setup() -> (tauri::App<tauri::test::MockRuntime>, sqlx::SqlitePool, Arc<LineServer>, u16) {
+        let app = tauri::test::mock_app();
+        let h = app.handle().clone();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        crate::intake::store::init_schema(&pool).await.unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut g = crate::intake::config::load_global(&pool).await;
+        g.line_port = port;
+        crate::intake::config::save_global(&pool, &g).await.unwrap();
+        h.manage(crate::intake::IntakeDb { pool: pool.clone() });
+        h.manage(Arc::new(LineServer::default()));
+        let server = h.state::<Arc<LineServer>>().inner().clone();
+        (app, pool, server, port)
+    }
+
+    async fn use_bot(pool: &sqlx::SqlitePool, project: &str, bot: &str) {
+        crate::intake::config::save(pool, project, &crate::intake::config::Config { teams_enabled: true, teams_bot: bot.into(), ..Default::default() }).await.unwrap();
+    }
+
+    /// 新增 Bot、存憑證、專案接上它：本機監聽依序從「不開」變成「開」；每一步都會重載。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn adding_a_bot_saving_its_credentials_and_picking_it_in_a_project_turns_the_listener_on() {
+        let (app, pool, server, _port) = setup().await;
+        let (h, rs, sec) = (app.handle().clone(), RemoteState::default(), MemSecrets::default());
+        use_bot(&pool, "", "b2").await; // 專案先選了 b2（還不存在也不會讓監聽開）
+        bot_add(&h, &rs, "b2", "第二個").await.unwrap();
+        assert!(!server.teams_listening(), "Bot 還沒有 App ID：不開");
+        set_credentials(&h, &rs, &sec, Some("b2"), &creds("app-2")).await.unwrap();
+        assert!(server.teams_listening(), "存完憑證就重載，專案接的 b2 有 App ID 了");
+        assert_eq!(sec.get(&teams_bots::secret_id("b2")).as_deref(), Some("sec"), "secret 寫在 b2 自己的鍵");
+        assert_eq!(sec.get(&teams_bots::secret_id("default")), None, "不動到 default 的鍵");
+
+        bot_rename_enable(&h, &rs, "b2", None, Some(false)).await.unwrap();
+        assert!(!server.teams_listening(), "停用 Bot 就重載、不再為它開");
+        bot_rename_enable(&h, &rs, "b2", Some("改名"), Some(true)).await.unwrap();
+        assert!(server.teams_listening());
+        assert_eq!(teams_bots::get(&pool, "b2").await.unwrap().name, "改名");
+
+        clear_credentials(&h, &rs, &sec, Some("b2")).await.unwrap();
+        assert!(!server.teams_listening(), "清掉憑證（App ID 空）就不開");
+        assert_eq!(sec.get(&teams_bots::secret_id("b2")), None);
+        server.stop();
+    }
+
+    /// bot 沒給、空白、"default" 三種寫法都等同 default（既有前端呼叫不帶 bot 仍可用）。
+    #[tokio::test]
+    async fn a_missing_or_blank_bot_means_default() {
+        let (app, pool, _server, _p) = setup().await;
+        let (h, rs, sec) = (app.handle().clone(), RemoteState::default(), MemSecrets::default());
+        for (i, bot) in [None, Some(""), Some("  "), Some("default")].into_iter().enumerate() {
+            let id = format!("app-{i}");
+            set_credentials(&h, &rs, &sec, bot, &creds(&id)).await.unwrap();
+            assert_eq!(crate::intake::config::load_global(&pool).await.teams_app_id, id, "{bot:?}");
+            assert_eq!(sec.get(&teams_bots::secret_id("default")).as_deref(), Some("sec"));
+        }
+        clear_credentials(&h, &rs, &sec, None).await.unwrap();
+        assert_eq!(crate::intake::config::load_global(&pool).await.teams_app_id, "");
+        assert_eq!(sec.get(&teams_bots::secret_id("default")), None);
+        assert_eq!((bot_id(None), bot_id(Some(" ")), bot_id(Some("b2"))), ("default", "default", "b2"));
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_app_id_is_refused_and_nothing_is_written() {
+        let (app, pool, _server, _p) = setup().await;
+        let (h, rs, sec) = (app.handle().clone(), RemoteState::default(), MemSecrets::default());
+        set_credentials(&h, &rs, &sec, None, &creds("app-1")).await.unwrap();
+        bot_add(&h, &rs, "b2", "二").await.unwrap();
+        let e = set_credentials(&h, &rs, &sec, Some("b2"), &creds("APP-1")).await.unwrap_err();
+        assert!(e.contains("已被") && e.contains("預設"), "{e}");
+        assert_eq!(teams_bots::get(&pool, "b2").await.unwrap().app_id, "");
+        assert_eq!(sec.get(&teams_bots::secret_id("b2")), None, "被拒就不能先把 secret 寫進去");
+    }
+
+    /// 使用中的 Bot 不可刪（列出專案名）；default 不可刪；沒人用了才刪，並連它的 secret 一起清掉。
+    #[tokio::test]
+    async fn a_bot_in_use_cannot_be_removed_and_default_never_can() {
+        let (app, pool, _server, _p) = setup().await;
+        let (h, rs, sec) = (app.handle().clone(), RemoteState::default(), MemSecrets::default());
+        bot_add(&h, &rs, "b2", "二").await.unwrap();
+        set_credentials(&h, &rs, &sec, Some("b2"), &creds("app-2")).await.unwrap();
+        use_bot(&pool, "", "b2").await;
+        let e = bot_remove(&h, &rs, &sec, "b2").await.unwrap_err();
+        assert!(e.contains("未歸屬"), "要列出使用中的專案名：{e}");
+        assert!(teams_bots::get(&pool, "b2").await.is_some());
+        assert!(sec.get(&teams_bots::secret_id("b2")).is_some(), "被拒不能動到 secret");
+
+        let e = bot_remove(&h, &rs, &sec, "default").await.unwrap_err();
+        assert!(e.contains("預設"), "{e}");
+
+        use_bot(&pool, "", "").await; // 專案改回 default
+        bot_remove(&h, &rs, &sec, "b2").await.unwrap();
+        assert!(teams_bots::get(&pool, "b2").await.is_none());
+        assert_eq!(sec.get(&teams_bots::secret_id("b2")), None, "同名 Bot 之後再建不會撿到舊 secret");
+    }
+
+    #[tokio::test]
+    async fn unknown_senders_are_forgotten_per_bot_and_the_status_list_has_every_bot() {
+        let (app, pool, _server, _p) = setup().await;
+        let (h, rs, sec) = (app.handle().clone(), RemoteState::default(), MemSecrets::default());
+        bot_add(&h, &rs, "b2", "二").await.unwrap();
+        for bot in ["default", "b2"] {
+            aiterm_intake_core::teams_store::note_unknown(&pool, bot, "teams:x", "小明", "hi", 1).await.unwrap();
+        }
+        assert!(forget_unknown(&h, &rs, "TEAMS:X", Some("b2")).await.unwrap());
+        let left = aiterm_intake_core::teams_store::list_unknown(&pool).await.unwrap();
+        assert_eq!(left.iter().map(|u| u.bot.as_str()).collect::<Vec<_>>(), vec!["default"], "只忽略 b2 那一筆");
+        assert!(forget_unknown(&h, &rs, "teams:x", None).await.unwrap(), "None＝default");
+        set_credentials(&h, &rs, &sec, Some("b2"), &creds("app-2")).await.unwrap();
+        let list = bots(&h, &rs, &sec).await.unwrap();
+        assert_eq!(list.iter().map(|b| (b.id.as_str(), b.has_secret, b.configured)).collect::<Vec<_>>(), vec![("default", false, false), ("b2", true, true)]);
+    }
+
+    /// 只有非 default 才帶 bot 給 server：default 的請求要與舊版完全相同。
+    #[test]
+    fn only_a_non_default_bot_is_sent_to_the_server() {
+        assert_eq!((remote_bot(None), remote_bot(Some("")), remote_bot(Some("default")), remote_bot(Some("b2"))), (None, None, None, Some("b2")));
+    }
+
+    /// 專案設定的 teams_bot 會經 IPC 的 JSON 來回，沒帶就是空字串（舊前端不帶也能存）。
+    #[test]
+    fn the_project_config_json_carries_teams_bot() {
+        use crate::intake::config::Config;
+        let c: Config = serde_json::from_value(serde_json::json!({ "teams_enabled": true, "teams_bot": "b2" })).unwrap();
+        assert_eq!(c.teams_bot, "b2");
+        assert_eq!(serde_json::to_value(&c).unwrap()["teams_bot"], "b2");
+        let old: Config = serde_json::from_value(serde_json::json!({ "teams_enabled": true })).unwrap();
+        assert_eq!(old.teams_bot, "");
     }
 }

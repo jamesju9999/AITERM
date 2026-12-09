@@ -658,32 +658,59 @@ pub async fn intake_teams_status(app: AppHandle, rs: State<'_, Arc<RemoteState>>
     Ok(super::teams::status(&app).await)
 }
 
-/// 儲存 Teams 憑證：App ID／租戶 ID／公開網址進設定，client secret 進鑰匙圈（`secret` 空字串＝不變）。存完重啟監聽。
+/// Teams Bot 清單與各自的狀態（憑證是否已設定、是否在聽；client secret 不外傳）。
 #[tauri::command]
-pub async fn intake_teams_set_credentials(app: AppHandle, app_id: String, tenant_id: String, secret: String, public_url: String, rs: State<'_, Arc<RemoteState>>) -> Result<(), String> {
+pub async fn intake_teams_bots(app: AppHandle, rs: State<'_, Arc<RemoteState>>) -> Result<Vec<aiterm_intake_core::teams_server::BotStatus>, String> {
+    super::teams::bots(&app, &rs, &*super::teams::secrets(&app)).await
+}
+
+#[tauri::command]
+pub async fn intake_teams_bot_add(app: AppHandle, id: String, name: String, rs: State<'_, Arc<RemoteState>>) -> Result<(), String> {
+    super::teams::bot_add(&app, &rs, &id, &name).await?;
+    changed(&app);
+    Ok(())
+}
+
+/// 改名與（或）啟用／停用；沒給的欄位不變。
+#[tauri::command]
+pub async fn intake_teams_bot_rename_enable(app: AppHandle, id: String, name: Option<String>, enabled: Option<bool>, rs: State<'_, Arc<RemoteState>>) -> Result<(), String> {
+    super::teams::bot_rename_enable(&app, &rs, &id, name.as_deref(), enabled).await?;
+    changed(&app);
+    Ok(())
+}
+
+/// 刪除 Bot：default 不可刪；仍有專案接著就拒絕並列出專案名稱。
+#[tauri::command]
+pub async fn intake_teams_bot_remove(app: AppHandle, id: String, rs: State<'_, Arc<RemoteState>>) -> Result<(), String> {
+    super::teams::bot_remove(&app, &rs, &*super::teams::secrets(&app), &id).await?;
+    changed(&app);
+    Ok(())
+}
+
+/// 儲存 Teams 憑證：App ID／租戶 ID／公開網址進設定，client secret 進鑰匙圈（`secret` 空字串＝不變）。存完重啟監聽。
+/// `bot` 沒給或空字串＝default（舊呼叫端相容）。
+#[tauri::command]
+pub async fn intake_teams_set_credentials(app: AppHandle, bot: Option<String>, app_id: String, tenant_id: String, secret: String, public_url: String, rs: State<'_, Arc<RemoteState>>) -> Result<(), String> {
     let c = aiterm_intake_core::teams_server::Credentials { app_id, tenant_id, secret, public_url };
-    remote_or!(rs, api => api.teams_set_credentials(&c));
-    super::teams::set_credentials(&app, &c).await?;
+    super::teams::set_credentials(&app, &rs, &*super::teams::secrets(&app), bot.as_deref(), &c).await?;
     changed(&app);
     Ok(())
 }
 
 #[tauri::command]
-pub async fn intake_teams_clear_credentials(app: AppHandle, rs: State<'_, Arc<RemoteState>>) -> Result<(), String> {
-    remote_or!(rs, api => api.teams_clear_credentials());
-    super::teams::clear_credentials(&app).await?;
+pub async fn intake_teams_clear_credentials(app: AppHandle, bot: Option<String>, rs: State<'_, Arc<RemoteState>>) -> Result<(), String> {
+    super::teams::clear_credentials(&app, &rs, &*super::teams::secrets(&app), bot.as_deref()).await?;
     changed(&app);
     Ok(())
 }
 
 /// 用 client credentials 取一次 token（不送訊息）。
 #[tauri::command]
-pub async fn intake_teams_test(app: AppHandle, rs: State<'_, Arc<RemoteState>>) -> Result<aiterm_intake_core::teams_server::TestResult, String> {
-    remote_or!(rs, api => api.teams_test());
-    Ok(super::teams::test_credentials(&app, None).await)
+pub async fn intake_teams_test(app: AppHandle, bot: Option<String>, rs: State<'_, Arc<RemoteState>>) -> Result<aiterm_intake_core::teams_server::TestResult, String> {
+    super::teams::test(&app, &rs, bot.as_deref()).await
 }
 
-/// 最近傳訊、但還沒加入白名單的 Teams 使用者（加入白名單走既有的白名單命令，位址 `teams:<id>`）。
+/// 最近傳訊、但還沒加入白名單的 Teams 使用者（每筆帶 `bot`；加入白名單走既有的白名單命令，位址 `teams:<id>`）。
 #[tauri::command]
 pub async fn intake_teams_unknown(db: State<'_, IntakeDb>, rs: State<'_, Arc<RemoteState>>) -> Result<Vec<aiterm_intake_core::teams_store::TeamsUnknown>, String> {
     remote_or!(rs, api => api.teams_unknown());
@@ -756,19 +783,16 @@ pub async fn intake_held_clear(db: State<'_, IntakeDb>, address: Option<String>,
 }
 
 #[tauri::command]
-pub async fn intake_teams_forget_unknown(app: AppHandle, db: State<'_, IntakeDb>, address: String, rs: State<'_, Arc<RemoteState>>) -> Result<bool, String> {
-    remote_or!(rs, api => api.teams_forget_unknown(&address, None));
-    let r = aiterm_intake_core::teams_store::forget_unknown(&db.pool, "default", &address.trim().to_lowercase()).await.map_err(e)?;
+pub async fn intake_teams_forget_unknown(app: AppHandle, address: String, bot: Option<String>, rs: State<'_, Arc<RemoteState>>) -> Result<bool, String> {
+    let r = super::teams::forget_unknown(&app, &rs, &address, bot.as_deref()).await?;
     changed(&app);
     Ok(r)
 }
 
-/// Teams 應用程式安裝包（zip 位元組；前端用存檔對話框存檔）。
+/// Teams 應用程式安裝包（zip 位元組；前端用存檔對話框存檔）。`bot` 沒給＝default。
 #[tauri::command]
-pub async fn intake_teams_manifest(db: State<'_, IntakeDb>, name_short: String, name_full: String, description: String, icon: Option<Vec<u8>>, rs: State<'_, Arc<RemoteState>>) -> Result<Vec<u8>, String> {
-    remote_or!(rs, api => api.teams_manifest(&name_short, &name_full, &description, icon.as_deref()));
-    let g = config::load_global(&db.pool).await;
-    aiterm_intake_core::teams_manifest::build_package(&g.teams_app_id, &name_short, &name_full, &description, icon.as_deref())
+pub async fn intake_teams_manifest(app: AppHandle, bot: Option<String>, name_short: String, name_full: String, description: String, icon: Option<Vec<u8>>, rs: State<'_, Arc<RemoteState>>) -> Result<Vec<u8>, String> {
+    super::teams::manifest(&app, &rs, bot.as_deref(), &name_short, &name_full, &description, icon.as_deref()).await
 }
 
 // ───────── Teams 頻道 → 知識庫定期同步（核心：aiterm_intake_core::teams_sync）─────────
