@@ -626,6 +626,33 @@ mod tests {
         assert!(cfg_path(&ctx).is_some(), "內部一律附掛");
     }
 
+    #[tokio::test]
+    async fn a_database_and_third_party_servers_attach_together_without_overriding_each_other() {
+        let (st, _dir) = state().await;
+        crate::dbmcp::start(&st).expect("測試用 MCP 端點");
+        let conn = aiterm_intake_core::board_store::upsert_db_conn(
+            &st.pools.intake,
+            aiterm_intake_core::board_store::NewDbConn { name: "d", db_type: "sqlite", host: ":memory:", port: 0, database: "", username: "", default_schema: None, created_by: "test" },
+        )
+        .await
+        .unwrap();
+        let mut d = def("gh", Transport::Http);
+        d.tools = ToolsPolicy { mode: ToolsMode::Deny, names: vec!["push".into()] };
+        add(&st, d, None).await;
+        let mut c = cfg(&["gh"], false);
+        c.db_conns = vec![conn.id.clone()];
+        let ctx = SkillCtx::for_intake(&st, &item("internal"), &c).await;
+        assert!(ctx.has_db, "資料庫技能要在");
+        let a = ctx.attach();
+        assert_eq!(a.mcp_configs.len(), 2, "資料庫與第三方兩份設定都要在：{:?}", a.mcp_configs);
+        assert!(a.mcp_configs.iter().any(|p| p.ends_with("db-mcp.json")) && a.mcp_configs.iter().any(|p| p.ends_with("mcp-3p.json")));
+        assert!(a.allow.contains(&format!("mcp__{}", crate::dbmcp::SERVER_NAME)), "資料庫的 allow 還在：{:?}", a.allow);
+        assert!(a.allow.contains(&format!("mcp__{}", crate::dbmcp::ASK_SERVER_NAME)) == ctx.has_ask);
+        assert!(a.allow.contains(&"mcp__gh".to_string()), "第三方的 allow 也在：{:?}", a.allow);
+        assert_eq!(a.disallow, vec!["mcp__gh__push".to_string()]);
+        assert!(!a.env.is_empty(), "資料庫的逾時環境變數還在");
+    }
+
     #[test]
     fn selection_for_follows_the_asker_level() {
         let c = cfg(&["a", "b"], false);
