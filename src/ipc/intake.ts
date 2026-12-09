@@ -101,6 +101,12 @@ export interface IntakeConfig {
   db_conns?: string[];
   /** 這些連線的權限；外部提問者的題目不管設什麼都是 read。 */
   db_mode?: "read" | "approve" | "write";
+  /** 問題處理時 Claude 可以呼叫的第三方 MCP 伺服器（伺服器清單裡的 id）。空＝不附掛。 */
+  mcp_servers?: string[];
+  /** 外部提問者的題目也附掛這些伺服器（預設關；只對 server 生效）。 */
+  mcp_external?: boolean;
+  /** 桌面版 aiterm-tools 開放的類別（database／knowledge／coordination／computer／canvas）；空＝預設資料庫＋知識庫。 */
+  mcp_tools_scope?: string[];
   telegram_enabled: boolean;
   line_enabled: boolean;
   /** LINE webhook 的本機埠號（所有專案共用）。 */
@@ -727,3 +733,35 @@ export const intakeServerAiLoginComplete = (provider: string, codeAndState: stri
 /** ChatGPT／Gemini 訂閱：開瀏覽器授權，由本機回呼完成；等到使用者在瀏覽器完成（最久 2 分鐘）才回傳。 */
 export const intakeServerAiLoginBrowser = (provider: string) => invoke<void>("intake_server_ai_login_browser", { provider });
 export const intakeServerAiLogout = () => invoke<void>("intake_server_ai_logout");
+
+/** 問題處理可附掛的第三方 MCP 伺服器。清單不含任何祕密值：只回哪些鍵「已設定」。 */
+export type IntakeMcpTransport = "stdio" | "http" | "sse";
+export interface IntakeMcpToolLimit {
+  mode: "all" | "allow" | "deny";
+  names: string[];
+}
+export interface IntakeMcpServerDef {
+  id: string;
+  name: string;
+  enabled: boolean;
+  transport: IntakeMcpTransport;
+  command: string;
+  args: string[];
+  env_keys: string[];
+  url: string;
+  header_keys: string[];
+  tools: IntakeMcpToolLimit;
+}
+export interface IntakeMcpServer extends IntakeMcpServerDef {
+  env_set: Record<string, boolean>;
+  header_set: Record<string, boolean>;
+}
+/** 連 server 時是 server 的清單；本機模式是「設定 → MCP 伺服器」那份。 */
+export const intakeMcpServers = () => invoke<IntakeMcpServer[]>("intake_mcp_servers");
+/** 只在連 server 時可用（管理員）；本機模式會回錯。 */
+export const intakeMcpServerUpsert = (def: IntakeMcpServerDef, create: boolean) => invoke<IntakeMcpServer>("intake_mcp_server_upsert", { def, create });
+/** 會一併從所有專案的勾選移除：呼叫前要先讓使用者確認。 */
+export const intakeMcpServerRemove = (id: string) => invoke<void>("intake_mcp_server_remove", { id });
+/** 設定 env／標頭祕密；空字串＝清除該鍵。祕密只往 server 送，不會回傳。 */
+export const intakeMcpServerSecrets = (id: string, env: Record<string, string>, header: Record<string, string>) =>
+  invoke<IntakeMcpServer>("intake_mcp_server_secrets", { id, env, header });

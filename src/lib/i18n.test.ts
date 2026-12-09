@@ -56,3 +56,17 @@ describe("MCP 工具權限字串", () => {
   });
 });
 
+
+describe("問題處理 MCP 伺服器字串", () => {
+  const strings = (loc: "zh-TW" | "en") => Object.entries(localeSources[loc]).filter(([k]) => k.startsWith("intake_mcp_"));
+  it("zh-TW 與 en 的 intake_mcp_ 鍵一模一樣、且英文不是中文", () => {
+    const zh = strings("zh-TW");
+    const en = strings("en");
+    expect(zh.length).toBeGreaterThan(30);
+    expect(en.map(([k]) => k).sort()).toEqual(zh.map(([k]) => k).sort());
+    for (const [k, v] of en) {
+      const text = typeof v === "function" ? (v as (s: string) => string)("x") : String(v);
+      expect(/[一-鿿]/.test(text), `${k} 的英文含中文`).toBe(false);
+    }
+  });
+});

@@ -97,6 +97,10 @@ vi.mock("../../ipc/intake", async (orig) => ({
   intakeServerTelegramStatus: vi.fn(() => Promise.resolve({ settings: { owner_chat_id: "" }, has_token: false, listening: false, error: null })),
   intakeServerTelegramApply: vi.fn(() => Promise.resolve()),
   intakeRemoteDisconnect: vi.fn(() => Promise.resolve()),
+  intakeMcpServers: vi.fn(() => Promise.resolve([])),
+  intakeMcpServerUpsert: vi.fn(() => Promise.resolve({})),
+  intakeMcpServerRemove: vi.fn(() => Promise.resolve()),
+  intakeMcpServerSecrets: vi.fn(() => Promise.resolve({})),
 }));
 import * as ipc from "../../ipc/intake";
 import { mailListAccounts } from "../../ipc/mail";
@@ -141,6 +145,7 @@ beforeEach(() => {
   vi.mocked(ipc.intakeProjects).mockResolvedValue({ projects: [P1, P2], unassigned: 0, legacy_settings: false });
   // clearAllMocks 不會清掉 mockResolvedValue 設過的實作，上一個測試的附圖會漏進來。
   vi.mocked(ipc.intakeAttachments).mockResolvedValue([]);
+  vi.mocked(ipc.intakeMcpServers).mockResolvedValue([]);
   // 同理：上一個測試設成「已連線」的狀態不能漏進來。
   vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue({ connected: false, online: false, addr: "", name: "", role: null, error: null });
   vi.mocked(ipc.intakeServerAiStatus).mockResolvedValue({ settings: { provider: "", model: "", base_url: "" }, configured: false });
@@ -1892,6 +1897,130 @@ describe("IntakeView", () => {
           return JSON.stringify(x.db_conns) === JSON.stringify(["c1", "c2"]) && x.db_mode === "approve";
         })).toBe(true),
       );
+    });
+
+    describe("MCP servers in project settings", () => {
+      const mcp = (id: string, name: string, over: Partial<ipc.IntakeMcpServer> = {}): ipc.IntakeMcpServer => ({
+        id, name, enabled: true, transport: "http", command: "", args: [], env_keys: [], url: "https://x/mcp", header_keys: [], tools: { mode: "all", names: [] }, env_set: {}, header_set: {}, ...over,
+      });
+      const lastSaved = () => vi.mocked(ipc.intakeSetConfig).mock.calls.at(-1)![1] as ipc.IntakeConfig;
+      const save = () => fireEvent.click(screen.getByRole("button", { name: t.intake_set_save }));
+
+      it("the admin card shows only when connected as admin", async () => {
+        vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
+        vi.mocked(ipc.intakeMcpServers).mockResolvedValue([mcp("gh", "GitHub 工具")]);
+        await openSettings();
+        expect(await screen.findByRole("button", { name: t.intake_mcp_add })).toBeTruthy();
+        cleanup();
+        vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("member"));
+        await openSettings();
+        await screen.findByLabelText(t.intake_auto_process);
+        expect(screen.queryByRole("button", { name: t.intake_mcp_add })).toBeNull();
+        cleanup();
+        vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue({ connected: false, online: false, addr: "", name: "", role: null, error: null });
+        await openSettings();
+        expect(screen.queryByRole("button", { name: t.intake_mcp_add })).toBeNull();
+      });
+
+      it("ticking servers writes mcp_servers and shows the risk note only once something is ticked", async () => {
+        vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
+        vi.mocked(ipc.intakeMcpServers).mockResolvedValue([mcp("gh", "GitHub 工具"), mcp("web", "網頁抓取")]);
+        await openSettings();
+        fireEvent.click(await screen.findByLabelText(t.intake_auto_process));
+        expect(screen.queryByText(t.intake_mcp_risk)).toBeNull();
+        fireEvent.click(await screen.findByRole("checkbox", { name: /GitHub 工具/ }));
+        fireEvent.click(screen.getByRole("checkbox", { name: /網頁抓取/ }));
+        expect(screen.getByText(t.intake_mcp_risk)).toBeTruthy();
+        fireEvent.click(screen.getByRole("checkbox", { name: /GitHub 工具/ }));
+        save();
+        await waitFor(() => expect(vi.mocked(ipc.intakeSetConfig)).toHaveBeenCalled());
+        expect(lastSaved().mcp_servers).toEqual(["web"]);
+      });
+
+      it("a disabled server is greyed and marked; it cannot be newly ticked but an already ticked one stays and can be unticked", async () => {
+        vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
+        vi.mocked(ipc.intakeMcpServers).mockResolvedValue([mcp("off", "停用的", { enabled: false }), mcp("old", "舊的", { enabled: false })]);
+        vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ auto_process: true, mcp_servers: ["old"] }));
+        render(<LocaleProvider><MemoryRouter><IntakeView /></MemoryRouter></LocaleProvider>);
+        fireEvent.click(await screen.findByText(t.intake_settings));
+        const off = (await screen.findByRole("checkbox", { name: /停用的/ })) as HTMLInputElement;
+        const old = screen.getByRole("checkbox", { name: /舊的/ }) as HTMLInputElement;
+        expect(off.disabled).toBe(true);
+        expect(off.checked).toBe(false);
+        expect(old.disabled).toBe(false);
+        expect(old.checked).toBe(true);
+        expect(screen.getAllByText(t.intake_mcp_disabled_chip).length).toBeGreaterThanOrEqual(2);
+        fireEvent.click(old);
+        save();
+        await waitFor(() => expect(vi.mocked(ipc.intakeSetConfig)).toHaveBeenCalled());
+        expect(lastSaved().mcp_servers).toEqual([]);
+      });
+
+      it("the external-askers switch is off by default, warns in red when turned on, and is saved as mcp_external", async () => {
+        vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
+        vi.mocked(ipc.intakeMcpServers).mockResolvedValue([mcp("gh", "GitHub 工具")]);
+        await openSettings();
+        fireEvent.click(await screen.findByLabelText(t.intake_auto_process));
+        const box = (await screen.findByLabelText(t.intake_mcp_external)) as HTMLInputElement;
+        expect(box.checked).toBe(false);
+        expect(screen.queryByText(t.intake_mcp_external_warn)).toBeNull();
+        fireEvent.click(box);
+        expect(screen.getByText(t.intake_mcp_external_warn)).toBeTruthy();
+        save();
+        await waitFor(() => expect(vi.mocked(ipc.intakeSetConfig)).toHaveBeenCalled());
+        expect(lastSaved().mcp_external).toBe(true);
+      });
+
+      it("connected: no aiterm-tools scope checkboxes (that is a desktop-only setting)", async () => {
+        vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
+        await openSettings();
+        fireEvent.click(await screen.findByLabelText(t.intake_auto_process));
+        await screen.findByLabelText(t.intake_mcp_external);
+        expect(screen.queryByLabelText(t.intake_mcp_scope_database)).toBeNull();
+      });
+
+      it("a project save the server refuses (unknown or newly ticked disabled server) shows the server's message", async () => {
+        vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
+        vi.mocked(ipc.intakeSetConfig).mockRejectedValueOnce("mcp 伺服器 gone 已停用，不能新勾選");
+        await openSettings();
+        save();
+        expect((await screen.findByRole("alert")).textContent).toContain("已停用，不能新勾選");
+      });
+
+      it("local mode: points to Settings for managing servers, lists the local ones, and has the five scope boxes with database and knowledge ticked by default", async () => {
+        vi.mocked(ipc.intakeMcpServers).mockResolvedValue([mcp("loc", "本機的")]);
+        await openSettings();
+        expect(await screen.findByText(t.intake_mcp_local_manage)).toBeTruthy();
+        expect(await screen.findByRole("checkbox", { name: /本機的/ })).toBeTruthy();
+        const box = (k: "database" | "knowledge" | "coordination" | "computer" | "canvas") => screen.getByLabelText(t[`intake_mcp_scope_${k}` as const]) as HTMLInputElement;
+        expect([box("database").checked, box("knowledge").checked, box("coordination").checked, box("computer").checked, box("canvas").checked]).toEqual([true, true, false, false, false]);
+        expect(screen.getByText(t.intake_mcp_scope_hint)).toBeTruthy();
+        fireEvent.click(box("computer"));
+        save();
+        await waitFor(() => expect(vi.mocked(ipc.intakeSetConfig)).toHaveBeenCalled());
+        expect(lastSaved().mcp_tools_scope).toEqual(["database", "knowledge", "computer"]);
+      });
+
+      it("local mode: unticking everything is treated as the default again", async () => {
+        await openSettings();
+        const box = async (k: "database" | "knowledge") => (await screen.findByLabelText(t[`intake_mcp_scope_${k}` as const])) as HTMLInputElement;
+        fireEvent.click(await box("database"));
+        fireEvent.click(await box("knowledge"));
+        expect((await box("database")).checked).toBe(true);
+        expect((await box("knowledge")).checked).toBe(true);
+        save();
+        await waitFor(() => expect(vi.mocked(ipc.intakeSetConfig)).toHaveBeenCalled());
+        expect(lastSaved().mcp_tools_scope ?? []).toEqual([]);
+      });
+
+      it("a member sees the picker read-only", async () => {
+        vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("member"));
+        vi.mocked(ipc.intakeMcpServers).mockResolvedValue([mcp("gh", "GitHub 工具")]);
+        vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ auto_process: true }));
+        render(<LocaleProvider><MemoryRouter><IntakeView /></MemoryRouter></LocaleProvider>);
+        fireEvent.click(await screen.findByText(t.intake_settings));
+        expect((await screen.findByRole("checkbox", { name: /GitHub 工具/ })).matches(":disabled")).toBe(true);
+      });
     });
 
     it("an admin can share a local connection to the server from here and it is picked automatically; a member cannot", async () => {

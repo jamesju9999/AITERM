@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
+  intakeMcpServers,
+  type IntakeMcpServer,
   intakeAdoptLegacy,
   intakeCheckFolders,
   intakeApprove,
@@ -87,6 +89,7 @@ import { listServerDbConns, type ServerDbConn } from "../../ipc/serverDb";
 import { ServerDbSharePanel } from "../ServerDbShare";
 import { SenderTransfer } from "./SenderTransfer";
 import { ServerDbConns } from "./ServerDbConns";
+import { McpServersCard } from "./McpServersCard";
 import { useIntakeChanged } from "../../hooks/useIntakeChanged";
 import { useIntakeRemote } from "../../hooks/useIntakeRemote";
 import { useLocale } from "../../contexts/LocaleContext";
@@ -1498,6 +1501,10 @@ function LineChannelsSection({ channels, onChanged, onError }: { channels: Intak
   );
 }
 
+/** 桌面版 aiterm-tools 可開放的類別（順序即儲存順序）；沒有任何勾選時視為預設資料庫＋知識庫。 */
+const MCP_SCOPES = ["database", "knowledge", "coordination", "computer", "canvas"] as const;
+const MCP_SCOPE_DEFAULT: readonly string[] = ["database", "knowledge"];
+
 function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, remote, onError, onProjectsChanged }: { projectId: string; reloadTick: number; projectName: string; legacySettings: boolean; remote: IntakeRemoteStatus; onError: (m: string | null) => void; onProjectsChanged: () => void }) {
   const { t } = useLocale();
   const navigate = useNavigate();
@@ -1520,6 +1527,7 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
   const [systems, setSystems] = useState<SystemConnection[]>([]);
   const [serverSystems, setServerSystems] = useState<ServerSystem[]>([]);
   const [serverDbConns, setServerDbConns] = useState<ServerDbConn[]>([]);
+  const [mcpServers, setMcpServers] = useState<IntakeMcpServer[]>([]);
   const [senders, setSenders] = useState<IntakeSender[]>([]);
   const [dropped, setDropped] = useState<[string, number][]>([]);
   const [heldCounts, setHeldCounts] = useState<Record<string, number>>({});
@@ -1556,6 +1564,7 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
     systemsList().then(setSystems).catch(() => {});
     if (remote.connected) listServerSystems().then(setServerSystems).catch(() => {});
     if (remote.connected) listServerDbConns().then(setServerDbConns).catch(() => {});
+    intakeMcpServers().then(setMcpServers).catch(() => {});
     loadSenders();
   }, [loadSenders, onError, projectId, remote.connected]);
 
@@ -1821,6 +1830,17 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
       {remote.connected && <div className="intake__meta intake__hint">{t.intake_conn_channels_note}</div>}
       {remote.connected && !readOnly && <ServerProjectsCard onError={onError} onChanged={onProjectsChanged} />}
       {remote.connected && !readOnly && <ServerMembersCard onError={onError} />}
+      {remote.connected && !readOnly && (
+        <McpServersCard
+          servers={mcpServers}
+          onSaved={() => intakeMcpServers().then(setMcpServers).catch(() => {})}
+          onRemoved={async (id) => {
+            setMcpServers(await intakeMcpServers().catch(() => mcpServers.filter((x) => x.id !== id)));
+            // server 已把它從各專案的設定拿掉；這裡的草稿也同步，避免下次儲存又寫回去。
+            if (cfg?.mcp_servers?.includes(id)) set("mcp_servers", cfg.mcp_servers.filter((x) => x !== id));
+          }}
+        />
+      )}
       {remote.connected && <ServerAiCard canEdit={!readOnly} onError={onError} />}
       {remote.connected && <ServerRunnerCard canEdit={!readOnly} onError={onError} />}
       {remote.connected && <LocalRefsCard projectId={projectId} onError={onError} />}
@@ -2327,6 +2347,65 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
           </select>
         </label>
         {hint(t.intake_db_hint)}
+      </section>
+      )}
+      {(!remote.connected || cfg.auto_process) && (
+      <section className="intake__card">
+        <h3 className="intake__card-title">{t.intake_mcp_sec}</h3>
+        {!remote.connected && <p className="intake__meta intake__hint">{t.intake_mcp_local_manage}</p>}
+        <fieldset className="intake__dbconns intake__mcp-pick" disabled={readOnly} aria-label={t.intake_mcp_sec}>
+          {mcpServers.length === 0 ? (
+            <p className="intake__meta">{remote.connected ? (remote.role === "admin" ? t.intake_mcp_pick_none_admin : t.intake_mcp_pick_none) : t.intake_mcp_local_manage}</p>
+          ) : (
+            mcpServers.map((m) => {
+              const picked = (cfg.mcp_servers ?? []).includes(m.id);
+              return (
+                <label key={m.id} className={m.enabled ? "intake__check" : "intake__check intake__check--off"}>
+                  <input
+                    type="checkbox"
+                    checked={picked}
+                    // 停用的伺服器：已勾的可以保留或取消，沒勾的不能新勾（server 也會擋）。
+                    disabled={!m.enabled && !picked}
+                    onChange={(e) => {
+                      const cur = cfg.mcp_servers ?? [];
+                      set("mcp_servers", e.target.checked ? [...cur, m.id] : cur.filter((x) => x !== m.id));
+                    }}
+                  />
+                  {m.name}（{m.transport}）
+                  {!m.enabled && <span className="intake__tab-chip">{t.intake_mcp_disabled_chip}</span>}
+                </label>
+              );
+            })
+          )}
+        </fieldset>
+        {(cfg.mcp_servers ?? []).length > 0 && <p className="intake__meta intake__hint">{t.intake_mcp_risk}</p>}
+        <label className="intake__check">
+          <input type="checkbox" disabled={readOnly} checked={cfg.mcp_external ?? false} onChange={(e) => set("mcp_external", e.target.checked)} />
+          {t.intake_mcp_external}
+        </label>
+        {cfg.mcp_external ? <p className="intake__error intake__mcp-warn">{t.intake_mcp_external_warn}</p> : <p className="intake__meta intake__hint">{t.intake_mcp_external_note}</p>}
+        {!remote.connected && (
+          <fieldset className="intake__dbconns intake__mcp-scope" aria-label={t.intake_mcp_scope_title}>
+            <legend>{t.intake_mcp_scope_title}</legend>
+            {MCP_SCOPES.map((k) => {
+              const effective = (cfg.mcp_tools_scope ?? []).length === 0 ? MCP_SCOPE_DEFAULT : cfg.mcp_tools_scope!;
+              return (
+                <label key={k} className="intake__check">
+                  <input
+                    type="checkbox"
+                    checked={effective.includes(k)}
+                    onChange={(e) => {
+                      const next = MCP_SCOPES.filter((x) => (x === k ? e.target.checked : effective.includes(x)));
+                      set("mcp_tools_scope", next);
+                    }}
+                  />
+                  {t[`intake_mcp_scope_${k}` as const]}
+                </label>
+              );
+            })}
+            <p className="intake__meta intake__hint">{t.intake_mcp_scope_hint}</p>
+          </fieldset>
+        )}
       </section>
       )}
       <section className="intake__card">
