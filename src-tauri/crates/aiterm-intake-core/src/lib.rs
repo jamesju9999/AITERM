@@ -7,6 +7,7 @@ pub mod rules;
 pub mod refs;
 pub mod line_text;
 pub mod config;
+pub mod mcp_servers;
 pub mod held;
 pub mod sender_io;
 pub mod queue;

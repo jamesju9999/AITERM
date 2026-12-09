@@ -221,6 +221,12 @@ pub struct Config {
     pub server_route: ServerRoute,
     /// `server_route` 是系統連線時，要用哪個 server 系統（server 上的系統 id）。
     pub server_system_id: String,
+    /// 這個專案選用的第三方 MCP 伺服器 id（`mcp_servers::McpServerDef.id`）。
+    pub mcp_servers: Vec<String>,
+    /// 外部提問者的題目也附掛上面選的伺服器（只對 server 生效；預設關）。
+    pub mcp_external: bool,
+    /// 桌面版 `aiterm-tools` 對問題處理分頁開放的工具類別；空＝預設（資料庫＋知識庫）。
+    pub mcp_tools_scope: Vec<String>,
 }
 
 impl Default for Config {
@@ -281,6 +287,9 @@ impl Default for Config {
             system_id: String::new(),
             server_route: ServerRoute::Direct,
             server_system_id: String::new(),
+            mcp_servers: Vec::new(),
+            mcp_external: false,
+            mcp_tools_scope: Vec::new(),
         }
     }
 }
@@ -347,6 +356,39 @@ pub async fn forget_db_conn(pool: &SqlitePool, conn_id: &str) -> Result<usize, s
         }
     }
     Ok(changed)
+}
+
+/// 第三方 MCP 伺服器被刪除時，把它從所有專案已勾選的清單裡拿掉。回傳改了幾個專案。
+pub async fn forget_mcp_server(pool: &SqlitePool, id: &str) -> Result<usize, sqlx::Error> {
+    let rows: Vec<(String, String)> = sqlx::query_as("SELECT key, value FROM intake_settings WHERE key = 'config' OR key LIKE 'config:%'").fetch_all(pool).await?;
+    let mut changed = 0;
+    for (key, value) in rows {
+        let Ok(mut c) = serde_json::from_str::<Config>(&value) else { continue };
+        let before = c.mcp_servers.len();
+        c.mcp_servers.retain(|x| x != id);
+        if c.mcp_servers.len() != before {
+            store::set_setting(pool, &key, &serde_json::to_string(&c).unwrap_or_default()).await?;
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
+/// `mcp_tools_scope` 認得的工具類別。
+pub const MCP_TOOL_CATEGORIES: [&str; 5] = ["database", "knowledge", "coordination", "computer", "canvas"];
+
+/// 實際生效的 `aiterm-tools` 類別：空（或全部不認得）→ 預設 `["database","knowledge"]`；過濾不認得的類別。
+pub fn effective_tools_scope(cfg: &Config) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for c in &cfg.mcp_tools_scope {
+        if MCP_TOOL_CATEGORIES.contains(&c.as_str()) && !v.contains(c) {
+            v.push(c.clone());
+        }
+    }
+    if v.is_empty() {
+        v = vec!["database".into(), "knowledge".into()];
+    }
+    v
 }
 
 /// 這個專案是否已有自己的設定（還沒存過的專案畫面上要提示「從既有設定複製」）。
@@ -477,6 +519,39 @@ mod tests {
         assert_eq!(load(&p, "").await.db_conns, Vec::<String>::new());
         assert_eq!(load(&p, "b").await.db_conns, vec!["c2".to_string()], "沒選它的專案不動");
         assert_eq!(load(&p, "d").await.db_conns, vec!["c3".to_string()]);
+    }
+
+    #[test]
+    fn old_json_without_mcp_fields_loads_with_safe_defaults() {
+        let c: Config = serde_json::from_str(r#"{"enabled":true,"db_conns":["x"]}"#).unwrap();
+        assert!(c.mcp_servers.is_empty() && !c.mcp_external && c.mcp_tools_scope.is_empty());
+        let d = Config::default();
+        assert!(d.mcp_servers.is_empty() && !d.mcp_external && d.mcp_tools_scope.is_empty());
+    }
+
+    #[tokio::test]
+    async fn forget_mcp_server_only_touches_projects_that_selected_it() {
+        let p = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        store::init_schema(&p).await.unwrap();
+        for (proj, ids) in [("a", vec!["m1", "m2"]), ("b", vec!["m2"]), ("", vec!["m1"]), ("d", vec!["m3"])] {
+            save(&p, proj, &Config { mcp_servers: ids.into_iter().map(String::from).collect(), db_conns: vec!["m1".into()], ..Config::default() }).await.unwrap();
+        }
+        assert_eq!(forget_mcp_server(&p, "m1").await.unwrap(), 2);
+        assert_eq!(load(&p, "a").await.mcp_servers, vec!["m2".to_string()]);
+        assert!(load(&p, "").await.mcp_servers.is_empty());
+        assert_eq!(load(&p, "b").await.mcp_servers, vec!["m2".to_string()], "沒選它的專案不動");
+        assert_eq!(load(&p, "d").await.mcp_servers, vec!["m3".to_string()]);
+        assert_eq!(load(&p, "a").await.db_conns, vec!["m1".to_string()], "不碰資料庫連線欄位");
+    }
+
+    #[test]
+    fn effective_tools_scope_defaults_and_filters() {
+        let with = |v: &[&str]| Config { mcp_tools_scope: v.iter().map(|s| s.to_string()).collect(), ..Config::default() };
+        assert_eq!(effective_tools_scope(&Config::default()), ["database", "knowledge"]);
+        assert_eq!(effective_tools_scope(&with(&["coordination", "bogus", "canvas"])), ["coordination", "canvas"]);
+        assert_eq!(effective_tools_scope(&with(&["bogus"])), ["database", "knowledge"], "全不認得視為空");
+        assert_eq!(effective_tools_scope(&with(&["computer", "computer"])), ["computer"], "去重");
+        assert_eq!(effective_tools_scope(&with(&["database", "knowledge", "coordination", "computer", "canvas"])).len(), 5);
     }
 
     #[test]
