@@ -3,6 +3,19 @@
 `aiterm-intake-server` 的更新項目，發版時由 `.github/workflows/release-intake-server.yml`
 放進 GitHub Release。寫給使用者看，只寫實際驗證過的行為。
 
+## v0.15.0
+
+**Teams 可以設定多個 Bot，每個專案接自己的**
+
+- **同一個網址收多個 Bot 的訊息。** 兩個（或更多）Azure Bot 的訊息端點都填同一個 `https://<公開網址>/teams/messages`，server 依訊息帶的 Bot 身分分流：只進接這個 Bot 的專案，回覆也用該專案 Bot 的憑證。不屬於已啟用 Bot 的請求、或用別的 Bot 的金鑰簽的請求，一律拒絕。
+- **管理員可以管理 Bot。** 新增、改名、停用／啟用、刪除；刪除還有專案在用的 Bot 會被拒絕並列出專案。每個動作都會寫進稽核紀錄（`teams.bot.add`、`rename`、`enable`、`disable`、`remove`）。成員可以讀 Bot 清單與狀態，client secret 永遠不會回傳。
+- **同一個人可以同時在兩個專案的白名單**，只要兩個專案接不同的 Bot，各自收得到、不再算歸屬不明。
+- **舊設定不用動。** 升級後原本那一組憑證自動成為 `default` Bot；舊版桌面版不帶 Bot 的請求一律視為 `default`。
+- **歸屬不明現在看得到。** `GET /v1/teams/status` 的回應多了 `ambiguous_dropped`（同一個 Bot 下多個專案白名單都有同一個人而被擋下的累計數）。統計是全域一份。
+- **要搭配桌面 v1.77.0 以上**才有 Bot 清單與專案選 Bot 的畫面。
+- **已知限制：** 專案改接另一個 Bot 後，舊項目的回覆會失敗；補收暫存的每人上限不分 Bot；補收暫存數仍按位址顯示。
+- **尚未實機驗證：** 只有自動化測試（假簽章、假的 Teams 服務），沒有用兩個真的 Azure Bot 打過同一個端點，也沒有在真實環境測過舊單一 Bot 安裝升級。
+
 ## v0.14.1
 
 **刪除資料庫連線會清掉專案勾選；分享 DB2 缺 sidecar 時當場提醒**
