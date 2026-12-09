@@ -172,7 +172,7 @@ pub struct AiTermTools {
     tool_router: ToolRouter<AiTermTools>,
 }
 
-#[tool_router]
+#[tool_router(vis = "pub(crate)")]
 impl AiTermTools {
     #[allow(clippy::too_many_arguments)]
     pub fn new(

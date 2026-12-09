@@ -8,6 +8,7 @@
 pub mod coordination_ops;
 pub mod db_ops;
 pub mod kb_ops;
+pub mod modes;
 pub mod server;
 pub mod tools;
 

@@ -255,6 +255,29 @@ pub struct McpToolServerConfig {
     /// and read results. Every dispatch also needs the user's approval. Default off.
     #[serde(default)]
     pub agent_canvas_enabled: bool,
+
+    /// 高風險工具沒個別設定時用的模式。不可為 Disabled（見 `mcp_server::modes::validate`）。
+    #[serde(default)]
+    pub default_mode: ToolMode,
+
+    /// 各工具個別的執行模式，key 是工具名（不含 `aiterm_*__` 前綴）。
+    #[serde(default)]
+    pub tool_modes: std::collections::BTreeMap<String, ToolMode>,
+}
+
+/// MCP 工具的執行模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolMode {
+    /// 維持原本行為。
+    #[default]
+    Standard,
+    /// 每次呼叫都問使用者。
+    AlwaysConfirm,
+    /// 略過詢問直接執行。
+    Auto,
+    /// 停用：不出現在清單、呼叫回錯。
+    Disabled,
 }
 
 impl Default for McpToolServerConfig {
@@ -265,6 +288,8 @@ impl Default for McpToolServerConfig {
             coordination_enabled: false,
             computer_enabled: false,
             agent_canvas_enabled: false,
+            default_mode: ToolMode::Standard,
+            tool_modes: std::collections::BTreeMap::new(),
         }
     }
 }
