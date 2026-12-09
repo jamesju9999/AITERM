@@ -595,7 +595,7 @@ mod tests {
         let ctx = SkillCtx::for_intake(&st, &item("internal"), &cfg(&["gh"], false)).await;
         let a = ctx.attach();
         let p = cfg_path(&ctx).expect("要附掛");
-        assert_eq!(p, dir.path().join("run/q1/mcp-3p.json").to_string_lossy());
+        assert_eq!(std::path::Path::new(&p), dir.path().join("run").join("q1").join("mcp-3p.json"), "路徑分隔符在 Windows 是反斜線，要用 Path 比較");
         assert_eq!((a.allow, a.disallow), (vec!["mcp__gh".to_string()], vec!["mcp__gh__push".to_string()]));
         assert!(!ctx.has_db && !ctx.has_sys && !ctx.has_ask, "旗標語意不變");
         assert!(a.env.is_empty(), "只有第三方時不加資料庫逾時環境變數");
@@ -733,7 +733,7 @@ mod tests {
         config::save(&st.pools.intake, "P", &cfg(&["web"], false)).await.unwrap();
         let ctx = SkillCtx::prepare_with(&st, &agent_with(None), "card9", false).await;
         let p = cfg_path(&ctx).expect("Agent 卡片視同內部，依專案附掛");
-        assert!(p.ends_with("run/card9/mcp-3p.json"));
+        assert!(std::path::Path::new(&p).ends_with(std::path::Path::new("run").join("card9").join("mcp-3p.json")), "{p}");
         let log = bs::list_comments(&st.pools.intake, "card9").await.unwrap();
         assert!(log.len() == 1 && log[0].text.contains("web") && log[0].text.contains("Authorization"), "{log:?}");
         drop(ctx);
