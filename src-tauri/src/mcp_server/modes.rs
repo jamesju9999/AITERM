@@ -244,6 +244,34 @@ mod tests {
         assert!(validate(&c).is_ok());
     }
 
+    /// 手改 config.toml 會繞過 `validate`（載入路徑不驗證），所以 `mode_for` 本身必須安全。
+    #[test]
+    fn hand_edited_toml_with_invalid_tool_modes_is_handled_safely_by_mode_for() {
+        let toml_src = r#"
+[mcp_tool_server]
+enabled = true
+default_mode = "disabled"
+
+[mcp_tool_server.tool_modes]
+list_notebooks = "auto"
+read_document = "always_confirm"
+spawn_tab = "auto"
+"#;
+        let cfg: AppConfig = toml::from_str(toml_src).unwrap();
+        let c = &cfg.mcp_tool_server;
+        // 低風險工具的不合法模式一律忽略，視為 standard（不會被放寬成 auto／每次詢問）。
+        assert_eq!(mode_for(c, "list_notebooks"), ToolMode::Standard);
+        assert_eq!(mode_for(c, "read_document"), ToolMode::Standard);
+        // 合法的個別設定照用。
+        assert_eq!(mode_for(c, "spawn_tab"), ToolMode::Auto);
+        // 全域預設被手改成 disabled：載入不擋；沒個別設定的高風險工具會是 disabled（較嚴，fail-closed），
+        // 低風險工具不吃全域預設，仍是 standard。
+        assert_eq!(mode_for(c, "send_input"), ToolMode::Disabled);
+        assert_eq!(mode_for(c, "get_tab_status"), ToolMode::Standard);
+        // 儲存路徑的 validate 仍會擋這份設定。
+        assert!(validate(c).is_err());
+    }
+
     #[test]
     fn tool_mode_serializes_as_snake_case() {
         assert_eq!(serde_json::to_string(&ToolMode::AlwaysConfirm).unwrap(), "\"always_confirm\"");
