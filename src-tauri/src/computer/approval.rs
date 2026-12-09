@@ -32,6 +32,8 @@ pub enum ApprovalKind {
     Command,
     /// AI 要在資料庫連線上執行寫入或破壞性 SQL，每次都問。
     DbWrite,
+    /// 使用者把某個 MCP 工具設成「每次詢問」。
+    Tool,
 }
 
 #[derive(Debug, Clone, Serialize)]

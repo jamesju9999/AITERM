@@ -1,6 +1,8 @@
 //! MCP 工具的執行模式：風險分類與純邏輯（不碰 I/O）。
 //! 設計見 docs/superpowers/specs/2026-12-09-mcp-tool-modes-design.md。
 
+use crate::computer::approval::{ApprovalKind, ApprovalRequest, Approver, Decision};
+use crate::computer::audit::AuditLog;
 use crate::config::types::{McpToolServerConfig, ToolMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +109,61 @@ pub fn category(tool: &str) -> &'static str {
         "list_notebooks" | "search_documents" | "read_document" => "knowledge",
         "spawn_tab" | "send_input" | "get_tab_status" | "wait_for_idle" => "coordination",
         _ => "other",
+    }
+}
+
+/// 每個工具方法的第一步。disabled → Err；always_confirm → 用 approver 問
+/// （允許這次或「一律允許」都只當這次；拒絕／逾時／沒有 approver → Err）；standard／auto → Ok。
+/// 回傳有效模式。非電腦工具在非 standard 時記一行 `mcp_audit.jsonl`（`computer_*` 由電腦操作自己記）。
+pub async fn pre_gate(
+    approver: Option<&dyn Approver>,
+    cfg: &McpToolServerConfig,
+    tool: &str,
+    summary: &str,
+    audit: &AuditLog,
+) -> Result<ToolMode, String> {
+    let mode = mode_for(cfg, tool);
+    let audited = !tool.starts_with("computer_");
+    let record = |outcome: &str| {
+        if audited {
+            audit.append(tool, "MCP", summary, outcome);
+        }
+    };
+    match mode {
+        ToolMode::Standard => Ok(mode),
+        ToolMode::Auto => {
+            record("auto");
+            Ok(mode)
+        }
+        ToolMode::Disabled => {
+            record("disabled");
+            Err(format!("工具 {tool} 已被停用。可到 AITerm 設定頁的「MCP 工具」調整它的執行模式。"))
+        }
+        ToolMode::AlwaysConfirm => {
+            let decision = match approver {
+                Some(a) => {
+                    a.ask(&ApprovalRequest {
+                        kind: ApprovalKind::Tool,
+                        app: "MCP".to_string(),
+                        action: tool.to_string(),
+                        detail: summary.to_string(),
+                    })
+                    .await
+                }
+                None => Decision::Deny,
+            };
+            match decision {
+                // 「一律允許」在這裡只當這次：每次詢問就是每次都問。
+                Decision::AllowOnce | Decision::AllowAlways => {
+                    record("confirmed");
+                    Ok(mode)
+                }
+                Decision::Deny => {
+                    record("denied");
+                    Err(format!("使用者拒絕了工具 {tool} 的這次呼叫（或沒有可以詢問使用者的介面、逾時）。"))
+                }
+            }
+        }
     }
 }
 
@@ -239,5 +296,108 @@ mod tests {
         for t in HIGH_RISK.iter().chain(LOW_RISK) {
             assert!(names.iter().any(|n| n == t), "分類表有不存在的工具 {t}");
         }
+    }
+
+    // ── pre_gate ──
+
+    struct Scripted(Decision, parking_lot::Mutex<Vec<ApprovalRequest>>);
+    impl Scripted {
+        fn new(d: Decision) -> Self {
+            Self(d, Default::default())
+        }
+        fn asked(&self) -> Vec<ApprovalRequest> {
+            self.1.lock().clone()
+        }
+    }
+    #[async_trait::async_trait]
+    impl Approver for Scripted {
+        async fn ask(&self, req: &ApprovalRequest) -> Decision {
+            self.1.lock().push(req.clone());
+            self.0
+        }
+    }
+
+    fn audit() -> (tempfile::TempDir, AuditLog) {
+        let dir = tempfile::tempdir().unwrap();
+        let log = AuditLog::new(dir.path().join("mcp_audit.jsonl"));
+        (dir, log)
+    }
+
+    #[tokio::test]
+    async fn disabled_is_refused_without_asking_and_audited() {
+        let (_d, log) = audit();
+        let ap = Scripted::new(Decision::AllowOnce);
+        let c = cfg_with(ToolMode::Standard, &[("spawn_tab", ToolMode::Disabled)]);
+        let e = pre_gate(Some(&ap), &c, "spawn_tab", "s", &log).await.unwrap_err();
+        assert!(e.contains("停用") && e.contains("設定"), "{e}");
+        assert!(ap.asked().is_empty());
+        let rows = log.tail(10);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].tool.as_str(), rows[0].outcome.as_str()), ("spawn_tab", "disabled"));
+    }
+
+    #[tokio::test]
+    async fn always_confirm_asks_once_with_the_tool_request_shape() {
+        let (_d, log) = audit();
+        let ap = Scripted::new(Decision::AllowOnce);
+        let c = cfg_with(ToolMode::Standard, &[("send_input", ToolMode::AlwaysConfirm)]);
+        let m = pre_gate(Some(&ap), &c, "send_input", "tab=1 text=ls", &log).await.unwrap();
+        assert_eq!(m, ToolMode::AlwaysConfirm);
+        let asked = ap.asked();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].kind, ApprovalKind::Tool);
+        assert_eq!(asked[0].app, "MCP");
+        assert_eq!(asked[0].action, "send_input");
+        assert_eq!(asked[0].detail, "tab=1 text=ls");
+        assert_eq!(log.tail(10)[0].outcome, "confirmed");
+    }
+
+    #[tokio::test]
+    async fn always_confirm_allow_always_counts_as_this_time_only() {
+        let (_d, log) = audit();
+        let ap = Scripted::new(Decision::AllowAlways);
+        let c = cfg_with(ToolMode::AlwaysConfirm, &[]);
+        assert!(pre_gate(Some(&ap), &c, "spawn_tab", "s", &log).await.is_ok());
+        assert!(pre_gate(Some(&ap), &c, "spawn_tab", "s", &log).await.is_ok());
+        assert_eq!(ap.asked().len(), 2, "每次都要問");
+    }
+
+    #[tokio::test]
+    async fn always_confirm_deny_and_missing_approver_are_refused_and_audited_as_denied() {
+        let (_d, log) = audit();
+        let ap = Scripted::new(Decision::Deny);
+        let c = cfg_with(ToolMode::AlwaysConfirm, &[]);
+        assert!(pre_gate(Some(&ap), &c, "spawn_tab", "s", &log).await.is_err());
+        assert!(pre_gate(None, &c, "spawn_tab", "s", &log).await.is_err());
+        let rows = log.tail(10);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.outcome == "denied"));
+    }
+
+    #[tokio::test]
+    async fn standard_and_auto_never_ask_and_only_auto_is_audited() {
+        let (_d, log) = audit();
+        let ap = Scripted::new(Decision::Deny);
+        let std_cfg = cfg_with(ToolMode::Standard, &[]);
+        assert_eq!(pre_gate(Some(&ap), &std_cfg, "spawn_tab", "s", &log).await.unwrap(), ToolMode::Standard);
+        assert!(log.tail(10).is_empty(), "standard 不記稽核");
+        let auto_cfg = cfg_with(ToolMode::Auto, &[]);
+        assert_eq!(pre_gate(Some(&ap), &auto_cfg, "spawn_tab", "s", &log).await.unwrap(), ToolMode::Auto);
+        assert!(ap.asked().is_empty());
+        let rows = log.tail(10);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].outcome, "auto");
+        assert_eq!(rows[0].tool, "spawn_tab");
+    }
+
+    #[tokio::test]
+    async fn computer_tools_are_not_audited_here() {
+        let (_d, log) = audit();
+        let ap = Scripted::new(Decision::AllowOnce);
+        for mode in [ToolMode::Auto, ToolMode::AlwaysConfirm, ToolMode::Disabled] {
+            let c = cfg_with(ToolMode::Standard, &[("computer_click", mode)]);
+            let _ = pre_gate(Some(&ap), &c, "computer_click", "s", &log).await;
+        }
+        assert!(log.tail(10).is_empty());
     }
 }

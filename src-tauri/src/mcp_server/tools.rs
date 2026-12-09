@@ -169,6 +169,11 @@ pub struct AiTermTools {
     pty_manager: Arc<PtyManager>,
     app: Option<AppHandle>,
     coordination_registry: Arc<CoordinationRegistry>,
+    /// 工具模式的稽核紀錄（`mcp_audit.jsonl`）。
+    audit: Arc<crate::computer::audit::AuditLog>,
+    /// 測試用：取代從 Tauri 狀態取得的核准介面。
+    #[cfg(test)]
+    approver_override: Option<Arc<dyn crate::computer::approval::Approver>>,
     tool_router: ToolRouter<AiTermTools>,
 }
 
@@ -194,6 +199,9 @@ impl AiTermTools {
             pty_manager,
             app,
             coordination_registry,
+            audit: Arc::new(super::audit::open()),
+            #[cfg(test)]
+            approver_override: None,
             tool_router: Self::tool_router(),
         }
     }
@@ -208,6 +216,31 @@ impl AiTermTools {
         } else {
             Err("Agent coordination tools are disabled. Enable them in AITerm's Settings → MCP Tool Server page.".to_string())
         }
+    }
+
+    /// 每個（非 computer_*、非 execute_query）工具的第一步：依該工具的有效模式把關。
+    /// 核准介面取自 Tauri 狀態；沒有 GUI（headless）時傳 None，「每次詢問」一律拒絕。
+    async fn gate(&self, tool: &str, summary: &str) -> Result<(), String> {
+        let cfg = self.config.get().mcp_tool_server;
+        #[cfg(test)]
+        if let Some(a) = &self.approver_override {
+            return super::modes::pre_gate(Some(a.as_ref()), &cfg, tool, summary, &self.audit).await.map(|_| ());
+        }
+        use tauri::Manager;
+        let approver = self.app.as_ref().and_then(|a| a.try_state::<Arc<crate::computer::approval::TauriApprover>>());
+        let approver_ref: Option<&dyn crate::computer::approval::Approver> =
+            approver.as_ref().map(|s| s.inner().as_ref() as &dyn crate::computer::approval::Approver);
+        super::modes::pre_gate(approver_ref, &cfg, tool, summary, &self.audit).await.map(|_| ())
+    }
+
+    /// 對外公布的工具清單：個別設為「停用」的工具不列出。
+    fn visible_tools(&self) -> Vec<Tool> {
+        let cfg = self.config.get().mcp_tool_server;
+        self.tool_router
+            .list_all()
+            .into_iter()
+            .filter(|t| super::modes::mode_for(&cfg, &t.name) != crate::config::types::ToolMode::Disabled)
+            .collect()
     }
 
     /// 取得 ComputerService（總開關與授權都在它裡面檢查）。
@@ -345,6 +378,9 @@ impl AiTermTools {
 
     #[tool(description = "List AITerm's configured database connections (id, name, type, database — no credentials).")]
     async fn list_connections(&self) -> Result<CallToolResult, McpError> {
+        if let Err(e) = self.gate("list_connections", "list_connections").await {
+            return to_call_result(Err(e));
+        }
         to_call_result(db_ops::list_connections(&self.config).await)
     }
 
@@ -353,6 +389,9 @@ impl AiTermTools {
         &self,
         Parameters(ConnectionIdArgs { connection_id }): Parameters<ConnectionIdArgs>,
     ) -> Result<CallToolResult, McpError> {
+        if let Err(e) = self.gate("list_schemas", &format!("list_schemas connection_id={connection_id}")).await {
+            return to_call_result(Err(e));
+        }
         to_call_result(db_ops::list_schemas(&connection_id, &self.config, &self.secrets, &self.db_manager, &self.sidecar).await)
     }
 
@@ -361,6 +400,9 @@ impl AiTermTools {
         &self,
         Parameters(ListTablesArgs { connection_id, schema }): Parameters<ListTablesArgs>,
     ) -> Result<CallToolResult, McpError> {
+        if let Err(e) = self.gate("list_tables", &format!("list_tables connection_id={connection_id} schema={schema}")).await {
+            return to_call_result(Err(e));
+        }
         to_call_result(db_ops::list_tables(&connection_id, &schema, &self.config, &self.secrets, &self.db_manager, &self.sidecar).await)
     }
 
@@ -369,6 +411,9 @@ impl AiTermTools {
         &self,
         Parameters(TableSchemaArgs { connection_id, schema, table }): Parameters<TableSchemaArgs>,
     ) -> Result<CallToolResult, McpError> {
+        if let Err(e) = self.gate("get_table_schema", &format!("get_table_schema connection_id={connection_id} schema={schema} table={table}")).await {
+            return to_call_result(Err(e));
+        }
         to_call_result(db_ops::get_table_schema(&connection_id, &schema, &table, &self.config, &self.secrets, &self.db_manager, &self.sidecar).await)
     }
 
@@ -386,6 +431,9 @@ impl AiTermTools {
 
     #[tool(description = "List notebooks in AITerm's knowledge base.")]
     async fn list_notebooks(&self) -> Result<CallToolResult, McpError> {
+        if let Err(e) = self.gate("list_notebooks", "list_notebooks").await {
+            return to_call_result(Err(e));
+        }
         to_call_result(kb_ops::list_notebooks(&self.kb_pool).await)
     }
 
@@ -394,6 +442,9 @@ impl AiTermTools {
         &self,
         Parameters(SearchDocumentsArgs { notebook_id, query, top_k }): Parameters<SearchDocumentsArgs>,
     ) -> Result<CallToolResult, McpError> {
+        if let Err(e) = self.gate("search_documents", &format!("search_documents notebook_id={notebook_id} query={query}")).await {
+            return to_call_result(Err(e));
+        }
         to_call_result(kb_ops::search_documents(&self.kb_pool, &self.config, &self.secrets, &notebook_id, &query, top_k).await)
     }
 
@@ -402,6 +453,9 @@ impl AiTermTools {
         &self,
         Parameters(ReadDocumentArgs { notebook_id, path }): Parameters<ReadDocumentArgs>,
     ) -> Result<CallToolResult, McpError> {
+        if let Err(e) = self.gate("read_document", &format!("read_document notebook_id={notebook_id} path={path}")).await {
+            return to_call_result(Err(e));
+        }
         to_call_result(kb_ops::read_document(&self.kb_pool, &notebook_id, &path).await)
     }
 
@@ -411,6 +465,9 @@ impl AiTermTools {
         Parameters(SpawnTabArgs { cwd, command }): Parameters<SpawnTabArgs>,
     ) -> Result<CallToolResult, McpError> {
         if let Err(e) = self.require_coordination_enabled() {
+            return to_call_result(Err(e));
+        }
+        if let Err(e) = self.gate("spawn_tab", &format!("spawn_tab cwd={} command={}", cwd.as_deref().unwrap_or("(預設)"), command.as_deref().unwrap_or("(無)"))).await {
             return to_call_result(Err(e));
         }
         let Some(app) = &self.app else {
@@ -427,6 +484,9 @@ impl AiTermTools {
         Parameters(SendInputArgs { tab_id, text, request_done_marker }): Parameters<SendInputArgs>,
     ) -> Result<CallToolResult, McpError> {
         if let Err(e) = self.require_coordination_enabled() {
+            return to_call_result(Err(e));
+        }
+        if let Err(e) = self.gate("send_input", &format!("send_input tab_id={tab_id} text={}", text.chars().take(200).collect::<String>())).await {
             return to_call_result(Err(e));
         }
         to_call_result(coordination_ops::send_input(
@@ -446,6 +506,9 @@ impl AiTermTools {
         if let Err(e) = self.require_coordination_enabled() {
             return to_call_result(Err(e));
         }
+        if let Err(e) = self.gate("get_tab_status", &format!("get_tab_status tab_id={tab_id}")).await {
+            return to_call_result(Err(e));
+        }
         to_call_result(coordination_ops::get_tab_status(&self.pty_manager, &self.coordination_registry, &tab_id))
     }
 
@@ -457,12 +520,34 @@ impl AiTermTools {
         if let Err(e) = self.require_coordination_enabled() {
             return to_call_result(Err(e));
         }
+        if let Err(e) = self.gate("wait_for_idle", &format!("wait_for_idle tab_id={tab_id}")).await {
+            return to_call_result(Err(e));
+        }
         to_call_result(coordination_ops::wait_for_idle(&self.pty_manager, &self.coordination_registry, &tab_id, timeout_seconds).await)
     }
 }
 
 #[tool_handler]
 impl ServerHandler for AiTermTools {
+    // 覆寫 `#[tool_handler]` 預設的 list_tools（巨集偵測到已存在就不再產生）：先濾掉停用的工具。
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        let supports_cache_hints = context
+            .protocol_version()
+            .is_some_and(|version| version >= ProtocolVersion::V_2026_07_28);
+        Ok(ListToolsResult {
+            result_type: Some(ResultType::COMPLETE),
+            tools: self.visible_tools(),
+            meta: None,
+            next_cursor: None,
+            ttl_ms: supports_cache_hints.then_some(0),
+            cache_scope: supports_cache_hints.then_some(CacheScope::Public),
+        })
+    }
+
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(
             ServerCapabilities::builder().enable_tools().build(),
@@ -473,5 +558,209 @@ impl ServerHandler for AiTermTools {
             "Query AITerm's configured database connections and knowledge base notebooks. \
              Call list_connections or list_notebooks first to discover ids.".to_string(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::computer::approval::{ApprovalKind, ApprovalRequest, Approver, Decision};
+    use crate::computer::audit::AuditLog;
+    use crate::config::types::ToolMode;
+
+    struct Scripted(Decision, parking_lot::Mutex<Vec<ApprovalRequest>>);
+    #[async_trait::async_trait]
+    impl Approver for Scripted {
+        async fn ask(&self, req: &ApprovalRequest) -> Decision {
+            self.1.lock().push(req.clone());
+            self.0
+        }
+    }
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        tools: AiTermTools,
+        approver: Arc<Scripted>,
+    }
+
+    impl Fixture {
+        fn new(decision: Decision, f: impl FnOnce(&mut crate::config::types::McpToolServerConfig)) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let config = Arc::new(ConfigStore::new_at(dir.path().join("config.toml")));
+            config.update(|c| f(&mut c.mcp_tool_server)).unwrap();
+            let approver = Arc::new(Scripted(decision, Default::default()));
+            let mut tools = AiTermTools::new(
+                Arc::new(DbManager::new()),
+                config,
+                Arc::new(SecretStore::new()),
+                Arc::new(Db2SidecarState::new(dir.path().to_path_buf())),
+                SqlitePool::connect_lazy("sqlite::memory:").unwrap(),
+                Arc::new(PtyManager::new()),
+                None,
+                Arc::new(CoordinationRegistry::new()),
+            );
+            tools.audit = Arc::new(AuditLog::new(dir.path().join("mcp_audit.jsonl")));
+            tools.approver_override = Some(approver.clone());
+            Self { _dir: dir, tools, approver }
+        }
+        fn asked(&self) -> Vec<ApprovalRequest> {
+            self.approver.1.lock().clone()
+        }
+        fn audit_rows(&self) -> Vec<crate::computer::audit::AuditEntry> {
+            self.tools.audit.tail(50)
+        }
+    }
+
+    fn text_of(r: &CallToolResult) -> String {
+        serde_json::to_string(&r.content).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_disabled_tool_is_missing_from_the_tool_list() {
+        let all = Fixture::new(Decision::Deny, |_| {}).tools.visible_tools().len();
+        assert_eq!(all, 27);
+        let fx = Fixture::new(Decision::Deny, |c| {
+            c.tool_modes.insert("list_notebooks".into(), ToolMode::Disabled);
+        });
+        let names: Vec<String> = fx.tools.visible_tools().iter().map(|t| t.name.to_string()).collect();
+        assert_eq!(names.len(), all - 1);
+        assert!(!names.iter().any(|n| n == "list_notebooks"));
+        assert!(names.iter().any(|n| n == "search_documents"));
+    }
+
+    #[tokio::test]
+    async fn a_disabled_tool_call_is_refused_and_audited() {
+        let fx = Fixture::new(Decision::AllowOnce, |c| {
+            c.tool_modes.insert("list_notebooks".into(), ToolMode::Disabled);
+        });
+        let r = fx.tools.list_notebooks().await.unwrap();
+        assert_eq!(r.is_error, Some(true));
+        assert!(text_of(&r).contains("停用"));
+        assert_eq!(fx.audit_rows()[0].outcome, "disabled");
+    }
+
+    #[tokio::test]
+    async fn the_coordination_master_switch_wins_and_never_asks() {
+        let fx = Fixture::new(Decision::AllowOnce, |c| {
+            c.coordination_enabled = false;
+            c.tool_modes.insert("spawn_tab".into(), ToolMode::AlwaysConfirm);
+        });
+        let r = fx
+            .tools
+            .spawn_tab(Parameters(SpawnTabArgs { cwd: None, command: None }))
+            .await
+            .unwrap();
+        assert_eq!(r.is_error, Some(true));
+        assert!(text_of(&r).contains("Agent coordination tools are disabled"), "{}", text_of(&r));
+        assert!(fx.asked().is_empty(), "總開關關著不應跳詢問框");
+        assert!(fx.audit_rows().is_empty());
+    }
+
+    #[tokio::test]
+    async fn spawn_tab_always_confirm_asks_and_a_denial_stops_it() {
+        let fx = Fixture::new(Decision::Deny, |c| {
+            c.coordination_enabled = true;
+            c.tool_modes.insert("spawn_tab".into(), ToolMode::AlwaysConfirm);
+        });
+        let r = fx
+            .tools
+            .spawn_tab(Parameters(SpawnTabArgs { cwd: Some("/work".into()), command: Some("claude".into()) }))
+            .await
+            .unwrap();
+        assert_eq!(r.is_error, Some(true));
+        let asked = fx.asked();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].kind, ApprovalKind::Tool);
+        assert_eq!(asked[0].action, "spawn_tab");
+        assert!(asked[0].detail.contains("/work") && asked[0].detail.contains("claude"), "{}", asked[0].detail);
+        // 拒絕＝沒有往下執行：錯誤不是「需要執行中的 AITerm」（那是執行階段才會有的）。
+        assert!(!text_of(&r).contains("requires a running AITerm"), "{}", text_of(&r));
+        assert_eq!(fx.audit_rows()[0].outcome, "denied");
+    }
+
+    #[tokio::test]
+    async fn spawn_tab_always_confirm_allowed_proceeds_to_execution() {
+        let fx = Fixture::new(Decision::AllowOnce, |c| {
+            c.coordination_enabled = true;
+            c.tool_modes.insert("spawn_tab".into(), ToolMode::AlwaysConfirm);
+        });
+        let r = fx
+            .tools
+            .spawn_tab(Parameters(SpawnTabArgs { cwd: None, command: None }))
+            .await
+            .unwrap();
+        // 測試沒有 AppHandle，所以走到執行階段會回這句。
+        assert!(text_of(&r).contains("requires a running AITerm"), "{}", text_of(&r));
+        assert_eq!(fx.asked().len(), 1);
+        assert_eq!(fx.audit_rows()[0].outcome, "confirmed");
+    }
+
+    #[tokio::test]
+    async fn send_input_summary_carries_tab_id_and_truncated_text() {
+        let fx = Fixture::new(Decision::Deny, |c| {
+            c.coordination_enabled = true;
+            c.tool_modes.insert("send_input".into(), ToolMode::AlwaysConfirm);
+        });
+        let long = "Z".repeat(500);
+        let _ = fx
+            .tools
+            .send_input(Parameters(SendInputArgs { tab_id: "tab-9".into(), text: long, request_done_marker: false }))
+            .await
+            .unwrap();
+        let d = fx.asked()[0].detail.clone();
+        assert!(d.contains("tab-9"));
+        assert!(d.matches('Z').count() == 200, "{}", d.len());
+    }
+
+    #[tokio::test]
+    async fn standard_default_behaves_exactly_as_before_and_does_not_audit() {
+        let fx = Fixture::new(Decision::Deny, |c| c.coordination_enabled = true);
+        let r = fx
+            .tools
+            .spawn_tab(Parameters(SpawnTabArgs { cwd: None, command: None }))
+            .await
+            .unwrap();
+        assert!(text_of(&r).contains("requires a running AITerm"));
+        assert!(fx.asked().is_empty());
+        assert!(fx.audit_rows().is_empty());
+    }
+
+    #[tokio::test]
+    async fn every_wired_tool_goes_through_the_gate() {
+        // 把全部 11 個接線的工具設為停用 → 各自呼叫都要被擋在第一步。
+        let wired = [
+            "list_notebooks", "search_documents", "read_document", "spawn_tab", "send_input",
+            "get_tab_status", "wait_for_idle", "list_connections", "list_schemas", "list_tables",
+            "get_table_schema",
+        ];
+        let fx = Fixture::new(Decision::Deny, |c| {
+            c.coordination_enabled = true;
+            for t in wired {
+                c.tool_modes.insert(t.into(), ToolMode::Disabled);
+            }
+        });
+        let t = &fx.tools;
+        let rs = vec![
+            t.list_notebooks().await.unwrap(),
+            t.search_documents(Parameters(SearchDocumentsArgs { notebook_id: "n".into(), query: "q".into(), top_k: None })).await.unwrap(),
+            t.read_document(Parameters(ReadDocumentArgs { notebook_id: "n".into(), path: "p".into() })).await.unwrap(),
+            t.spawn_tab(Parameters(SpawnTabArgs { cwd: None, command: None })).await.unwrap(),
+            t.send_input(Parameters(SendInputArgs { tab_id: "t".into(), text: "x".into(), request_done_marker: false })).await.unwrap(),
+            t.get_tab_status(Parameters(TabIdArgs { tab_id: "t".into() })).await.unwrap(),
+            t.wait_for_idle(Parameters(WaitForIdleArgs { tab_id: "t".into(), timeout_seconds: Some(1) })).await.unwrap(),
+            t.list_connections().await.unwrap(),
+            t.list_schemas(Parameters(ConnectionIdArgs { connection_id: "c".into() })).await.unwrap(),
+            t.list_tables(Parameters(ListTablesArgs { connection_id: "c".into(), schema: "s".into() })).await.unwrap(),
+            t.get_table_schema(Parameters(TableSchemaArgs { connection_id: "c".into(), schema: "s".into(), table: "t".into() })).await.unwrap(),
+        ];
+        for (name, r) in wired.iter().zip(&rs) {
+            assert_eq!(r.is_error, Some(true), "{name}");
+            assert!(text_of(r).contains("停用"), "{name}: {}", text_of(r));
+        }
+        let rows = fx.audit_rows();
+        assert_eq!(rows.len(), wired.len());
+        for w in wired {
+            assert!(rows.iter().any(|r| r.tool == w && r.outcome == "disabled"), "{w} 沒有稽核");
+        }
     }
 }
