@@ -235,10 +235,16 @@ impl AiTermTools {
 
     /// 對外公布的工具清單：個別設為「停用」的工具不列出。
     fn visible_tools(&self) -> Vec<Tool> {
+        self.visible_tools_for(&super::scope::ToolScope::Full)
+    }
+
+    /// 同上，再依範圍 token 的類別過濾（範圍決定看得到什麼、模式決定停用／詢問，兩者疊加）。
+    fn visible_tools_for(&self, scope: &super::scope::ToolScope) -> Vec<Tool> {
         let cfg = self.config.get().mcp_tool_server;
         self.tool_router
             .list_all()
             .into_iter()
+            .filter(|t| scope.allows(&t.name))
             .filter(|t| super::modes::mode_for(&cfg, &t.name) != crate::config::types::ToolMode::Disabled)
             .collect()
     }
@@ -529,6 +535,19 @@ impl AiTermTools {
 
 #[tool_handler]
 impl ServerHandler for AiTermTools {
+    // 覆寫 call_tool：範圍外的工具（含被 list_tools 濾掉、客戶端直接用名字打的）一律拒絕，之後才走原本的路由與 gate。
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        if !super::scope::ToolScope::from_extensions(&context.extensions).allows(&request.name) {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(super::scope::NOT_AVAILABLE)]).into());
+        }
+        let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        self.tool_router.call(tcc).await
+    }
+
     // 覆寫 `#[tool_handler]` 預設的 list_tools（巨集偵測到已存在就不再產生）：先濾掉停用的工具。
     async fn list_tools(
         &self,
@@ -540,7 +559,7 @@ impl ServerHandler for AiTermTools {
             .is_some_and(|version| version >= ProtocolVersion::V_2026_07_28);
         Ok(ListToolsResult {
             result_type: Some(ResultType::COMPLETE),
-            tools: self.visible_tools(),
+            tools: self.visible_tools_for(&super::scope::ToolScope::from_extensions(&context.extensions)),
             meta: None,
             next_cursor: None,
             ttl_ms: supports_cache_hints.then_some(0),

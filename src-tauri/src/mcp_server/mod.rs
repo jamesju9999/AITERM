@@ -10,6 +10,7 @@ pub mod coordination_ops;
 pub mod db_ops;
 pub mod kb_ops;
 pub mod modes;
+pub mod scope;
 pub mod server;
 pub mod tools;
 
@@ -37,6 +38,8 @@ pub const MCP_TOOL_SERVER_TOKEN_KEY: &str = "mcp-tool-server:token";
 /// and can start/stop it. Mirrors `bridge::BridgeState` exactly.
 pub struct McpToolServerState {
     running: Mutex<Option<Running>>,
+    /// 範圍 token 表（只在記憶體；啟動／停止時清空）。
+    scopes: Arc<scope::ScopeTable>,
 }
 
 struct Running {
@@ -78,13 +81,35 @@ async fn bind_with_retry(addr: SocketAddr) -> std::io::Result<tokio::net::TcpLis
 
 impl Default for McpToolServerState {
     fn default() -> Self {
-        Self { running: Mutex::new(None) }
+        Self { running: Mutex::new(None), scopes: Arc::new(scope::ScopeTable::default()) }
     }
 }
 
 impl McpToolServerState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 簽發一個只能用指定類別工具的 token。
+    pub fn issue_scoped(&self, categories: &[String]) -> String {
+        self.scopes.issue(categories)
+    }
+
+    /// 這個 token 的類別範圍；不是有效的範圍 token 回 None。
+    pub fn scope_of(&self, token: &str) -> Option<Vec<String>> {
+        self.scopes.lookup(token)
+    }
+
+    /// 作廢範圍 token（立即 401）。
+    pub fn revoke(&self, token: &str) {
+        self.scopes.revoke(token)
+    }
+
+    /// 測試用：假裝伺服器在指定埠執行中。
+    #[cfg(test)]
+    pub(crate) fn fake_running(&self, port: u16) {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        *self.running.lock() = Some(Running { port, shutdown: tx, task: tokio::spawn(std::future::pending()) });
     }
 
     pub fn port(&self) -> Option<u16> {
@@ -114,6 +139,8 @@ impl McpToolServerState {
     ) -> anyhow::Result<()> {
         // 先關舊的並等它放掉連接埠：只送關閉訊號就直接綁，舊的 listener 還握著埠，
         // 設定頁每次「儲存」都會撞上 Address already in use（實機遇到）。
+        // 範圍 token 只活到伺服器下次啟動／停止；登記流程會在啟動後重新簽發。
+        self.scopes.clear();
         let old = self.running.lock().take();
         if let Some(old) = old {
             old.stop_and_wait(STOP_GRACE).await;
@@ -129,7 +156,7 @@ impl McpToolServerState {
         let kb_pool = KnowledgeBaseDb::new().await.pool;
         let coordination_registry = Arc::new(CoordinationRegistry::new());
 
-        let app = server::router(
+        let app = server::router_with_scopes(
             Arc::new(token),
             db_manager,
             config,
@@ -139,6 +166,7 @@ impl McpToolServerState {
             pty_manager,
             app_handle,
             coordination_registry,
+            self.scopes.clone(),
         );
         let (tx, rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
@@ -155,6 +183,7 @@ impl McpToolServerState {
     }
 
     pub fn stop(&self) {
+        self.scopes.clear();
         if let Some(r) = self.running.lock().take() {
             let _ = r.shutdown.send(());
             // 不等：同步呼叫端（停用開關）不需要馬上重綁；任務隨後自己結束。
@@ -198,5 +227,33 @@ mod rebind_tests {
         running.stop_and_wait(std::time::Duration::from_millis(300)).await;
         let rebound = bind_with_retry(addr).await;
         assert!(rebound.is_ok(), "關閉後要能立刻重綁同一個埠：{:?}", rebound.err());
+    }
+}
+
+#[cfg(test)]
+mod scope_state_tests {
+    use super::*;
+
+    fn cats(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn stopping_the_server_invalidates_scoped_tokens() {
+        let s = McpToolServerState::new();
+        s.fake_running(9);
+        let t = s.issue_scoped(&cats(&["database"]));
+        assert!(s.scopes.lookup(&t).is_some());
+        s.stop();
+        assert!(s.scopes.lookup(&t).is_none(), "伺服器停用後範圍 token 要失效");
+    }
+
+    #[test]
+    fn revoke_invalidates_one_token_only() {
+        let s = McpToolServerState::new();
+        let a = s.issue_scoped(&cats(&["database"]));
+        let b = s.issue_scoped(&cats(&["database"]));
+        s.revoke(&a);
+        assert!(s.scopes.lookup(&a).is_none() && s.scopes.lookup(&b).is_some());
     }
 }

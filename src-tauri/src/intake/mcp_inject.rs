@@ -76,12 +76,32 @@ pub fn sync_tab<R: tauri::Runtime>(app: &tauri::AppHandle<R>, tab_id: &str) -> D
     else {
         return DbTools::ServerOff;
     };
-    let port = app.try_state::<std::sync::Arc<crate::mcp_server::McpToolServerState>>().and_then(|s| s.port());
-    let token = app
-        .try_state::<std::sync::Arc<crate::secret::SecretStore>>()
-        .and_then(|s| s.get(crate::mcp_server::MCP_TOOL_SERVER_TOKEN_KEY).ok().flatten());
+    let server = app.try_state::<std::sync::Arc<crate::mcp_server::McpToolServerState>>();
+    let port = server.as_ref().and_then(|s| s.port());
+    let token = scoped_token_for(app, tab_id, server.as_deref().map(|s| s.as_ref()), port.is_some());
     let selected = selected_for(app, tab_id);
     sync_with(&path, port, token.as_deref(), &selected)
+}
+
+/// 作廢這個分頁舊的範圍 token；伺服器在跑就依專案的範圍簽發新的（只在記憶體，不進鑰匙圈）。
+/// 登記的分頁永遠拿範圍 token，拿不到完整 token。
+fn scoped_token_for<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    tab_id: &str,
+    server: Option<&crate::mcp_server::McpToolServerState>,
+    running: bool,
+) -> Option<String> {
+    use tauri::Manager;
+    let (server, sel) = (server?, app.try_state::<std::sync::Arc<TabSelections>>()?);
+    if let Some(old) = sel.take_token(tab_id) {
+        server.revoke(&old);
+    }
+    if !running {
+        return None;
+    }
+    let token = server.issue_scoped(&sel.scope(tab_id));
+    sel.set_token(tab_id, &token);
+    Some(token)
 }
 
 /// 這個分頁登記的專案選到、且目前啟用的第三方伺服器。
@@ -99,6 +119,9 @@ fn selected_for<R: tauri::Runtime>(app: &tauri::AppHandle<R>, tab_id: &str) -> V
 pub fn unsync_tab<R: tauri::Runtime>(app: &tauri::AppHandle<R>, tab_id: &str) {
     use tauri::Manager;
     if let Some(sel) = app.try_state::<std::sync::Arc<TabSelections>>() {
+        if let (Some(old), Some(server)) = (sel.take_token(tab_id), app.try_state::<std::sync::Arc<crate::mcp_server::McpToolServerState>>()) {
+            server.revoke(&old);
+        }
         sel.remove(tab_id);
     }
     if let Some(path) = app
@@ -236,17 +259,41 @@ pub fn local_views(servers: &[McpServerConfig]) -> Vec<serde_json::Value> {
 
 /// 每個登記分頁目前選到的第三方伺服器 id（`sync_tab` 是同步函式，不能臨時查專案設定，先在登記／存設定時放進來）。
 #[derive(Default)]
-pub struct TabSelections(parking_lot::Mutex<std::collections::HashMap<String, Vec<String>>>);
+pub struct TabSelections {
+    picked: parking_lot::Mutex<std::collections::HashMap<String, Vec<String>>>,
+    /// `aiterm-tools` 範圍（類別）。
+    scopes: parking_lot::Mutex<std::collections::HashMap<String, Vec<String>>>,
+    /// 目前簽發給該分頁的範圍 token（換新或取消登記時作廢）。
+    tokens: parking_lot::Mutex<std::collections::HashMap<String, String>>,
+}
+
+fn default_scope() -> Vec<String> {
+    aiterm_intake_core::config::effective_tools_scope(&Default::default())
+}
 
 impl TabSelections {
     pub fn set(&self, tab: &str, ids: Vec<String>) {
-        self.0.lock().insert(tab.to_string(), ids);
+        self.picked.lock().insert(tab.to_string(), ids);
     }
     pub fn get(&self, tab: &str) -> Vec<String> {
-        self.0.lock().get(tab).cloned().unwrap_or_default()
+        self.picked.lock().get(tab).cloned().unwrap_or_default()
+    }
+    pub fn set_scope(&self, tab: &str, categories: Vec<String>) {
+        self.scopes.lock().insert(tab.to_string(), categories);
+    }
+    /// 沒記過就是預設（資料庫＋知識庫）。
+    pub fn scope(&self, tab: &str) -> Vec<String> {
+        self.scopes.lock().get(tab).cloned().unwrap_or_else(default_scope)
+    }
+    pub fn set_token(&self, tab: &str, token: &str) {
+        self.tokens.lock().insert(tab.to_string(), token.to_string());
+    }
+    pub fn take_token(&self, tab: &str) -> Option<String> {
+        self.tokens.lock().remove(tab)
     }
     pub fn remove(&self, tab: &str) {
-        self.0.lock().remove(tab);
+        self.picked.lock().remove(tab);
+        self.scopes.lock().remove(tab);
     }
 }
 
@@ -254,11 +301,15 @@ impl TabSelections {
 pub async fn load_selection<R: tauri::Runtime>(app: &tauri::AppHandle<R>, tab_id: &str, project_id: &str) {
     use tauri::Manager;
     let Some(sel) = app.try_state::<std::sync::Arc<TabSelections>>() else { return };
-    let picked = match (super::remote::is_remote(app), app.try_state::<super::IntakeDb>()) {
-        (false, Some(db)) => super::config::load(&db.pool, project_id).await.mcp_servers,
-        _ => Vec::new(),
+    let (picked, scope) = match (super::remote::is_remote(app), app.try_state::<super::IntakeDb>()) {
+        (false, Some(db)) => {
+            let cfg = super::config::load(&db.pool, project_id).await;
+            (cfg.mcp_servers.clone(), super::config::effective_tools_scope(&cfg))
+        }
+        _ => (Vec::new(), default_scope()),
     };
     sel.set(tab_id, picked);
+    sel.set_scope(tab_id, scope);
 }
 
 /// 專案設定存檔後：該專案所有已登記分頁重新讀選擇並重寫設定檔。
@@ -441,6 +492,7 @@ mod tests {
         app.manage(crate::intake::IntakeDb { pool: pool.clone() });
         app.manage(Arc::new(crate::intake::remote::RemoteState::default()));
         app.manage(Arc::new(TabSelections::default()));
+        app.manage(Arc::new(crate::mcp_server::McpToolServerState::new()));
         app.manage(Arc::new(IntakeRuntime { registry: crate::intake::dispatcher::Registry::default(), tick_lock: tokio::sync::Mutex::new(()) }));
         Rig { app, pool, cfg, dir }
     }
@@ -504,5 +556,113 @@ mod tests {
         unsync_tab(h, "tab1");
         assert!(!tab_file(&r, "tab1").exists());
         assert!(h.state::<Arc<TabSelections>>().get("tab1").is_empty());
+    }
+
+    // ---- 範圍 token
+
+    fn state(r: &Rig) -> Arc<crate::mcp_server::McpToolServerState> {
+        r.app.state::<Arc<crate::mcp_server::McpToolServerState>>().inner().clone()
+    }
+
+    fn token_in(p: &Path) -> String {
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+        v["mcpServers"][SERVER_NAME]["headers"]["Authorization"].as_str().unwrap().strip_prefix("Bearer ").unwrap().to_string()
+    }
+
+    async fn pick_scope(r: &Rig, project: &str, scope: &[&str]) {
+        crate::intake::config::save(&r.pool, project, &crate::intake::config::Config { mcp_tools_scope: ids(scope), ..Default::default() }).await.unwrap();
+    }
+
+    fn lookup(r: &Rig, token: &str) -> Option<Vec<String>> {
+        state(r).scope_of(token)
+    }
+
+    #[tokio::test]
+    async fn a_registered_tab_gets_a_scoped_token_with_the_default_database_and_knowledge_scope() {
+        let r = rig(vec![]).await;
+        let h = r.app.handle();
+        state(&r).fake_running(9100);
+        h.state::<Arc<IntakeRuntime>>().registry.register("tab1", "p1");
+        load_selection(h, "tab1", "p1").await;
+        assert_eq!(sync_tab(h, "tab1"), DbTools::On);
+        let tok = token_in(&tab_file(&r, "tab1"));
+        assert_eq!(lookup(&r, &tok), Some(ids(&["database", "knowledge"])), "沒設定範圍時用預設");
+        assert!(std::fs::read_to_string(tab_file(&r, "tab1")).unwrap().contains("9100"));
+    }
+
+    #[tokio::test]
+    async fn two_tabs_get_different_tokens_and_a_resync_of_the_same_tab_revokes_the_old_one() {
+        let r = rig(vec![]).await;
+        let h = r.app.handle();
+        state(&r).fake_running(9100);
+        let rt = h.state::<Arc<IntakeRuntime>>();
+        rt.registry.register("tab1", "p1");
+        rt.registry.register("tab2", "p1");
+        for t in ["tab1", "tab2"] {
+            load_selection(h, t, "p1").await;
+            sync_tab(h, t);
+        }
+        let (a, b) = (token_in(&tab_file(&r, "tab1")), token_in(&tab_file(&r, "tab2")));
+        assert_ne!(a, b);
+        sync_tab(h, "tab1");
+        let a2 = token_in(&tab_file(&r, "tab1"));
+        assert_ne!(a, a2);
+        assert!(lookup(&r, &a).is_none(), "舊 token 作廢");
+        assert!(lookup(&r, &a2).is_some() && lookup(&r, &b).is_some());
+    }
+
+    #[tokio::test]
+    async fn changing_the_projects_scope_rewrites_its_tabs_and_revokes_the_old_tokens() {
+        let r = rig(vec![]).await;
+        let h = r.app.handle();
+        state(&r).fake_running(9100);
+        let rt = h.state::<Arc<IntakeRuntime>>();
+        rt.registry.register("tab1", "p1");
+        rt.registry.register("tab3", "p2");
+        for (t, p) in [("tab1", "p1"), ("tab3", "p2")] {
+            load_selection(h, t, p).await;
+            sync_tab(h, t);
+        }
+        let (old1, old3) = (token_in(&tab_file(&r, "tab1")), token_in(&tab_file(&r, "tab3")));
+        pick_scope(&r, "p1", &["coordination", "bogus"]).await;
+        resync_project(h, "p1").await;
+        let new1 = token_in(&tab_file(&r, "tab1"));
+        assert_ne!(new1, old1);
+        assert!(lookup(&r, &old1).is_none(), "舊 token 作廢");
+        assert_eq!(lookup(&r, &new1), Some(ids(&["coordination"])));
+        assert_eq!(token_in(&tab_file(&r, "tab3")), old3, "別的專案不動");
+        assert!(lookup(&r, &old3).is_some());
+    }
+
+    #[tokio::test]
+    async fn unsync_revokes_the_tabs_token() {
+        let r = rig(vec![]).await;
+        let h = r.app.handle();
+        state(&r).fake_running(9100);
+        h.state::<Arc<IntakeRuntime>>().registry.register("tab1", "p1");
+        load_selection(h, "tab1", "p1").await;
+        sync_tab(h, "tab1");
+        let tok = token_in(&tab_file(&r, "tab1"));
+        unsync_tab(h, "tab1");
+        assert!(lookup(&r, &tok).is_none());
+    }
+
+    #[tokio::test]
+    async fn after_a_server_restart_sync_all_issues_fresh_valid_tokens() {
+        let r = rig(vec![]).await;
+        let h = r.app.handle();
+        let st = state(&r);
+        st.fake_running(9100);
+        h.state::<Arc<IntakeRuntime>>().registry.register("tab1", "p1");
+        load_selection(h, "tab1", "p1").await;
+        sync_tab(h, "tab1");
+        let old = token_in(&tab_file(&r, "tab1"));
+        st.stop();
+        assert!(lookup(&r, &old).is_none(), "重啟／停用後舊的範圍 token 失效");
+        st.fake_running(9101);
+        sync_all(h);
+        let fresh = token_in(&tab_file(&r, "tab1"));
+        assert_ne!(fresh, old);
+        assert_eq!(lookup(&r, &fresh), Some(ids(&["database", "knowledge"])));
     }
 }
