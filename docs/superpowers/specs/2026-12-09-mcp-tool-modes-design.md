@@ -176,3 +176,29 @@ pub async fn pre_gate(approver: Option<&dyn Approver>, cfg: &McpToolServerConfig
 1. **全域預設：做。** 只能選標準／每次詢問／自動，只影響高風險工具；畫面用與逐工具同等級的警告。
 2. **`always_confirm` 只開放給高風險工具**（12 個，見上）。低風險工具只有標準／停用。
 3. **稽核檔名：** 不改 `computer_audit.jsonl`（不搬舊紀錄、不分家），MCP 的模式變更與非電腦工具的決定另寫 `mcp_audit.jsonl`。理由：電腦工具的每次呼叫本來就已記在 `computer_audit.jsonl`，全部併進同一檔會重複記錄；分檔也不需要遷移。
+
+## 實作紀錄
+
+### 與規格不同之處
+
+- **把關放在共用的 `execute_with_mode`／`call_with_audit`**，不是各工具自己判斷；因此 AITerm 內建的 Ask AI 工具也遵守同一份模式設定（規格原本只談外部 MCP 路徑）。
+- **放寬確認後立即儲存**：設定畫面確認放寬警告後馬上寫入，不需要另外按儲存。
+- **`execute_query` 的編排放在 `db_ops::mcp_execute_query`**：模式、連線寫入管控與企業上限在同一處依序套用。
+- **有效模式以 task-local 傳遞**，讓下游（電腦操作的授權與破壞性確認、資料庫寫入管控）讀到同一個結果，不重算。
+- **新增 `mcp_tool_catalog` 命令**，前端用它取得工具清單、類別、風險與可選模式。
+- **工具說明文字放在前端 i18n**（zh-TW／en），不由後端提供。
+- **查證（Task 7）：** 只有 `mcp_tool_server_set_config` 會寫 `tool_modes`／`default_mode`；沒有整份設定儲存、匯入或企業政策能繞過 `modes::validate`。手改 `config.toml` 載入不經驗證，所以 `mode_for` 自己要安全：低風險工具的不合法模式視為標準（有測試）；`default_mode = "disabled"` 載入後，沒有個別設定的高風險工具會是停用（較嚴，非忽略），已用測試固定此行為。
+
+### 尚未實機驗證
+
+- macOS／Windows／Linux 上電腦操作「每次詢問」的詢問框。
+- 授權框的 `tool` 種類在真實視窗的顯示。
+- 外部 MCP 客戶端（如 Claude Code）實際呼叫被停用、每次詢問、自動的工具。
+- `always_confirm` 在真實視窗彈出，並把主視窗帶到前景。
+- 設定頁「工具權限」區塊在真實視窗的畫面。
+
+### 已知限制
+
+- `always_confirm` 的電腦操作工具遇到 AITerm 自己的視窗時，會先問一次再拒絕。
+- 稽核每次呼叫都 append 時開關檔案，沒有常駐的檔案控制代碼。
+- Agent 資料庫技能走的 `execute_query_counted` 原本就不經連線 guard，不受工具模式影響，屬既有行為。
