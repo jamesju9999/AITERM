@@ -46,9 +46,8 @@ pub async fn send_with(st: &AppState, item_id: &str, force: bool) -> Result<(), 
     }
     if item.source == "teams" {
         // Teams 回覆免費：不經 LINE 送達階梯、不記用量；失敗時項目維持草稿，原因由呼叫端寫進錯誤欄位。
-        let g = config::load_global(&st.pools.intake).await;
-        let secret = aiterm_intake_core::teams_api::teams_secret(st.secrets.as_ref());
-        let api = aiterm_intake_core::teams_server::api_for(&g, secret.as_deref(), &st.teams_login_base.lock().clone());
+        let login_base = st.teams_login_base.lock().clone();
+        let api = aiterm_intake_core::teams_server::api_for_item(&st.pools.intake, st.secrets.as_ref(), item_id, &login_base).await?;
         aiterm_intake_core::teams_server::send_item_reply(&st.pools.intake, api.as_ref(), item_id, &body).await?;
         st.events.changed();
         return Ok(());

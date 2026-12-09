@@ -147,7 +147,7 @@ pub async fn upsert_sender(pool: &SqlitePool, project_id: &str, sender: SenderDt
         if let Some(id) = key.strip_prefix("line:") {
             label = line_store::get_name(pool, id).await.map_err(e)?.or(line_store::unknown_name(pool, id).await.map_err(e)?).unwrap_or_default();
         } else if key.starts_with("teams:") {
-            label = crate::teams_store::unknown_name(pool, "default", &key).await.map_err(e)?.unwrap_or_default();
+            label = crate::teams_store::unknown_name(pool, crate::teams_bots::bot_of(&config::load(pool, project_id).await), &key).await.map_err(e)?.unwrap_or_default();
         }
     }
     if !label.trim().is_empty() {
@@ -165,6 +165,23 @@ mod tests {
         let p = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
         store::init_schema(&p).await.unwrap();
         p
+    }
+
+    #[tokio::test]
+    async fn adding_a_teams_unknown_sender_takes_the_name_noted_under_the_projects_own_bot() {
+        let p = pool().await;
+        crate::teams_store::note_unknown(&p, "default", "teams:aad-1", "預設名", "x", 1).await.unwrap();
+        crate::teams_store::note_unknown(&p, "b2", "teams:aad-1", "乙名", "x", 1).await.unwrap();
+        config::save(&p, "p2", &Config { teams_bot: "b2".into(), ..Config::default() }).await.unwrap();
+        let dto = || SenderDto { address: "teams:aad-1".into(), level: Level::Internal, skip_auth: false, label: String::new() };
+        upsert_sender(&p, "p2", dto()).await.unwrap();
+        upsert_sender(&p, "p1", dto()).await.unwrap(); // 沒設定的專案＝default
+        let label = |proj: &'static str| {
+            let p = p.clone();
+            async move { list_senders(&p, proj).await.unwrap()[0].label.clone() }
+        };
+        assert_eq!(label("p2").await, "乙名", "接 b2 的專案帶出 b2 的名稱");
+        assert_eq!(label("p1").await, "預設名");
     }
 
     #[tokio::test]

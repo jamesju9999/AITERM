@@ -186,13 +186,14 @@ pub async fn reload(st: &Arc<AppState>) {
                 Box::pin(async move { candidates(&st).await })
             }),
             on_change: Box::new(move || for_change.events.changed()),
-            api: Box::new(move || {
+            api: Box::new(move |bot| {
                 let st = for_api.clone();
                 Box::pin(async move {
-                    let g = aiterm_intake_core::config::load_global(&st.pools.intake).await;
-                    let secret = aiterm_intake_core::teams_api::teams_secret(st.secrets.as_ref());
                     let base = st.teams_login_base.lock().clone();
-                    aiterm_intake_core::teams_server::api_for(&g, secret.as_deref(), &base)
+                    match aiterm_intake_core::teams_bots::get(&st.pools.intake, &bot).await {
+                        Some(b) => aiterm_intake_core::teams_server::api_for_bot(&b, aiterm_intake_core::teams_bots::secret_of(st.secrets.as_ref(), &b.id).as_deref(), &base),
+                        None => std::sync::Arc::new(aiterm_intake_core::teams_api::NoCredentialsApi),
+                    }
                 })
             }),
         });

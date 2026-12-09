@@ -68,8 +68,8 @@ pub struct TeamsState {
     pub clock: Clock,
     pub candidates: Box<dyn Fn() -> Candidates + Send + Sync>,
     pub on_change: Box<dyn Fn() + Send + Sync>,
-    /// 下載附件用的 API（每次重新組，改了憑證不必重啟）。
-    pub api: Box<dyn Fn() -> ApiFuture + Send + Sync>,
+    /// 下載附件用的 API，參數是收到訊息的 Bot id（每次重新組，改了憑證不必重啟）。
+    pub api: Box<dyn Fn(String) -> ApiFuture + Send + Sync>,
 }
 
 pub type ApiFuture = Pin<Box<dyn Future<Output = Arc<dyn TeamsApi>> + Send>>;
@@ -102,13 +102,32 @@ pub fn router(st: Arc<TeamsState>) -> Router {
 
 // ───────── 回覆、憑證、狀態（桌面命令與 server 路由共用）─────────
 
-/// 依全域設定與祕密庫的 client secret 組出 API（三個值缺一就是永遠回 `NotConfigured` 的實作）。
+/// 依全域設定與祕密庫的 client secret 組出 API（等同 default Bot；三個值缺一就是永遠回 `NotConfigured` 的實作）。
 /// `login_base` 正式用 [`crate::teams_api::LOGIN_BASE`]；測試指向假的登入端點。
 pub fn api_for(g: &GlobalConfig, secret: Option<&str>, login_base: &str) -> Arc<dyn TeamsApi> {
+    let bot = crate::teams_bots::TeamsBot { id: crate::teams_bots::DEFAULT_BOT.into(), name: String::new(), enabled: true, app_id: g.teams_app_id.clone(), tenant_id: g.teams_tenant_id.clone() };
+    api_for_bot(&bot, secret, login_base)
+}
+
+/// 以 Bot 的 App ID／租戶與其 secret 組出 API；缺任一項 → `NoCredentialsApi`（錯誤訊息仍是「尚未設定…」）。
+pub fn api_for_bot(bot: &crate::teams_bots::TeamsBot, secret: Option<&str>, login_base: &str) -> Arc<dyn TeamsApi> {
     match secret.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(s) if !g.teams_app_id.trim().is_empty() && !g.teams_tenant_id.trim().is_empty() => Arc::new(HttpTeamsApi::new(&g.teams_app_id, &g.teams_tenant_id, s).with_login_base(login_base)),
+        Some(s) if !bot.app_id.trim().is_empty() && !bot.tenant_id.trim().is_empty() => Arc::new(HttpTeamsApi::new(&bot.app_id, &bot.tenant_id, s).with_login_base(login_base)),
         _ => Arc::new(NoCredentialsApi),
     }
+}
+
+/// 依項目所屬專案接的 Bot 找憑證。項目或 Bot 不存在、Bot 停用 → `Err`。
+pub async fn bot_for_item(pool: &SqlitePool, item_id: &str) -> Result<crate::teams_bots::TeamsBot, String> {
+    let item = store::get_item(pool, item_id).await.map_err(|e| e.to_string())?.ok_or("找不到項目")?;
+    let cfg = config::load(pool, &item.project_id).await;
+    crate::teams_bots::get(pool, crate::teams_bots::bot_of(&cfg)).await.filter(|b| b.enabled).ok_or_else(|| "這個專案接的 Teams Bot 已不存在或已停用".to_string())
+}
+
+/// `bot_for_item` ＋ 該 Bot 的 secret ＋ `api_for_bot`：server 與桌面寄出回覆共用。
+pub async fn api_for_item(pool: &SqlitePool, secrets: &dyn Secrets, item_id: &str, login_base: &str) -> Result<Arc<dyn TeamsApi>, String> {
+    let bot = bot_for_item(pool, item_id).await?;
+    Ok(api_for_bot(&bot, crate::teams_bots::secret_of(secrets, &bot.id).as_deref(), login_base))
 }
 
 /// 寄出一題 Teams 項目的回覆：用開題時存的回覆位址送（Markdown），成功才標成已寄出。
@@ -250,7 +269,8 @@ async fn fetch_attachments(st: &TeamsState, cands: &[Candidate], mut m: TeamsInb
         }
         return (m, Vec::new());
     }
-    let api = (st.api)().await;
+    let bot = if m.bot.is_empty() { crate::teams_bots::DEFAULT_BOT.to_string() } else { m.bot.clone() };
+    let api = (st.api)(bot).await;
     let mut files = Vec::new();
     let mut failed = 0usize;
     for (i, a) in m.attachments.iter().enumerate() {
@@ -589,7 +609,7 @@ mod webhook_tests {
             on_change: Box::new(move || {
                 c.fetch_add(1, Ordering::SeqCst);
             }),
-            api: Box::new(|| Box::pin(async { Arc::new(NoCredentialsApi) as Arc<dyn TeamsApi> })),
+            api: Box::new(|_bot| Box::pin(async { Arc::new(NoCredentialsApi) as Arc<dyn TeamsApi> })),
         });
         Fx { r: router(st), pool, stats, changes, gate }
     }
@@ -850,6 +870,155 @@ mod reply_tests {
         assert!(v.as_object().unwrap().keys().all(|k| !k.contains("secret") || k == "has_secret"));
         assert!(!status(&g, false, true, StatsView::default()).configured, "沒 secret 不算設定完成");
         assert_eq!(status(&GlobalConfig::default(), false, false, StatsView::default()).endpoint_url, "", "沒填公開網址");
+    }
+
+    // ───────── 出站按專案接的 Bot ─────────
+
+    const GONE: &str = "這個專案接的 Teams Bot 已不存在或已停用";
+
+    fn conv_at(uri: &str) -> ConvRef {
+        ConvRef { service_url: format!("{uri}/amer/"), ..conv() }
+    }
+    async fn add_draft(p: &SqlitePool, id: &str, project: &str, uri: &str) {
+        insert_item(p, NewItem { project_id: project, id: Some(id), source: "teams", sender: "teams:aad-1", level: Level::Internal, subject: "s", body: "b", message_id: &format!("teams:a:1xyz:{id}"), status: DRAFT }).await.unwrap().unwrap();
+        teams_store::put_conv(p, id, &conv_at(uri)).await.unwrap();
+    }
+    /// default（app-1／tid-1／sec-1）與 b2（app-2／tid-2／sec-2）；p1 接 default、p2 接 b2、p3 接不存在的 ghost。
+    async fn two_bots(uri: &str) -> (SqlitePool, MemSecrets) {
+        let p = pool_with_draft(false).await;
+        let s = MemSecrets::default();
+        let c = |a: &str, t: &str, sec: &str| Credentials { app_id: a.into(), tenant_id: t.into(), secret: sec.into(), public_url: String::new() };
+        crate::teams_bots::set_credentials(&p, &s, "default", &c("app-1", "tid-1", "sec-1")).await.unwrap();
+        crate::teams_bots::add(&p, "b2", "乙").await.unwrap();
+        crate::teams_bots::set_credentials(&p, &s, "b2", &c("app-2", "tid-2", "sec-2")).await.unwrap();
+        for (proj, bot) in [("p1", ""), ("p2", "b2"), ("p3", "ghost")] {
+            config::save(&p, proj, &Config { teams_enabled: true, teams_bot: bot.into(), ..Config::default() }).await.unwrap();
+        }
+        // pool_with_draft 已建 i1（專案 p1）；其餘自己加。
+        teams_store::put_conv(&p, "i1", &conv_at(uri)).await.unwrap();
+        add_draft(&p, "i2", "p2", uri).await;
+        add_draft(&p, "i3", "p3", uri).await;
+        (p, s)
+    }
+    /// 假登入端點：只認這個 Bot 的 client_id（發它自己的 token）；送訊息端點只認這個 token。
+    async fn mount_bot(ms: &wiremock::MockServer, tenant: &str, client: &str, token: &str) {
+        use wiremock::matchers::{body_string_contains, header, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        Mock::given(method("POST"))
+            .and(path(format!("/{tenant}/oauth2/v2.0/token")))
+            .and(body_string_contains(format!("client_id={client}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"token_type":"Bearer","expires_in":3600,"access_token":token})))
+            .expect(1)
+            .mount(ms)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/amer/v3/conversations/a%3A1xyz/activities"))
+            .and(header("authorization", format!("Bearer {token}").as_str()))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id":"new"})))
+            .expect(2)
+            .mount(ms)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn the_reply_uses_the_credentials_of_the_projects_bot() {
+        let ms = wiremock::MockServer::start().await;
+        mount_bot(&ms, "tid-1", "app-1", "TOKEN-ONE").await;
+        mount_bot(&ms, "tid-2", "app-2", "TOKEN-TWO").await;
+        let (p, s) = two_bots(&ms.uri()).await;
+        let a1 = api_for_item(&p, &s, "i1", &ms.uri()).await.unwrap();
+        let a2 = api_for_item(&p, &s, "i2", &ms.uri()).await.unwrap();
+        // 交錯送：各 Bot 只取一次 token（expect(1)＝快取生效），且送訊息時帶的是自己的 token（header 比對）。
+        send_item_reply(&p, a1.as_ref(), "i1", "甲").await.unwrap();
+        send_item_reply(&p, a2.as_ref(), "i2", "乙").await.unwrap();
+        a1.send_reply(&conv_at(&ms.uri()), "again").await.unwrap();
+        a2.send_reply(&conv_at(&ms.uri()), "again").await.unwrap();
+        assert_eq!(store::get_item(&p, "i2").await.unwrap().unwrap().status, store::DONE);
+        // ms 離開作用域時驗證 expect 次數
+    }
+
+    #[tokio::test]
+    async fn a_bot_without_credentials_gives_the_not_configured_message() {
+        let p = pool_with_draft(true).await;
+        let b = |app: &str, tenant: &str| crate::teams_bots::TeamsBot { id: "b2".into(), name: "乙".into(), enabled: true, app_id: app.into(), tenant_id: tenant.into() };
+        for (bot, secret) in [(b("app-2", "tid-2"), None), (b("app-2", "tid-2"), Some("  ")), (b("", "tid-2"), Some("sec")), (b("app-2", ""), Some("sec"))] {
+            let api = api_for_bot(&bot, secret, "http://127.0.0.1:1");
+            let e = send_item_reply(&p, api.as_ref(), "i1", "答案").await.unwrap_err();
+            assert!(e.contains("尚未設定"), "{bot:?} {secret:?} → {e}");
+            assert!(!test_credentials(api.as_ref()).await.ok);
+        }
+        // 專案接的 Bot 存在但沒存 secret：走 api_for_item 也是同一句。
+        let s = MemSecrets::default();
+        config::save(&p, "p1", &Config { teams_bot: "b2".into(), ..Config::default() }).await.unwrap();
+        crate::teams_bots::add(&p, "b2", "乙").await.unwrap();
+        let api = api_for_item(&p, &s, "i1", "http://127.0.0.1:1").await.unwrap();
+        assert!(send_item_reply(&p, api.as_ref(), "i1", "答案").await.unwrap_err().contains("尚未設定"));
+    }
+
+    #[tokio::test]
+    async fn a_project_switched_to_a_missing_bot_fails_with_a_readable_reason() {
+        let (p, s) = two_bots("http://127.0.0.1:1").await;
+        assert_eq!(bot_for_item(&p, "i1").await.unwrap().id, "default");
+        assert_eq!(bot_for_item(&p, "i2").await.unwrap().id, "b2");
+        assert_eq!(bot_for_item(&p, "i3").await, Err(GONE.to_string()), "專案接的 Bot 不存在");
+        assert_eq!(api_for_item(&p, &s, "i3", "http://127.0.0.1:1").await.err(), Some(GONE.to_string()));
+        crate::teams_bots::set_enabled(&p, "b2", false).await.unwrap();
+        assert_eq!(bot_for_item(&p, "i2").await, Err(GONE.to_string()), "Bot 停用");
+        assert!(bot_for_item(&p, "nope").await.is_err(), "項目不存在");
+        assert_eq!(store::get_item(&p, "i3").await.unwrap().unwrap().status, DRAFT);
+    }
+
+    #[tokio::test]
+    async fn attachments_are_downloaded_with_the_inbound_bots_token() {
+        use crate::teams_auth::StaticKeys;
+        use crate::teams_source::{AttachAuth, TeamsAttachment, TeamsInbound, TeamsKind};
+        struct Dl(String);
+        #[async_trait::async_trait]
+        impl TeamsApi for Dl {
+            async fn send_reply(&self, _c: &ConvRef, _t: &str) -> Result<(), TeamsSendError> {
+                Ok(())
+            }
+            async fn test_credentials(&self) -> Result<(), TeamsSendError> {
+                Ok(())
+            }
+            async fn download(&self, _a: &TeamsAttachment, _s: &str) -> Result<Vec<u8>, TeamsSendError> {
+                Ok(self.0.clone().into_bytes())
+            }
+        }
+        let p = pool_with_draft(false).await;
+        config::save(&p, "p2", &Config { teams_enabled: true, teams_bot: "b2".into(), ..Config::default() }).await.unwrap();
+        store::upsert_sender(&p, "p2", &crate::rules::Sender { address: "teams:aad-1".into(), level: Level::Internal, skip_auth: false }).await.unwrap();
+        let asked: Arc<parking_lot::Mutex<Vec<String>>> = Default::default();
+        let rec = asked.clone();
+        let st = TeamsState {
+            pool: p,
+            attach_root: std::env::temp_dir().join("aiterm-teams-test"),
+            keys: Arc::new(StaticKeys(vec![])),
+            stats: Arc::new(TeamsStats::default()),
+            clock: Arc::new(|| 0),
+            candidates: Box::new(|| Box::pin(async { Vec::new() })),
+            on_change: Box::new(|| {}),
+            api: Box::new(move |bot| {
+                rec.lock().push(bot.clone());
+                Box::pin(async move { Arc::new(Dl(format!("bytes-of-{bot}"))) as Arc<dyn TeamsApi> })
+            }),
+        };
+        let m = TeamsInbound {
+            activity_id: "m1".into(),
+            kind: TeamsKind::Personal,
+            sender_aad: "aad-1".into(),
+            sender_name: "王".into(),
+            text: "看圖".into(),
+            tenant: "tid-2".into(),
+            conv: conv(),
+            attachments: vec![TeamsAttachment { name: "a.png".into(), url: "https://x/a.png".into(), auth: AttachAuth::BotToken, is_image: true }],
+            bot: "b2".into(),
+        };
+        let cands = vec![Candidate { id: "p2".into(), name: "乙".into(), cfg: Config { teams_enabled: true, teams_bot: "b2".into(), ..Config::default() } }];
+        let (_m, files) = fetch_attachments(&st, &cands, m).await;
+        assert_eq!(asked.lock().clone(), vec!["b2".to_string()], "用收到這則訊息的 Bot 的憑證下載");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].bytes, b"bytes-of-b2");
     }
 
     fn bot(id: &str, enabled: bool, app_id: &str) -> crate::teams_bots::TeamsBot {

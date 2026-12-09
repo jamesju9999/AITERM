@@ -55,26 +55,47 @@ pub fn state<R: Runtime>(app: &AppHandle<R>, pool: &sqlx::SqlitePool, server: &L
             use tauri::Emitter;
             let _ = a_change.emit(super::CHANGED_EVENT, ());
         }),
-        api: Box::new(move || {
+        api: Box::new(move |bot| {
             let app = a_api.clone();
             let pool = a_pool.clone();
-            Box::pin(async move {
-                let g = super::config::load_global(&pool).await;
-                teams_server::api_for(&g, secret(&app).as_deref(), &login_base(&app))
-            })
+            Box::pin(async move { api_for_bot_id(&app, &pool, &bot).await })
         }),
     })
 }
 
-/// 寄出一題 Teams 項目的回覆。`secret` 由呼叫端從鑰匙圈取（測試直接給）。
-pub async fn send_for_item(pool: &sqlx::SqlitePool, secret: Option<&str>, login_base: &str, item_id: &str, body: &str) -> Result<(), String> {
-    let g = super::config::load_global(pool).await;
-    let api = teams_server::api_for(&g, secret, login_base);
+/// 某個 Bot 的 API（Bot 不存在或沒設憑證 → 永遠回「尚未設定」的實作）。
+async fn api_for_bot_id<R: Runtime>(app: &AppHandle<R>, pool: &sqlx::SqlitePool, bot: &str) -> Arc<dyn aiterm_intake_core::teams_api::TeamsApi> {
+    let bot = if bot.is_empty() { aiterm_intake_core::teams_bots::DEFAULT_BOT } else { bot };
+    let Some(b) = aiterm_intake_core::teams_bots::get(pool, bot).await else { return Arc::new(aiterm_intake_core::teams_api::NoCredentialsApi) };
+    let secret = keyring(app).ok().and_then(|k| aiterm_intake_core::teams_bots::secret_of(&k, &b.id));
+    teams_server::api_for_bot(&b, secret.as_deref(), &login_base(app))
+}
+
+/// 寄出一題 Teams 項目的回覆：用項目所屬專案接的 Bot 的憑證。`secrets` 通常是鑰匙圈（測試直接給）。
+pub async fn send_for_item(pool: &sqlx::SqlitePool, secrets: &dyn aiterm_intake_core::host::Secrets, login_base: &str, item_id: &str, body: &str) -> Result<(), String> {
+    let api = teams_server::api_for_item(pool, secrets, item_id, login_base).await?;
     teams_server::send_item_reply(pool, api.as_ref(), item_id, body).await
 }
 
 pub async fn send<R: Runtime>(app: &AppHandle<R>, pool: &sqlx::SqlitePool, item_id: &str, body: &str) -> Result<(), String> {
-    send_for_item(pool, secret(app).as_deref(), &login_base(app), item_id, body).await
+    // 鑰匙圈還沒就緒＝沒有任何 secret，照「尚未設定」的說法回報（不是另一種錯誤）。
+    match keyring(app) {
+        Ok(k) => send_for_item(pool, &k, &login_base(app), item_id, body).await,
+        Err(_) => send_for_item(pool, &NoSecrets, &login_base(app), item_id, body).await,
+    }
+}
+
+struct NoSecrets;
+impl aiterm_intake_core::host::Secrets for NoSecrets {
+    fn get(&self, _id: &str) -> Option<String> {
+        None
+    }
+    fn set(&self, _id: &str, _v: &str) -> Result<(), String> {
+        Err("密鑰庫尚未就緒".into())
+    }
+    fn delete(&self, _id: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 pub async fn status<R: Runtime>(app: &AppHandle<R>) -> TeamsStatus {
@@ -100,10 +121,14 @@ pub async fn clear_credentials<R: Runtime>(app: &AppHandle<R>) -> Result<(), Str
     Ok(())
 }
 
-pub async fn test_credentials<R: Runtime>(app: &AppHandle<R>) -> TestResult {
+/// 測試某個 Bot 的憑證；`bot` 為 None＝default。
+pub async fn test_credentials<R: Runtime>(app: &AppHandle<R>, bot: Option<&str>) -> TestResult {
     let Some(db) = app.try_state::<super::IntakeDb>() else { return TestResult { ok: false, message: "intake 未就緒".into() } };
-    let g = super::config::load_global(&db.pool).await;
-    teams_server::test_credentials(teams_server::api_for(&g, secret(app).as_deref(), &login_base(app)).as_ref()).await
+    let id = bot.filter(|b| !b.is_empty()).unwrap_or(aiterm_intake_core::teams_bots::DEFAULT_BOT);
+    if aiterm_intake_core::teams_bots::get(&db.pool, id).await.is_none() {
+        return TestResult { ok: false, message: format!("找不到 Bot：{id}") };
+    }
+    teams_server::test_credentials(api_for_bot_id(app, &db.pool, id).await.as_ref()).await
 }
 
 #[cfg(test)]
@@ -115,6 +140,20 @@ mod tests {
     use serde_json::json;
     use wiremock::matchers::{body_partial_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// 不管問哪個鍵都回同一個值（桌面測試只有一個 Bot）。
+    struct OneSecret(Option<&'static str>);
+    impl aiterm_intake_core::host::Secrets for OneSecret {
+        fn get(&self, _id: &str) -> Option<String> {
+            self.0.map(str::to_string)
+        }
+        fn set(&self, _id: &str, _v: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete(&self, _id: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
 
     async fn pool_with_draft(ms: &MockServer) -> sqlx::SqlitePool {
         let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
@@ -135,7 +174,7 @@ mod tests {
         Mock::given(method("POST")).and(path("/tid-1/oauth2/v2.0/token")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"access_token": "T", "expires_in": 3600}))).mount(&ms).await;
         Mock::given(method("POST")).and(path("/v3/conversations/a%3A1/activities")).and(body_partial_json(json!({"text": "答案", "textFormat": "markdown"}))).respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": "r"}))).expect(1).mount(&ms).await;
         let pool = pool_with_draft(&ms).await;
-        send_for_item(&pool, Some("sec"), &ms.uri(), "t1", "答案").await.unwrap();
+        send_for_item(&pool, &OneSecret(Some("sec")), &ms.uri(), "t1", "答案").await.unwrap();
         assert_eq!(store::get_item(&pool, "t1").await.unwrap().unwrap().status, store::DONE);
     }
 
@@ -195,7 +234,7 @@ mod tests {
     async fn without_a_secret_nothing_is_sent_and_the_draft_stays() {
         let ms = MockServer::start().await;
         let pool = pool_with_draft(&ms).await;
-        let e = send_for_item(&pool, None, &ms.uri(), "t1", "答案").await.unwrap_err();
+        let e = send_for_item(&pool, &OneSecret(None), &ms.uri(), "t1", "答案").await.unwrap_err();
         assert!(e.contains("尚未設定"), "{e}");
         assert!(ms.received_requests().await.unwrap().is_empty());
         assert_eq!(store::get_item(&pool, "t1").await.unwrap().unwrap().status, store::DRAFT);

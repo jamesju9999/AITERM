@@ -680,7 +680,7 @@ pub async fn intake_teams_clear_credentials(app: AppHandle, rs: State<'_, Arc<Re
 #[tauri::command]
 pub async fn intake_teams_test(app: AppHandle, rs: State<'_, Arc<RemoteState>>) -> Result<aiterm_intake_core::teams_server::TestResult, String> {
     remote_or!(rs, api => api.teams_test());
-    Ok(super::teams::test_credentials(&app).await)
+    Ok(super::teams::test_credentials(&app, None).await)
 }
 
 /// 最近傳訊、但還沒加入白名單的 Teams 使用者（加入白名單走既有的白名單命令，位址 `teams:<id>`）。
