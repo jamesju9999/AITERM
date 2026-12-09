@@ -1,14 +1,20 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
 import { useLocale } from "../../contexts/LocaleContext";
 import {
+  intakeTeamsBotAdd,
+  intakeTeamsBotRemove,
+  intakeTeamsBotRenameEnable,
+  intakeTeamsBots,
   intakeTeamsClearCredentials,
   intakeTeamsManifest,
   intakeTeamsSetCredentials,
   intakeTeamsStatus,
   intakeTeamsTest,
+  type IntakeTeamsBot,
   type IntakeTeamsStatus,
 } from "../../ipc/intake";
+import { suggestChannelId } from "./lineChannelId";
 import { writeBinaryFile } from "../../ipc/fs";
 import { openUrl } from "../../ipc/shell";
 import appIcon from "../../assets/icon.png";
@@ -38,9 +44,124 @@ function pngDataUrl(bytes: Uint8Array): string {
   return `data:image/png;base64,${btoa(bin)}`;
 }
 
+const DEFAULT_BOT = "default";
+
+/** Bot 清單（多 Bot 時才出現）；只有 default 時只剩「新增 Bot」入口，畫面與單 Bot 版相同。 */
+function BotList({ bots, selected, canEdit, onSelect, onChanged }: {
+  bots: IntakeTeamsBot[]; selected: string; canEdit: boolean; onSelect: (id: string) => void; onChanged: () => Promise<void>;
+}) {
+  const { t } = useLocale();
+  const [open, setOpen] = useState(false);
+  const [newName, setNewName] = useState("");
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameText, setRenameText] = useState("");
+  const [armedId, setArmedId] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const ids = bots.map((b) => b.id);
+  const id = newName.trim() ? suggestChannelId(newName, ids) : "";
+  const multi = bots.length > 1;
+  const run = async (fn: () => Promise<unknown>) => {
+    try {
+      await fn();
+      setErr(null);
+      await onChanged();
+    } catch (e) {
+      setErr(errText(e));
+    }
+  };
+  const close = () => { setOpen(false); setNewName(""); };
+  const status = (b: IntakeTeamsBot) =>
+    !b.enabled ? t.intake_teams_bot_st_disabled : !b.configured ? t.intake_teams_bot_st_need_creds : t.intake_teams_bot_st_ready;
+  return (
+    <div className="intake__teams-bots">
+      {multi && (
+        <>
+          <strong>{t.intake_teams_bots_title}</strong>
+          <p className="intake__meta intake__hint">{t.intake_teams_bots_intro}</p>
+          <ul className="intake__teams-bot-list" aria-label={t.intake_teams_bots_title}>
+            {bots.map((b) => (
+              <li key={b.id} className={`intake__teams-bot-row${b.id === selected ? " intake__teams-bot-row--on" : ""}`}>
+                {renamingId === b.id ? (
+                  <>
+                    <input aria-label={t.intake_teams_bot_new_name} value={renameText} onChange={(e) => setRenameText(e.target.value)} />
+                    <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" disabled={!renameText.trim()}
+                      onClick={() => void run(async () => { await intakeTeamsBotRenameEnable(b.id, renameText.trim(), undefined); setRenamingId(null); })}>
+                      {t.intake_teams_bot_rename_save}
+                    </button>
+                  </>
+                ) : (
+                  <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" aria-pressed={b.id === selected}
+                    aria-label={`${t.intake_teams_bot_select} ${b.name}`} onClick={() => onSelect(b.id)}>
+                    {b.name}
+                  </button>
+                )}
+                <span className="intake__meta">{b.id === DEFAULT_BOT ? t.intake_teams_bot_default_tag : b.id} · {status(b)}</span>
+                <label className="intake__teams-bot-enabled">
+                  <input type="checkbox" aria-label={`${t.intake_teams_bot_enabled} ${b.name}`} checked={b.enabled} disabled={!canEdit}
+                    onChange={(e) => void run(() => intakeTeamsBotRenameEnable(b.id, undefined, e.target.checked))} />
+                  {t.intake_teams_bot_enabled}
+                </label>
+                {canEdit && renamingId !== b.id && (
+                  <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" aria-label={`${t.intake_teams_bot_rename} ${b.name}`}
+                    onClick={() => { setRenameText(b.name); setRenamingId(b.id); }}>
+                    {t.intake_teams_bot_rename}
+                  </button>
+                )}
+                {canEdit && b.id !== DEFAULT_BOT && (
+                  <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" aria-label={`${t.intake_teams_bot_delete} ${b.name}`}
+                    onClick={() => {
+                      if (armedId !== b.id) { setArmedId(b.id); return; }
+                      setArmedId(null);
+                      void run(() => intakeTeamsBotRemove(b.id));
+                    }}>
+                    {armedId === b.id ? t.intake_action_delete_confirm : t.intake_teams_bot_delete}
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      {err && <p role="alert" className="intake__error">{err}</p>}
+      {canEdit && (
+        <div className="intake__field intake__field--inline">
+          <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" aria-expanded={open}
+            onClick={() => (open ? close() : setOpen(true))}>
+            {t.intake_teams_bot_add_btn}
+          </button>
+        </div>
+      )}
+      {open && (
+        <div className="intake__field" role="group" aria-label={t.intake_teams_bot_add_btn}>
+          <label className="intake__field">
+            {t.intake_teams_bot_new_name}
+            <input value={newName} placeholder={t.intake_teams_bot_name_ph} autoFocus onChange={(e) => setNewName(e.target.value)} />
+          </label>
+          {id && <p className="intake__meta intake__hint">{t.intake_teams_bot_id_preview.replace("{id}", id)}</p>}
+          <div className="intake__field intake__field--inline">
+            <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" disabled={!newName.trim()}
+              onClick={() => void run(async () => { await intakeTeamsBotAdd(id, newName.trim()); close(); onSelect(id); })}>
+              {t.intake_teams_bot_create}
+            </button>
+            <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={close}>
+              {t.intake_teams_bot_cancel}
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function TeamsBotCard({ canEdit, onError }: { canEdit: boolean; onError: (m: string | null) => void }) {
   const { t } = useLocale();
-  const [st, setSt] = useState<IntakeTeamsStatus | null>(null);
+  const [defaultSt, setDefaultSt] = useState<IntakeTeamsStatus | null>(null);
+  const [bots, setBots] = useState<IntakeTeamsBot[]>([]);
+  const [selected, setSelected] = useState(DEFAULT_BOT);
+  const selectedRef = useRef(DEFAULT_BOT);
+  const st: IntakeTeamsStatus | null = selected === DEFAULT_BOT ? defaultSt : (bots.find((b) => b.id === selected) ?? null);
+  // default 以外才帶 bot 參數：default 的呼叫形狀與單 Bot 版完全相同。
+  const botArg: [] | [string] = selected === DEFAULT_BOT ? [] : [selected];
   const [appId, setAppId] = useState("");
   const [tenantId, setTenantId] = useState("");
   const [secret, setSecret] = useState("");
@@ -56,22 +177,43 @@ export function TeamsBotCard({ canEdit, onError }: { canEdit: boolean; onError: 
 
   // 輸入框以後端存的值為準（secret 例外：永遠不回填）。
   const apply = useCallback((s: IntakeTeamsStatus) => {
-    setSt(s);
     setAppId(s.app_id);
     setTenantId(s.tenant_id);
     setPublicUrl(s.public_url);
   }, []);
-  const reload = async () => apply(await intakeTeamsStatus());
+  // 沒有 Bot 清單命令的舊後端：清單當成空的，畫面等同單 Bot 版。
+  const fetchAll = useCallback(async () => {
+    const [d, list] = await Promise.all([intakeTeamsStatus(), intakeTeamsBots().catch(() => [] as IntakeTeamsBot[])]);
+    return { d, list };
+  }, []);
+  const commit = useCallback(({ d, list }: { d: IntakeTeamsStatus; list: IntakeTeamsBot[] }) => {
+    setDefaultSt(d);
+    setBots(list);
+    const cur = selectedRef.current;
+    const found = cur === DEFAULT_BOT ? d : list.find((b) => b.id === cur);
+    if (!found) { selectedRef.current = DEFAULT_BOT; setSelected(DEFAULT_BOT); }
+    apply(found ?? d);
+  }, [apply]);
+  const reload = async () => commit(await fetchAll());
+  const choose = (id: string) => {
+    selectedRef.current = id;
+    setSelected(id);
+    setSecret("");
+    setTestResult(null);
+    const target = id === DEFAULT_BOT ? defaultSt : bots.find((b) => b.id === id);
+    // 公開網址是全域的：換 Bot 不動使用者正在編的網址。
+    if (target) { setAppId(target.app_id); setTenantId(target.tenant_id); }
+  };
 
   useEffect(() => {
     let live = true;
-    intakeTeamsStatus()
-      .then((s) => live && apply(s))
+    fetchAll()
+      .then((r) => live && commit(r))
       .catch((e) => live && onError(errText(e)));
     return () => {
       live = false;
     };
-  }, [apply, onError]);
+  }, [fetchAll, commit, onError]);
 
   const run = async (fn: () => Promise<unknown>) => {
     try {
@@ -96,7 +238,7 @@ export function TeamsBotCard({ canEdit, onError }: { canEdit: boolean; onError: 
     setTesting(true);
     setTestResult(null);
     try {
-      setTestResult(await intakeTeamsTest());
+      setTestResult(await intakeTeamsTest(...botArg));
     } catch (e) {
       setTestResult({ ok: false, message: errText(e) });
     } finally {
@@ -120,7 +262,7 @@ export function TeamsBotCard({ canEdit, onError }: { canEdit: boolean; onError: 
     setPkgSaved(null);
     try {
       const name = pkgName.trim() || t.intake_teams_pkg_default_name;
-      const bytes = await intakeTeamsManifest(name, name, pkgDesc.trim() || t.intake_teams_pkg_default_desc, pkgIcon?.bytes ?? null);
+      const bytes = await intakeTeamsManifest(name, name, pkgDesc.trim() || t.intake_teams_pkg_default_desc, pkgIcon?.bytes ?? null, ...botArg);
       // 連 server 時 zip 由 server 產生後傳回本機，一樣存到使用者選的本機位置。
       const path = await save({ defaultPath: "aiterm-teams-app.zip", filters: [{ name: "Zip", extensions: ["zip"] }] });
       if (!path) return;
@@ -137,6 +279,7 @@ export function TeamsBotCard({ canEdit, onError }: { canEdit: boolean; onError: 
       <h5 className="intake__card-title">{t.intake_teams_title}</h5>
       <p className="intake__meta intake__hint">{t.intake_teams_intro}</p>
       {!canEdit && <p className="intake__meta intake__readonly" role="note">{t.intake_teams_readonly}</p>}
+      <BotList bots={bots} selected={selected} canEdit={canEdit} onSelect={choose} onChanged={async () => { await reload(); onError(null); }} />
       <ol className="intake__lc-steps">
         <li className="intake__lc-step">
           <span className="intake__lc-mark intake__lc-mark--arrow" aria-hidden="true">1</span>
@@ -183,7 +326,7 @@ export function TeamsBotCard({ canEdit, onError }: { canEdit: boolean; onError: 
             <div className="intake__field intake__field--inline">
               <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" disabled={!canSave}
                 onClick={() => void run(async () => {
-                  await intakeTeamsSetCredentials({ appId: appId.trim(), tenantId: tenantId.trim(), secret: secret.trim(), publicUrl: publicUrl.trim() });
+                  await intakeTeamsSetCredentials({ ...(botArg.length ? { bot: selected } : {}), appId: appId.trim(), tenantId: tenantId.trim(), secret: secret.trim(), publicUrl: publicUrl.trim() });
                   setSecret("");
                   setTestResult(null);
                 })}>
@@ -192,7 +335,7 @@ export function TeamsBotCard({ canEdit, onError }: { canEdit: boolean; onError: 
               {(st?.has_secret || !!st?.app_id) && (
                 <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" disabled={!canEdit}
                   onClick={() => void run(async () => {
-                    await intakeTeamsClearCredentials();
+                    await intakeTeamsClearCredentials(...botArg);
                     setTestResult(null);
                   })}>
                   {t.intake_teams_clear}
@@ -225,6 +368,9 @@ export function TeamsBotCard({ canEdit, onError }: { canEdit: boolean; onError: 
                 <strong>{t.intake_teams_status_title}</strong>
                 <p className={st.listening ? "intake__meta" : "intake__meta intake__warn"}>{st.listening ? t.intake_teams_listening : t.intake_teams_not_listening}</p>
                 <p className="intake__meta">{st.last_inbound_at ? t.intake_teams_last_inbound.replace("{time}", when(st.last_inbound_at)) : t.intake_teams_no_inbound}</p>
+                {!!st.ambiguous_dropped && st.ambiguous_dropped > 0 && (
+                  <p className="intake__meta intake__warn">{t.intake_teams_ambiguous.replace("{n}", String(st.ambiguous_dropped))}</p>
+                )}
                 {st.last_reject_reason && (
                   <p className="intake__meta intake__warn">
                     {t.intake_teams_last_reject

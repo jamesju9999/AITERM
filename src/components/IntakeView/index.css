@@ -434,3 +434,15 @@
 .intake__test-result { display: flex; align-items: center; gap: 8px; margin-top: 8px; padding: 8px 12px; border-radius: 8px; font-size: 13px; border: 1px solid transparent; }
 .intake__test-result--ok { background: rgba(16, 185, 129, 0.12); border-color: rgba(16, 185, 129, 0.35); color: #34d399; }
 .intake__test-result--fail { background: rgba(248, 113, 113, 0.12); border-color: rgba(248, 113, 113, 0.35); color: #f87171; }
+
+/* Teams 多 Bot：清單列與新增面板 */
+.intake__teams-bots { display: flex; flex-direction: column; gap: 8px; margin-bottom: 8px; }
+.intake__settings .intake__teams-bots .intake__meta, .intake__settings .intake__teams-bots .intake__hint, .intake__settings .intake__teams-bots .intake__error { margin: 0; }
+.intake__teams-bot-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.intake__teams-bot-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; padding: 8px 12px; border: 1px solid var(--border, rgba(255,255,255,.12)); border-radius: 8px; font-size: 13px; }
+.intake__teams-bot-row--on { border-color: var(--accent, #a855f7); }
+.intake__teams-bot-enabled { display: inline-flex; align-items: center; gap: 4px; }
+.intake__teams-bot-row button { white-space: nowrap; }
+.intake__teams-bots .intake__field[role="group"] { display: flex; flex-direction: column; align-items: stretch; gap: 8px; }
+.intake__unknown-group { display: flex; flex-direction: column; gap: 6px; }
+.intake__unknown-group .intake__card-title { margin: 4px 0 0; font-size: 13px; }

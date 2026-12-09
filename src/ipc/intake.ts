@@ -133,6 +133,8 @@ export interface IntakeConfig {
   line_channel: string;
   /** 是否接收 Teams 機器人來的問題（每專案）。舊版後端沒有以下 Teams 欄位。 */
   teams_enabled?: boolean;
+  /** 這個專案接哪個 Teams Bot；空＝default。 */
+  teams_bot?: string;
   /** 以下是全域 Teams 設定的唯讀鏡像：App ID／租戶 ID／公開網址只能用 intakeTeamsSetCredentials 改，儲存專案設定不會改到它們。 */
   teams_app_id?: string;
   teams_tenant_id?: string;
@@ -323,6 +325,14 @@ export interface IntakeTeamsStatus {
   last_reject_reason: string | null;
   last_reject_at: number | null;
   reject_count: number;
+  /** 同一個 Bot 下多個專案的白名單都有這個人而被擋下的訊息數（只有連 server 才有；舊版沒有）。 */
+  ambiguous_dropped?: number;
+}
+/** 多 Bot：單一 Bot 的狀態（`intake_teams_bots`）；default 的 id 是 "default"。 */
+export interface IntakeTeamsBot extends IntakeTeamsStatus {
+  id: string;
+  name: string;
+  enabled: boolean;
 }
 /** 最近傳訊、但還沒加入白名單的 Teams 使用者；加入白名單用 intakeUpsertSender 帶 address。 */
 export interface IntakeTeamsUnknown {
@@ -331,6 +341,8 @@ export interface IntakeTeamsUnknown {
   name: string;
   last_text: string;
   last_at: number;
+  /** 哪個 Bot 收到的；舊版後端沒有這個欄位（視為 default）。 */
+  bot?: string;
 }
 export interface IntakeTeamsCredentials {
   appId: string;
@@ -339,18 +351,31 @@ export interface IntakeTeamsCredentials {
   secret: string;
   /** 公開網址（https://…）；畫面用它組出訊息端點。 */
   publicUrl: string;
+  /** 省略／空字串／"default" ＝ default Bot。 */
+  bot?: string;
 }
+/** 省略 bot ＝ default：不送這個參數，與單 Bot 版的呼叫形狀相同。 */
+const botArg = (bot?: string) => (bot ? { bot } : undefined);
 export const intakeTeamsStatus = () => invoke<IntakeTeamsStatus>("intake_teams_status");
 export const intakeTeamsSetCredentials = (c: IntakeTeamsCredentials) =>
-  invoke<void>("intake_teams_set_credentials", { appId: c.appId, tenantId: c.tenantId, secret: c.secret, publicUrl: c.publicUrl });
-export const intakeTeamsClearCredentials = () => invoke<void>("intake_teams_clear_credentials");
+  invoke<void>("intake_teams_set_credentials", { ...botArg(c.bot), appId: c.appId, tenantId: c.tenantId, secret: c.secret, publicUrl: c.publicUrl });
+export const intakeTeamsClearCredentials = (bot?: string) => (bot ? invoke<void>("intake_teams_clear_credentials", { bot }) : invoke<void>("intake_teams_clear_credentials"));
+/** 全部 Bot（含 default）的狀態。 */
+export const intakeTeamsBots = () => invoke<IntakeTeamsBot[]>("intake_teams_bots");
+export const intakeTeamsBotAdd = (id: string, name: string) => invoke<void>("intake_teams_bot_add", { id, name });
+/** 改名與（或）啟用／停用；沒給的欄位不變。 */
+export const intakeTeamsBotRenameEnable = (id: string, name?: string, enabled?: boolean) =>
+  invoke<void>("intake_teams_bot_rename_enable", { id, name: name ?? null, enabled: enabled ?? null });
+/** 刪除使用中的 Bot 會被後端拒絕，錯誤訊息含專案名稱；default 不可刪。 */
+export const intakeTeamsBotRemove = (id: string) => invoke<void>("intake_teams_bot_remove", { id });
 /** 只取 token 測試憑證，不送訊息。 */
-export const intakeTeamsTest = () => invoke<{ ok: boolean; message: string }>("intake_teams_test");
+export const intakeTeamsTest = (bot?: string) =>
+  bot ? invoke<{ ok: boolean; message: string }>("intake_teams_test", { bot }) : invoke<{ ok: boolean; message: string }>("intake_teams_test");
 export const intakeTeamsUnknown = () => invoke<IntakeTeamsUnknown[]>("intake_teams_unknown");
-export const intakeTeamsForgetUnknown = (address: string) => invoke<boolean>("intake_teams_forget_unknown", { address });
+export const intakeTeamsForgetUnknown = (address: string, bot?: string) => invoke<boolean>("intake_teams_forget_unknown", { address, ...botArg(bot) });
 /** Teams 應用程式安裝包（zip）。`icon`：自訂圖示（PNG 位元組），沒給用預設純色圖。 */
-export const intakeTeamsManifest = async (nameShort: string, nameFull: string, description: string, icon?: Uint8Array | null) =>
-  new Uint8Array(await invoke<number[]>("intake_teams_manifest", { nameShort, nameFull, description, icon: icon ? Array.from(icon) : null }));
+export const intakeTeamsManifest = async (nameShort: string, nameFull: string, description: string, icon?: Uint8Array | null, bot?: string) =>
+  new Uint8Array(await invoke<number[]>("intake_teams_manifest", { ...botArg(bot), nameShort, nameFull, description, icon: icon ? Array.from(icon) : null }));
 // ───────── Teams 頻道 → 知識庫定期同步（型別對應 aiterm_intake_core::teams_sync）─────────
 // 本機：refresh token 存系統鑰匙圈、輸出在 App data 的 teams-kb；連 server 時操作 server 的同步（管理員才能改）。
 

@@ -50,10 +50,12 @@ import {
   intakeSenders,
   intakeSetSenderLabel,
   intakeSetConfig,
+  intakeTeamsBots,
   intakeTeamsForgetUnknown,
   intakeTeamsUnknown,
   intakeUpdateDraft,
   intakeUpsertSender,
+  type IntakeTeamsBot,
   type IntakeTeamsUnknown,
   type IntakeAttachment,
   type IntakeChannelHandling,
@@ -1508,6 +1510,7 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
   const [lineStatus, setLineStatus] = useState<IntakeLineStatus | null>(null);
   const [lineUnknown, setLineUnknown] = useState<IntakeLineUnknown[]>([]);
   const [teamsUnknown, setTeamsUnknown] = useState<IntakeTeamsUnknown[]>([]);
+  const [teamsBots, setTeamsBots] = useState<IntakeTeamsBot[]>([]);
   const [refChecks, setRefChecks] = useState<Record<string, IntakeFolderCheck>>({});
   const [newRefs, setNewRefs] = useState<Record<string, string>>({});
   const [unknownLabels, setUnknownLabels] = useState<Record<string, string>>({});
@@ -1529,6 +1532,7 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
   const loadUnknown = useCallback(() => {
     intakeLineUnknown().then(setLineUnknown).catch(() => {});
     intakeTeamsUnknown().then(setTeamsUnknown).catch(() => {});
+    intakeTeamsBots().then(setTeamsBots).catch(() => {});
     intakeHeldCounts().then(setHeldCounts).catch(() => {});
   }, []);
   useEffect(loadUnknown, [loadUnknown, reloadTick]);
@@ -1623,10 +1627,47 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
     }
   }
 
+  // 舊後端的資料沒有 bot 欄位：不帶第二個參數，行為與單 Bot 版相同。
+  const forgetTeams = (u: IntakeTeamsUnknown) => (u.bot === undefined ? intakeTeamsForgetUnknown(u.address) : intakeTeamsForgetUnknown(u.address, u.bot));
+
+  // 多個 Bot 時依 Bot 分組（Bot 清單順序，清單裡找不到的 Bot 用代號當標題）；單一 Bot 不分組。
+  const teamsGroups = (() => {
+    const botOf = (u: IntakeTeamsUnknown) => u.bot || "default";
+    const ids = [...teamsBots.map((b) => b.id), ...teamsUnknown.map(botOf).filter((id) => !teamsBots.some((b) => b.id === id))];
+    return [...new Set(ids)]
+      .map((id) => ({ id, name: teamsBots.find((b) => b.id === id)?.name ?? id, rows: teamsUnknown.filter((u) => botOf(u) === id) }))
+      .filter((g) => g.rows.length > 0);
+  })();
+  const renderTeamsUnknown = (u: IntakeTeamsUnknown) => {
+    const label = u.name || u.address;
+    return (
+      <li key={`${u.bot ?? ""}:${u.address}`} className="intake__unknown-row">
+        <span className="intake__unknown-kind">{t.intake_sec_teams}</span>
+        <span className="intake__unknown-main">
+          <strong>{u.name || t.intake_teams_unnamed}</strong>
+          <code>{u.address}</code>
+          {u.last_text && <span className="intake__meta">{u.last_text}</span>}
+          {heldCounts[u.address] ? <span className="intake__meta">{t.intake_held_count(heldCounts[u.address])}</span> : null}
+        </span>
+        <span className="intake__unknown-actions">
+          <button className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" aria-label={`${t.intake_line_add_internal} ${label}`} onClick={() => void addTeamsUnknown(u, "internal")}>
+            {t.intake_line_add_internal}
+          </button>
+          <button className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" aria-label={`${t.intake_line_add_external} ${label}`} onClick={() => void addTeamsUnknown(u, "external")}>
+            {t.intake_line_add_external}
+          </button>
+          <button className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" aria-label={`${t.intake_line_ignore} ${label}`} onClick={() => void ignoreTeamsUnknown(u)}>
+            {t.intake_line_ignore}
+          </button>
+        </span>
+      </li>
+    );
+  };
+
   async function addTeamsUnknown(u: IntakeTeamsUnknown, level: Level) {
     try {
       await intakeUpsertSender(projectId, { address: u.address, level, skip_auth: false, label: u.name.trim() });
-      await intakeTeamsForgetUnknown(u.address);
+      await forgetTeams(u);
       setTeamsUnknown(await intakeTeamsUnknown());
       onError(null);
       loadSenders();
@@ -1637,7 +1678,7 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
 
   async function ignoreTeamsUnknown(u: IntakeTeamsUnknown) {
     try {
-      await intakeTeamsForgetUnknown(u.address);
+      await forgetTeams(u);
       setTeamsUnknown(await intakeTeamsUnknown());
     } catch (e) {
       onError(errText(e));
@@ -2022,6 +2063,24 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
       </label>
       {hint(t.intake_set_teams_hint)}
       {group(t.intake_grp_connect, <TeamsBotCard canEdit={!readOnly} onError={onError} />)}
+      {teamsBots.length > 1 && (() => {
+        const cur = cfg.teams_bot || "default";
+        const picked = teamsBots.find((b) => b.id === cur);
+        return (
+          <>
+            <label className="intake__field intake__lc-project">
+              {t.intake_set_teams_bot}
+              <select aria-label={t.intake_set_teams_bot} value={cfg.teams_bot ?? ""} onChange={(e) => set("teams_bot", e.target.value === "default" ? "" : e.target.value)}>
+                {teamsBots.filter((b) => b.enabled || b.id === cur).map((b) => (
+                  <option key={b.id} value={b.id === "default" ? "" : b.id}>{b.name}</option>
+                ))}
+              </select>
+            </label>
+            <p className="intake__meta intake__hint">{t.intake_set_teams_bot_hint}</p>
+            {picked && !picked.configured && <p className="intake__error">{t.intake_set_teams_bot_need_creds}</p>}
+          </>
+        );
+      })()}
       <details className="intake__more">
         <summary>{t.intake_teams_advanced}</summary>
         <label className="intake__field">
@@ -2419,33 +2478,14 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
         <div className="intake__unknown" aria-label={t.intake_teams_unknown}>
           <h4 className="intake__card-title">{t.intake_teams_unknown}</h4>
           <p className="intake__meta intake__hint">{t.intake_teams_unknown_hint}</p>
-          <ul className="intake__unknown-list">
-            {teamsUnknown.map((u) => {
-              const label = u.name || u.address;
-              return (
-                <li key={u.address} className="intake__unknown-row">
-                  <span className="intake__unknown-kind">{t.intake_sec_teams}</span>
-                  <span className="intake__unknown-main">
-                    <strong>{u.name || t.intake_teams_unnamed}</strong>
-                    <code>{u.address}</code>
-                    {u.last_text && <span className="intake__meta">{u.last_text}</span>}
-                    {heldCounts[u.address] ? <span className="intake__meta">{t.intake_held_count(heldCounts[u.address])}</span> : null}
-                  </span>
-                  <span className="intake__unknown-actions">
-                    <button className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" aria-label={`${t.intake_line_add_internal} ${label}`} onClick={() => void addTeamsUnknown(u, "internal")}>
-                      {t.intake_line_add_internal}
-                    </button>
-                    <button className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" aria-label={`${t.intake_line_add_external} ${label}`} onClick={() => void addTeamsUnknown(u, "external")}>
-                      {t.intake_line_add_external}
-                    </button>
-                    <button className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" aria-label={`${t.intake_line_ignore} ${label}`} onClick={() => void ignoreTeamsUnknown(u)}>
-                      {t.intake_line_ignore}
-                    </button>
-                  </span>
-                </li>
-              );
-            })}
-          </ul>
+          {teamsBots.length > 1 ? teamsGroups.map((g) => (
+            <div key={g.id} role="group" aria-label={g.name} className="intake__unknown-group">
+              <h5 className="intake__card-title">{g.name}</h5>
+              <ul className="intake__unknown-list">{g.rows.map(renderTeamsUnknown)}</ul>
+            </div>
+          )) : (
+            <ul className="intake__unknown-list">{teamsUnknown.map(renderTeamsUnknown)}</ul>
+          )}
         </div>
       )}
       {dropped.length > 0 && (

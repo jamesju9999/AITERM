@@ -50,6 +50,7 @@ vi.mock("../../ipc/intake", async (orig) => ({
   intakeHeldCounts: vi.fn(() => Promise.resolve({})),
   intakeLineForgetUnknown: vi.fn(() => Promise.resolve(true)),
   intakeTeamsStatus: vi.fn(() => Promise.resolve({ configured: false, has_secret: false, app_id: "", tenant_id: "", public_url: "", endpoint_url: "", port: 8321, listening: false, last_inbound_at: null, last_reject_reason: null, last_reject_at: null, reject_count: 0 })),
+  intakeTeamsBots: vi.fn(() => Promise.resolve([])),
   intakeTeamsUnknown: vi.fn(() => Promise.resolve([])),
   intakeTeamsForgetUnknown: vi.fn(() => Promise.resolve(true)),
   intakeTeamsSyncStatus: vi.fn(() => Promise.resolve({ config: { tenant: "", client_id: "", include_files: false }, login: { state: "needs_login", user_code: null, verification_uri: null, expires_at: null, message: null, error: null, error_codes: [], hint: null, at: null }, root: "/data/teams-kb", sources: [] })),
@@ -1418,6 +1419,59 @@ describe("IntakeView", () => {
           false,
         ),
       );
+    });
+
+    const teamsBot = (id: string, name: string, over: Record<string, unknown> = {}) => ({
+      id, name, enabled: true, app_id: "a", tenant_id: "t", has_secret: true, configured: true, public_url: "", endpoint_url: "", port: 8321,
+      listening: true, last_inbound_at: null, last_reject_reason: null, last_reject_at: null, reject_count: 0, ...over,
+    });
+
+    it("picks which Teams bot this project uses; default is saved as empty and an unconfigured bot is flagged in place", async () => {
+      vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([teamsBot("default", "預設"), teamsBot("sales", "銷售庫", { configured: false, has_secret: false })]);
+      await openTeamsTab({ teams_enabled: true });
+      const sel = (await screen.findByLabelText(t.intake_set_teams_bot)) as HTMLSelectElement;
+      await waitFor(() => expect(within(sel).getByRole("option", { name: "銷售庫" })).toBeInTheDocument());
+      expect(sel.value).toBe("");
+      expect(screen.queryByText(t.intake_set_teams_bot_need_creds)).toBeNull();
+      fireEvent.change(sel, { target: { value: "sales" } });
+      expect(screen.getByText(t.intake_set_teams_bot_need_creds)).toBeInTheDocument();
+      fireEvent.click(screen.getByText(t.intake_set_save));
+      await waitFor(() => expect(ipc.intakeSetConfig).toHaveBeenCalledWith("p1", expect.objectContaining({ teams_bot: "sales" }), false));
+      fireEvent.change(sel, { target: { value: "" } });
+      fireEvent.click(screen.getByText(t.intake_set_save));
+      await waitFor(() => expect(ipc.intakeSetConfig).toHaveBeenLastCalledWith("p1", expect.objectContaining({ teams_bot: "" }), false));
+    });
+
+    it("groups not-yet-listed Teams senders by bot when there are several, and forgetting carries the bot", async () => {
+      vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([teamsBot("default", "預設"), teamsBot("sales", "銷售庫")]);
+      const unknown = [
+        { address: "teams:aa", name: "王小明", last_text: "x", last_at: 1, bot: "default" },
+        { address: "teams:aa", name: "王小明", last_text: "y", last_at: 2, bot: "sales" },
+      ];
+      vi.mocked(ipc.intakeTeamsUnknown).mockResolvedValueOnce(unknown).mockResolvedValue([unknown[0]]);
+      vi.mocked(ipc.intakeList).mockResolvedValue([]);
+      vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ teams_enabled: true }));
+      wrap();
+      fireEvent.click(await screen.findByText(t.intake_settings));
+      const list = await screen.findByLabelText(t.intake_teams_unknown);
+      expect(await within(list).findByRole("heading", { name: "銷售庫" })).toBeInTheDocument();
+      expect(within(list).getByRole("heading", { name: "預設" })).toBeInTheDocument();
+      const sales = within(list).getByRole("group", { name: "銷售庫" });
+      fireEvent.click(within(sales).getByRole("button", { name: `${t.intake_line_ignore} 王小明` }));
+      await waitFor(() => expect(ipc.intakeTeamsForgetUnknown).toHaveBeenCalledWith("teams:aa", "sales"));
+    });
+
+    it("shows no bot group titles when there is only the default bot", async () => {
+      vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([teamsBot("default", "預設")]);
+      vi.mocked(ipc.intakeTeamsUnknown).mockResolvedValue([{ address: "teams:aa", name: "王小明", last_text: "x", last_at: 1, bot: "default" }]);
+      vi.mocked(ipc.intakeList).mockResolvedValue([]);
+      vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ teams_enabled: true }));
+      wrap();
+      fireEvent.click(await screen.findByText(t.intake_settings));
+      const list = await screen.findByLabelText(t.intake_teams_unknown);
+      expect(within(list).queryByRole("group")).toBeNull();
+      fireEvent.click(within(list).getByRole("button", { name: `${t.intake_line_ignore} 王小明` }));
+      await waitFor(() => expect(ipc.intakeTeamsForgetUnknown).toHaveBeenCalledWith("teams:aa", "default"));
     });
 
     it("the Teams sync card sits next to the bot card, and a folder it attaches to this project survives the next Save", async () => {
