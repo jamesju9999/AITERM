@@ -83,6 +83,12 @@ pub fn validate(d: &McpServerDef) -> Result<(), String> {
             }
         }
     }
+    // 只收「名稱」：值在祕密庫另填。整串 NAME=VALUE 會把祕密存成明文設定，所以擋下；錯誤訊息不回顯內容。
+    for (label, keys) in [("環境變數", &d.env_keys), ("標頭", &d.header_keys)] {
+        if keys.iter().any(|k| k.trim().is_empty() || k.contains('=') || k.chars().any(char::is_whitespace)) {
+            return Err(format!("MCP 伺服器「{id}」的{label}名稱不合法：這裡只填名稱（不可含 = 或空白），值請填在下面的值欄位"));
+        }
+    }
     if d.tools.names.len() > 100 {
         return Err(format!("MCP 伺服器「{id}」的 tools 名稱最多 100 項"));
     }
@@ -211,6 +217,24 @@ mod tests {
         let mut d = remote("r", Transport::Http);
         d.url = "http://10.0.0.1:8080/mcp".into();
         assert!(validate(&d).is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_name_value_pairs_in_key_lists() {
+        let mut d = stdio("fs");
+        d.env_keys = vec!["API_KEY".into()];
+        assert!(validate(&d).is_ok());
+        for bad in ["BIFROST_PASSWORD=Admin", "A B", "", " ", "K\t"] {
+            d.env_keys = vec![bad.into()];
+            let e = validate(&d).unwrap_err();
+            assert!(e.contains("fs") && e.contains("環境變數"), "{bad}: {e}");
+            assert!(!e.contains("Admin"), "錯誤訊息不可回顯值：{e}");
+        }
+        let mut r = remote("r", Transport::Http);
+        r.header_keys = vec!["Authorization".into()];
+        assert!(validate(&r).is_ok());
+        r.header_keys = vec!["Authorization=Bearer x".into()];
+        assert!(validate(&r).unwrap_err().contains("標頭"));
     }
 
     #[test]
