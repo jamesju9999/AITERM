@@ -149,7 +149,7 @@ pub async fn route_canvas_bug(intake: &SqlitePool, handle: &ProjectHandle, item:
         .await
         .map_err(|e| e.to_string())?;
     let built = async {
-        tasks::set_label(&handle.pool, &id, Some("問題收集")).await.map_err(|e| e.to_string())?;
+        tasks::set_label(&handle.pool, &id, Some("服務台")).await.map_err(|e| e.to_string())?;
         copy_attachments(handle, &id, &files).await?;
         if item.status == store::QUEUED {
             agents::assign_task_with(&handle.pool, &id, Some(&agent.id), false).await.map_err(|e| e.to_string())?;
@@ -525,7 +525,7 @@ mod tests {
         let id = route_canvas_bug(&intake, &h, &item, &coder).await.unwrap();
         let card = tasks::get_task(&h.pool, &id).await.unwrap().unwrap();
         assert_eq!((card.status.as_str(), card.agent_id.as_deref(), card.fast), ("queued", Some(coder.id.as_str()), false), "不走快速路徑，才會有審核");
-        assert_eq!((card.project_dir.as_str(), card.label.as_deref()), ("/repo", Some("問題收集")));
+        assert_eq!((card.project_dir.as_str(), card.label.as_deref()), ("/repo", Some("服務台")));
         assert!(card.body.contains("<<<INTAKE") && card.body.contains("請修 bug") && card.body.contains("不可信") && card.body.contains("重現問題"));
         assert!(card.body.contains("不要提到專案裡其他卡片"), "要提醒不能洩漏其他人的問題");
         let got = store::get_item(&intake, &item.id).await.unwrap().unwrap();

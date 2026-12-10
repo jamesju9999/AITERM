@@ -180,7 +180,7 @@ pub async fn claim_manual<R: Runtime>(app: &AppHandle<R>, item_id: &str) -> Resu
         .idle_tabs()
         .into_iter()
         .find(|t| rt.registry.project_of(t).as_deref() == Some(info.project_id.as_str()) && runtime::can_type_prompt(&rt.registry, &pty, t).is_ok())
-        .ok_or("沒有可用的分頁：請先在終端機分頁啟動 Claude Code，並按「啟動問題收集」選這個專案（分頁要閒置）")?;
+        .ok_or("沒有可用的分頁：請先在終端機分頁啟動 Claude Code，並按「啟動服務台」選這個專案（分頁要閒置）")?;
     let item = remote::claim_item(&api, item_id).await.map_err(|e| remote::fail(&rs, e))?;
     dispatch(app, &api, &rs, &rt, &pty, &tab, &item).await;
     Ok(())
@@ -539,7 +539,7 @@ mod tests {
         r.rt.registry.unregister(&r.tab);
         let item = r.add_item("題目", store::QUEUED).await;
         let err = claim_manual(r.app.handle(), &item.id).await.unwrap_err();
-        assert!(err.contains("沒有可用的分頁") && err.contains("啟動問題收集"), "{err}");
+        assert!(err.contains("沒有可用的分頁") && err.contains("啟動服務台"), "{err}");
         assert_eq!(r.server_item(&item.id).await.status, store::QUEUED, "沒有分頁就不該先把題目領走");
         r.pty.close(&r.tab).ok();
     }

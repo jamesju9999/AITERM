@@ -367,7 +367,7 @@ pub async fn intake_tab_stop(app: AppHandle, db: State<'_, IntakeDb>, rt: State<
     if let Some(id) = rt.registry.unregister(&tab_id) {
         // 從 server 領來的題目放回待派送讓別人可以領；本機的題目照舊退回。
         if !super::remote_work::abandon(&app, &id, "", true).await {
-            store::fail(&db.pool, &id, "已停止問題收集").await.map_err(e)?;
+            store::fail(&db.pool, &id, "已停止服務台").await.map_err(e)?;
         }
     }
     changed(&app);

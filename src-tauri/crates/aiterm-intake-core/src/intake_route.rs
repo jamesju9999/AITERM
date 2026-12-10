@@ -89,7 +89,7 @@ pub const PRIVACY_NOTE: &str = "回覆會直接寄給提問的人：只談這個
 /// bug 卡內文：問題＋怎麼修（同桌布輸入框的「問題回報」）。外部內容包在不可信區塊裡。
 pub fn bug_body(item: &IntakeItem, files: &[AttachmentRow]) -> String {
     format!(
-        "{}\n\n這是從問題收集收到的問題。請根據上面的描述重現問題，找出原因並修正；補一個能抓到這個問題的測試（做得到的話）。\
+        "{}\n\n這是從服務台收到的問題。請根據上面的描述重現問題，找出原因並修正；補一個能抓到這個問題的測試（做得到的話）。\
          不要順手改不相關的地方。缺的資訊請從程式碼與描述判斷。最後用清楚的文字說明你做了什麼（這段說明會寄回給提問的人）。{PRIVACY_NOTE}",
         card_body(item, files),
         PRIVACY_NOTE = PRIVACY_NOTE
@@ -99,7 +99,7 @@ pub fn bug_body(item: &IntakeItem, files: &[AttachmentRow]) -> String {
 /// 看板上的提問卡：只讀程式庫回答，不改檔案、不提交。
 pub fn question_body(item: &IntakeItem, files: &[AttachmentRow], note: impl Into<crate::config::Note>) -> String {
     format!(
-        "{}\n\n這是從問題收集收到的提問，不是要你改程式。請讀這個專案的程式碼與文件來回答，\
+        "{}\n\n這是從服務台收到的提問，不是要你改程式。請讀這個專案的程式碼與文件來回答，\
          不要修改、新增或刪除任何檔案，也不要提交。最後一則回覆要把完整答案寫出來，不要寫「同上」或「如前所述」（只有最後一則會寄回給提問的人）。{PRIVACY_NOTE}{note}",
         card_body(item, files),
         PRIVACY_NOTE = PRIVACY_NOTE,
@@ -137,9 +137,9 @@ use sqlx::SqlitePool;
 use std::collections::HashMap;
 
 /// 要改程式的卡（走審查鏈、通過後等管理員合併）。
-pub const WORK_LABEL: &str = "問題收集";
+pub const WORK_LABEL: &str = "服務台";
 /// 唯讀卡（提問、系統連線、沒有審查者的看板卡）：不審查、不進合併，Agent 只讀不改。
-pub const ASK_LABEL: &str = "問題收集·唯讀";
+pub const ASK_LABEL: &str = "服務台·唯讀";
 
 /// 卡片收回的結果。
 #[derive(Debug, PartialEq, Eq)]

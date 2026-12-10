@@ -3,7 +3,7 @@ name = "aiterm-intake-client"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
-description = "AITerm 問題收集 Client：配對與連線 aiterm-intake-server"
+description = "AITerm 服務台 Client：配對與連線 aiterm-intake-server"
 
 [dependencies]
 aiterm-intake-core = { path = "../aiterm-intake-core" }

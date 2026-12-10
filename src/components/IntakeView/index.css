@@ -74,7 +74,8 @@
 .intake__settings .intake__teams-icon .intake__meta, .intake__settings .intake__teams-icon .intake__hint { margin: 0; }
 .intake__field > label { display: inline-flex; align-items: center; gap: 6px; }
 .intake__settings input:not([type="checkbox"]), .intake__settings select { min-width: 0; max-width: 320px; padding: 6px 10px; font: inherit; color: inherit; background: var(--bg-primary, #0a0b14); border: 1px solid var(--border, #333); border-radius: 6px; }
-.intake__settings input[type="checkbox"] { accent-color: var(--accent, #a855f7); }
+/* 設定頁所有勾選框同一個大小與顏色（與其他設定頁的 16px 一致）；顏色跟著主題的 --accent。 */
+.intake__settings input[type="checkbox"] { width: 16px; height: 16px; margin: 0; flex: none; cursor: pointer; accent-color: var(--accent, #14b8a6); }
 /* 設定頁單獨一列的勾選項（沒有左邊欄位標籤）：字級與其他勾選一致，勾框與文字留間距。 */
 .intake__check { display: flex; align-items: center; gap: 8px; font-size: 13px; }
 .intake__settings .intake__meta, .intake__settings .intake__error { margin-left: 236px; }
@@ -203,7 +204,7 @@
 
 /* 設定頁頂端的啟用開關與提示縮排 */
 .intake__enable { display: flex; align-items: center; gap: 12px; padding: 12px 18px; background: var(--bg-secondary, #1a1a2e); border: 1px solid var(--border, #2a2a2a); border-radius: 10px; cursor: pointer; }
-.intake__enable input { width: 18px; height: 18px; flex: none; accent-color: var(--accent, #14b8a6); }
+.intake__enable input { flex: none; }
 .intake__enable-text { display: flex; flex-direction: column; gap: 2px; font-size: 14px; }
 .intake__settings .intake__hint { margin-left: 26px; }
 .intake__enable .intake__meta { margin-left: 0; }

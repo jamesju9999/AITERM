@@ -13,7 +13,7 @@ pub const DESCRIPTION_FULL_MAX: usize = 4000;
 const DEFAULT_ICON: &[u8] = include_bytes!("../assets/teams-default-icon.png");
 pub const ICON_MAX_BYTES: usize = 2_000_000;
 pub const ICON_MIN_SIDE: u32 = 32;
-pub const DEFAULT_NAME: &str = "AITerm 問題收集";
+pub const DEFAULT_NAME: &str = "AITerm 服務台";
 pub const DEFAULT_DESCRIPTION: &str = "在頻道 @我 或私訊我提出問題，AITerm 會整理並回覆。";
 
 /// 產生安裝包。`app_id` 必須是 GUID（Bot 的 App ID，同時當 manifest 的 `id` 與 `botId`）。

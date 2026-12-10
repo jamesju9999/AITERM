@@ -3,7 +3,7 @@ name = "aiterm-intake-server"
 version = "0.15.3"
 edition = "2021"
 rust-version = "1.88"
-description = "AITerm 問題收集 Server：常駐收訊、共用佇列，供 AITerm Client 連線"
+description = "AITerm 服務台 Server：常駐收訊、共用佇列，供 AITerm Client 連線"
 
 [lib]
 name = "aiterm_intake_server"

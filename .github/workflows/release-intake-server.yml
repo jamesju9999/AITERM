@@ -74,12 +74,12 @@ jobs:
         uses: ./.github/actions/create-draft-release
         with:
           tag: ${{ github.ref_name }}
-          name: AITerm 問題收集 Server ${{ steps.ver.outputs.version }}
+          name: AITerm 服務台 Server ${{ steps.ver.outputs.version }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           body: |
-            ## AITerm 問題收集 Server ${{ steps.ver.outputs.version }}
+            ## AITerm 服務台 Server ${{ steps.ver.outputs.version }}
 
-            `aiterm-intake-server` 是常駐的問題收集 server：收 LINE 訊息、保存共用的問題清單，
+            `aiterm-intake-server` 是常駐的服務台 server：收 LINE 訊息、保存共用的問題清單，
             讓團隊每個人的 AITerm 連上來看同一份清單與處理狀態。桌面版 AITerm 的更新在
             [另一則 release](https://github.com/${{ github.repository }}/releases/latest)。
 

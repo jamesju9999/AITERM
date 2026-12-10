@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Parser, Debug)]
-#[command(name = "aiterm-intake-server", version, about = "AITerm 問題收集 Server：常駐收訊、共用佇列，供 AITerm Client 連線")]
+#[command(name = "aiterm-intake-server", version, about = "AITerm 服務台 Server：常駐收訊、共用佇列，供 AITerm Client 連線")]
 pub struct Cli {
     /// 資料夾（資料庫、金鑰、憑證）。預設 `~/.aiterm-intake`。
     #[arg(long, global = true)]
@@ -193,7 +193,7 @@ async fn pair(dir: &std::path::Path, name: &str, role: &str, address: Option<&st
         println!("位址：{a}");
     }
     println!("邀請碼：{}", inv.code);
-    println!("有效 15 分鐘，只能使用一次。請在 AITerm 的問題收集設定 →「連線」輸入。");
+    println!("有效 15 分鐘，只能使用一次。請在 AITerm 的服務台設定 →「連線」輸入。");
     Ok(())
 }
 
