@@ -148,6 +148,13 @@ export function IntakeView() {
   const [reloadTick, setReloadTick] = useState(0);
   const [refreshMsg, setRefreshMsg] = useState<string | null>(null);
   const remote = useIntakeRemote();
+  // 連線對象一換（連上、換 server、斷線回本機），上一個連線留下的錯誤就不再適用，不能一直掛在畫面上。
+  const remoteKey = `${remote.connected ? "1" : "0"}:${remote.id ?? ""}`;
+  const [seenRemoteKey, setSeenRemoteKey] = useState(remoteKey);
+  if (seenRemoteKey !== remoteKey) {
+    setSeenRemoteKey(remoteKey);
+    setError(null);
+  }
   const navigate = useNavigate();
 
   // 載入失敗留下的錯誤，等之後載入成功（例如重新配對後）就收掉；使用者操作的錯誤不受影響。

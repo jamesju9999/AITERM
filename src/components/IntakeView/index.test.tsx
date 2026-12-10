@@ -1,4 +1,4 @@
-import { render, screen, waitFor, fireEvent, within, cleanup } from "@testing-library/react";
+import { render, screen, waitFor, fireEvent, within, cleanup, act } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 
@@ -1644,6 +1644,21 @@ describe("IntakeView", () => {
       fireEvent.click(await screen.findByText(t.intake_settings));
       await screen.findByText(t.intake_set_save);
     }
+
+    it("drops the previous connection's error when the connection changes back to local mode", async () => {
+      const { listen } = await import("@tauri-apps/api/event");
+      let remoteCb: ((e: { payload: ipc.IntakeRemoteStatus }) => void) | null = null;
+      vi.mocked(listen).mockImplementation(((ev: string, cb: (e: { payload: ipc.IntakeRemoteStatus }) => void) => {
+        if (ev === "intake://remote") remoteCb = cb;
+        return Promise.resolve(() => {});
+      }) as never);
+      vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
+      vi.mocked(ipc.intakeSenders).mockRejectedValueOnce("連不上 server：error sending request");
+      await openSettings();
+      expect((await screen.findByRole("alert")).textContent).toContain("連不上 server");
+      act(() => remoteCb!({ payload: { connected: false, online: false, addr: "", name: "", role: null, error: null, id: "" } }));
+      await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    });
 
     describe("settings navigation", () => {
       const nav = () => within(screen.getByRole("navigation", { name: t.intake_nav_label }));
