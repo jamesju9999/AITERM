@@ -108,6 +108,11 @@ import * as ipc from "../../ipc/intake";
 import { mailListAccounts } from "../../ipc/mail";
 
 const t = translations["zh-TW"];
+
+/** 設定頁改成左側導覽後，一次只顯示一個區塊：測試要先點到對應的項目。 */
+async function goSec(label: string) {
+  fireEvent.click(await screen.findByRole("button", { name: new RegExp(`^${label}`) }));
+}
 const webPort = `${t.intake_set_web_port} ${t.intake_web_port_shared}`;
 
 function item(over: Partial<IntakeItem>): IntakeItem {
@@ -496,6 +501,7 @@ describe("IntakeView", () => {
     vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ enabled: true }));
     wrap();
     fireEvent.click(await screen.findByText(t.intake_settings));
+    await goSec(t.intake_senders);
     const box = await screen.findByLabelText(t.intake_sender_address);
     const add = screen.getByRole("button", { name: t.intake_add });
     fireEvent.change(box, { target: { value: "Ub345e5d492c48c02a3eaa279924c52d2" } });
@@ -526,6 +532,7 @@ describe("IntakeView", () => {
     wrap();
     fireEvent.click(await screen.findByText(t.intake_settings));
     // 一張卡片、兩份清單；不用切到任何管道分頁。
+    await goSec(t.intake_refs);
     expect(await screen.findByRole("heading", { name: t.intake_refs })).toBeInTheDocument();
     const shared = screen.getByRole("list", { name: `${t.intake_refs_shared_label} ${t.intake_refs}` });
     const internal = screen.getByRole("list", { name: `${t.intake_refs_internal_label} ${t.intake_refs}` });
@@ -570,6 +577,7 @@ describe("IntakeView", () => {
     openDialog.mockResolvedValue(null);
     wrap();
     fireEvent.click(await screen.findByText(t.intake_settings));
+    await goSec(t.intake_refs);
     const list = await screen.findByRole("list", { name: `${t.intake_refs_shared_label} ${t.intake_refs}` });
     expect(await within(list).findByText(t.intake_refs_not_dir)).toBeInTheDocument();
     expect(within(list).getByText(new RegExp(t.intake_refs_empty))).toBeInTheDocument();
@@ -586,10 +594,12 @@ describe("IntakeView", () => {
     fireEvent.click(await screen.findByText(t.intake_settings));
     expect(await screen.findByText(t.intake_set_save)).toBeInTheDocument();
     expect(screen.queryByText(new RegExp(t.intake_unsaved))).toBeNull();
+    await goSec(t.intake_sec_verify);
     fireEvent.change(await screen.findByLabelText(t.intake_set_verify_timeout), { target: { value: "90" } });
     expect(await screen.findByText(new RegExp(t.intake_unsaved))).toBeInTheDocument();
     fireEvent.click(screen.getByText(t.intake_set_save));
     await waitFor(() => expect(screen.queryByText(new RegExp(t.intake_unsaved))).toBeNull());
+    await goSec(t.intake_sec_channels);
     fireEvent.click(screen.getByRole("tab", { name: new RegExp(t.intake_sec_line) }));
     expect(await screen.findByText(t.intake_line_creds_note)).toBeInTheDocument();
     // 分成「連線」「接收行為」「處理方式」三組。
@@ -619,6 +629,7 @@ describe("IntakeView", () => {
     vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ enabled: true }));
     wrap();
     fireEvent.click(await screen.findByText(t.intake_settings));
+    await goSec(t.intake_sec_flow);
     const pick = (await screen.findByLabelText(t.intake_set_route)) as HTMLSelectElement;
     expect(pick.value).toBe("board");
     expect(screen.getByText(t.intake_route_hint_board)).toBeInTheDocument();
@@ -633,6 +644,7 @@ describe("IntakeView", () => {
     vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ enabled: true }));
     wrap();
     fireEvent.click(await screen.findByText(t.intake_settings));
+    await goSec(t.intake_sec_flow);
     fireEvent.change(await screen.findByLabelText(t.intake_set_route), { target: { value: "system" } });
     expect(screen.getByText(t.intake_route_hint_system)).toBeInTheDocument();
     expect(screen.getByText(t.intake_system_required)).toBeInTheDocument();
@@ -649,6 +661,7 @@ describe("IntakeView", () => {
     vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ enabled: false }));
     wrap();
     fireEvent.click(await screen.findByText(t.intake_settings));
+    await goSec(t.intake_senders);
     const addr = await screen.findByLabelText(t.intake_sender_address);
     const add = screen.getByText(t.intake_add) as HTMLButtonElement;
     expect(add.disabled).toBe(true);
@@ -659,11 +672,13 @@ describe("IntakeView", () => {
       expect(ipc.intakeUpsertSender).toHaveBeenCalledWith("p1", { address: "bob@corp.com", level: "internal", skip_auth: false }),
     );
     fireEvent.click(screen.getByLabelText(t.intake_set_enabled));
+    await goSec(t.intake_sec_verify);
     fireEvent.change(screen.getByLabelText(t.intake_set_verify_command), { target: { value: "npm test" } });
     fireEvent.click(screen.getByText(t.intake_set_save));
     await waitFor(() =>
       expect(ipc.intakeSetConfig).toHaveBeenCalledWith("p1", expect.objectContaining({ enabled: true, verify_command: "npm test" }), false),
     );
+    await goSec(t.intake_senders);
     expect(screen.getByText(/not_allowed 3/)).toBeInTheDocument();
   });
 
@@ -871,6 +886,7 @@ describe("IntakeView", () => {
     wrap();
     fireEvent.click(await screen.findByText(t.intake_settings));
     // 在「白名單」區塊裡，不必切到 LINE 分頁。
+    await goSec(t.intake_senders);
     expect(await screen.findByText("範例客服群")).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: t.intake_senders })).toBeInTheDocument();
     expect(screen.getByText(`7 ${t.intake_line_times}`)).toBeInTheDocument();
@@ -896,6 +912,7 @@ describe("IntakeView", () => {
     vi.mocked(ipc.intakeLineUnknown).mockResolvedValue([]);
     wrap();
     fireEvent.click(await screen.findByText(t.intake_settings));
+    await goSec(t.intake_senders);
     await screen.findByRole("heading", { name: t.intake_senders });
     expect(screen.queryByText("新來的客戶")).toBeNull();
     vi.mocked(ipc.intakeLineUnknown).mockResolvedValue([{ id: "u9999999999999999999999999999999a", kind: "user", name: "新來的客戶", count: 1, first_seen: 1, last_seen: 1 }]);
@@ -911,6 +928,7 @@ describe("IntakeView", () => {
     wrap();
     fireEvent.click(await screen.findByText(t.intake_settings));
     // 還沒有名稱時，加入前可以替它取一個。
+    await goSec(t.intake_senders);
     const box = await screen.findByLabelText(new RegExp(`^${t.intake_sender_label} ${group}`));
     fireEvent.change(box, { target: { value: "  範例科技客服群 " } });
     fireEvent.click(screen.getByRole("button", { name: new RegExp(`^${t.intake_line_add_external}`) }));
@@ -927,6 +945,7 @@ describe("IntakeView", () => {
     cleanup();
     wrap();
     fireEvent.click(await screen.findByText(t.intake_settings));
+    await goSec(t.intake_senders);
     expect(await screen.findByText("範例科技客服群")).toBeInTheDocument();
     expect(screen.getByText(new RegExp(`line:C${group.slice(1)}`))).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: new RegExp(`^${t.intake_sender_label_edit}`) }));
@@ -1496,6 +1515,7 @@ describe("IntakeView", () => {
       vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ teams_enabled: true }));
       wrap();
       fireEvent.click(await screen.findByText(t.intake_settings));
+      await goSec(t.intake_senders);
       const list = await screen.findByLabelText(t.intake_teams_unknown);
       expect(await within(list).findByRole("heading", { name: "銷售庫" })).toBeInTheDocument();
       expect(within(list).getByRole("heading", { name: "預設" })).toBeInTheDocument();
@@ -1511,6 +1531,7 @@ describe("IntakeView", () => {
       vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ teams_enabled: true }));
       wrap();
       fireEvent.click(await screen.findByText(t.intake_settings));
+      await goSec(t.intake_senders);
       const list = await screen.findByLabelText(t.intake_teams_unknown);
       expect(within(list).queryByRole("group")).toBeNull();
       fireEvent.click(within(list).getByRole("button", { name: `${t.intake_line_ignore} 王小明` }));
@@ -1572,6 +1593,7 @@ describe("IntakeView", () => {
       wrap();
       fireEvent.click(await screen.findByText(t.intake_settings));
       // 在白名單區塊，不必切到 Teams 分頁。
+      await goSec(t.intake_senders);
       const list = await screen.findByLabelText(t.intake_teams_unknown);
       expect(within(list).getByText("王小明")).toBeInTheDocument();
       expect(within(list).getByText("請問報表怎麼匯出")).toBeInTheDocument();
@@ -1599,6 +1621,7 @@ describe("IntakeView", () => {
     vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ teams_enabled: true }));
     wrap();
     fireEvent.click(await screen.findByText(t.intake_settings));
+    await goSec(t.intake_senders);
     const list = await screen.findByLabelText(t.intake_teams_unknown);
     expect(await within(list).findByText(t.intake_held_count(3))).toBeInTheDocument();
   });
@@ -1619,6 +1642,67 @@ describe("IntakeView", () => {
       fireEvent.click(await screen.findByText(t.intake_settings));
       await screen.findByText(t.intake_set_save);
     }
+
+    describe("settings navigation", () => {
+      const nav = () => within(screen.getByRole("navigation", { name: t.intake_nav_label }));
+      const item = (label: string) => nav().queryByRole("button", { name: new RegExp(`^${label}`) });
+
+      it("groups this project's settings apart from the server-wide ones, and only offers what applies", async () => {
+        vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
+        await openSettings();
+        expect(nav().getByText(t.intake_nav_project)).toBeTruthy();
+        expect(nav().getByText(t.intake_nav_server)).toBeTruthy();
+        for (const l of [t.intake_sec_channels, t.intake_sec_flow, t.intake_sec_verify, t.intake_refs, t.intake_senders]) expect(item(l)).not.toBeNull();
+        for (const l of [t.intake_nav_s_projects, t.intake_nav_s_members, t.intake_nav_s_mcp, t.intake_nav_s_ai, t.intake_nav_s_runner, t.intake_nav_s_refs]) expect(item(l)).not.toBeNull();
+        // 資料庫與 MCP 工具只在由 server 自動處理時才有意義。
+        expect(item(t.intake_nav_db)).toBeNull();
+        expect(item(t.intake_nav_mcp)).toBeNull();
+        await goSec(t.intake_sec_flow);
+        fireEvent.click(await screen.findByLabelText(t.intake_auto_process));
+        expect(item(t.intake_nav_db)).not.toBeNull();
+        expect(item(t.intake_nav_mcp)).not.toBeNull();
+      });
+
+      it("a member only sees the server items they can use", async () => {
+        vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("member"));
+        await openSettings();
+        for (const l of [t.intake_nav_s_projects, t.intake_nav_s_members, t.intake_nav_s_mcp]) expect(item(l)).toBeNull();
+        for (const l of [t.intake_nav_s_ai, t.intake_nav_s_runner, t.intake_nav_s_refs]) expect(item(l)).not.toBeNull();
+      });
+
+      it("shows one section at a time, marks the current one, and keeps the save button in every project section", async () => {
+        vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
+        await openSettings();
+        expect(item(t.intake_sec_channels)!.getAttribute("aria-current")).toBe("page");
+        expect(screen.queryByLabelText(t.intake_set_verify_command)).toBeNull();
+        await goSec(t.intake_sec_verify);
+        expect(item(t.intake_sec_verify)!.getAttribute("aria-current")).toBe("page");
+        expect(item(t.intake_sec_channels)!.getAttribute("aria-current")).toBeNull();
+        expect(screen.getByLabelText(t.intake_set_verify_command)).toBeTruthy();
+        expect(screen.queryByRole("tab", { name: new RegExp(t.intake_sec_teams) })).toBeNull();
+        expect(screen.getByRole("button", { name: t.intake_set_save })).toBeTruthy();
+        // 切到 server 共用的項目時，專案的儲存列不出現（那些卡片各自儲存）。
+        await goSec(t.intake_nav_s_runner);
+        expect(screen.queryByRole("button", { name: t.intake_set_save })).toBeNull();
+      });
+
+      it("local mode has no server group", async () => {
+        await openSettings();
+        expect(screen.queryByText(t.intake_nav_server)).toBeNull();
+        expect(item(t.intake_nav_s_ai)).toBeNull();
+        expect(item(t.intake_nav_mcp)).not.toBeNull();
+      });
+
+      it("shows a short status next to items that are set up", async () => {
+        vi.mocked(ipc.intakeList).mockResolvedValue([]);
+        vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ verify_command: "npm test", line_enabled: true, telegram_enabled: true }));
+        render(<LocaleProvider><MemoryRouter><IntakeView /></MemoryRouter></LocaleProvider>);
+        fireEvent.click(await screen.findByText(t.intake_settings));
+        await screen.findByText(t.intake_set_save);
+        expect(item(t.intake_sec_channels)!.textContent).toContain(t.intake_nav_n_on(2));
+        expect(item(t.intake_sec_verify)!.textContent).toContain(t.intake_tab_set);
+      });
+    });
 
     it("shows which server it is connected to", async () => {
       vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("member"));
@@ -1664,17 +1748,21 @@ describe("IntakeView", () => {
       await openSettings();
       expect(screen.queryByText(t.intake_conn_readonly)).toBeNull();
       expect(screen.getByRole("button", { name: t.intake_set_save }).matches(":disabled")).toBe(false);
-      // server 路徑那組沒有選擇器（路徑在 server 上）；只有「我電腦上的參考資料夾」那張卡有。
+      // 連到 server 時，專案的資料夾是 server 上的路徑，沒有選擇器；只有「我電腦上的參考資料夾」那張卡有。
+      await goSec(t.intake_refs);
+      expect(screen.queryAllByRole("button", { name: new RegExp(t.intake_refs_pick) })).toHaveLength(0);
+      expect(screen.getAllByText(t.intake_conn_server_path).length).toBeGreaterThan(0);
+      await goSec(t.intake_nav_s_refs);
       const pickers = screen.queryAllByRole("button", { name: new RegExp(t.intake_refs_pick) });
       expect(pickers.filter((b) => !(b.getAttribute("aria-label") ?? "").startsWith(t.intake_local_refs))).toHaveLength(0);
       expect(pickers).toHaveLength(2);
-      expect(screen.getAllByText(t.intake_conn_server_path).length).toBeGreaterThan(0);
     });
 
     it("keeps the local folder picker and shows no server notices in local mode", async () => {
       await openSettings();
       expect(screen.queryByText(t.intake_conn_readonly)).toBeNull();
       expect(screen.queryByText(t.intake_conn_channels_note)).toBeNull();
+      await goSec(t.intake_refs);
       expect(screen.getAllByRole("button", { name: new RegExp(t.intake_refs_pick) }).length).toBeGreaterThan(0);
     });
 
@@ -1714,6 +1802,7 @@ describe("IntakeView", () => {
     it("saves the server AI settings with the key, then clears the key box", async () => {
       vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
       await openSettings();
+      await goSec(t.intake_nav_s_ai);
       expect(await screen.findByText(t.intake_server_ai_off)).toBeTruthy();
       const save = screen.getByRole("button", { name: t.intake_server_ai_save });
       expect(save.matches(":disabled")).toBe(true);
@@ -1732,6 +1821,7 @@ describe("IntakeView", () => {
       vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
       vi.mocked(ipc.intakeServerAiModels).mockResolvedValue(["gpt-a", "gpt-b"]);
       await openSettings();
+      await goSec(t.intake_nav_s_ai);
       const load = await screen.findByRole("button", { name: t.intake_server_ai_load_models });
       expect(load.matches(":disabled")).toBe(true);
       fireEvent.change(screen.getByLabelText(t.intake_server_ai_provider), { target: { value: "openai" } });
@@ -1746,6 +1836,7 @@ describe("IntakeView", () => {
       vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
       vi.mocked(ipc.intakeServerAiTest).mockResolvedValueOnce({ ok: false, ms: 80, message: "AI 回應 HTTP 401：Incorrect API key" });
       await openSettings();
+      await goSec(t.intake_nav_s_ai);
       fireEvent.change(await screen.findByLabelText(t.intake_server_ai_provider), { target: { value: "openai" } });
       fireEvent.change(screen.getByLabelText(t.intake_server_ai_model), { target: { value: "gpt-x" } });
       fireEvent.click(screen.getByRole("button", { name: t.intake_server_ai_test }));
@@ -1761,12 +1852,14 @@ describe("IntakeView", () => {
       vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
       vi.mocked(ipc.intakeServerAiStatus).mockResolvedValue({ settings: { provider: "openai", model: "gpt-x", base_url: "" }, configured: true, health: { last_ok: null, last_ms: null, error: "AI 回應 HTTP 500：boom" } });
       await openSettings();
+      await goSec(t.intake_nav_s_ai);
       expect((await screen.findByText(new RegExp(t.intake_server_ai_last_fail))).textContent).toContain("boom");
     });
 
     it("logs the server in to a Claude subscription: open the browser, paste the code, finish; no API key box", async () => {
       vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
       await openSettings();
+      await goSec(t.intake_nav_s_ai);
       fireEvent.change(await screen.findByLabelText(t.intake_server_ai_provider), { target: { value: "anthropic_oauth" } });
       expect(screen.queryByLabelText(t.intake_server_ai_key)).toBeNull();
       expect(screen.getByText(t.intake_server_ai_login_none)).toBeTruthy();
@@ -1792,6 +1885,7 @@ describe("IntakeView", () => {
       let finish: () => void = () => {};
       vi.mocked(ipc.intakeServerAiLoginBrowser).mockImplementationOnce(() => new Promise<void>((r) => { finish = r; }));
       await openSettings();
+      await goSec(t.intake_nav_s_ai);
       const select = await screen.findByLabelText(t.intake_server_ai_provider);
       expect(screen.getByRole("option", { name: label })).toBeTruthy();
       fireEvent.change(select, { target: { value: id } });
@@ -1817,6 +1911,7 @@ describe("IntakeView", () => {
       vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
       vi.mocked(ipc.intakeServerAiStatus).mockResolvedValue({ settings: { provider: "anthropic_oauth", model: "claude-x", base_url: "" }, configured: true, login: "ok" });
       await openSettings();
+      await goSec(t.intake_nav_s_ai);
       expect(await screen.findByText(t.intake_server_ai_login_ok)).toBeTruthy();
       fireEvent.change(screen.getByLabelText(t.intake_server_ai_provider), { target: { value: "codex_oauth" } });
       expect(screen.queryByText(t.intake_server_ai_login_ok)).toBeNull();
@@ -1828,6 +1923,8 @@ describe("IntakeView", () => {
       vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
       vi.mocked(ipc.intakeServerAiLoginBrowser).mockRejectedValueOnce("無法在 1455 埠啟動本機回呼伺服器");
       await openSettings();
+      await goSec(t.intake_nav_s_ai);
+      await goSec(t.intake_nav_s_ai);
       fireEvent.change(await screen.findByLabelText(t.intake_server_ai_provider), { target: { value: "codex_oauth" } });
       fireEvent.click(screen.getByRole("button", { name: t.intake_server_ai_login }));
       expect((await screen.findByRole("alert")).textContent).toContain("1455");
@@ -1839,6 +1936,7 @@ describe("IntakeView", () => {
       vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
       vi.mocked(ipc.intakeServerAiStatus).mockResolvedValue({ settings: { provider: "anthropic_oauth", model: "claude-x", base_url: "" }, configured: true, login: "needs_login", login_error: "續期失敗（HTTP 400）" });
       await openSettings();
+      await goSec(t.intake_nav_s_ai);
       expect((await screen.findByText(new RegExp(t.intake_server_ai_login_expired))).textContent).toContain("HTTP 400");
       expect(screen.getByRole("button", { name: t.intake_server_ai_login })).toBeTruthy();
     });
@@ -1846,6 +1944,7 @@ describe("IntakeView", () => {
     it("asks for no key when the provider is Ollama, and shows the AI card only while connected", async () => {
       vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
       await openSettings();
+      await goSec(t.intake_nav_s_ai);
       fireEvent.change(await screen.findByLabelText(t.intake_server_ai_provider), { target: { value: "ollama" } });
       expect(screen.queryByLabelText(t.intake_server_ai_key)).toBeNull();
       cleanup();
@@ -1858,6 +1957,7 @@ describe("IntakeView", () => {
       vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("member"));
       vi.mocked(ipc.intakeRemoteRefsGet).mockResolvedValue({ shared: ["/Users/me/faq"], internal: [] });
       await openSettings();
+      await goSec(t.intake_nav_s_refs);
       expect(await screen.findByText("/Users/me/faq")).toBeTruthy();
       expect(screen.getByText(t.intake_local_refs_hint)).toBeTruthy();
       const input = screen.getByLabelText(`${t.intake_local_refs} ${t.intake_refs_internal_label} ${t.intake_refs_path}`);
@@ -1873,6 +1973,7 @@ describe("IntakeView", () => {
       vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("member"));
       vi.mocked(ipc.intakeRemoteRefsSet).mockRejectedValueOnce("這台電腦上找不到這個資料夾：/nope");
       await openSettings();
+      await goSec(t.intake_nav_s_refs);
       const input = await screen.findByLabelText(`${t.intake_local_refs} ${t.intake_refs_shared_label} ${t.intake_refs_path}`);
       fireEvent.change(input, { target: { value: "/nope" } });
       fireEvent.click(screen.getByRole("button", { name: `${t.intake_local_refs} ${t.intake_refs_shared_label} ${t.intake_refs_add}` }));
@@ -1884,6 +1985,7 @@ describe("IntakeView", () => {
       vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
       vi.mocked(ipc.intakeServerRunnerStatus).mockResolvedValueOnce({ settings: { claude_path: "claude", max_concurrent: 1, timeout_secs: 600, max_turns: 20 }, availability: { checked: true, available: false, version: null, error: "找不到或無法執行 claude" }, running: 0 });
       await openSettings();
+      await goSec(t.intake_nav_s_runner);
       expect(await screen.findByText(t.intake_runner_bad)).toBeTruthy();
       expect(screen.getByText(/找不到或無法執行 claude/)).toBeTruthy();
       fireEvent.change(screen.getByLabelText(t.intake_runner_path), { target: { value: "/usr/local/bin/claude" } });
@@ -1897,6 +1999,7 @@ describe("IntakeView", () => {
     it("lets a member see the runner but not change it", async () => {
       vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("member"));
       await openSettings();
+      await goSec(t.intake_nav_s_runner);
       await screen.findByText(t.intake_runner_ok);
       expect(screen.getByRole("button", { name: t.intake_runner_save }).matches(":disabled")).toBe(true);
     });
@@ -1904,6 +2007,7 @@ describe("IntakeView", () => {
     it("offers the auto-process switch only while connected and saves it with the project config", async () => {
       vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
       await openSettings();
+      await goSec(t.intake_sec_flow);
       const box = (await screen.findByLabelText(t.intake_auto_process)) as HTMLInputElement;
       expect(box.checked).toBe(false);
       fireEvent.click(box);
@@ -1918,9 +2022,11 @@ describe("IntakeView", () => {
     it("lets the admin pick several server connections and a permission for auto-processed items, only while auto-processing is on", async () => {
       vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
       await openSettings();
+      await goSec(t.intake_sec_flow);
       const box = (await screen.findByLabelText(t.intake_auto_process)) as HTMLInputElement;
-      expect(screen.queryByText(t.intake_db_conns)).toBeNull();
+      expect(screen.queryByRole("button", { name: new RegExp(`^${t.intake_nav_db}`) })).toBeNull();
       fireEvent.click(box);
+      await goSec(t.intake_nav_db);
       fireEvent.click(await screen.findByLabelText(/銷售庫/, { selector: "input" }));
       fireEvent.click(screen.getByLabelText(/庫存庫/, { selector: "input" }));
       const mode = screen.getByLabelText(t.intake_db_mode) as HTMLSelectElement;
@@ -1948,12 +2054,14 @@ describe("IntakeView", () => {
         vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
         vi.mocked(ipc.intakeMcpServers).mockResolvedValue([mcp("gh", "GitHub 工具")]);
         await openSettings();
+        await goSec(t.intake_nav_s_mcp);
         expect(await screen.findByRole("button", { name: t.intake_mcp_add })).toBeTruthy();
         cleanup();
         vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("member"));
         await openSettings();
+        await goSec(t.intake_sec_flow);
         await screen.findByLabelText(t.intake_auto_process);
-        expect(screen.queryByRole("button", { name: t.intake_mcp_add })).toBeNull();
+        expect(screen.queryByRole("button", { name: new RegExp(`^${t.intake_nav_s_mcp}`) })).toBeNull();
         cleanup();
         vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue({ connected: false, online: false, addr: "", name: "", role: null, error: null });
         await openSettings();
@@ -1964,7 +2072,9 @@ describe("IntakeView", () => {
         vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
         vi.mocked(ipc.intakeMcpServers).mockResolvedValue([mcp("gh", "GitHub 工具"), mcp("web", "網頁抓取")]);
         await openSettings();
+        await goSec(t.intake_sec_flow);
         fireEvent.click(await screen.findByLabelText(t.intake_auto_process));
+        await goSec(t.intake_nav_mcp);
         expect(screen.queryByText(t.intake_mcp_risk)).toBeNull();
         fireEvent.click(await screen.findByRole("checkbox", { name: /GitHub 工具/ }));
         fireEvent.click(screen.getByRole("checkbox", { name: /網頁抓取/ }));
@@ -1981,6 +2091,7 @@ describe("IntakeView", () => {
         vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ auto_process: true, mcp_servers: ["old"] }));
         render(<LocaleProvider><MemoryRouter><IntakeView /></MemoryRouter></LocaleProvider>);
         fireEvent.click(await screen.findByText(t.intake_settings));
+        await goSec(t.intake_nav_mcp);
         const off = (await screen.findByRole("checkbox", { name: /停用的/ })) as HTMLInputElement;
         const old = screen.getByRole("checkbox", { name: /舊的/ }) as HTMLInputElement;
         expect(off.disabled).toBe(true);
@@ -1998,7 +2109,9 @@ describe("IntakeView", () => {
         vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
         vi.mocked(ipc.intakeMcpServers).mockResolvedValue([mcp("gh", "GitHub 工具")]);
         await openSettings();
+        await goSec(t.intake_sec_flow);
         fireEvent.click(await screen.findByLabelText(t.intake_auto_process));
+        await goSec(t.intake_nav_mcp);
         const box = (await screen.findByLabelText(t.intake_mcp_external)) as HTMLInputElement;
         expect(box.checked).toBe(false);
         expect(screen.queryByText(t.intake_mcp_external_warn)).toBeNull();
@@ -2012,7 +2125,9 @@ describe("IntakeView", () => {
       it("connected: no aiterm-tools scope checkboxes (that is a desktop-only setting)", async () => {
         vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
         await openSettings();
+        await goSec(t.intake_sec_flow);
         fireEvent.click(await screen.findByLabelText(t.intake_auto_process));
+        await goSec(t.intake_nav_mcp);
         await screen.findByLabelText(t.intake_mcp_external);
         expect(screen.queryByLabelText(t.intake_mcp_scope_database)).toBeNull();
       });
@@ -2028,6 +2143,7 @@ describe("IntakeView", () => {
       it("local mode: points to Settings for managing servers, lists the local ones, and has the five scope boxes with database and knowledge ticked by default", async () => {
         vi.mocked(ipc.intakeMcpServers).mockResolvedValue([mcp("loc", "本機的")]);
         await openSettings();
+        await goSec(t.intake_nav_mcp);
         expect(await screen.findByText(t.intake_mcp_local_manage)).toBeTruthy();
         expect(await screen.findByRole("checkbox", { name: /本機的/ })).toBeTruthy();
         const box = (k: "database" | "knowledge" | "coordination" | "computer" | "canvas") => screen.getByLabelText(t[`intake_mcp_scope_${k}` as const]) as HTMLInputElement;
@@ -2041,6 +2157,7 @@ describe("IntakeView", () => {
 
       it("local mode: unticking everything is treated as the default again", async () => {
         await openSettings();
+        await goSec(t.intake_nav_mcp);
         const box = async (k: "database" | "knowledge") => (await screen.findByLabelText(t[`intake_mcp_scope_${k}` as const])) as HTMLInputElement;
         fireEvent.click(await box("database"));
         fireEvent.click(await box("knowledge"));
@@ -2057,6 +2174,7 @@ describe("IntakeView", () => {
         vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ auto_process: true }));
         render(<LocaleProvider><MemoryRouter><IntakeView /></MemoryRouter></LocaleProvider>);
         fireEvent.click(await screen.findByText(t.intake_settings));
+        await goSec(t.intake_nav_mcp);
         expect((await screen.findByRole("checkbox", { name: /GitHub 工具/ })).matches(":disabled")).toBe(true);
       });
     });
@@ -2065,7 +2183,9 @@ describe("IntakeView", () => {
       const serverDb = await import("../../ipc/serverDb");
       vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
       await openSettings();
+      await goSec(t.intake_sec_flow);
       fireEvent.click(await screen.findByLabelText(t.intake_auto_process));
+      await goSec(t.intake_nav_db);
       // 只列出 server 上還沒有同名連線的本機連線（銷售庫已在 server）
       const share = await screen.findByRole("button", { name: `${t.ac_sdb_share} 本機新庫` });
       expect(screen.queryByRole("button", { name: `${t.ac_sdb_share} 銷售庫` })).toBeNull();
@@ -2086,6 +2206,7 @@ describe("IntakeView", () => {
     it("the held-message switch is on by default and its days and per-sender limit are saved with the settings", async () => {
       vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
       await openSettings();
+      await goSec(t.intake_senders);
       const sw = (await screen.findByLabelText(t.intake_held_enable)) as HTMLInputElement;
       expect(sw.checked).toBe(true);
       fireEvent.change(screen.getByLabelText(t.intake_held_days), { target: { value: "3" } });
@@ -2103,7 +2224,9 @@ describe("IntakeView", () => {
       const serverDb = await import("../../ipc/serverDb");
       vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
       await openSettings();
+      await goSec(t.intake_sec_flow);
       fireEvent.click(await screen.findByLabelText(t.intake_auto_process));
+      await goSec(t.intake_nav_db);
       fireEvent.click(await screen.findByRole("button", { name: `${t.ac_sdb_test} 銷售庫` }));
       await waitFor(() => expect(serverDb.testServerDbConn).toHaveBeenCalledWith("c1"));
       expect(await screen.findByText(t.ac_sdb_test_ok("銷售庫"))).toBeTruthy();
@@ -2116,7 +2239,9 @@ describe("IntakeView", () => {
       const serverDb = await import("../../ipc/serverDb");
       vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
       await openSettings();
+      await goSec(t.intake_sec_flow);
       fireEvent.click(await screen.findByLabelText(t.intake_auto_process));
+      await goSec(t.intake_nav_db);
       fireEvent.click(await screen.findByLabelText(/銷售庫/, { selector: "input" }));
       confirmDialog.mockResolvedValueOnce(false);
       fireEvent.click(screen.getByRole("button", { name: `${t.ac_ss_delete} 銷售庫` }));
@@ -2136,6 +2261,7 @@ describe("IntakeView", () => {
       vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ auto_process: true }));
       render(<LocaleProvider><MemoryRouter><IntakeView /></MemoryRouter></LocaleProvider>);
       fireEvent.click(await screen.findByText(t.intake_settings));
+      await goSec(t.intake_nav_db);
       await screen.findByLabelText(/銷售庫/, { selector: "input" });
       expect(screen.queryByRole("button", { name: `${t.ac_sdb_test} 銷售庫` })).toBeNull();
       expect(screen.queryByRole("button", { name: `${t.ac_ss_delete} 銷售庫` })).toBeNull();
@@ -2146,7 +2272,9 @@ describe("IntakeView", () => {
       vi.mocked(serverDb.shareDbConnection).mockResolvedValueOnce({ id: "c3", name: "本機新庫", db_type: "mysql", database: "", warning: "已分享，但 server 上還沒有 DB2 sidecar" });
       vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
       await openSettings();
+      await goSec(t.intake_sec_flow);
       fireEvent.click(await screen.findByLabelText(t.intake_auto_process));
+      await goSec(t.intake_nav_db);
       fireEvent.click(await screen.findByRole("button", { name: `${t.ac_sdb_share} 本機新庫` }));
       expect((await screen.findByTestId("server-db-share-warning")).textContent).toContain("DB2 sidecar");
     });
@@ -2154,7 +2282,9 @@ describe("IntakeView", () => {
     it("unchecking a connection removes it from the saved list", async () => {
       vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
       await openSettings();
+      await goSec(t.intake_sec_flow);
       fireEvent.click(await screen.findByLabelText(t.intake_auto_process));
+      await goSec(t.intake_nav_db);
       fireEvent.click(await screen.findByLabelText(/銷售庫/, { selector: "input" }));
       fireEvent.click(screen.getByLabelText(/庫存庫/, { selector: "input" }));
       fireEvent.click(screen.getByLabelText(/銷售庫/, { selector: "input" }));
@@ -2165,6 +2295,7 @@ describe("IntakeView", () => {
     it("while connected, the dispatch target is the server's (direct by default, no terminal tab) and it saves with the project config", async () => {
       vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
       await openSettings();
+      await goSec(t.intake_sec_flow);
       const sel = (await screen.findByLabelText(t.intake_set_route)) as HTMLSelectElement;
       expect(sel.value).toBe("direct");
       expect(Array.from(sel.options).map((o) => o.value)).toEqual(["direct", "board", "canvas", "system"]);
@@ -2178,6 +2309,7 @@ describe("IntakeView", () => {
     it("the system route asks for a server system and says so until one is chosen", async () => {
       vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
       await openSettings();
+      await goSec(t.intake_sec_flow);
       fireEvent.change(await screen.findByLabelText(t.intake_set_route), { target: { value: "system" } });
       expect(screen.getByText(t.intake_system_required)).toBeTruthy();
       const sys = (await screen.findByLabelText(t.intake_set_system)) as HTMLSelectElement;
@@ -2195,6 +2327,7 @@ describe("IntakeView", () => {
         vi.mocked(ipc.intakeSetConfig).mockClear();
         vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(connected ? remoteStatus("admin") : { connected: false, online: false, addr: "", name: "", role: null, error: null });
         await openSettings();
+        await goSec(t.intake_sec_flow);
         const box = (await screen.findByLabelText(t.intake_thread_context)) as HTMLInputElement;
         expect(box.checked).toBe(true);
         expect((screen.getByLabelText(t.intake_thread_items) as HTMLInputElement).value).toBe("5");
@@ -2216,6 +2349,7 @@ describe("IntakeView", () => {
     it("in local mode the desktop dispatch targets (including the terminal tab) stay as they were", async () => {
       vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue({ connected: false, online: false, addr: "", name: "", role: null, error: null });
       await openSettings();
+      await goSec(t.intake_sec_flow);
       const sel = (await screen.findByLabelText(t.intake_set_route)) as HTMLSelectElement;
       expect(Array.from(sel.options).map((o) => o.value)).toEqual(["terminal", "board", "canvas", "system"]);
       expect(screen.queryByText(t.intake_server_route_hint_direct)).toBeNull();

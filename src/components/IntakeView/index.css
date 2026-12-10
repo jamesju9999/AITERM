@@ -468,3 +468,22 @@
 .intake__settings .intake__mcp-warn { margin-left: 26px; }
 .intake__mcp-scope legend { float: left; width: 100%; padding: 0; margin-bottom: 6px; font-size: 13px; }
 .intake__mcp-scope legend + * { clear: both; }
+
+/* 設定頁：左側導覽＋右側內容。窄視窗時導覽改成上方可橫向捲動的一排。 */
+.intake__layout { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 16px; align-items: start; }
+.intake__nav { text-align: left; position: sticky; top: 0; display: flex; flex-direction: column; gap: 2px; padding: 4px 0; }
+.intake__nav-group { margin: 10px 8px 4px; font-size: 11px; font-weight: 600; letter-spacing: 0.04em; color: var(--text-secondary, #888); }
+.intake__nav-group:first-child { margin-top: 0; }
+.intake__nav-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; padding: 7px 10px; font: inherit; font-size: 13px; text-align: left; color: var(--text-secondary, #888); background: none; border: 0; border-left: 2px solid transparent; border-radius: 6px; cursor: pointer; }
+.intake__nav-item:hover { color: var(--text-primary, #e0e0e0); background: rgba(148, 163, 184, 0.08); }
+.intake__nav-item--active { color: var(--text-primary, #e0e0e0); font-weight: 600; background: rgba(148, 163, 184, 0.12); border-left-color: var(--accent, #14b8a6); }
+.intake__nav-label { min-width: 0; overflow-wrap: anywhere; }
+.intake__pane { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.intake__pane .intake__save { position: sticky; bottom: 0; z-index: 1; padding: 10px 0; background: var(--bg-primary, #0a0b14); border-top: 1px solid var(--border, #2a2a2a); }
+@media (max-width: 900px) {
+  .intake__layout { grid-template-columns: minmax(0, 1fr); }
+  .intake__nav { position: static; flex-direction: row; align-items: center; overflow-x: auto; padding-bottom: 6px; border-bottom: 1px solid var(--border, #2a2a2a); }
+  .intake__nav-group { display: none; }
+  .intake__nav-item { width: auto; flex: none; white-space: nowrap; border-left: 0; border-bottom: 2px solid transparent; border-radius: 0; }
+  .intake__nav-item--active { border-bottom-color: var(--accent, #14b8a6); }
+}

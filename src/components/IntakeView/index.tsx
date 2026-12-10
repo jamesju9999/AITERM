@@ -1505,6 +1505,9 @@ function LineChannelsSection({ channels, onChanged, onError }: { channels: Intak
 const MCP_SCOPES = ["database", "knowledge", "coordination", "computer", "canvas"] as const;
 const MCP_SCOPE_DEFAULT: readonly string[] = ["database", "knowledge"];
 
+type SettingsSec = "channels" | "flow" | "verify" | "db" | "mcp" | "refs" | "senders" | "s_projects" | "s_members" | "s_mcp" | "s_ai" | "s_runner" | "s_refs";
+type NavItem = { key: SettingsSec; label: string; status?: string; on?: boolean };
+
 function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, remote, onError, onProjectsChanged }: { projectId: string; reloadTick: number; projectName: string; legacySettings: boolean; remote: IntakeRemoteStatus; onError: (m: string | null) => void; onProjectsChanged: () => void }) {
   const { t } = useLocale();
   const navigate = useNavigate();
@@ -1513,6 +1516,7 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
   const [cfg, setCfg] = useState<IntakeConfig | null>(null);
   const [hasOwn, setHasOwn] = useState(true);
   const [chanTab, setChanTab] = useState<"mail" | "telegram" | "line" | "teams" | "web">("mail");
+  const [sec, setSec] = useState<SettingsSec>("channels");
   const [tgDefault, setTgDefault] = useState(false);
   const [lineStatus, setLineStatus] = useState<IntakeLineStatus | null>(null);
   const [lineUnknown, setLineUnknown] = useState<IntakeLineUnknown[]>([]);
@@ -1835,14 +1839,52 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
   const needsAlias = cfg.mode === "alias" || cfg.mode === "alias_or_tag";
   const needsTag = cfg.mode === "subject_tag" || cfg.mode === "alias_or_tag";
 
+  // 左側導覽：這個專案的設定、Server 共用的設定。不可用的項目（沒連 server、沒開自動處理…）不出現。
+  const folderCount = cfg.reference_folders.shared.length + cfg.reference_folders.internal.length;
+  const chanOn = [!!cfg.account_id, cfg.telegram_enabled, cfg.line_enabled, !!cfg.teams_enabled, cfg.web_mode !== "off"].filter(Boolean).length;
+  const countChip = (n: number): Pick<NavItem, "status" | "on"> => (n > 0 ? { status: String(n), on: true } : {});
+  const projectNav: NavItem[] = [
+    { key: "channels", label: t.intake_sec_channels, status: chanOn > 0 ? t.intake_nav_n_on(chanOn) : t.intake_tab_off, on: chanOn > 0 },
+    { key: "flow", label: t.intake_sec_flow, status: cfg.auto_process ? t.intake_tab_on : t.intake_tab_off, on: !!cfg.auto_process },
+    { key: "verify", label: t.intake_sec_verify, status: cfg.verify_command.trim() ? t.intake_tab_set : t.intake_tab_unset, on: !!cfg.verify_command.trim() },
+    ...(remote.connected && cfg.auto_process ? [{ key: "db" as const, label: t.intake_nav_db, ...countChip((cfg.db_conns ?? []).length) }] : []),
+    ...(!remote.connected || cfg.auto_process ? [{ key: "mcp" as const, label: t.intake_nav_mcp, ...countChip((cfg.mcp_servers ?? []).length) }] : []),
+    { key: "refs", label: t.intake_refs, ...countChip(folderCount) },
+    { key: "senders", label: t.intake_senders, ...countChip(senders.length) },
+  ];
+  const serverNav: NavItem[] = remote.connected
+    ? [
+        ...(!readOnly ? [{ key: "s_projects" as const, label: t.intake_nav_s_projects }, { key: "s_members" as const, label: t.intake_nav_s_members }, { key: "s_mcp" as const, label: t.intake_nav_s_mcp }] : []),
+        { key: "s_ai", label: t.intake_nav_s_ai },
+        { key: "s_runner", label: t.intake_nav_s_runner },
+        { key: "s_refs", label: t.intake_nav_s_refs },
+      ]
+    : [];
+  const activeSec: SettingsSec = [...projectNav, ...serverNav].some((n) => n.key === sec) ? sec : "channels";
+  const isProject = projectNav.some((n) => n.key === activeSec);
+  const navButton = (n: NavItem) => (
+    <button key={n.key} type="button" className={`intake__nav-item${n.key === activeSec ? " intake__nav-item--active" : ""}`} aria-current={n.key === activeSec ? "page" : undefined} onClick={() => setSec(n.key)}>
+      <span className="intake__nav-label">{n.label}</span>
+      {n.status && <span className={`intake__tab-chip${n.on ? " intake__tab-chip--on" : ""}`}>{n.status}</span>}
+    </button>
+  );
+
   return (
     <div className="intake__settings">
       <div className="intake__editing">{t.intake_editing_project.replace("{name}", projectName)}</div>
       {readOnly && <div className="intake__meta intake__readonly" role="status">{t.intake_conn_readonly}</div>}
       {remote.connected && <div className="intake__meta intake__hint">{t.intake_conn_channels_note}</div>}
-      {remote.connected && !readOnly && <ServerProjectsCard onError={onError} onChanged={onProjectsChanged} />}
-      {remote.connected && !readOnly && <ServerMembersCard onError={onError} />}
-      {remote.connected && !readOnly && (
+      <div className="intake__layout">
+      <nav className="intake__nav" aria-label={t.intake_nav_label}>
+        <div className="intake__nav-group">{t.intake_nav_project}</div>
+        {projectNav.map(navButton)}
+        {serverNav.length > 0 && <div className="intake__nav-group">{t.intake_nav_server}</div>}
+        {serverNav.map(navButton)}
+      </nav>
+      <div className="intake__pane">
+      {activeSec === "s_projects" && <ServerProjectsCard onError={onError} onChanged={onProjectsChanged} />}
+      {activeSec === "s_members" && <ServerMembersCard onError={onError} />}
+      {activeSec === "s_mcp" && (
         <McpServersCard
           servers={mcpServers}
           onSaved={() => intakeMcpServers().then(setMcpServers).catch(() => {})}
@@ -1853,11 +1895,11 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
           }}
         />
       )}
-      {remote.connected && <ServerAiCard canEdit={!readOnly} onError={onError} />}
-      {remote.connected && <ServerRunnerCard canEdit={!readOnly} onError={onError} />}
-      {remote.connected && <LocalRefsCard projectId={projectId} onError={onError} />}
+      {activeSec === "s_ai" && <ServerAiCard canEdit={!readOnly} onError={onError} />}
+      {activeSec === "s_runner" && <ServerRunnerCard canEdit={!readOnly} onError={onError} />}
+      {activeSec === "s_refs" && <LocalRefsCard projectId={projectId} onError={onError} />}
       <fieldset className="intake__fieldset" disabled={readOnly}>
-      {!hasOwn && legacySettings && (
+      {isProject && !hasOwn && legacySettings && (
         <div className="intake__banner intake__adopt">
           <span>{t.intake_copy_legacy_hint}</span>
           <button
@@ -1877,6 +1919,7 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
           </button>
         </div>
       )}
+      {isProject && (
       <label className="intake__enable">
         <input type="checkbox" aria-label={t.intake_set_enabled} checked={cfg.enabled} onChange={(e) => set("enabled", e.target.checked)} />
         <span className="intake__enable-text">
@@ -1884,6 +1927,8 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
           <span className="intake__meta">{t.intake_enable_desc}</span>
         </span>
       </label>
+      )}
+      {activeSec === "channels" && (
       <section className="intake__card">
         <h3 className="intake__card-title">{t.intake_sec_channels}</h3>
         <div className="intake__tabs" role="tablist">
@@ -2148,8 +2193,8 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
         )}
         </div>
       </section>
-      <div className="intake__cols">
-      <div className="intake__col">
+      )}
+      {activeSec === "flow" && (
       <section className="intake__card">
         <h3 className="intake__card-title">{t.intake_sec_flow}</h3>
       {(["internal", "external"] as const).map((lv) => (
@@ -2276,8 +2321,8 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
         </>
       )}
       </section>
-      </div>
-      <div className="intake__col">
+      )}
+      {activeSec === "verify" && (
       <section className="intake__card">
         <h3 className="intake__card-title">{t.intake_sec_verify}</h3>
       <label className="intake__field">
@@ -2298,7 +2343,8 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
         />
       </label>
       </section>
-      {remote.connected && cfg.auto_process && (
+      )}
+      {activeSec === "db" && remote.connected && cfg.auto_process && (
       <section className="intake__card">
         <h3 className="intake__card-title">{t.intake_db_conns}</h3>
         <fieldset className="intake__dbconns" disabled={readOnly} aria-label={t.intake_db_conns}>
@@ -2343,7 +2389,7 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
         {hint(t.intake_db_hint)}
       </section>
       )}
-      {(!remote.connected || cfg.auto_process) && (
+      {activeSec === "mcp" && (!remote.connected || cfg.auto_process) && (
       <section className="intake__card">
         <h3 className="intake__card-title">{t.intake_mcp_sec}</h3>
         {!remote.connected && <p className="intake__meta intake__hint">{t.intake_mcp_local_manage}</p>}
@@ -2402,14 +2448,15 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
         )}
       </section>
       )}
+      {activeSec === "refs" && (
       <section className="intake__card">
         <h3 className="intake__card-title">{t.intake_refs}</h3>
         {hint(t.intake_refs_hint)}
         {refList("shared", t.intake_refs_shared, t.intake_refs_shared_label, t.intake_refs_shared_note)}
         {refList("internal", t.intake_refs_internal, t.intake_refs_internal_label, t.intake_refs_internal_note)}
       </section>
-      </div>
-      </div>
+      )}
+      {activeSec === "senders" && (
       <section className={senders.length === 0 ? "intake__card" : "intake__card intake__card--grow"}>
       <h3 className="intake__card-title">{t.intake_senders}</h3>
       <SenderTransfer projectId={projectId} projectName={projectName} readOnly={readOnly} onImported={loadSenders} onError={onError} />
@@ -2567,6 +2614,8 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
         </p>
       )}
       </section>
+      )}
+      {isProject && (
       <div className="intake__actions intake__save">
         <button className="aiterm-btn aiterm-btn--primary" onClick={() => void save()}>
           {t.intake_set_save}
@@ -2574,7 +2623,10 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
         {saved && <span className="intake__saved" role="status">✓ {t.intake_set_saved}</span>}
         {dirty && !saved && <span className="intake__dirty" role="status">● {t.intake_unsaved}</span>}
       </div>
+      )}
       </fieldset>
+      </div>
+      </div>
     </div>
   );
 }
