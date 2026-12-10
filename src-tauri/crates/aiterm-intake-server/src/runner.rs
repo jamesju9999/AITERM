@@ -292,9 +292,9 @@ pub fn claude_args_attached(s: &RunnerSettings, mode: &Mode, attach: &Attach, se
     for path in &mcp {
         args.extend(["--mcp-config".into(), path.clone()]);
     }
-    if !mcp.is_empty() {
-        args.push("--strict-mcp-config".into());
-    }
+    // 一律嚴格：只載入上面明列的伺服器。否則工作資料夾的 `.mcp.json` 與 server 主機使用者設定裡的 MCP 伺服器會被載入，
+    // Claude 看得到工具，但 `dontAsk` 下沒列進 `--allowedTools` 的都被擋（「工具看得到、呼叫被擋」）。
+    args.push("--strict-mcp-config".into());
     args
 }
 
@@ -323,6 +323,8 @@ pub async fn exec_claude_session(s: &RunnerSettings, cwd: &Path, mode: &Mode, ex
 pub struct ClaudeRun {
     pub text: String,
     pub denied: Vec<String>,
+    /// 被權限規則拒絕的所有工具名稱（不含參數）。
+    pub denied_tools: Vec<String>,
 }
 
 /// 輸出裡被拒絕的 Bash 命令（`permission_denials` 裡 `tool_name` 是 Bash 的 `tool_input.command`）。
@@ -333,6 +335,19 @@ pub fn denied_commands(stdout: &str) -> Vec<String> {
         .as_array()
         .map(|a| a.iter().filter(|d| d["tool_name"] == "Bash").filter_map(|d| d["tool_input"]["command"].as_str().map(str::to_string)).collect())
         .unwrap_or_default()
+}
+
+/// 輸出裡所有被權限規則拒絕的工具名稱（去重、保持出現順序）；只有名稱，不含參數（參數可能有機密）。
+pub fn denied_tool_names(stdout: &str) -> Vec<String> {
+    let t = stdout.trim();
+    let Some(v) = serde_json::from_str::<serde_json::Value>(t).ok().or_else(|| serde_json::from_str(t.lines().last().unwrap_or("")).ok()) else { return Vec::new() };
+    let mut out: Vec<String> = Vec::new();
+    for name in v["permission_denials"].as_array().into_iter().flatten().filter_map(|d| d["tool_name"].as_str()) {
+        if !out.iter().any(|n| n == name) {
+            out.push(name.to_string());
+        }
+    }
+    out
 }
 
 pub async fn exec_claude_full(s: &RunnerSettings, cwd: &Path, mode: &Mode, extra_dirs: &[String], prompt: &str, model: Option<&str>, session: &SessionUse) -> Result<ClaudeRun, String> {
@@ -371,7 +386,12 @@ pub async fn exec_claude_attached(s: &RunnerSettings, cwd: &Path, mode: &Mode, a
         let why = if stdout.trim().is_empty() && !stderr.is_empty() { stderr } else { parsed.err().unwrap_or(stderr) };
         return Err(format!("Claude Code 失敗（{}）：{why}", out.status));
     }
-    Ok(ClaudeRun { text: parsed?, denied: denied_commands(&stdout) })
+    let denied_tools = denied_tool_names(&stdout);
+    if !denied_tools.is_empty() {
+        // 診斷用：AI 回「沒有使用權限」時，這裡看得到實際被擋的是哪個工具（只有名稱）。
+        log::warn!("Claude Code 拒絕了這些工具：{}", denied_tools.join(", "));
+    }
+    Ok(ClaudeRun { text: parsed?, denied: denied_commands(&stdout), denied_tools })
 }
 
 /// Claude Code 的錯誤是不是「額度或速率限制」（不是這張卡本身的問題，等一等就會好）。
@@ -726,8 +746,39 @@ mod third_party_args_tests {
         let want: Vec<String> = [
             "-p", "--output-format", "json", "--no-session-persistence", "--permission-mode", "dontAsk", "--max-turns", &s.max_turns.to_string(),
             "--allowedTools", "Read,Grep,Glob", "--disallowedTools", "Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch,Task",
+            "--strict-mcp-config",
         ].iter().map(|x| x.to_string()).collect();
         assert_eq!(got, want);
+    }
+
+    /// 實測（真 claude 2.1.337）：沒有 `--strict-mcp-config` 時，工作資料夾的 `.mcp.json`、使用者層級設定裡的 MCP 伺服器
+    /// 會被載入——Claude 看得到工具，但 `dontAsk` 下沒列進 `--allowedTools` 的一律被擋，回「Permission to use … has been denied」。
+    /// 症狀就是「工具看得到、呼叫被擋」，而且外部提問者（不附掛第三方伺服器）也能看到。所以不管有沒有附掛都要嚴格模式，
+    /// 只載入 `--mcp-config` 明列的伺服器。
+    #[test]
+    fn every_mode_loads_only_the_listed_mcp_servers_even_when_nothing_is_attached() {
+        let s = RunnerSettings::default();
+        let modes = [
+            Mode::ReadOnly,
+            Mode::Edit { verify_command: String::new() },
+            Mode::Verify { deny: Vec::new(), browser: false, mcp_config: None },
+        ];
+        for m in &modes {
+            let args = claude_args_attached(&s, m, &Attach::default(), &SessionUse::None);
+            assert!(args.contains(&"--strict-mcp-config".to_string()), "{m:?}：{args:?}");
+            assert!(!args.contains(&"--mcp-config".to_string()), "沒附掛就不該有 --mcp-config：{args:?}");
+        }
+    }
+
+    #[test]
+    fn denied_tool_names_lists_every_tool_not_just_bash_without_their_arguments() {
+        let out = r#"{"result":"x","permission_denials":[
+            {"tool_name":"Bash","tool_input":{"command":"git push"}},
+            {"tool_name":"mcp__bifrost__bifrost_user_query","tool_input":{"password":"secret"}},
+            {"tool_name":"mcp__bifrost__bifrost_user_query","tool_input":{}}]}"#;
+        assert_eq!(denied_tool_names(out), vec!["Bash".to_string(), "mcp__bifrost__bifrost_user_query".to_string()]);
+        assert!(denied_tool_names("not json").is_empty());
+        assert!(denied_tool_names(r#"{"result":"ok"}"#).is_empty());
     }
 
     #[test]
