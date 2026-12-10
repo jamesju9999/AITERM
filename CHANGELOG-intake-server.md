@@ -3,6 +3,14 @@
 `aiterm-intake-server` 的更新項目，發版時由 `.github/workflows/release-intake-server.yml`
 放進 GitHub Release。寫給使用者看，只寫實際驗證過的行為。
 
+## v0.15.1
+
+**Teams：安裝包的名稱與說明跟著 Bot 記住**
+
+- **新增 `PUT /v1/teams/bots/{id}/package`**：管理員在桌面版產生 Teams 應用程式包後，名稱（最多 30 字）與簡短說明（最多 80 字，全形字算一個字）會存在該 Bot 上，下次打開帶回。Bot 清單與狀態的回應多了這兩個欄位；寫入會記進稽核紀錄（`teams.bot.package`）。成員（唯讀）不能寫。
+- **舊資料不用動：** 沒存過的 Bot 這兩個欄位是空字串，桌面版會用預設值。
+- **尚未實機驗證：** 只有自動化測試，沒有用真實 Azure Bot 產生並上傳安裝包確認。
+
 ## v0.15.0
 
 **Teams 可以設定多個 Bot，每個專案接自己的；問題處理可以呼叫第三方 MCP 伺服器**
