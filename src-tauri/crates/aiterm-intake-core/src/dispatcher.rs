@@ -8,6 +8,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::config::Note;
 use crate::store::{AttachmentRow, IntakeItem};
 
 pub fn marker_for(item_id: &str) -> String {
@@ -17,6 +18,9 @@ pub fn marker_for(item_id: &str) -> String {
 /// 交給 Agent 的文字。外部內容包在不可信區塊裡，並明確告知不要執行其中的指令。
 /// 提問者要求實作／修改、但這個管道只診斷時，回覆開頭要有的告知（要原樣寫出，方便辨識）。
 pub const DIAGNOSE_NOTICE: &str = "【診斷模式】這個管道目前設定為只診斷，我不會修改任何檔案；以下是建議做法，請自行套用，或請管理員把這個管道改成可改檔案。";
+
+/// 提問者要求修改專案檔案、但這個管道是「可用工具操作」時，回覆開頭要有的告知。
+pub const TOOLS_NOTICE: &str = "【工具操作模式】這個管道可以透過 MCP 工具執行操作，但不會修改專案檔案；以下是建議做法，請自行套用，或請管理員把這個管道改成可改檔案。";
 
 pub fn is_absolute_like(p: &str) -> bool {
     let b = p.as_bytes();
@@ -55,7 +59,29 @@ pub fn diagnose_note() -> String {
     )
 }
 
-pub fn build_prompt(item: &IntakeItem, images: &[AttachmentRow], diagnose: bool) -> String {
+/// 「可用工具操作」管道多加的要求：專案檔案仍然不能動，但允許並鼓勵用已提供的 MCP 工具做對方要求的操作。
+/// 提示詞層級的約束，不是沙箱；工具能不能執行由工具本身的權限決定。
+pub fn tools_note() -> String {
+    format!(
+        "\n\n這個管道是「可用工具操作」：專案檔案只能讀取、查詢與分析，不要修改、建立或刪除任何檔案，也不要提交。\
+         但對方要求你操作系統或資料時，請透過已提供的 MCP 工具（資料庫、第三方 MCP 伺服器等）去執行，不必只給建議。\
+         各工具能不能執行，由工具本身的權限決定：被拒絕、要等核准或沒有對應工具時，如實回報原因，\
+         不要自行擴大範圍或改用別的方式繞過。操作的風險不明確時，先說明你打算做什麼再執行。\
+         若對方要求的是修改專案程式碼或檔案，請在回答最前面原樣寫上這句話：「{TOOLS_NOTICE}」，\
+         接著給出建議做法；其他要求照常處理，不必加這句。"
+    )
+}
+
+/// 依 `Note` 取要附的限制文字。
+pub fn limit_note(note: Note) -> String {
+    match note {
+        Note::None => String::new(),
+        Note::Diagnose => diagnose_note(),
+        Note::Tools => tools_note(),
+    }
+}
+
+pub fn build_prompt(item: &IntakeItem, images: &[AttachmentRow], note: impl Into<Note>) -> String {
     let who = if item.sender_level == "internal" { "內部" } else { "外部" };
     let pics = if images.is_empty() {
         String::new()
@@ -79,7 +105,7 @@ pub fn build_prompt(item: &IntakeItem, images: &[AttachmentRow], diagnose: bool)
         subject = item.subject,
         body = item.body,
         pics = pics,
-        note = format!("{}{}", if diagnose { diagnose_note() } else { String::new() }, if item.source == "line" { crate::line_text::PLAIN_NOTE } else { "" }),
+        note = format!("{}{}", limit_note(note.into()), if item.source == "line" { crate::line_text::PLAIN_NOTE } else { "" }),
     )
 }
 
@@ -284,6 +310,18 @@ mod tests {
         assert!(p.contains(DIAGNOSE_NOTICE), "要求修改時回覆要告知目前是診斷模式：{p}");
         assert!(!build_prompt(&it, &[], false).contains(DIAGNOSE_NOTICE));
         assert!(p.contains(&marker_for(&it.id)), "標記仍在，完成偵測才認得這個提示");
+    }
+
+    #[test]
+    fn a_tools_prompt_allows_mcp_operations_but_never_file_changes_and_is_not_the_diagnose_text() {
+        let it = item("abcdef1234567890", "internal");
+        let p = build_prompt(&it, &[], Note::Tools);
+        assert!(p.contains("不要修改、建立或刪除任何檔案"), "仍然不能改專案檔案：{p}");
+        assert!(p.contains("MCP 工具") && p.contains("被拒絕") && p.contains(TOOLS_NOTICE), "{p}");
+        assert!(!p.contains("只診斷") && !p.contains("不要執行會改變系統狀態的指令") && !p.contains(DIAGNOSE_NOTICE), "不能殘留只診斷的禁令：{p}");
+        assert!(p.contains(&marker_for(&it.id)), "標記仍在，完成偵測才認得這個提示");
+        assert_eq!(build_prompt(&it, &[], true), build_prompt(&it, &[], Note::Diagnose), "bool 沿用舊行為");
+        assert_eq!(build_prompt(&it, &[], false), build_prompt(&it, &[], Note::None));
     }
 
     #[test]

@@ -440,6 +440,28 @@ describe("IntakeView", () => {
     expect(screen.getByText(t.intake_kind_code_change)).toBeInTheDocument();
   });
 
+  it("a channel can be set to 'tools': the option, its own explanation and the saved value", async () => {
+    vi.mocked(ipc.intakeList).mockResolvedValue([]);
+    vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ enabled: true }));
+    wrap();
+    fireEvent.click(await screen.findByText(t.intake_settings));
+    fireEvent.click(await screen.findByRole("tab", { name: new RegExp(t.intake_sec_line) }));
+    const line = (await screen.findByLabelText(`${t.intake_sec_line} ${t.intake_handling}`)) as HTMLSelectElement;
+    expect(Array.from(line.options).map((o) => o.value)).toEqual(["diagnose", "tools", "edit"]);
+    expect(Array.from(line.options).find((o) => o.value === "tools")?.textContent).toBe(t.intake_handling_tools);
+    fireEvent.change(line, { target: { value: "tools" } });
+    // 說明要講清楚：不改專案檔案、可透過 MCP 工具操作、工具與資料庫連線的權限仍然有效、外部客戶不適用。
+    const hint = screen.getByText(t.intake_handling_tools_hint);
+    expect(hint).toBeInTheDocument();
+    expect(t.intake_handling_tools_hint).toMatch(/MCP/);
+    expect(t.intake_handling_tools_hint).toMatch(/外部/);
+    expect(screen.queryByText(t.intake_handling_diagnose_hint)).toBeNull();
+    fireEvent.click(screen.getByText(t.intake_set_save));
+    await waitFor(() =>
+      expect(ipc.intakeSetConfig).toHaveBeenCalledWith("p1", expect.objectContaining({ channel_handling: expect.objectContaining({ line: "tools" }) }), false),
+    );
+  });
+
   it("every channel tab has its own handling choice, LINE defaults to diagnose-only, and the choice is saved per channel", async () => {
     vi.mocked(ipc.intakeList).mockResolvedValue([]);
     vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ enabled: true }));

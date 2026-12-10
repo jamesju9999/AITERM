@@ -67,12 +67,17 @@ struct Rig {
 }
 
 async fn rig(fake: &Fake, auto: bool, verify_command: &str) -> Rig {
+    rig_with(fake, auto, verify_command, |_| {}).await
+}
+
+async fn rig_with(fake: &Fake, auto: bool, verify_command: &str, tweak: impl FnOnce(&mut Config)) -> Rig {
     let srv = TestServer::start().await;
     let admin = srv.paired("小華", Role::Admin).await;
     let pid = srv.project("範例科技").await;
     let work = repo();
     sqlx::query("UPDATE projects SET work_dir = ? WHERE id = ?").bind(work.path().to_string_lossy().to_string()).bind(&pid).execute(&srv.state().pools.server).await.unwrap();
-    let cfg = Config { enabled: true, auto_process: auto, verify_command: verify_command.into(), ..Config::default() };
+    let mut cfg = Config { enabled: true, auto_process: auto, verify_command: verify_command.into(), ..Config::default() };
+    tweak(&mut cfg);
     admin.request(Method::PUT, &format!("/v1/projects/{pid}/config"), Some(json!({"config": cfg, "telegram_default": false}))).await.unwrap();
     admin.request(Method::PUT, "/v1/runner", Some(json!({"claude_path": fake.path(), "max_concurrent": 1, "timeout_secs": 60, "max_turns": 7}))).await.unwrap();
     // 這些測試自己呼叫 tick_once 逐步驅動；背景執行器（設定變動會喚醒它）會搶先領題目，先停掉。
@@ -147,6 +152,34 @@ async fn external_customers_unclassified_items_and_diagnose_only_channels_are_al
     }
     assert_eq!(sh(&r.work_path(), "cat app.txt").trim(), "v1", "唯讀模式不可能改到專案檔案");
     assert!(!r.srv.dir.path().join("worktrees").exists(), "唯讀不開 worktree");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tools_channel_stays_read_only_for_files_and_only_internal_askers_hear_about_tool_operations() {
+    use aiterm_intake_core::config::Handling;
+    use aiterm_intake_core::dispatcher::{DIAGNOSE_NOTICE, TOOLS_NOTICE};
+    let fake = Fake::new("case \",$ALLOWED,\" in *,Edit,*) echo changed > app.txt;; esac", "好");
+    let r = rig_with(&fake, true, "true", |c| c.channel_handling.line = Handling::Tools).await;
+    // 即使題目被標成要改程式，「可用工具操作」的管道也不改專案檔案、不開 worktree。
+    let internal = r.item("內部要操作", "line", Level::Internal).await;
+    store::set_kind(&r.srv.state().pools.intake, &internal.id, "code_change", None).await.unwrap();
+    assert_eq!(runner::tick_once(r.srv.state()).await, 1);
+    let done = r.settle(&internal.id).await;
+    assert_eq!((done.status.as_str(), done.branch.as_deref()), (store::DRAFT, None), "{:?}", done.error);
+    assert_eq!(fake.arg_after("--allowedTools"), "Read,Grep,Glob", "內建工具仍然唯讀");
+    let denied = fake.arg_after("--disallowedTools");
+    assert!(["Bash", "Edit", "Write", "MultiEdit"].iter().all(|t| denied.split(',').any(|d| d == *t)), "禁用清單不能放寬：{denied}");
+    let p = fake.read("prompt.txt");
+    assert!(p.contains(TOOLS_NOTICE) && p.contains("MCP 工具") && !p.contains(DIAGNOSE_NOTICE) && !p.contains("只診斷"), "內部提問者拿到工具操作提示：{p}");
+    // 外部提問者：照樣唯讀，而且提示詞仍是只診斷，不會被告知可以用工具操作。
+    let ext = r.item("外部客戶", "line", Level::External).await;
+    assert_eq!(runner::tick_once(r.srv.state()).await, 1);
+    r.settle(&ext.id).await;
+    assert_eq!(fake.arg_after("--allowedTools"), "Read,Grep,Glob");
+    let p = fake.read("prompt.txt");
+    assert!(p.contains(DIAGNOSE_NOTICE) && !p.contains(TOOLS_NOTICE) && !p.contains("MCP 工具"), "外部提問者不得拿到工具操作提示：{p}");
+    assert_eq!(sh(&r.work_path(), "cat app.txt").trim(), "v1", "專案檔案沒被改");
+    assert!(!r.srv.dir.path().join("worktrees").exists());
 }
 
 async fn edit_item(r: &Rig) -> IntakeItem {

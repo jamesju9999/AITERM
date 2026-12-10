@@ -193,9 +193,9 @@ pub async fn tick<R: Runtime>(app: &AppHandle<R>) {
         if let Err(e) = {
             let images = store::list_attachments(&db.pool, &item.id).await.unwrap_or_default();
             let cfg = config::load(&db.pool, &item.project_id).await;
-            let diagnose = cfg.handling(&item.source) == config::Handling::Diagnose;
+            let note = cfg.handling(&item.source).note_for(item.sender_level == "internal");
             let history = aiterm_intake_core::thread_ctx::build(&db.pool, &item, &cfg).await;
-            let prompt = format!("{}{}{history}", dispatcher::build_prompt(&item, &images, diagnose), dispatcher::refs_note(&cfg.refs_for(item.sender_level == "internal")));
+            let prompt = format!("{}{}{history}", dispatcher::build_prompt(&item, &images, note), dispatcher::refs_note(&cfg.refs_for(item.sender_level == "internal")));
             crate::tasks::dispatch::write_then_submit(&pty, &tab, &prompt).await
         } {
             rt.registry.release(&tab);
@@ -219,7 +219,7 @@ async fn line_triage<R: Runtime>(app: &AppHandle<R>, pool: &sqlx::SqlitePool) ->
 /// 初篩分類，逾時或失敗一律當「要改程式」。
 /// 該題管道設為「只診斷」時一律是提問，不必（也不該）再問 AI。
 async fn classify_item<R: Runtime>(app: &AppHandle<R>, pool: &sqlx::SqlitePool, item: &store::IntakeItem) -> classify::Kind {
-    if config::load(pool, &item.project_id).await.handling(&item.source) == config::Handling::Diagnose {
+    if config::load(pool, &item.project_id).await.handling(&item.source).read_only() {
         return classify::Kind::Question;
     }
     match app.try_state::<AiRouter>() {
@@ -334,10 +334,10 @@ async fn route_board<R: Runtime>(app: &AppHandle<R>, pool: &sqlx::SqlitePool, ha
     let Ok(items) = store::list_unrouted(pool, &handle.id).await else { return false };
     for item in items {
         let kind = classify_item(app, pool, &item).await;
-        let diagnose = config::load(pool, &item.project_id).await.handling(&item.source) == config::Handling::Diagnose;
+        let note = config::load(pool, &item.project_id).await.handling(&item.source).note_for(item.sender_level == "internal");
         // 分類要先存：建卡失敗時項目留在原狀態，之後由分頁領取也不必再分類。
         store::set_kind(pool, &item.id, kind.as_str(), None).await.ok();
-        match board::route_item(pool, handle, &item, &repo, kind == classify::Kind::Question, diagnose).await {
+        match board::route_item(pool, handle, &item, &repo, kind == classify::Kind::Question, note).await {
             Ok(_) => touched = true,
             Err(e) => log::warn!("intake: 建看板卡失敗：{e}"),
         }
@@ -372,8 +372,8 @@ async fn route_canvas<R: Runtime>(app: &AppHandle<R>, pool: &sqlx::SqlitePool, h
             classify::Kind::Question if item.status == store::QUEUED => {
                 let all = crate::tasks::agents::list_agents(&handle.pool).await.unwrap_or_default();
                 let Ok(Some(agent)) = crate::tasks::workflow::pick_ask_agent(&handle.pool, &all).await else { continue };
-                let diagnose = config::load(pool, &item.project_id).await.handling(&item.source) == config::Handling::Diagnose;
-                match board::route_canvas_ask(pool, handle, &item, &agent, diagnose).await {
+                let note = config::load(pool, &item.project_id).await.handling(&item.source).note_for(item.sender_level == "internal");
+                match board::route_canvas_ask(pool, handle, &item, &agent, note).await {
                     Ok(_) => touched = true,
                     Err(e) => log::warn!("intake: 建桌布問答卡失敗：{e}"),
                 }
@@ -724,6 +724,22 @@ mod board_wiring_tests {
         assert!(card.body.contains(dispatcher::DIAGNOSE_NOTICE), "要求實作時，回覆要告知目前是診斷模式：{}", card.body);
         let card = tasks::get_task(&project.pool, mail.board_task_id.as_ref().unwrap()).await.unwrap().unwrap();
         assert!(!card.body.contains("不是要你改程式") && !card.body.contains(dispatcher::DIAGNOSE_NOTICE), "{}", card.body);
+
+        // 「可用工具操作」：一樣不分類、都是提問卡；內部提問者拿到工具操作的告知，外部提問者仍是只診斷。
+        let mut cfg = config::load(&pool, &project.id).await;
+        cfg.channel_handling.line = config::Handling::Tools;
+        config::save(&pool, &project.id, &cfg).await.unwrap();
+        let mk_as = |level: Level, mid: &'static str| NewItem { project_id: &project.id, id: None, source: "line", sender: "a@corp.com", level, subject: "請實做 js", body: "請實做一個函式", message_id: mid, status: store::QUEUED };
+        let tools_in = insert_item(&pool, mk_as(Level::Internal, "m-tools-in")).await.unwrap().unwrap();
+        let tools_out = insert_item(&pool, mk_as(Level::External, "m-tools-out")).await.unwrap().unwrap();
+        tick(&h).await;
+        let inn = store::get_item(&pool, &tools_in.id).await.unwrap().unwrap();
+        let out = store::get_item(&pool, &tools_out.id).await.unwrap().unwrap();
+        assert_eq!((inn.kind.as_deref(), out.kind.as_deref()), (Some("question"), Some("question")), "可用工具操作不做要改程式的初篩");
+        let card = tasks::get_task(&project.pool, inn.board_task_id.as_ref().unwrap()).await.unwrap().unwrap();
+        assert!(card.body.contains(dispatcher::TOOLS_NOTICE) && !card.body.contains(dispatcher::DIAGNOSE_NOTICE) && !card.body.contains("只診斷"), "{}", card.body);
+        let card = tasks::get_task(&project.pool, out.board_task_id.as_ref().unwrap()).await.unwrap().unwrap();
+        assert!(card.body.contains(dispatcher::DIAGNOSE_NOTICE) && !card.body.contains(dispatcher::TOOLS_NOTICE), "外部提問者不得拿到工具操作告知：{}", card.body);
 
         // 把 LINE 改成可改檔案之後，新的 LINE 問題就不再被當成提問。
         let mut cfg = config::load(&pool, &project.id).await;

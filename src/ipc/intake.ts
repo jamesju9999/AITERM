@@ -6,7 +6,7 @@ export type Level = "internal" | "external";
 export type MatchMode = "alias" | "subject_tag" | "alias_or_tag" | "dedicated";
 export type DispatchMode = "auto" | "manual";
 /** 一個管道收到的問題要怎麼處理：只診斷（不改檔案）或可改檔案。 */
-export type IntakeHandling = "diagnose" | "edit";
+export type IntakeHandling = "diagnose" | "tools" | "edit";
 /** 參考資料夾：共用的所有題目都帶；僅內部的只有等級是「內部」的題目才另外帶。 */
 export interface IntakeRefFolders {
   shared: string[];

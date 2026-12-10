@@ -49,6 +49,52 @@ pub enum Handling {
     Diagnose,
     /// 可改檔案：AI 初篩，要改程式的依派送目標處理並做修復驗證。
     Edit,
+    /// 可用工具操作：和「只診斷」一樣不改專案檔案、不做初篩與修復驗證、內建工具照樣只讀；
+    /// 差別只在提示詞：允許並鼓勵透過已提供的 MCP 工具（資料庫、第三方 MCP 伺服器…）執行對方要求的操作，
+    /// 各工具能不能執行仍由工具本身的權限決定。外部提問者不適用（見 `note_for`）。
+    Tools,
+}
+
+/// 提示詞要附哪一種「這個管道的限制」。`bool` 沿用舊呼叫：true＝只診斷、false＝不附。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Note {
+    None,
+    Diagnose,
+    Tools,
+}
+
+impl From<bool> for Note {
+    fn from(diagnose: bool) -> Self {
+        if diagnose { Note::Diagnose } else { Note::None }
+    }
+}
+
+impl Handling {
+    /// 不改專案檔案（內建工具唯讀、不做「要改程式」初篩與修復驗證）。Edit 以外都是。
+    pub fn read_only(self) -> bool {
+        self != Handling::Edit
+    }
+
+    /// 這個處理方式對這位提問者要附的提示詞限制。
+    /// `Tools` 只對內部提問者生效：外部提問者仍用原本的只診斷提示詞，不會被告知可以用工具操作。
+    pub fn note_for(self, internal: bool) -> Note {
+        match self {
+            Handling::Edit => Note::None,
+            Handling::Diagnose => Note::Diagnose,
+            Handling::Tools if internal => Note::Tools,
+            Handling::Tools => Note::Diagnose,
+        }
+    }
+
+    /// server 直接執行時的提示詞限制：這一題實際是唯讀執行（`read_only_run`）就一定要附限制——
+    /// 可改檔案的管道遇到提問也是只診斷；其餘依 `note_for`。不是唯讀執行就不附。
+    pub fn run_note(self, internal: bool, read_only_run: bool) -> Note {
+        match (read_only_run, self.note_for(internal)) {
+            (false, _) => Note::None,
+            (true, Note::None) => Note::Diagnose,
+            (true, n) => n,
+        }
+    }
 }
 
 /// 每個管道各自的處理方式。信箱／Telegram／網頁表單維持原本行為（可改檔案），LINE 預設只診斷。
@@ -671,6 +717,25 @@ mod tests {
             [Handling::Edit, Handling::Edit, Handling::Diagnose, Handling::Edit]
         );
         assert_eq!(c.handling("something-new"), Handling::Edit, "不認得的來源沿用原行為");
+    }
+
+    #[test]
+    fn tools_handling_loads_saves_and_is_read_only_for_files_but_not_a_diagnose_note_for_internal() {
+        let c: Config = serde_json::from_str(r#"{"channel_handling":{"teams":"tools"}}"#).unwrap();
+        assert_eq!(c.handling("teams"), Handling::Tools);
+        assert_eq!(c.handling("line"), Handling::Diagnose, "其他管道不受影響");
+        assert!(serde_json::to_string(&c).unwrap().contains(r#""teams":"tools""#));
+        assert!(Handling::Diagnose.read_only() && Handling::Tools.read_only() && !Handling::Edit.read_only(), "Tools 與 Diagnose 一樣不改檔案");
+        assert_eq!(Handling::Tools.note_for(true), Note::Tools);
+        assert_eq!(Handling::Tools.note_for(false), Note::Diagnose, "外部提問者不會被告知可用工具操作，仍是原本的只診斷");
+        assert_eq!(Handling::Diagnose.note_for(true), Note::Diagnose);
+        assert_eq!(Handling::Edit.note_for(true), Note::None);
+        assert_eq!((Note::from(true), Note::from(false)), (Note::Diagnose, Note::None));
+        assert_eq!(Handling::Edit.run_note(true, true), Note::Diagnose, "可改檔案的管道遇到提問，唯讀執行仍附只診斷");
+        assert_eq!(Handling::Edit.run_note(true, false), Note::None);
+        assert_eq!(Handling::Tools.run_note(true, true), Note::Tools);
+        assert_eq!(Handling::Tools.run_note(false, true), Note::Diagnose, "外部提問者即使管道設可用工具操作，仍是只診斷");
+        assert_eq!(Handling::Diagnose.run_note(true, true), Note::Diagnose);
     }
 
     #[test]

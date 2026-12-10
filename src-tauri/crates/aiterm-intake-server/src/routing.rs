@@ -46,7 +46,7 @@ pub async fn route_project(st: &AppState, pid: &str, cfg: &Config) -> usize {
     let mut loads = ir::agent_loads(pool, pid).await.unwrap_or_default();
     let mut made = 0;
     for item in items {
-        let diagnose = cfg.handling(&item.source) == Handling::Diagnose;
+        let diagnose = cfg.handling(&item.source).note_for(item.sender_level == "internal");
         let files = store::list_attachments(pool, &item.id).await.unwrap_or_default();
         let refs = dispatcher::refs_note(&cfg.refs_for(item.sender_level == "internal"));
         let history = aiterm_intake_core::thread_ctx::build(pool, &item, cfg).await;

@@ -562,7 +562,7 @@ async fn process_inner(st: &Arc<AppState>, item: &IntakeItem) -> Result<Done, St
     let skills = crate::skills::SkillCtx::for_intake(st, item, &cfg).await;
     let mut attach = skills.attach();
     attach.dirs.extend(extra.iter().cloned());
-    let prompt = format!("{}{}{history}{}", dispatcher::build_prompt(item, &attachments, matches!(mode, Mode::ReadOnly)), dispatcher::refs_note(&refs), skills.note());
+    let prompt = format!("{}{}{history}{}", dispatcher::build_prompt(item, &attachments, cfg.handling(&item.source).run_note(internal, matches!(mode, Mode::ReadOnly))), dispatcher::refs_note(&refs), skills.note());
 
     match mode {
         // 驗收只由編排（`verifier::run_verify`）使用，問題收集的題目不會走到這裡。

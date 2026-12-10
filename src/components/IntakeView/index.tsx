@@ -1746,10 +1746,11 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
             onChange={(e) => set("channel_handling", { ...cfg.channel_handling, [ch]: e.target.value as IntakeChannelHandling[typeof ch] })}
           >
             <option value="diagnose">{t.intake_handling_diagnose}</option>
+            <option value="tools">{t.intake_handling_tools}</option>
             <option value="edit">{t.intake_handling_edit}</option>
           </select>
         </label>
-        {hint(value === "diagnose" ? t.intake_handling_diagnose_hint : t.intake_handling_edit_hint)}
+        {hint(value === "diagnose" ? t.intake_handling_diagnose_hint : value === "tools" ? t.intake_handling_tools_hint : t.intake_handling_edit_hint)}
       </>
     );
   };

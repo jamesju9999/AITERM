@@ -7,7 +7,7 @@ use super::store::IntakeItem;
 use super::{dispatcher, verify, IntakeDb, CHANGED_EVENT};
 use crate::pty::PtyManager;
 use aiterm_intake_client::api::Api;
-use aiterm_intake_core::config::{Config, Handling, RefFolders};
+use aiterm_intake_core::config::{Config, Handling, Note, RefFolders};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
@@ -56,19 +56,19 @@ fn usable_refs(refs: &RefFolders, internal: bool) -> Vec<String> {
 async fn build_prompt(api: &Api, rs: &RemoteState, pool: Option<&sqlx::SqlitePool>, item: &IntakeItem) -> (String, Option<Config>) {
     let images = remote::download_attachments(api, &item.id, &rs.attach_root()).await;
     let cfg = remote::get_config(api, &item.project_id).await.ok().map(|v| v.config);
-    let diagnose = cfg.as_ref().map(|c| c.handling(&item.source) == Handling::Diagnose).unwrap_or(true);
+    let note = cfg.as_ref().map(|c| c.handling(&item.source).note_for(item.sender_level == "internal")).unwrap_or(Note::Diagnose);
     let refs = match pool {
         Some(p) => usable_refs(&load_local_refs(p, &item.project_id).await, item.sender_level == "internal"),
         None => Vec::new(),
     };
     let history = remote::get_history(api, &item.id).await;
-    (format!("{}{}{history}", dispatcher::build_prompt(item, &images, diagnose), dispatcher::refs_note(&refs)), cfg)
+    (format!("{}{}{history}", dispatcher::build_prompt(item, &images, note), dispatcher::refs_note(&refs)), cfg)
 }
 
 /// 這題做完後要不要驗證：只有「要改程式」的才驗證——server 標了是提問、或這個管道設成只診斷，就不驗證；
 /// 沒標種類時保守當成要改程式（與本機派送相同）。
 fn wants_verify(item: &IntakeItem, cfg: Option<&Config>) -> bool {
-    item.kind.as_deref() != Some("question") && cfg.is_some_and(|c| c.handling(&item.source) != Handling::Diagnose)
+    item.kind.as_deref() != Some("question") && cfg.is_some_and(|c| !c.handling(&item.source).read_only())
 }
 
 /// 把領到的題目打進分頁。失敗就把題目交還給 server（回報原因），並釋放分頁。
@@ -464,6 +464,17 @@ mod tests {
         assert!(report.contains("app.txt") && report.contains("測試通過"), "{report}");
         assert!(done.reply_draft.unwrap().contains("已修好") && report.starts_with("【驗證】"), "草稿帶回覆與驗證報告");
         r.pty.close(&r.tab).ok();
+    }
+
+    #[test]
+    fn only_an_editable_channel_is_verified_and_a_tools_channel_prompt_differs_by_asker() {
+        use aiterm_intake_core::config::{ChannelHandling, Handling as H};
+        let cfg = |h: H| Config { channel_handling: ChannelHandling { line: h, ..ChannelHandling::default() }, ..Config::default() };
+        let item = IntakeItem { source: "line".into(), ..IntakeItem::default() };
+        assert!(wants_verify(&item, Some(&cfg(H::Edit))));
+        assert!(!wants_verify(&item, Some(&cfg(H::Diagnose))));
+        assert!(!wants_verify(&item, Some(&cfg(H::Tools))), "可用工具操作不改專案檔案，也就不驗證");
+        assert!(!wants_verify(&item, None), "讀不到設定時保守不驗證");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

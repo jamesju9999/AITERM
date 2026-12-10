@@ -5,6 +5,13 @@
 
 ## v0.15.1
 
+**問題處理：管道的處理方式多了「可用工具操作」（`channel_handling` 的 `tools`）**
+
+- 選了 `tools` 的管道：`claude -p` 的內建工具仍然只給 `Read,Grep,Glob`，禁用清單不變（`Bash/Edit/Write/MultiEdit/NotebookEdit/WebFetch/WebSearch/Task`），不開 worktree、不做初篩與修復驗證，即使題目被標成要改程式也一樣。差別只在提示詞：允許並鼓勵透過已提供的 MCP 工具（資料庫、第三方 MCP 伺服器、aiterm-tools）執行對方要求的操作，被拒絕就如實回報。各工具能否執行仍由工具設定、資料庫連線權限與企業政策決定。
+- **外部提問者不適用：** 外部一律唯讀、拿不到第三方 MCP 伺服器（`mcp_external` 預設關），提示詞仍是「只診斷」。
+- 舊設定（只有 `diagnose`／`edit`）照常讀取，不用遷移。
+- **尚未實機驗證：** 只有假 claude 的自動化測試，沒有在真實 MCP 對話中確認 AI 是否照提示詞操作。
+
 **Teams：安裝包的名稱與說明跟著 Bot 記住**
 
 - **新增 `PUT /v1/teams/bots/{id}/package`**：管理員在桌面版產生 Teams 應用程式包後，名稱（最多 30 字）與簡短說明（最多 80 字，全形字算一個字）會存在該 Bot 上，下次打開帶回。Bot 清單與狀態的回應多了這兩個欄位；寫入會記進稽核紀錄（`teams.bot.package`）。成員（唯讀）不能寫。
