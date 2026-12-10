@@ -156,6 +156,8 @@ beforeEach(() => {
   // 同理：上一個測試設成「已連線」的狀態不能漏進來。
   vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue({ connected: false, online: false, addr: "", name: "", role: null, error: null });
   vi.mocked(ipc.intakeServerAiStatus).mockResolvedValue({ settings: { provider: "", model: "", base_url: "" }, configured: false });
+  // 設定頁的「開始使用」也會讀處理器狀態，個別測試改過的值不能漏進下一個測試。
+  vi.mocked(ipc.intakeServerRunnerStatus).mockResolvedValue({ settings: { claude_path: "claude", max_concurrent: 1, timeout_secs: 600, max_turns: 20 }, availability: { checked: true, available: true, version: "2.1.330 (Claude Code)", error: null }, running: 0 });
   vi.mocked(ipc.intakeServerTelegramStatus).mockResolvedValue({ settings: { owner_chat_id: "" }, has_token: false, listening: false, error: null });
   vi.mocked(ipc.intakeServerMailStatus).mockResolvedValue({ settings: { smtp_host: "", smtp_port: 587, imap_host: "", imap_port: 993, username: "", from: "" }, configured: false });
 });
@@ -1686,6 +1688,69 @@ describe("IntakeView", () => {
         expect(screen.queryByRole("button", { name: t.intake_set_save })).toBeNull();
       });
 
+      describe("getting-started guide", () => {
+        const guide = () => screen.queryByRole("region", { name: t.intake_guide_label });
+        const openWith = async (over: Partial<ipc.IntakeConfig>, senders: ipc.IntakeSender[] = []) => {
+          vi.mocked(ipc.intakeList).mockResolvedValue([]);
+          vi.mocked(ipc.intakeSenders).mockResolvedValue(senders);
+          vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView(over));
+          render(<LocaleProvider><MemoryRouter><IntakeView /></MemoryRouter></LocaleProvider>);
+          fireEvent.click(await screen.findByText(t.intake_settings));
+          await screen.findByText(t.intake_set_save);
+        };
+
+        it("lists what is still missing, and each missing step jumps to the right section", async () => {
+          await openWith({ enabled: false });
+          const g = await screen.findByRole("region", { name: t.intake_guide_label });
+          expect(g.textContent).toContain(t.intake_guide_title(3));
+          fireEvent.click(within(g).getByRole("button", { name: new RegExp(t.intake_guide_senders) }));
+          expect(item(t.intake_senders)!.getAttribute("aria-current")).toBe("page");
+          // 啟用問題收集：直接打開總開關（還要按儲存）。
+          fireEvent.click(within(g).getByRole("button", { name: new RegExp(t.intake_guide_enable) }));
+          expect(screen.getByRole("region", { name: t.intake_guide_label }).textContent).toContain(t.intake_guide_title(2));
+        });
+
+        it("marks the required sections that are still empty, and the rest as optional", async () => {
+          await openWith({});
+          await screen.findByRole("region", { name: t.intake_guide_label });
+          expect(item(t.intake_sec_channels)!.textContent).toContain(t.intake_nav_required);
+          expect(item(t.intake_senders)!.textContent).toContain(t.intake_nav_required);
+          expect(item(t.intake_sec_verify)!.textContent).toContain(t.intake_nav_optional);
+          expect(item(t.intake_refs)!.textContent).toContain(t.intake_nav_optional);
+        });
+
+        it("goes away once the required steps are done", async () => {
+          await openWith({ enabled: true, line_enabled: true }, [{ address: "bob@corp.com", level: "internal", skip_auth: false, label: "" }]);
+          await waitFor(() => expect(screen.getByText(t.intake_set_save)).toBeTruthy());
+          expect(guide()).toBeNull();
+          expect(item(t.intake_senders)!.textContent).not.toContain(t.intake_nav_required);
+        });
+
+        it("is not shown to a read-only member, who cannot fix any of it", async () => {
+          vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("member"));
+          await openSettings();
+          expect(guide()).toBeNull();
+        });
+
+        it("while connected with server auto-processing, also asks for a working runner and AI provider", async () => {
+          vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
+          vi.mocked(ipc.intakeServerRunnerStatus).mockResolvedValue({ settings: { claude_path: "claude", max_concurrent: 1, timeout_secs: 600, max_turns: 20 }, availability: { checked: true, available: false, error: "x" }, running: 0 });
+          await openWith({ enabled: true, line_enabled: true, auto_process: true }, [{ address: "bob@corp.com", level: "internal", skip_auth: false, label: "" }]);
+          const g = await screen.findByRole("region", { name: t.intake_guide_label });
+          expect(g.textContent).toContain(t.intake_guide_title(2));
+          expect(item(t.intake_nav_s_runner)!.textContent).toContain(t.intake_nav_required);
+          expect(item(t.intake_nav_s_ai)!.textContent).toContain(t.intake_nav_required);
+          fireEvent.click(within(g).getByRole("button", { name: new RegExp(t.intake_guide_runner) }));
+          expect(item(t.intake_nav_s_runner)!.getAttribute("aria-current")).toBe("page");
+        });
+
+        it("local mode says nothing about the server-only auto-processing switch", async () => {
+          await openSettings();
+          expect(item(t.intake_sec_flow)!.textContent).not.toContain(t.intake_nav_auto);
+          expect(item(t.intake_sec_flow)!.textContent).not.toContain(t.intake_nav_manual);
+        });
+      });
+
       describe("status bar", () => {
         const toggle = () => screen.getByRole("button", { name: new RegExp(`^${t.intake_editing_project.replace("{name}", "")}`) });
         const body = () => screen.getByText(new RegExp(`^${t.intake_conn_banner}：192\\.168\\.1\\.20`)).parentElement!;
@@ -2021,7 +2086,7 @@ describe("IntakeView", () => {
 
     it("shows whether Claude Code works on the server and saves the runner settings (admin)", async () => {
       vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
-      vi.mocked(ipc.intakeServerRunnerStatus).mockResolvedValueOnce({ settings: { claude_path: "claude", max_concurrent: 1, timeout_secs: 600, max_turns: 20 }, availability: { checked: true, available: false, version: null, error: "找不到或無法執行 claude" }, running: 0 });
+      vi.mocked(ipc.intakeServerRunnerStatus).mockResolvedValue({ settings: { claude_path: "claude", max_concurrent: 1, timeout_secs: 600, max_turns: 20 }, availability: { checked: true, available: false, version: null, error: "找不到或無法執行 claude" }, running: 0 });
       await openSettings();
       await goSec(t.intake_nav_s_runner);
       expect(await screen.findByText(t.intake_runner_bad)).toBeTruthy();

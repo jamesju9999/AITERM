@@ -501,3 +501,11 @@
 .intake__status-body { display: flex; flex-direction: column; align-items: flex-start; text-align: left; gap: 4px; padding: 6px 12px; border-left: 2px solid var(--border, #2a2a2a); }
 .intake__status-body[hidden] { display: none; }
 .intake__tab-chip--warn { background: rgba(251, 191, 36, 0.15); color: #fbbf24; }
+
+/* 開始使用：還沒做完的必要步驟，一排小按鈕，點了直接跳到對應項目。 */
+.intake__guide { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 8px 12px; background: rgba(251, 191, 36, 0.08); border: 1px solid rgba(251, 191, 36, 0.3); border-radius: 8px; font-size: 13px; }
+.intake__guide-title { font-weight: 600; color: #fbbf24; margin-right: 4px; }
+.intake__guide-step { display: inline-flex; align-items: center; gap: 4px; padding: 3px 10px; font: inherit; font-size: 13px; border-radius: 999px; border: 1px solid transparent; }
+.intake__guide-step--done { color: var(--text-secondary, #888); }
+.intake__guide-step--todo { cursor: pointer; color: var(--text-primary, #e0e0e0); background: rgba(251, 191, 36, 0.15); border-color: rgba(251, 191, 36, 0.4); }
+.intake__guide-step--todo:hover { background: rgba(251, 191, 36, 0.28); }

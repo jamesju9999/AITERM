@@ -1506,7 +1506,7 @@ const MCP_SCOPES = ["database", "knowledge", "coordination", "computer", "canvas
 const MCP_SCOPE_DEFAULT: readonly string[] = ["database", "knowledge"];
 
 type SettingsSec = "channels" | "flow" | "verify" | "db" | "mcp" | "refs" | "senders" | "s_projects" | "s_members" | "s_mcp" | "s_ai" | "s_runner" | "s_refs";
-type NavItem = { key: SettingsSec; label: string; status?: string; on?: boolean };
+type NavItem = { key: SettingsSec; label: string; status?: string; on?: boolean; warn?: boolean };
 
 function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, remote, onError, onProjectsChanged }: { projectId: string; reloadTick: number; projectName: string; legacySettings: boolean; remote: IntakeRemoteStatus; onError: (m: string | null) => void; onProjectsChanged: () => void }) {
   const { t } = useLocale();
@@ -1518,6 +1518,9 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
   const [chanTab, setChanTab] = useState<"mail" | "telegram" | "line" | "teams" | "web">("mail");
   const [sec, setSec] = useState<SettingsSec>("channels");
   // 狀態列：平常收合成一行；一打開設定頁就連不上 server 時先展開，讓原因看得到。
+  const [sendersLoaded, setSendersLoaded] = useState(false);
+  // server 模式下，自動處理要能動需要處理器（Claude Code）可用、AI 供應商設好；null＝還不知道或沒連線。
+  const [srvReady, setSrvReady] = useState<{ ai: boolean; runner: boolean } | null>(null);
   const [statusOpen, setStatusOpen] = useState(remote.connected && (!remote.online || !!remote.error));
   const [tgDefault, setTgDefault] = useState(false);
   const [lineStatus, setLineStatus] = useState<IntakeLineStatus | null>(null);
@@ -1553,9 +1556,30 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
   useIntakeChanged(loadUnknown);
 
   const loadSenders = useCallback(() => {
-    intakeSenders(projectId).then(setSenders).catch((e) => onError(errText(e)));
+    intakeSenders(projectId)
+      .then((v) => {
+        setSenders(v);
+        setSendersLoaded(true);
+      })
+      .catch((e) => onError(errText(e)));
     intakeDropped(projectId).then(setDropped).catch(() => {});
   }, [onError, projectId]);
+
+  // 切換設定項目時重新確認（使用者剛在 AI／處理器卡片改完設定，進度要跟著更新）。
+  useEffect(() => {
+    if (!remote.connected) return;
+    let alive = true;
+    Promise.all([
+      Promise.resolve(intakeServerAiStatus()).then((v) => !!v?.configured && v.login !== "needs_login").catch(() => false),
+      // 還沒檢查過（checked=false）不算有問題，免得一進來就誤報。
+      Promise.resolve(intakeServerRunnerStatus()).then((v) => !v?.availability?.checked || !!v.availability.available).catch(() => false),
+    ]).then(([ai, runner]) => {
+      if (alive) setSrvReady({ ai, runner });
+    });
+    return () => {
+      alive = false;
+    };
+  }, [remote.connected, sec]);
 
   useEffect(() => {
     intakeGetConfig(projectId)
@@ -1844,30 +1868,46 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
   // 左側導覽：這個專案的設定、Server 共用的設定。不可用的項目（沒連 server、沒開自動處理…）不出現。
   const folderCount = cfg.reference_folders.shared.length + cfg.reference_folders.internal.length;
   const chanOn = [!!cfg.account_id, cfg.telegram_enabled, cfg.line_enabled, !!cfg.teams_enabled, cfg.web_mode !== "off"].filter(Boolean).length;
-  const countChip = (n: number): Pick<NavItem, "status" | "on"> => (n > 0 ? { status: String(n), on: true } : {});
+  const countChip = (n: number): Pick<NavItem, "status" | "on"> => (n > 0 ? { status: String(n), on: true } : { status: t.intake_nav_optional });
+  const srv = remote.connected ? srvReady : null; // 斷線後留著舊值沒意義
+  const needSrv = !!cfg.auto_process && srv !== null;
   const projectNav: NavItem[] = [
-    { key: "channels", label: t.intake_sec_channels, status: chanOn > 0 ? t.intake_nav_n_on(chanOn) : t.intake_tab_off, on: chanOn > 0 },
-    { key: "flow", label: t.intake_sec_flow, status: cfg.auto_process ? t.intake_tab_on : t.intake_tab_off, on: !!cfg.auto_process },
-    { key: "verify", label: t.intake_sec_verify, status: cfg.verify_command.trim() ? t.intake_tab_set : t.intake_tab_unset, on: !!cfg.verify_command.trim() },
+    { key: "channels", label: t.intake_sec_channels, status: chanOn > 0 ? t.intake_nav_n_on(chanOn) : t.intake_nav_required, on: chanOn > 0, warn: chanOn === 0 },
+    // 「由 server 自動處理」只有連到 server 才有；本機模式沒有這個開關，不顯示標記。
+    { key: "flow", label: t.intake_sec_flow, ...(remote.connected ? { status: cfg.auto_process ? t.intake_nav_auto : t.intake_nav_manual, on: !!cfg.auto_process } : {}) },
+    { key: "verify", label: t.intake_sec_verify, status: cfg.verify_command.trim() ? t.intake_tab_set : t.intake_nav_optional, on: !!cfg.verify_command.trim() },
     ...(remote.connected && cfg.auto_process ? [{ key: "db" as const, label: t.intake_nav_db, ...countChip((cfg.db_conns ?? []).length) }] : []),
     ...(!remote.connected || cfg.auto_process ? [{ key: "mcp" as const, label: t.intake_nav_mcp, ...countChip((cfg.mcp_servers ?? []).length) }] : []),
     { key: "refs", label: t.intake_refs, ...countChip(folderCount) },
-    { key: "senders", label: t.intake_senders, ...countChip(senders.length) },
+    { key: "senders", label: t.intake_senders, ...(senders.length > 0 || !sendersLoaded ? countChip(senders.length) : { status: t.intake_nav_required, warn: true }) },
   ];
   const serverNav: NavItem[] = remote.connected
     ? [
         ...(!readOnly ? [{ key: "s_projects" as const, label: t.intake_nav_s_projects }, { key: "s_members" as const, label: t.intake_nav_s_members }, { key: "s_mcp" as const, label: t.intake_nav_s_mcp }] : []),
-        { key: "s_ai", label: t.intake_nav_s_ai },
-        { key: "s_runner", label: t.intake_nav_s_runner },
+        { key: "s_ai", label: t.intake_nav_s_ai, ...(needSrv && !srv!.ai ? { status: t.intake_nav_required, warn: true } : {}) },
+        { key: "s_runner", label: t.intake_nav_s_runner, ...(needSrv && !srv!.runner ? { status: t.intake_nav_required, warn: true } : {}) },
         { key: "s_refs", label: t.intake_nav_s_refs },
       ]
     : [];
+  // 「開始使用」：沒做完系統就收不到或處理不了的事。全部完成就不再顯示；唯讀成員改不了，也不顯示。
+  const steps: { key: string; label: string; done: boolean; go?: SettingsSec }[] = [
+    { key: "enabled", label: t.intake_guide_enable, done: cfg.enabled },
+    { key: "channel", label: t.intake_guide_channel, done: chanOn > 0, go: "channels" },
+    { key: "senders", label: t.intake_guide_senders, done: senders.length > 0, go: "senders" },
+    ...(needSrv
+      ? [
+          { key: "runner", label: t.intake_guide_runner, done: srv!.runner, go: "s_runner" as const },
+          { key: "ai", label: t.intake_guide_ai, done: srv!.ai, go: "s_ai" as const },
+        ]
+      : []),
+  ];
+  const todo = steps.filter((x) => !x.done);
   const activeSec: SettingsSec = [...projectNav, ...serverNav].some((n) => n.key === sec) ? sec : "channels";
   const isProject = projectNav.some((n) => n.key === activeSec);
   const navButton = (n: NavItem) => (
     <button key={n.key} type="button" className={`intake__nav-item${n.key === activeSec ? " intake__nav-item--active" : ""}`} aria-current={n.key === activeSec ? "page" : undefined} onClick={() => setSec(n.key)}>
       <span className="intake__nav-label">{n.label}</span>
-      {n.status && <span className={`intake__tab-chip${n.on ? " intake__tab-chip--on" : ""}`}>{n.status}</span>}
+      {n.status && <span className={`intake__tab-chip${n.on ? " intake__tab-chip--on" : n.warn ? " intake__tab-chip--warn" : ""}`}>{n.status}</span>}
     </button>
   );
 
@@ -1896,6 +1936,20 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
           </div>
         )}
       </div>
+      {!readOnly && sendersLoaded && todo.length > 0 && (
+        <div className="intake__guide" role="region" aria-label={t.intake_guide_label}>
+          <span className="intake__guide-title">{t.intake_guide_title(todo.length)}</span>
+          {steps.map((x) =>
+            x.done ? (
+              <span key={x.key} className="intake__guide-step intake__guide-step--done"><span aria-hidden="true">✓</span> {x.label}</span>
+            ) : (
+              <button key={x.key} type="button" className="intake__guide-step intake__guide-step--todo" onClick={() => (x.go ? setSec(x.go) : set("enabled", true))}>
+                <span aria-hidden="true">○</span> {x.label}
+              </button>
+            ),
+          )}
+        </div>
+      )}
       <div className="intake__layout">
       <nav className="intake__nav" aria-label={t.intake_nav_label}>
         <div className="intake__nav-group">{t.intake_nav_project}</div>
