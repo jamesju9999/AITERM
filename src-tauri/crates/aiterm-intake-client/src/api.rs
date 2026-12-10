@@ -476,6 +476,7 @@ mod too_old_tests {
         assert!(hint(api.teams_bot_remove("b2").await.unwrap_err()), "remove");
         assert!(hint(api.teams_bot_set_credentials("b2", &c).await.unwrap_err()), "set_credentials");
         assert!(hint(api.teams_bot_clear_credentials("b2").await.unwrap_err()), "clear_credentials");
+        assert!(hint(api.teams_bot_set_package("b2", "n", "d").await.unwrap_err()), "set_package");
         assert!(hint(api.teams_bot_test("b2").await.unwrap_err()), "test");
         assert!(hint(api.teams_bot_manifest("b2", "a", "", "d", None).await.unwrap_err()), "manifest get");
         assert!(hint(api.teams_bot_manifest("b2", "a", "", "d", Some(b"png")).await.unwrap_err()), "manifest post");

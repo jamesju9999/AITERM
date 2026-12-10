@@ -171,6 +171,9 @@ export function TeamsBotCard({ canEdit, onError, projectId, projectName, botId, 
   const [pkgName, setPkgName] = useState(t.intake_teams_pkg_default_name);
   const [pkgDesc, setPkgDesc] = useState(t.intake_teams_pkg_default_desc);
   const [pkgSaved, setPkgSaved] = useState<string | null>(null);
+  // 名稱與說明的儲存結果：成功、失敗（要讓人看得到原因，不靜默略過）。
+  const [pkgNote, setPkgNote] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [pkgBusy, setPkgBusy] = useState(false);
   const [pkgIcon, setPkgIcon] = useState<{ name: string; bytes: Uint8Array; url: string } | null>(null);
   const iconPreview = pkgIcon?.url ?? appIcon;
   const displayName = projectName.trim() || projectId;
@@ -190,6 +193,9 @@ export function TeamsBotCard({ canEdit, onError, projectId, projectName, botId, 
     setPkgName(storedPkgName || defaultPkgName);
     setPkgDesc(storedPkgDesc || defaultPkgDesc);
   }
+  // 有改動還沒存：以「實際會用的值」比（空白就是用預設值）。還沒有 Bot 的專案沒地方存。
+  const pkgDirty = (pkgName.trim() || defaultPkgName) !== (storedPkgName || defaultPkgName) || (pkgDesc.trim() || defaultPkgDesc) !== (storedPkgDesc || defaultPkgDesc);
+  const pkgCanStore = mode !== "fresh";
 
   // 輸入框以後端存的值為準（secret 例外：永遠不回填）。公開網址是全域的，永遠取預設 Bot 那份。
   const apply = useCallback((target: IntakeTeamsStatus | null, global: IntakeTeamsStatus) => {
@@ -311,20 +317,31 @@ export function TeamsBotCard({ canEdit, onError, projectId, projectName, botId, 
     setPkgIcon({ name: file.name, bytes, url: pngDataUrl(bytes) });
   }
 
+  /** 只存名稱與說明（不產生安裝包）。回傳有沒有存成功；失敗原因顯示在欄位下方。 */
+  async function savePkg(): Promise<boolean> {
+    setPkgBusy(true);
+    setPkgNote(null);
+    try {
+      await intakeTeamsBotPackage(pkgName, pkgDesc, ...botArg);
+    } catch (e) {
+      setPkgNote({ kind: "err", text: t.intake_teams_pkg_remember_failed.replace("{reason}", errText(e)) });
+      setPkgBusy(false);
+      return false;
+    }
+    await reload().catch(() => {});
+    setPkgNote({ kind: "ok", text: t.intake_teams_pkg_remembered });
+    setPkgBusy(false);
+    return true;
+  }
+
   async function buildPackage() {
     setPkgSaved(null);
     try {
       const name = pkgName.trim() || defaultPkgName;
       const bytes = await intakeTeamsManifest(name, name, pkgDesc.trim() || defaultPkgDesc, pkgIcon?.bytes ?? null, ...botArg);
-      // 安裝包產生成功才記住（存檔對話框取消也記）。唯讀成員不存；存不進去（例如舊 server 沒有這個端點）不影響已產生的安裝包。
-      if (canEdit) {
-        try {
-          await intakeTeamsBotPackage(pkgName, pkgDesc, ...botArg);
-          await reload();
-        } catch {
-          /* 記不住只是下次要重填，不擋存檔 */
-        }
-      }
+      // 安裝包產生成功才順便記住（存檔對話框取消也記）。唯讀成員不存；還沒有 Bot 的專案沒地方存。
+      // 存不進去不擋 zip，但要讓人看到原因（以前是靜默略過，看起來就像「沒辦法儲存」）。
+      if (canEdit && pkgCanStore) await savePkg();
       // 連 server 時 zip 由 server 產生後傳回本機，一樣存到使用者選的本機位置。
       const path = await save({ defaultPath: "aiterm-teams-app.zip", filters: [{ name: "Zip", extensions: ["zip"] }] });
       if (!path) return;
@@ -438,12 +455,23 @@ export function TeamsBotCard({ canEdit, onError, projectId, projectName, botId, 
               <summary><strong>{t.intake_teams_step3_title}</strong></summary>
               <label className="intake__field">
                 {t.intake_teams_pkg_name}
-                <input value={pkgName} maxLength={30} disabled={!canEdit} onChange={(e) => setPkgName(e.target.value)} />
+                <input value={pkgName} maxLength={30} disabled={!canEdit} onChange={(e) => { setPkgName(e.target.value); setPkgNote(null); }} />
               </label>
               <label className="intake__field">
                 {t.intake_teams_pkg_desc}
-                <input value={pkgDesc} maxLength={80} disabled={!canEdit} onChange={(e) => setPkgDesc(e.target.value)} />
+                <input value={pkgDesc} maxLength={80} disabled={!canEdit} onChange={(e) => { setPkgDesc(e.target.value); setPkgNote(null); }} />
               </label>
+              <div className="intake__field intake__field--inline">
+                <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm"
+                  disabled={!canEdit || !pkgCanStore || !pkgDirty || pkgBusy} onClick={() => void savePkg()}>
+                  {t.intake_teams_pkg_save}
+                </button>
+              </div>
+              {!pkgCanStore && canEdit && <p className="intake__meta intake__hint">{t.intake_teams_pkg_save_need_bot}</p>}
+              {pkgCanStore && canEdit && pkgDirty && <p className="intake__meta intake__warn">{t.intake_teams_pkg_unsaved}</p>}
+              {pkgNote && (pkgNote.kind === "err"
+                ? <p role="alert" className="intake__error">{pkgNote.text}</p>
+                : <p role="status" className="intake__meta">{pkgNote.text}</p>)}
               <div className="intake__teams-icon" role="group" aria-label={t.intake_teams_pkg_icon}>
                 <img className="intake__teams-icon-preview" src={iconPreview} alt={t.intake_teams_pkg_icon_preview_alt} width={72} height={72} />
                 <div className="intake__teams-icon-body">
