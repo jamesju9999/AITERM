@@ -1,6 +1,6 @@
 [package]
 name = "aiterm-intake-server"
-version = "0.15.3"
+version = "0.15.4"
 edition = "2021"
 rust-version = "1.88"
 description = "AITerm 服務台 Server：常駐收訊、共用佇列，供 AITerm Client 連線"
