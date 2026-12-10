@@ -195,6 +195,19 @@ mod tests {
     }
 
     #[test]
+    fn a_zip_is_saved_as_an_opaque_file_keeping_its_zip_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut zip = b"PK\x03\x04".to_vec();
+        zip.extend_from_slice(&[0u8; 64]);
+        let (saved, skipped) = save_all(dir.path(), "q1", vec![raw("20261020_3237_FF5900電文幣別金額欄位調整.zip", &zip)]);
+        assert_eq!(skipped, 0);
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].mime, "application/octet-stream");
+        assert!(saved[0].filename.ends_with(".zip"), "{}", saved[0].filename);
+        assert_eq!(std::fs::read(&saved[0].path).unwrap(), zip);
+    }
+
+    #[test]
     fn enforces_count_size_and_total_limits() {
         let d = tempfile::tempdir().unwrap();
         let many: Vec<Raw> = (0..MAX_FILES + 2).map(|i| raw(&format!("{i}.png"), PNG)).collect();
