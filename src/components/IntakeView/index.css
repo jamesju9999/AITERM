@@ -470,20 +470,34 @@
 .intake__mcp-scope legend + * { clear: both; }
 
 /* 設定頁：左側導覽＋右側內容。窄視窗時導覽改成上方可橫向捲動的一排。 */
-.intake__layout { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 16px; align-items: start; }
-.intake__nav { text-align: left; position: sticky; top: 0; display: flex; flex-direction: column; gap: 2px; padding: 4px 0; }
-.intake__nav-group { margin: 10px 8px 4px; font-size: 11px; font-weight: 600; letter-spacing: 0.04em; color: var(--text-secondary, #888); }
-.intake__nav-group:first-child { margin-top: 0; }
-.intake__nav-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; padding: 7px 10px; font: inherit; font-size: 13px; text-align: left; color: var(--text-secondary, #888); background: none; border: 0; border-left: 2px solid transparent; border-radius: 6px; cursor: pointer; }
+.intake__settings { overflow: hidden; }
+.intake__layout { display: grid; grid-template-columns: 200px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); gap: 16px; flex: 1 1 auto; min-height: 0; }
+.intake__nav { text-align: left; display: flex; flex-direction: column; gap: 2px; padding: 4px 0; min-height: 0; overflow-y: auto; }
+.intake__nav-group { margin: 16px 0 4px; padding: 12px 10px 0; font-size: 13px; font-weight: 600; color: var(--text-primary, #e0e0e0); border-top: 1px solid var(--border, #2a2a2a); }
+.intake__nav-group:first-child { margin-top: 0; padding-top: 0; border-top: 0; }
+.intake__nav-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; padding: 6px 10px; font: inherit; font-size: 13px; text-align: left; color: var(--text-secondary, #888); background: none; border: 0; border-left: 2px solid transparent; border-radius: 6px; cursor: pointer; }
 .intake__nav-item:hover { color: var(--text-primary, #e0e0e0); background: rgba(148, 163, 184, 0.08); }
-.intake__nav-item--active { color: var(--text-primary, #e0e0e0); font-weight: 600; background: rgba(148, 163, 184, 0.12); border-left-color: var(--accent, #14b8a6); }
+.intake__nav-item--active { color: var(--text-primary, #e0e0e0); font-weight: 500; background: rgba(148, 163, 184, 0.12); border-left-color: var(--accent, #14b8a6); }
 .intake__nav-label { min-width: 0; overflow-wrap: anywhere; }
-.intake__pane { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.intake__pane { display: flex; flex-direction: column; gap: 14px; min-width: 0; min-height: 0; overflow-y: auto; padding-right: 4px; }
 .intake__pane .intake__save { position: sticky; bottom: 0; z-index: 1; padding: 10px 0; background: var(--bg-primary, #0a0b14); border-top: 1px solid var(--border, #2a2a2a); }
 @media (max-width: 900px) {
-  .intake__layout { grid-template-columns: minmax(0, 1fr); }
-  .intake__nav { position: static; flex-direction: row; align-items: center; overflow-x: auto; padding-bottom: 6px; border-bottom: 1px solid var(--border, #2a2a2a); }
+  .intake__layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .intake__nav { flex: none; flex-direction: row; align-items: center; overflow-x: auto; padding-bottom: 6px; border-bottom: 1px solid var(--border, #2a2a2a); }
   .intake__nav-group { display: none; }
   .intake__nav-item { width: auto; flex: none; white-space: nowrap; border-left: 0; border-bottom: 2px solid transparent; border-radius: 0; }
   .intake__nav-item--active { border-bottom-color: var(--accent, #14b8a6); }
 }
+/* 設定頁內容區：卡片標題比內文醒目、說明文字放大一點，層次才分得出來。 */
+.intake__pane .intake__card > .intake__card-title:first-child { margin: 0 0 4px; font-size: 15px; font-weight: 600; letter-spacing: 0; color: var(--text-primary, #e0e0e0); }
+.intake__pane .intake__meta { font-size: 13px; line-height: 1.55; }
+
+/* 設定頁頂端狀態列：平常一行（正在編輯＋連線狀態），要看連線位址與說明再展開。 */
+.intake__status { display: flex; flex-direction: column; gap: 4px; }
+.intake__status-main { display: flex; align-items: center; gap: 10px; width: fit-content; max-width: 100%; padding: 4px 0; font: inherit; text-align: left; color: inherit; background: none; border: 0; cursor: pointer; }
+.intake__status-main:hover .intake__status-caret { color: var(--text-primary, #e0e0e0); }
+.intake__status-main .intake__editing { font-size: 13px; }
+.intake__status-caret { font-size: 12px; color: var(--text-secondary, #888); }
+.intake__status-body { display: flex; flex-direction: column; align-items: flex-start; text-align: left; gap: 4px; padding: 6px 12px; border-left: 2px solid var(--border, #2a2a2a); }
+.intake__status-body[hidden] { display: none; }
+.intake__tab-chip--warn { background: rgba(251, 191, 36, 0.15); color: #fbbf24; }

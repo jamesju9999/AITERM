@@ -275,7 +275,7 @@ export function IntakeView() {
           {t.intake_conn_button}
         </button>
       </div>
-      {remote.connected && (
+      {remote.connected && !(showSettings && !inUnassigned && !noProject) && (
         <div className={`intake__remote ${remote.online && !remote.error ? "" : "intake__remote--off"}`} role="status">
           {t.intake_conn_banner}：{remote.addr}（{remote.name}）{remote.online ? "" : ` — ${t.intake_conn_offline}`}
         </div>
@@ -1517,6 +1517,8 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
   const [hasOwn, setHasOwn] = useState(true);
   const [chanTab, setChanTab] = useState<"mail" | "telegram" | "line" | "teams" | "web">("mail");
   const [sec, setSec] = useState<SettingsSec>("channels");
+  // 狀態列：平常收合成一行；一打開設定頁就連不上 server 時先展開，讓原因看得到。
+  const [statusOpen, setStatusOpen] = useState(remote.connected && (!remote.online || !!remote.error));
   const [tgDefault, setTgDefault] = useState(false);
   const [lineStatus, setLineStatus] = useState<IntakeLineStatus | null>(null);
   const [lineUnknown, setLineUnknown] = useState<IntakeLineUnknown[]>([]);
@@ -1871,9 +1873,29 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
 
   return (
     <div className="intake__settings">
-      <div className="intake__editing">{t.intake_editing_project.replace("{name}", projectName)}</div>
-      {readOnly && <div className="intake__meta intake__readonly" role="status">{t.intake_conn_readonly}</div>}
-      {remote.connected && <div className="intake__meta intake__hint">{t.intake_conn_channels_note}</div>}
+      <div className="intake__status">
+        <button type="button" className="intake__status-main" aria-expanded={statusOpen} onClick={() => setStatusOpen((v) => !v)}>
+          <span className="intake__editing">{t.intake_editing_project.replace("{name}", projectName)}</span>
+          {remote.connected && (
+            <span className={`intake__tab-chip${remote.online && !remote.error ? " intake__tab-chip--on" : " intake__tab-chip--warn"}`}>
+              {remote.online && !remote.error ? t.intake_status_online : t.intake_status_offline}
+            </span>
+          )}
+          {readOnly && <span className="intake__tab-chip">{t.intake_status_readonly}</span>}
+          {(remote.connected || readOnly) && <span className="intake__status-caret" aria-hidden="true">{statusOpen ? "▾" : "▸"}</span>}
+        </button>
+        {(remote.connected || readOnly) && (
+          <div className="intake__status-body" hidden={!statusOpen}>
+            {remote.connected && (
+              <div className="intake__meta" role="status">
+                {t.intake_conn_banner}：{remote.addr}（{remote.name}）{remote.online ? "" : ` — ${t.intake_conn_offline}`}
+              </div>
+            )}
+            {readOnly && <div className="intake__meta intake__readonly" role="status">{t.intake_conn_readonly}</div>}
+            {remote.connected && <div className="intake__meta intake__hint">{t.intake_conn_channels_note}</div>}
+          </div>
+        )}
+      </div>
       <div className="intake__layout">
       <nav className="intake__nav" aria-label={t.intake_nav_label}>
         <div className="intake__nav-group">{t.intake_nav_project}</div>

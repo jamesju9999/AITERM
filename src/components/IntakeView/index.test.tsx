@@ -1686,6 +1686,44 @@ describe("IntakeView", () => {
         expect(screen.queryByRole("button", { name: t.intake_set_save })).toBeNull();
       });
 
+      describe("status bar", () => {
+        const toggle = () => screen.getByRole("button", { name: new RegExp(`^${t.intake_editing_project.replace("{name}", "")}`) });
+        const body = () => screen.getByText(new RegExp(`^${t.intake_conn_banner}：192\\.168\\.1\\.20`)).parentElement!;
+
+        it("is one collapsed line while connected, and expands on click to show the address and notes", async () => {
+          vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
+          await openSettings();
+          expect(toggle().getAttribute("aria-expanded")).toBe("false");
+          expect(toggle().textContent).toContain(t.intake_status_online);
+          expect(body().hasAttribute("hidden")).toBe(true);
+          fireEvent.click(toggle());
+          expect(toggle().getAttribute("aria-expanded")).toBe("true");
+          expect(body().hasAttribute("hidden")).toBe(false);
+          expect(within(body()).getByText(t.intake_conn_channels_note)).toBeTruthy();
+        });
+
+        it("starts expanded when the server is unreachable, and says offline", async () => {
+          vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin", { online: false }));
+          await openSettings();
+          expect(toggle().getAttribute("aria-expanded")).toBe("true");
+          expect(toggle().textContent).toContain(t.intake_status_offline);
+          expect(body().textContent).toContain(t.intake_conn_offline);
+        });
+
+        it("marks a member as read-only on the line itself, and does not repeat the banner above the settings", async () => {
+          vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("member"));
+          await openSettings();
+          expect(toggle().textContent).toContain(t.intake_status_readonly);
+          expect(screen.getAllByText(new RegExp(`^${t.intake_conn_banner}：`))).toHaveLength(1);
+        });
+
+        it("local mode shows just the project name, with nothing to expand", async () => {
+          await openSettings();
+          expect(toggle().textContent).not.toContain(t.intake_status_online);
+          expect(toggle().querySelector(".intake__status-caret")).toBeNull();
+        });
+      });
+
       it("local mode has no server group", async () => {
         await openSettings();
         expect(screen.queryByText(t.intake_nav_server)).toBeNull();
