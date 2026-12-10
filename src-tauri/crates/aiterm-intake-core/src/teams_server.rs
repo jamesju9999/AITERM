@@ -107,7 +107,7 @@ pub fn router(st: Arc<TeamsState>) -> Router {
 /// 依全域設定與祕密庫的 client secret 組出 API（等同 default Bot；三個值缺一就是永遠回 `NotConfigured` 的實作）。
 /// `login_base` 正式用 [`crate::teams_api::LOGIN_BASE`]；測試指向假的登入端點。
 pub fn api_for(g: &GlobalConfig, secret: Option<&str>, login_base: &str) -> Arc<dyn TeamsApi> {
-    let bot = crate::teams_bots::TeamsBot { id: crate::teams_bots::DEFAULT_BOT.into(), name: String::new(), enabled: true, app_id: g.teams_app_id.clone(), tenant_id: g.teams_tenant_id.clone() };
+    let bot = crate::teams_bots::TeamsBot { id: crate::teams_bots::DEFAULT_BOT.into(), name: String::new(), enabled: true, app_id: g.teams_app_id.clone(), tenant_id: g.teams_tenant_id.clone(), ..Default::default() };
     api_for_bot(&bot, secret, login_base)
 }
 
@@ -239,6 +239,11 @@ pub struct BotStatus {
     pub listening: bool,
     #[serde(flatten)]
     pub stats: StatsView,
+    /// 步驟 3 上次填的安裝包名稱與說明（空字串＝沒存過）。舊 server 的回應沒有這兩欄。
+    #[serde(default)]
+    pub pkg_name: String,
+    #[serde(default)]
+    pub pkg_desc: String,
 }
 
 pub fn bot_status(b: &crate::teams_bots::TeamsBot, g: &GlobalConfig, has_secret: bool, listening: bool, stats: StatsView) -> BotStatus {
@@ -256,6 +261,8 @@ pub fn bot_status(b: &crate::teams_bots::TeamsBot, g: &GlobalConfig, has_secret:
         port: g.line_port,
         listening,
         stats,
+        pkg_name: b.pkg_name.clone(),
+        pkg_desc: b.pkg_desc.clone(),
     }
 }
 
@@ -1003,7 +1010,7 @@ mod reply_tests {
     #[tokio::test]
     async fn a_bot_without_credentials_gives_the_not_configured_message() {
         let p = pool_with_draft(true).await;
-        let b = |app: &str, tenant: &str| crate::teams_bots::TeamsBot { id: "b2".into(), name: "乙".into(), enabled: true, app_id: app.into(), tenant_id: tenant.into() };
+        let b = |app: &str, tenant: &str| crate::teams_bots::TeamsBot { id: "b2".into(), name: "乙".into(), enabled: true, app_id: app.into(), tenant_id: tenant.into(), ..Default::default() };
         for (bot, secret) in [(b("app-2", "tid-2"), None), (b("app-2", "tid-2"), Some("  ")), (b("", "tid-2"), Some("sec")), (b("app-2", ""), Some("sec"))] {
             let api = api_for_bot(&bot, secret, "http://127.0.0.1:1");
             let e = send_item_reply(&p, api.as_ref(), "i1", "答案").await.unwrap_err();
@@ -1085,7 +1092,7 @@ mod reply_tests {
     }
 
     fn bot(id: &str, enabled: bool, app_id: &str) -> crate::teams_bots::TeamsBot {
-        crate::teams_bots::TeamsBot { id: id.into(), name: id.into(), enabled, app_id: app_id.into(), tenant_id: "t".into() }
+        crate::teams_bots::TeamsBot { id: id.into(), name: id.into(), enabled, app_id: app_id.into(), tenant_id: "t".into(), ..Default::default() }
     }
 
     #[test]

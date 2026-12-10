@@ -178,6 +178,16 @@ pub async fn bot_rename_enable<R: Runtime>(app: &AppHandle<R>, rs: &super::remot
     Ok(())
 }
 
+/// 記住步驟 3 的安裝包名稱與說明（只在產生安裝包時呼叫）。連 server 時只有管理員存得進去；default 也走 Bot 路徑
+/// （舊 server 沒有這個端點，會回「請先升級 server」，前端把它當作「這次沒存」，不影響產生安裝包）。
+pub async fn bot_set_package<R: Runtime>(app: &AppHandle<R>, rs: &super::remote::RemoteState, bot: Option<&str>, name: &str, description: &str) -> Result<(), String> {
+    let id = bot_id(bot);
+    if let Some(api) = rs.active() {
+        return remote(rs, api.teams_bot_set_package(id, name, description).await);
+    }
+    aiterm_intake_core::teams_bots::set_package(&db(app)?, id, name, description).await
+}
+
 pub async fn bot_remove<R: Runtime>(app: &AppHandle<R>, rs: &super::remote::RemoteState, secrets: &dyn aiterm_intake_core::host::Secrets, id: &str) -> Result<(), String> {
     if let Some(api) = rs.active() {
         return remote(rs, api.teams_bot_remove(id).await);
@@ -454,6 +464,22 @@ pub(crate) mod bot_tests {
         assert_eq!(crate::intake::config::load_global(&pool).await.teams_app_id, "");
         assert_eq!(sec.get(&teams_bots::secret_id("default")), None);
         assert_eq!((bot_id(None), bot_id(Some(" ")), bot_id(Some("b2"))), ("default", "default", "b2"));
+    }
+
+    /// 安裝包名稱與說明存在 Bot 上：default 與其他 Bot 各存各的，bot 沒給＝default；清單的狀態帶得回來。
+    #[tokio::test]
+    async fn the_package_text_is_saved_on_the_bot_and_comes_back_in_the_list() {
+        let (app, pool, _server, _p) = setup().await;
+        let (h, rs, sec) = (app.handle().clone(), RemoteState::default(), MemSecrets::default());
+        bot_add(&h, &rs, "b2", "二").await.unwrap();
+        bot_set_package(&h, &rs, Some("b2"), "二號客服", "二號說明").await.unwrap();
+        bot_set_package(&h, &rs, None, "預設客服", "預設說明").await.unwrap();
+        let list = bots(&h, &rs, &sec).await.unwrap();
+        let of = |id: &str| list.iter().find(|b| b.id == id).map(|b| (b.pkg_name.clone(), b.pkg_desc.clone())).unwrap();
+        assert_eq!(of("b2"), ("二號客服".to_string(), "二號說明".to_string()));
+        assert_eq!(of("default"), ("預設客服".to_string(), "預設說明".to_string()));
+        assert_eq!(teams_bots::get(&pool, "default").await.unwrap().pkg_name, "預設客服");
+        assert!(bot_set_package(&h, &rs, Some("nope"), "x", "y").await.is_err());
     }
 
     #[tokio::test]

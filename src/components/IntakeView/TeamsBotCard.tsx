@@ -7,6 +7,7 @@ import {
   intakeTeamsBotRenameEnable,
   intakeTeamsBots,
   intakeTeamsClearCredentials,
+  intakeTeamsBotPackage,
   intakeTeamsManifest,
   intakeTeamsSetCredentials,
   intakeTeamsStatus,
@@ -173,6 +174,22 @@ export function TeamsBotCard({ canEdit, onError, projectId, projectName, botId, 
   const [pkgIcon, setPkgIcon] = useState<{ name: string; bytes: Uint8Array; url: string } | null>(null);
   const iconPreview = pkgIcon?.url ?? appIcon;
   const displayName = projectName.trim() || projectId;
+  // 步驟 3 的名稱與說明跟著 Bot 存：專屬 Bot 看自己那筆、共用的預設 Bot 看 default 那筆；沒存過就用預設值
+  // （專屬 Bot 的名稱就是專案名稱，所以預設名稱用它）。
+  const storedBot = mode === "own" ? bots.find((b) => b.id === ownId) : mode === "shared" ? bots.find((b) => b.id === DEFAULT_BOT) : undefined;
+  const storedPkgName = storedBot?.pkg_name ?? "";
+  const storedPkgDesc = storedBot?.pkg_desc ?? "";
+  const defaultPkgName = mode === "own" ? (storedBot?.name || displayName) : mode === "fresh" ? displayName : t.intake_teams_pkg_default_name;
+  const defaultPkgDesc = t.intake_teams_pkg_default_desc;
+  // 只在「後端存的值」或「換了 Bot」時重填；使用者正在打的字不會被其他重新載入蓋掉。
+  // （渲染中依 key 調整 state，不用 effect：React 建議的寫法，也不會多渲染一輪。）
+  const pkgKey = `${loaded}|${storedPkgName}|${storedPkgDesc}|${defaultPkgName}|${defaultPkgDesc}`;
+  const [pkgKeySeen, setPkgKeySeen] = useState("");
+  if (loaded && pkgKeySeen !== pkgKey) {
+    setPkgKeySeen(pkgKey);
+    setPkgName(storedPkgName || defaultPkgName);
+    setPkgDesc(storedPkgDesc || defaultPkgDesc);
+  }
 
   // 輸入框以後端存的值為準（secret 例外：永遠不回填）。公開網址是全域的，永遠取預設 Bot 那份。
   const apply = useCallback((target: IntakeTeamsStatus | null, global: IntakeTeamsStatus) => {
@@ -297,8 +314,17 @@ export function TeamsBotCard({ canEdit, onError, projectId, projectName, botId, 
   async function buildPackage() {
     setPkgSaved(null);
     try {
-      const name = pkgName.trim() || t.intake_teams_pkg_default_name;
-      const bytes = await intakeTeamsManifest(name, name, pkgDesc.trim() || t.intake_teams_pkg_default_desc, pkgIcon?.bytes ?? null, ...botArg);
+      const name = pkgName.trim() || defaultPkgName;
+      const bytes = await intakeTeamsManifest(name, name, pkgDesc.trim() || defaultPkgDesc, pkgIcon?.bytes ?? null, ...botArg);
+      // 安裝包產生成功才記住（存檔對話框取消也記）。唯讀成員不存；存不進去（例如舊 server 沒有這個端點）不影響已產生的安裝包。
+      if (canEdit) {
+        try {
+          await intakeTeamsBotPackage(pkgName, pkgDesc, ...botArg);
+          await reload();
+        } catch {
+          /* 記不住只是下次要重填，不擋存檔 */
+        }
+      }
       // 連 server 時 zip 由 server 產生後傳回本機，一樣存到使用者選的本機位置。
       const path = await save({ defaultPath: "aiterm-teams-app.zip", filters: [{ name: "Zip", extensions: ["zip"] }] });
       if (!path) return;

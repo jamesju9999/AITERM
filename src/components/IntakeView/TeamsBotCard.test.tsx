@@ -18,6 +18,7 @@ vi.mock("../../ipc/intake", async (orig) => ({
   intakeTeamsClearCredentials: vi.fn(() => Promise.resolve()),
   intakeTeamsTest: vi.fn(),
   intakeTeamsManifest: vi.fn(),
+  intakeTeamsBotPackage: vi.fn(() => Promise.resolve()),
   intakeTeamsBots: vi.fn(),
   intakeTeamsBotAdd: vi.fn(() => Promise.resolve()),
   intakeTeamsBotRenameEnable: vi.fn(() => Promise.resolve()),
@@ -267,6 +268,98 @@ describe("TeamsBotCard", () => {
     wrap(true);
     await screen.findByText(t.intake_teams_step1_title);
     expect(screen.queryByText(t.intake_teams_readonly)).toBeNull();
+  });
+  describe("the package name and description are remembered on the bot", () => {
+    const ZIP = new Uint8Array([0x50, 0x4b, 3, 4]);
+    const generate = async () => {
+      const btn = await screen.findByRole("button", { name: t.intake_teams_pkg_btn });
+      await waitFor(() => expect(btn).not.toBeDisabled());
+      fireEvent.click(btn);
+    };
+
+    it("a project-owned bot shows what was saved last time", async () => {
+      vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([DEFAULT_BOT, { ...SALES, pkg_name: "銷售客服", pkg_desc: "找我問銷售問題" }]);
+      vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
+      wrap(true, { botId: "sales" });
+      await waitFor(() => expect(screen.getByLabelText(t.intake_teams_pkg_name)).toHaveValue("銷售客服"));
+      expect(screen.getByLabelText(t.intake_teams_pkg_desc)).toHaveValue("找我問銷售問題");
+    });
+
+    it("never saved: a project-owned bot starts with its own name (the project's name), the shared default bot with the stock text", async () => {
+      vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([DEFAULT_BOT, SALES]);
+      vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
+      wrap(true, { botId: "sales" });
+      await waitFor(() => expect(screen.getByLabelText(t.intake_teams_pkg_name)).toHaveValue("銷售庫"));
+      expect(screen.getByLabelText(t.intake_teams_pkg_desc)).toHaveValue(t.intake_teams_pkg_default_desc);
+      cleanup();
+      wrap(true, { botId: "default" });
+      await screen.findByText(t.intake_teams_own_shared);
+      expect(screen.getByLabelText(t.intake_teams_pkg_name)).toHaveValue(t.intake_teams_pkg_default_name);
+    });
+
+    it("the shared default bot remembers its own text too", async () => {
+      vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([{ ...DEFAULT_BOT, pkg_name: "預設客服", pkg_desc: "預設說明" }, { ...SALES, pkg_name: "銷售客服" }]);
+      vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
+      wrap(true, { botId: "default" });
+      await waitFor(() => expect(screen.getByLabelText(t.intake_teams_pkg_name)).toHaveValue("預設客服"));
+      expect(screen.getByLabelText(t.intake_teams_pkg_desc)).toHaveValue("預設說明");
+    });
+
+    it("generating the package saves the text on this project's bot (after the package is built, even if the save dialog is cancelled)", async () => {
+      vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([DEFAULT_BOT, SALES]);
+      vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
+      vi.mocked(ipc.intakeTeamsManifest).mockResolvedValue(ZIP);
+      saveDialog.mockResolvedValue(null);
+      wrap(true, { botId: "sales" });
+      await waitFor(() => expect(screen.getByLabelText(t.intake_teams_pkg_name)).toHaveValue("銷售庫"));
+      fireEvent.change(screen.getByLabelText(t.intake_teams_pkg_name), { target: { value: "銷售小幫手" } });
+      fireEvent.change(screen.getByLabelText(t.intake_teams_pkg_desc), { target: { value: "有問題找我" } });
+      await generate();
+      await waitFor(() => expect(ipc.intakeTeamsBotPackage).toHaveBeenCalledWith("銷售小幫手", "有問題找我", "sales"));
+      expect(vi.mocked(ipc.intakeTeamsManifest).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(ipc.intakeTeamsBotPackage).mock.invocationCallOrder[0]);
+    });
+
+    it("the shared default bot saves without a bot argument", async () => {
+      vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
+      vi.mocked(ipc.intakeTeamsManifest).mockResolvedValue(ZIP);
+      saveDialog.mockResolvedValue(null);
+      wrap();
+      await screen.findByText(t.intake_teams_own_shared); // 載入完才改字（載入完成會依後端存的值重填）
+      fireEvent.change(screen.getByLabelText(t.intake_teams_pkg_name), { target: { value: "客服小幫手" } });
+      await generate();
+      await waitFor(() => expect(ipc.intakeTeamsBotPackage).toHaveBeenCalledWith("客服小幫手", t.intake_teams_pkg_default_desc));
+    });
+
+    it("nothing is saved when building the package fails", async () => {
+      vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
+      vi.mocked(ipc.intakeTeamsManifest).mockRejectedValue(new Error("App ID 不合法"));
+      const onError = vi.fn();
+      wrap(true, { onError });
+      await generate();
+      await waitFor(() => expect(onError).toHaveBeenCalledWith("App ID 不合法"));
+      expect(ipc.intakeTeamsBotPackage).not.toHaveBeenCalled();
+    });
+
+    it("a failed remember (e.g. an old server) does not get in the way of saving the zip", async () => {
+      vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
+      vi.mocked(ipc.intakeTeamsManifest).mockResolvedValue(ZIP);
+      vi.mocked(ipc.intakeTeamsBotPackage).mockRejectedValueOnce(new Error("server 版本太舊"));
+      saveDialog.mockResolvedValue("/tmp/a.zip");
+      const onError = vi.fn();
+      wrap(true, { onError });
+      await generate();
+      await waitFor(() => expect(writeBinaryFile).toHaveBeenCalledWith("/tmp/a.zip", ZIP));
+      expect(onError).not.toHaveBeenCalledWith(expect.stringContaining("太舊"));
+    });
+
+    it("a read-only member never saves anything", async () => {
+      vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([DEFAULT_BOT, { ...SALES, pkg_name: "銷售客服" }]);
+      vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
+      wrap(false, { botId: "sales" });
+      await waitFor(() => expect(screen.getByLabelText(t.intake_teams_pkg_name)).toHaveValue("銷售客服"));
+      expect(screen.getByRole("button", { name: t.intake_teams_pkg_btn })).toBeDisabled();
+      expect(ipc.intakeTeamsBotPackage).not.toHaveBeenCalled();
+    });
   });
   describe("project-owned bot", () => {
     const typeCreds = async (secretValue = "s3cret") => {

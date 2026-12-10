@@ -11,7 +11,7 @@ pub const DEFAULT_BOT: &str = "default";
 pub const MAX_BOTS: usize = 10;
 const SETTING_KEY: &str = "teams_bots";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TeamsBot {
     pub id: String,
     pub name: String,
@@ -20,10 +20,19 @@ pub struct TeamsBot {
     pub app_id: String,
     #[serde(default)]
     pub tenant_id: String,
+    /// 步驟 3「產生應用程式包」上次填的 Teams 顯示名稱與簡短說明（非機密；沒存過＝空字串，畫面用預設值）。
+    #[serde(default)]
+    pub pkg_name: String,
+    #[serde(default)]
+    pub pkg_desc: String,
 }
 
+/// 安裝包名稱與說明的字元上限（Teams manifest 的 short name 30、description 80；以字元數計，全形字算一個）。
+pub const PKG_NAME_MAX: usize = 30;
+pub const PKG_DESC_MAX: usize = 80;
+
 fn default_bot() -> TeamsBot {
-    TeamsBot { id: DEFAULT_BOT.into(), name: "預設".into(), enabled: true, app_id: String::new(), tenant_id: String::new() }
+    TeamsBot { id: DEFAULT_BOT.into(), name: "預設".into(), enabled: true, app_id: String::new(), tenant_id: String::new(), pkg_name: String::new(), pkg_desc: String::new() }
 }
 
 /// 新增 Bot 用的 id：`[a-z0-9][a-z0-9-]{0,31}`，且不可是保留字 `default`。
@@ -93,7 +102,7 @@ pub async fn add(pool: &SqlitePool, id: &str, name: &str) -> Result<(), String> 
     if all.len() >= MAX_BOTS {
         return Err(format!("Bot 最多 {MAX_BOTS} 個"));
     }
-    all.push(TeamsBot { id: id.into(), name: name.into(), enabled: true, app_id: String::new(), tenant_id: String::new() });
+    all.push(TeamsBot { id: id.into(), name: name.into(), enabled: true, app_id: String::new(), tenant_id: String::new(), pkg_name: String::new(), pkg_desc: String::new() });
     save(pool, &all).await
 }
 
@@ -108,6 +117,18 @@ async fn update(pool: &SqlitePool, id: &str, f: impl FnOnce(&mut TeamsBot)) -> R
 
 pub async fn rename(pool: &SqlitePool, id: &str, name: &str) -> Result<(), String> {
     update(pool, id, |b| b.name = name.into()).await
+}
+
+/// 記住步驟 3 的安裝包名稱與說明（只在產生安裝包時呼叫）。
+/// 前後空白去掉、超過上限的部分截掉（以字元數計）；空白＝清掉，畫面回到預設值。
+pub async fn set_package(pool: &SqlitePool, id: &str, name: &str, desc: &str) -> Result<(), String> {
+    let cut = |s: &str, max: usize| s.trim().chars().take(max).collect::<String>();
+    let (name, desc) = (cut(name, PKG_NAME_MAX), cut(desc, PKG_DESC_MAX));
+    update(pool, id, |b| {
+        b.pkg_name = name;
+        b.pkg_desc = desc;
+    })
+    .await
 }
 
 pub async fn set_enabled(pool: &SqlitePool, id: &str, on: bool) -> Result<(), String> {
@@ -362,5 +383,59 @@ mod tests {
         set_enabled(&p, "b3", false).await.unwrap();
         let ids: Vec<String> = active(&p).await.into_iter().map(|b| b.id).collect();
         assert_eq!(ids, vec!["default", "b2"]);
+    }
+    #[tokio::test]
+    async fn the_package_text_is_remembered_per_bot_and_survives_other_edits() {
+        let p = pool().await;
+        let s = MemSecrets::default();
+        add(&p, "b2", "乙").await.unwrap();
+        assert_eq!((get(&p, "b2").await.unwrap().pkg_name.as_str(), get(&p, "b2").await.unwrap().pkg_desc.as_str()), ("", ""), "沒存過是空字串");
+        set_package(&p, "b2", "乙專案客服", "找我問問題").await.unwrap();
+        set_package(&p, "default", "預設客服", "預設說明").await.unwrap();
+        let b2 = get(&p, "b2").await.unwrap();
+        assert_eq!((b2.pkg_name.as_str(), b2.pkg_desc.as_str()), ("乙專案客服", "找我問問題"));
+        let d = get(&p, "default").await.unwrap();
+        assert_eq!((d.pkg_name.as_str(), d.pkg_desc.as_str()), ("預設客服", "預設說明"), "default 也要記住");
+        // 改名、停用、存憑證、清憑證都不能洗掉它（default 的憑證另存在 GlobalConfig）。
+        rename(&p, "b2", "新乙").await.unwrap();
+        set_enabled(&p, "b2", false).await.unwrap();
+        set_credentials(&p, &s, "b2", &creds("app-2", "t", "x")).await.unwrap();
+        set_credentials(&p, &s, "default", &creds("app-1", "t", "x")).await.unwrap();
+        clear_credentials(&p, &s, "b2").await.unwrap();
+        clear_credentials(&p, &s, "default").await.unwrap();
+        assert_eq!(get(&p, "b2").await.unwrap().pkg_name, "乙專案客服");
+        assert_eq!(get(&p, "default").await.unwrap().pkg_desc, "預設說明");
+        // 兩個 Bot 互不影響；存的是非機密文字，不進祕密庫。
+        set_package(&p, "b2", "只改乙", "x").await.unwrap();
+        assert_eq!(get(&p, "default").await.unwrap().pkg_name, "預設客服");
+        assert!(s.0.lock().keys().all(|k| k.starts_with("teams_bot_secret")), "祕密庫只該有 secret");
+    }
+
+    #[tokio::test]
+    async fn the_package_text_is_trimmed_cut_by_characters_and_can_be_cleared() {
+        let p = pool().await;
+        add(&p, "b2", "乙").await.unwrap();
+        let long_name = "客".repeat(PKG_NAME_MAX + 5);
+        let long_desc = "說".repeat(PKG_DESC_MAX + 5);
+        set_package(&p, "b2", &format!("  {long_name}  "), &long_desc).await.unwrap();
+        let b = get(&p, "b2").await.unwrap();
+        assert_eq!((b.pkg_name.chars().count(), b.pkg_desc.chars().count()), (PKG_NAME_MAX, PKG_DESC_MAX), "全形字以字元數計");
+        assert!(b.pkg_name.chars().all(|c| c == '客'), "前後空白要先去掉再截");
+        let exact = "a".repeat(PKG_NAME_MAX);
+        set_package(&p, "b2", &exact, "d").await.unwrap();
+        assert_eq!(get(&p, "b2").await.unwrap().pkg_name, exact, "剛好上限不動");
+        set_package(&p, "b2", "  ", "").await.unwrap();
+        let b = get(&p, "b2").await.unwrap();
+        assert_eq!((b.pkg_name.as_str(), b.pkg_desc.as_str()), ("", ""), "空白＝清掉，回到預設值");
+        assert!(set_package(&p, "nope", "x", "y").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn bots_saved_before_the_package_fields_existed_still_load() {
+        let p = pool().await;
+        let old = r#"[{"id":"b2","name":"乙","enabled":true,"app_id":"app-2","tenant_id":"t"}]"#;
+        crate::store::set_setting(&p, SETTING_KEY, old).await.unwrap();
+        let b = get(&p, "b2").await.unwrap();
+        assert_eq!((b.app_id.as_str(), b.pkg_name.as_str(), b.pkg_desc.as_str()), ("app-2", "", ""));
     }
 }

@@ -128,6 +128,27 @@ async fn clear_bot_credentials(State(st): St, Admin(me): Admin, Path(id): Path<S
     StatusCode::NO_CONTENT.into_response()
 }
 
+#[derive(Deserialize)]
+struct PackageBody {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    description: String,
+}
+
+/// 記住步驟 3 的安裝包名稱與說明（非機密，成員的清單看得到；只有管理員能改）。
+async fn set_bot_package(State(st): St, Admin(me): Admin, Path(id): Path<String>, Json(b): Json<PackageBody>) -> Response {
+    if teams_bots::get(&st.pools.intake, &id).await.is_none() {
+        return no_such_bot();
+    }
+    if let Err(e) = teams_bots::set_package(&st.pools.intake, &id, &b.name, &b.description).await {
+        return bad(&e);
+    }
+    crate::audit::record(&st.pools.server, &me.name, "teams.bot.package", &id).await;
+    st.events.changed();
+    StatusCode::NO_CONTENT.into_response()
+}
+
 async fn test_bot(State(st): St, Admin(_): Admin, Path(id): Path<String>) -> Response {
     let Some(bot) = teams_bots::get(&st.pools.intake, &id).await else { return no_such_bot() };
     Json(teams_server::test_credentials(api(&st, &bot).as_ref()).await).into_response()
@@ -238,6 +259,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/v1/teams/bots", get(bots).post(add_bot))
         .route("/v1/teams/bots/{id}", axum::routing::patch(patch_bot).delete(remove_bot))
         .route("/v1/teams/bots/{id}/credentials", axum::routing::put(set_bot_credentials).delete(clear_bot_credentials))
+        .route("/v1/teams/bots/{id}/package", axum::routing::put(set_bot_package))
         .route("/v1/teams/bots/{id}/test", post(test_bot))
         .route("/v1/teams/bots/{id}/manifest", get(bot_manifest).post(bot_manifest_with_icon).layer(body_limit()))
 }

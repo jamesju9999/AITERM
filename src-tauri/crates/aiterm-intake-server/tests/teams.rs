@@ -542,6 +542,36 @@ async fn bots_api_requires_admin_for_writes_and_never_returns_secrets() {
 }
 
 #[tokio::test]
+async fn the_package_text_is_saved_by_admins_only_and_every_member_sees_it() {
+    let (f, _p2) = two_bots().await;
+    let member = f.srv.paired("小明", Role::Member).await;
+    let text = |bots: Vec<aiterm_intake_core::teams_server::BotStatus>, id: &str| {
+        let b = bots.into_iter().find(|b| b.id == id).unwrap();
+        (b.pkg_name, b.pkg_desc)
+    };
+    assert_eq!(text(f.admin.teams_bots().await.unwrap(), "b2"), (String::new(), String::new()), "沒存過是空的");
+    // 成員不能存，而且真的沒存進去（只看錯誤碼會被「權限擋不住但存了」掩蓋）。
+    assert!(member.teams_bot_set_package("b2", "偷改", "偷改").await.is_err());
+    assert_eq!(text(f.admin.teams_bots().await.unwrap(), "b2"), (String::new(), String::new()));
+    f.admin.teams_bot_set_package("b2", "乙專案客服", "找我問問題").await.unwrap();
+    f.admin.teams_bot_set_package("default", "預設客服", "預設說明").await.unwrap();
+    for api in [&f.admin, &member] {
+        let bots = api.teams_bots().await.unwrap();
+        assert_eq!(text(bots.clone(), "b2"), ("乙專案客服".to_string(), "找我問問題".to_string()));
+        assert_eq!(text(bots, "default"), ("預設客服".to_string(), "預設說明".to_string()), "兩個 Bot 各存各的");
+    }
+    // 超長會被截（全形字以字元數計），空白清掉；不存在的 Bot 回錯。
+    f.admin.teams_bot_set_package("b2", &"客".repeat(40), &"說".repeat(100)).await.unwrap();
+    let (n, d) = text(f.admin.teams_bots().await.unwrap(), "b2");
+    assert_eq!((n.chars().count(), d.chars().count()), (30, 80));
+    f.admin.teams_bot_set_package("b2", " ", "").await.unwrap();
+    assert_eq!(text(f.admin.teams_bots().await.unwrap(), "b2"), (String::new(), String::new()));
+    assert!(f.admin.teams_bot_set_package("nope", "x", "y").await.is_err());
+    let audit = f.admin.request(Method::GET, "/v1/audit", None).await.unwrap().to_string();
+    assert!(audit.contains("teams.bot.package"), "稽核缺 teams.bot.package：{audit}");
+}
+
+#[tokio::test]
 async fn deleting_a_bot_in_use_is_refused_with_project_names_and_default_cannot_be_deleted() {
     let (f, p2) = two_bots().await;
     let e = f.admin.teams_bot_remove("b2").await.unwrap_err().to_string();

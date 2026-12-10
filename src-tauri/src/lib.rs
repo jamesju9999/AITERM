@@ -657,6 +657,7 @@ pub fn run() {
             intake::commands::intake_teams_bot_add,
             intake::commands::intake_teams_bot_rename_enable,
             intake::commands::intake_teams_bot_remove,
+            intake::commands::intake_teams_bot_package,
             intake::commands::intake_teams_set_credentials,
             intake::commands::intake_teams_clear_credentials,
             intake::commands::intake_teams_test,

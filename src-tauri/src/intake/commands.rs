@@ -724,6 +724,14 @@ pub async fn intake_teams_bot_rename_enable(app: AppHandle, id: String, name: Op
     Ok(())
 }
 
+/// 記住步驟 3 的安裝包名稱與說明（產生安裝包時呼叫）；`bot` 沒給＝default。連 server 時只有管理員存得進去。
+#[tauri::command]
+pub async fn intake_teams_bot_package(app: AppHandle, bot: Option<String>, name: String, description: String, rs: State<'_, Arc<RemoteState>>) -> Result<(), String> {
+    super::teams::bot_set_package(&app, &rs, bot.as_deref(), &name, &description).await?;
+    changed(&app);
+    Ok(())
+}
+
 /// 刪除 Bot：default 不可刪；仍有專案接著就拒絕並列出專案名稱。
 #[tauri::command]
 pub async fn intake_teams_bot_remove(app: AppHandle, id: String, rs: State<'_, Arc<RemoteState>>) -> Result<(), String> {

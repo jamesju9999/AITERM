@@ -201,6 +201,11 @@ impl Api {
         self.request(reqwest::Method::DELETE, &format!("/v1/teams/bots/{}/credentials", enc(id)), None).await.map(|_| ()).map_err(too_old)
     }
 
+    /// 記住步驟 3 的安裝包名稱與說明（管理員限定；server 會去空白並依字元數截斷）。
+    pub async fn teams_bot_set_package(&self, id: &str, name: &str, description: &str) -> Result<(), ClientError> {
+        self.request(reqwest::Method::PUT, &format!("/v1/teams/bots/{}/package", enc(id)), Some(serde_json::json!({ "name": name, "description": description }))).await.map(|_| ()).map_err(too_old)
+    }
+
     pub async fn teams_bot_test(&self, id: &str) -> Result<aiterm_intake_core::teams_server::TestResult, ClientError> {
         self.typed(reqwest::Method::POST, &format!("/v1/teams/bots/{}/test", enc(id)), None).await.map_err(too_old)
     }

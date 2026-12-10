@@ -339,6 +339,9 @@ export interface IntakeTeamsBot extends IntakeTeamsStatus {
   id: string;
   name: string;
   enabled: boolean;
+  /** 步驟 3 上次填的安裝包名稱與說明；空字串或沒有（舊版後端）＝沒存過，畫面用預設值。 */
+  pkg_name?: string;
+  pkg_desc?: string;
 }
 /** 最近傳訊、但還沒加入白名單的 Teams 使用者；加入白名單用 intakeUpsertSender 帶 address。 */
 export interface IntakeTeamsUnknown {
@@ -374,6 +377,8 @@ export const intakeTeamsBotRenameEnable = (id: string, name?: string, enabled?: 
   invoke<void>("intake_teams_bot_rename_enable", { id, name: name ?? null, enabled: enabled ?? null });
 /** 刪除使用中的 Bot 會被後端拒絕，錯誤訊息含專案名稱；default 不可刪。 */
 export const intakeTeamsBotRemove = (id: string) => invoke<void>("intake_teams_bot_remove", { id });
+/** 記住步驟 3 的安裝包名稱與說明（產生安裝包時呼叫；連 server 只有管理員存得進去，舊 server 會回錯）。省略 bot ＝ default。 */
+export const intakeTeamsBotPackage = (name: string, description: string, bot?: string) => invoke<void>("intake_teams_bot_package", { ...botArg(bot), name, description });
 /** 只取 token 測試憑證，不送訊息。 */
 export const intakeTeamsTest = (bot?: string) =>
   bot ? invoke<{ ok: boolean; message: string }>("intake_teams_test", { bot }) : invoke<{ ok: boolean; message: string }>("intake_teams_test");

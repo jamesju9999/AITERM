@@ -1335,6 +1335,12 @@ mod tests {
         let list = teams::bots(&h, &rs, &sec).await.unwrap();
         assert_eq!(list.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(), vec!["default", "b2"], "清單來自 server");
 
+        teams::bot_set_package(&h, &rs, Some("b2"), "二號客服", "二號說明").await.unwrap();
+        teams::bot_set_package(&h, &rs, None, "預設客服", "預設說明").await.unwrap();
+        assert_eq!(teams_bots::get(&sdb, "b2").await.unwrap().pkg_name, "二號客服", "存到 server 上的 b2");
+        assert_eq!(teams_bots::get(&sdb, "default").await.unwrap().pkg_desc, "預設說明", "None＝default，也存在 server");
+        assert!(teams_bots::get(&local, "default").await.unwrap().pkg_name.is_empty(), "本機不動");
+
         teams::set_credentials(&h, &rs, &sec, Some("b2"), &creds("0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0")).await.unwrap();
         let zip = teams::manifest(&h, &rs, Some("b2"), "短", "", "d", None).await.unwrap();
         assert!(zip.starts_with(b"PK"), "安裝包用 server 上 b2 的 App ID 做");
@@ -1352,6 +1358,19 @@ mod tests {
         assert!(teams_bots::get(&sdb, "b2").await.is_none());
         let e = teams::bot_remove(&h, &rs, &sec, "default").await.unwrap_err();
         assert!(e.contains("預設"), "default 不可刪（server 的訊息原樣轉回）：{e}");
+    }
+
+    /// 成員（唯讀）存不進去：server 擋下，server 上的值不變。
+    #[tokio::test]
+    async fn a_member_cannot_save_the_package_text_through_the_forwarded_command() {
+        use super::super::teams;
+        use aiterm_intake_core::teams_bots;
+        let srv = TestServer::start().await;
+        let sdb = srv.state().pools.intake.clone();
+        teams_bots::add(&sdb, "b2", "二").await.unwrap();
+        let (app, _local, rs) = connected(&srv, Role::Member).await;
+        assert!(teams::bot_set_package(&app.handle().clone(), &rs, Some("b2"), "偷改", "偷改").await.is_err());
+        assert_eq!(teams_bots::get(&sdb, "b2").await.unwrap().pkg_name, "", "server 上沒被改");
     }
 
     /// 寫入類由 server 權限把關：成員新增 Bot 被擋，server 上沒有東西。
