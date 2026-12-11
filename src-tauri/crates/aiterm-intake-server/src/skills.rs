@@ -159,7 +159,9 @@ pub fn selection_for(cfg: &aiterm_intake_core::config::Config, internal: bool) -
 
 /// 把選到、存在且啟用的伺服器寫成 `<run>/mcp-3p.json`（Unix 0600，含祕密）；沒有要附掛（或檔案寫不出來）回 `None`。
 /// 解析不到的祕密鍵略過並記進 `warnings`（只有伺服器 id 與鍵名）；每次附掛寫一行稽核（只有 `owner` 與伺服器 id）。
-pub async fn third_party(st: &AppState, selected: &[String], run: &Path, owner: &str) -> Option<ThirdParty> {
+///
+/// `progress` 有值時，把進度端點與 token 寫進 id 為 `bifrost` 的 stdio 伺服器的 env（其他伺服器不給）。
+pub async fn third_party(st: &AppState, selected: &[String], run: &Path, owner: &str, progress: Option<&crate::progress::ProgressGuard>) -> Option<ThirdParty> {
     use aiterm_intake_core::mcp_servers as mcp;
     if selected.is_empty() {
         return None;
@@ -180,7 +182,10 @@ pub async fn third_party(st: &AppState, selected: &[String], run: &Path, owner: 
             }
         }
     }
-    let json = mcp::claude_config_json(&chosen, &resolve);
+    let mut json = mcp::claude_config_json(&chosen, &resolve);
+    if let Some(g) = progress {
+        json = aiterm_intake_core::progress::inject_env(&json, crate::progress::SERVER_ID, &g.env());
+    }
     std::fs::create_dir_all(run).ok()?;
     let config_path = run.join("mcp-3p.json");
     if let Err(e) = write_private(&config_path, &json) {
@@ -224,6 +229,8 @@ pub struct SkillCtx {
     has_ask: bool,
     /// 第三方 MCP 伺服器（與資料庫技能各自獨立）。
     tp: Option<ThirdParty>,
+    /// Teams 題目的進度通道：被丟掉時 token 失效。
+    progress: Option<crate::progress::ProgressGuard>,
 }
 
 impl SkillCtx {
@@ -282,7 +289,7 @@ impl SkillCtx {
         {
             let run = st.data_dir.join("run").join(card_id);
             let cfg = aiterm_intake_core::config::load(&st.pools.intake, &agent.project_id).await;
-            if let Some(tp) = third_party(st, &selection_for(&cfg, true), &run, card_id).await {
+            if let Some(tp) = third_party(st, &selection_for(&cfg, true), &run, card_id, None).await {
                 for w in &tp.warnings {
                     let _ = bs::add_comment(&st.pools.intake, card_id, "server", w).await;
                 }
@@ -329,7 +336,9 @@ impl SkillCtx {
         }
         let run = st.data_dir.join("run").join(&item.id);
         let mut ctx = Self::none();
-        let tp = third_party(st, &selection_for(cfg, item.sender_level == "internal"), &run, &item.id).await;
+        // Teams 來的題目：給 Bifrost 一條把進度轉回原對話的通道（這題處理完就失效）。
+        let progress = if item.source == "teams" { crate::progress::register(st, &item.id) } else { None };
+        let tp = third_party(st, &selection_for(cfg, item.sender_level == "internal"), &run, &item.id, progress.as_ref()).await;
         if connections.is_empty() && tp.is_none() {
             return ctx;
         }
@@ -347,6 +356,7 @@ impl SkillCtx {
             log::warn!("題目 {}：{w}", item.id);
         }
         ctx.tp = tp;
+        ctx.progress = progress;
         // 結束時把 `run/<題目 id>` 一併清掉（裡面有 MCP 設定檔）。
         ctx.run_root = Some(run.join("skills"));
         ctx
@@ -371,7 +381,7 @@ impl SkillCtx {
         })
         .await
         .unwrap_or_default();
-        let mut ctx = Self { dirs: Vec::new(), note: String::new(), run_root: Some(run_root), db: None, has_db: false, has_sys: false, has_ask: false, tp: None };
+        let mut ctx = Self { dirs: Vec::new(), note: String::new(), run_root: Some(run_root), db: None, has_db: false, has_sys: false, has_ask: false, tp: None, progress: None };
         ctx.note.push_str("\n\n你有這些技能可以用。需要時先用 Read 讀那個 SKILL.md 的全文並照做（不需要就不用讀）：\n");
         for (s, r) in &copied {
             match r {
@@ -698,7 +708,7 @@ mod tests {
         d.header_keys = vec!["Authorization".into(), "X-Gone".into()];
         add(&st, d, Some(("header", "Authorization", "Bearer topsecret"))).await;
         let run = st.data_dir.join("run/q1");
-        let tp = third_party(&st, &["web".to_string()], &run, "q1").await.expect("缺祕密不讓整個附掛失敗");
+        let tp = third_party(&st, &["web".to_string()], &run, "q1", None).await.expect("缺祕密不讓整個附掛失敗");
         assert_eq!(tp.warnings.len(), 1);
         let w = &tp.warnings[0];
         assert!(w.contains("web") && w.contains("X-Gone") && !w.contains("topsecret"), "{w}");

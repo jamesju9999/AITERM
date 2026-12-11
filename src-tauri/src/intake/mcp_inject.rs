@@ -80,7 +80,8 @@ pub fn sync_tab<R: tauri::Runtime>(app: &tauri::AppHandle<R>, tab_id: &str) -> D
     let port = server.as_ref().and_then(|s| s.port());
     let token = scoped_token_for(app, tab_id, server.as_deref().map(|s| s.as_ref()), port.is_some());
     let selected = selected_for(app, tab_id);
-    sync_with(&path, port, token.as_deref(), &selected)
+    let progress = super::progress::env_for(app, tab_id, port);
+    sync_with_progress(&path, port, token.as_deref(), &selected, progress.as_ref().map(|p| &p[..]))
 }
 
 /// 作廢這個分頁舊的範圍 token；伺服器在跑就依專案的範圍簽發新的（只在記憶體，不進鑰匙圈）。
@@ -123,6 +124,9 @@ pub fn unsync_tab<R: tauri::Runtime>(app: &tauri::AppHandle<R>, tab_id: &str) {
             server.revoke(&old);
         }
         sel.remove(tab_id);
+    }
+    if let Some(hub) = app.try_state::<std::sync::Arc<super::progress::ProgressHub>>() {
+        hub.revoke_tab(tab_id);
     }
     if let Some(path) = app
         .try_state::<std::sync::Arc<crate::claude_activity::ClaudeActivity>>()
@@ -188,6 +192,11 @@ pub fn select_local(all: &[McpServerConfig], ids: &[String]) -> Vec<McpServerCon
 /// 同 `sync`，另外附掛選到的第三方伺服器。
 /// 工具伺服器沒開但有選第三方伺服器時，仍寫出只含第三方的檔案（它們跟 AITerm 的工具伺服器無關）。
 pub fn sync_with(path: &Path, port: Option<u16>, token: Option<&str>, selected: &[McpServerConfig]) -> DbTools {
+    sync_with_progress(path, port, token, selected, None)
+}
+
+/// 同 `sync_with`；`progress` 有值時，把進度端點與 token 寫進 id 為 `bifrost` 的 stdio 伺服器的 env（其他不給）。
+pub fn sync_with_progress(path: &Path, port: Option<u16>, token: Option<&str>, selected: &[McpServerConfig], progress: Option<&[(&str, String)]>) -> DbTools {
     let tools = match (port, token.filter(|t| !t.is_empty())) {
         (Some(port), Some(token)) => Some((port, token)),
         _ => None,
@@ -203,6 +212,10 @@ pub fn sync_with(path: &Path, port: Option<u16>, token: Option<&str>, selected: 
             remove(path);
             return DbTools::ServerOff;
         }
+    };
+    let text = match progress {
+        Some(vars) => aiterm_intake_core::progress::inject_env(&text, aiterm_intake_core::progress::SERVER_ID, vars),
+        None => text,
     };
     match write_text(path, &text) {
         Ok(()) if tools.is_some() => DbTools::On,
@@ -411,6 +424,20 @@ mod tests {
         assert_eq!(m["web"], serde_json::json!({"type": "http", "url": "https://example.com/mcp", "headers": {"Authorization": "Bearer sekret-hdr"}}));
         assert_eq!(m["stream"]["type"], "sse");
         assert_eq!(m.as_object().unwrap().len(), 4);
+    }
+
+    /// 進度端點只寫進 id 為 bifrost 的 stdio 伺服器；其他伺服器與 aiterm-tools 都不給。
+    #[test]
+    fn the_progress_endpoint_goes_only_to_the_bifrost_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("mcp.json");
+        let vars = [("BIFROST_PROGRESS_URL", "http://127.0.0.1:9/internal/progress".to_string()), ("BIFROST_PROGRESS_TOKEN", "tok-1".to_string())];
+        assert_eq!(sync_with_progress(&p, Some(9000), Some("tok"), &[cfg_stdio("bifrost"), cfg_stdio("fs")], Some(&vars)), DbTools::On);
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v["mcpServers"]["bifrost"]["env"]["BIFROST_PROGRESS_TOKEN"], "tok-1");
+        assert_eq!(v["mcpServers"]["bifrost"]["env"]["API_KEY"], "sekret-env", "原有的 env 還在");
+        assert!(v["mcpServers"]["fs"]["env"].get("BIFROST_PROGRESS_TOKEN").is_none());
+        assert!(v["mcpServers"][SERVER_NAME].to_string().contains("tok") && !v["mcpServers"][SERVER_NAME].to_string().contains("tok-1"));
     }
 
     #[test]

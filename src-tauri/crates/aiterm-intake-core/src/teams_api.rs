@@ -56,6 +56,15 @@ impl std::fmt::Display for TeamsSendError {
 pub trait TeamsApi: Send + Sync {
     /// 回覆到 `conv`；超過 [`MAX_MESSAGE_BYTES`] 會切成多則依序送出。內容以 Markdown 送。
     async fn send_reply(&self, conv: &ConvRef, text: &str) -> Result<(), TeamsSendError>;
+    /// 同 `send_reply`，另回傳送出那則訊息的 id（之後可用 `update_message` 改內容）；對方沒給 id 就是 `None`。
+    /// 預設只送出、不回 id（測試用的假實作不必處理）。
+    async fn send_reply_tracked(&self, conv: &ConvRef, text: &str) -> Result<Option<String>, TeamsSendError> {
+        self.send_reply(conv, text).await.map(|_| None)
+    }
+    /// 把先前送出的訊息（`send_reply_tracked` 回的 id）改成新內容。預設不支援。
+    async fn update_message(&self, _conv: &ConvRef, _message_id: &str, _text: &str) -> Result<(), TeamsSendError> {
+        Err(TeamsSendError::Http { status: 0, detail: "不支援更新訊息".into() })
+    }
     /// 用 client credentials 取一次 token（不送訊息），成功＝憑證有效。
     async fn test_credentials(&self) -> Result<(), TeamsSendError>;
     /// 下載訊息附的圖片／檔案（上限 [`crate::attach::MAX_BYTES`]）。預設不支援（測試用的假實作不必處理）。
@@ -230,7 +239,8 @@ fn detail_of(body: &str) -> String {
 }
 
 enum Outcome {
-    Ok,
+    /// 成功；帶回對方回應裡的訊息 id（有的話）。
+    Ok(Option<String>),
     Err(TeamsSendError),
 }
 
@@ -281,6 +291,10 @@ impl HttpTeamsApi {
     /// POST 一則 activity：429 依 Retry-After（上限 30 秒）、412／5xx 指數退避，最多重試 3 次；401 清 token 重試一次。
     /// 連線錯誤不重試（可能已送達，避免重複）。
     async fn post(&self, url: &str, text: &str) -> Outcome {
+        self.request(reqwest::Method::POST, url, text).await
+    }
+
+    async fn request(&self, http_method: reqwest::Method, url: &str, text: &str) -> Outcome {
         let body = serde_json::json!({"type": "message", "text": text, "textFormat": "markdown"});
         let mut retries = 0u32;
         let mut reauthed = false;
@@ -289,13 +303,14 @@ impl HttpTeamsApi {
                 Ok(t) => t,
                 Err(e) => return Outcome::Err(e),
             };
-            let res = match self.client.post(url).bearer_auth(&token).json(&body).timeout(Duration::from_secs(30)).send().await {
+            let res = match self.client.request(http_method.clone(), url).bearer_auth(&token).json(&body).timeout(Duration::from_secs(30)).send().await {
                 Ok(r) => r,
                 Err(e) => return Outcome::Err(TeamsSendError::Network(e.without_url().to_string())),
             };
             let status = res.status().as_u16();
             if (200..300).contains(&status) {
-                return Outcome::Ok;
+                let id = res.json::<serde_json::Value>().await.ok().and_then(|v| v.get("id").and_then(|i| i.as_str()).map(str::to_string));
+                return Outcome::Ok(id);
             }
             let retry_after = res.headers().get("retry-after").and_then(|h| h.to_str().ok()).and_then(|s| s.trim().parse::<u64>().ok());
             let detail = detail_of(&res.text().await.unwrap_or_default());
@@ -324,9 +339,9 @@ impl HttpTeamsApi {
     }
 }
 
-#[async_trait::async_trait]
-impl TeamsApi for HttpTeamsApi {
-    async fn send_reply(&self, conv: &ConvRef, text: &str) -> Result<(), TeamsSendError> {
+impl HttpTeamsApi {
+    /// 送出（超過上限會分段）；回傳第一段的訊息 id。
+    async fn send_inner(&self, conv: &ConvRef, text: &str) -> Result<Option<String>, TeamsSendError> {
         let base = format!("{}/v3/conversations", conv.service_url.trim().trim_end_matches('/'));
         let to_activity = format!("{base}/{}/activities/{}", enc(&conv.conversation_id), enc(&conv.activity_id));
         let personal = conv.channel_id.is_none();
@@ -338,21 +353,51 @@ impl TeamsApi for HttpTeamsApi {
                 _ => to_activity.clone(),
             }
         };
-        for part in split_utf8(text, MAX_MESSAGE_BYTES) {
+        let mut first_id = None;
+        for (n, part) in split_utf8(text, MAX_MESSAGE_BYTES).into_iter().enumerate() {
             match self.post(&url, &part).await {
-                Outcome::Ok => {}
+                Outcome::Ok(id) => {
+                    if n == 0 {
+                        first_id = id;
+                    }
+                }
                 // replyChains 是 preview：400／404 時退回舊做法（回覆到那則 activity）。落點待實機驗證。
                 Outcome::Err(TeamsSendError::Http { status: 400 | 404, detail }) if url != to_activity && !personal => {
                     log::warn!("Teams replyChains 失敗（{detail}），改用 activities/{{id}} 回覆（待實機驗證落點）");
                     url = to_activity.clone();
-                    if let Outcome::Err(e) = self.post(&url, &part).await {
-                        return Err(e);
+                    match self.post(&url, &part).await {
+                        Outcome::Ok(id) => {
+                            if n == 0 {
+                                first_id = id;
+                            }
+                        }
+                        Outcome::Err(e) => return Err(e),
                     }
                 }
                 Outcome::Err(e) => return Err(e),
             }
         }
-        Ok(())
+        Ok(first_id)
+    }
+}
+
+#[async_trait::async_trait]
+impl TeamsApi for HttpTeamsApi {
+    async fn send_reply(&self, conv: &ConvRef, text: &str) -> Result<(), TeamsSendError> {
+        self.send_inner(conv, text).await.map(|_| ())
+    }
+
+    async fn send_reply_tracked(&self, conv: &ConvRef, text: &str) -> Result<Option<String>, TeamsSendError> {
+        self.send_inner(conv, text).await
+    }
+
+    /// `PUT /v3/conversations/{對話}/activities/{訊息 id}`。頻道串裡的對話 id 帶 `;messageid=`，原樣使用。
+    async fn update_message(&self, conv: &ConvRef, message_id: &str, text: &str) -> Result<(), TeamsSendError> {
+        let url = format!("{}/v3/conversations/{}/activities/{}", conv.service_url.trim().trim_end_matches('/'), enc(&conv.conversation_id), enc(message_id));
+        match self.request(reqwest::Method::PUT, &url, text).await {
+            Outcome::Ok(_) => Ok(()),
+            Outcome::Err(e) => Err(e),
+        }
     }
 
     async fn test_credentials(&self) -> Result<(), TeamsSendError> {

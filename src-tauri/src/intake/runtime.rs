@@ -24,6 +24,7 @@ pub fn install<R: Runtime>(app: &AppHandle<R>, activity: &Arc<ClaudeActivity>) {
     let rt = Arc::new(IntakeRuntime { registry: dispatcher::Registry::default(), tick_lock: tokio::sync::Mutex::new(()) });
     app.manage(rt.clone());
     app.manage(Arc::new(super::mcp_inject::TabSelections::default()));
+    app.manage(Arc::new(super::progress::ProgressHub::default()));
 
     let (h, r) = (app.clone(), rt.clone());
     activity.set_observer(Arc::new(move |sid, kind, body| match kind {

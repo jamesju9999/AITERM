@@ -81,7 +81,7 @@ pub fn start(st: &Arc<AppState>) -> std::io::Result<SocketAddr> {
     std_listener.set_nonblocking(true)?;
     let addr = std_listener.local_addr()?;
     let listener = tokio::net::TcpListener::from_std(std_listener)?;
-    let app = Router::new().route("/mcp/{token}", post(handle)).route("/mcp/{token}/systems", post(handle_sys)).route("/mcp/{token}/ask", post(handle_ask)).with_state(st.clone());
+    let app = Router::new().route("/mcp/{token}", post(handle)).route("/mcp/{token}/systems", post(handle_sys)).route("/mcp/{token}/ask", post(handle_ask)).route(crate::progress::PATH, post(crate::progress::handle)).with_state(st.clone());
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });

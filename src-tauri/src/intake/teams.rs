@@ -85,6 +85,14 @@ pub async fn send_for_item(pool: &sqlx::SqlitePool, secrets: &dyn aiterm_intake_
     teams_server::send_item_reply(pool, api.as_ref(), item_id, body).await
 }
 
+/// 項目所屬專案接的 Bot 的 API 客戶端（鑰匙圈沒就緒就當沒有 secret）。
+pub async fn api_for_item<R: Runtime>(app: &AppHandle<R>, pool: &sqlx::SqlitePool, item_id: &str) -> Result<Arc<dyn aiterm_intake_core::teams_api::TeamsApi>, String> {
+    match keyring(app) {
+        Ok(k) => teams_server::api_for_item(pool, &k, item_id, &login_base(app)).await,
+        Err(_) => teams_server::api_for_item(pool, &NoSecrets, item_id, &login_base(app)).await,
+    }
+}
+
 pub async fn send<R: Runtime>(app: &AppHandle<R>, pool: &sqlx::SqlitePool, item_id: &str, body: &str) -> Result<(), String> {
     // 鑰匙圈還沒就緒＝沒有任何 secret，照「尚未設定」的說法回報（不是另一種錯誤）。
     match keyring(app) {

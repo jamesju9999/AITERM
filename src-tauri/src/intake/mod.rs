@@ -8,6 +8,7 @@ pub mod ai_login;
 pub mod board_remote;
 pub mod live;
 pub mod mcp_inject;
+pub mod progress;
 pub mod board_work;
 pub use aiterm_intake_core::pipeline;
 pub mod commands;

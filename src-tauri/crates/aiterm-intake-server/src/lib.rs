@@ -17,6 +17,7 @@ pub mod runner;
 pub mod skills;
 pub mod dbconn;
 pub mod dbmcp;
+pub mod progress;
 pub mod askmcp;
 pub mod asknotify;
 pub mod routes_ask;

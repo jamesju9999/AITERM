@@ -90,6 +90,7 @@ pub fn router_with_scopes(
     coordination_registry: Arc<CoordinationRegistry>,
     scopes: Arc<ScopeTable>,
 ) -> Router {
+    let progress_app = app.clone();
     let service = StreamableHttpService::new(
         move || {
             Ok(AiTermTools::new(
@@ -111,9 +112,12 @@ pub fn router_with_scopes(
         .nest_service("/mcp", service)
         .layer(middleware::from_fn_with_state(AuthState { token, scopes }, auth_middleware));
 
-    Router::new()
-        .route("/health", get(|| async { "ok" }))
-        .merge(protected)
+    let mut router = Router::new().route("/health", get(|| async { "ok" })).merge(protected);
+    // 第三方 MCP 的進度回報：不走完整 token（那是給工具用的），自己用分頁 token 驗證。
+    if let Some(app) = progress_app {
+        router = router.merge(Router::new().route(aiterm_intake_core::progress::PATH, axum::routing::post(crate::intake::progress::handle::<tauri::Wry>)).with_state(app));
+    }
+    router
 }
 
 #[cfg(test)]

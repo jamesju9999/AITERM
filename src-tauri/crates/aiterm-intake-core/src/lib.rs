@@ -33,6 +33,7 @@ pub mod line_delivery;
 pub mod ops;
 pub mod api;
 pub mod pipeline;
+pub mod progress;
 pub mod verify;
 pub mod verifier;
 pub mod skills;

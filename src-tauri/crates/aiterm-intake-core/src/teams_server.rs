@@ -143,6 +143,18 @@ pub async fn send_item_reply(pool: &SqlitePool, api: &dyn TeamsApi, item_id: &st
     Ok(())
 }
 
+/// 處理途中把進度送回這題的原對話（頻道回在同一串）。與 `send_item_reply` 不同：不標已寄出、不影響題目狀態；
+/// 文字先遮蔽祕密。`replace` 是先前送出的那則的 id：有就改那則的內容，沒有就送新的並回傳新訊息 id。
+/// 找不到回覆位址回 `Err`。
+pub async fn send_item_progress(pool: &SqlitePool, api: &dyn TeamsApi, item_id: &str, text: &str, replace: Option<&str>) -> Result<Option<String>, String> {
+    let conv = teams_store::get_conv(pool, item_id).await.map_err(|e| e.to_string())?.ok_or("找不到這題的 Teams 對話位址")?;
+    let text = crate::filter::redact(text);
+    match replace {
+        Some(id) => api.update_message(&conv, id, &text).await.map(|_| Some(id.to_string())).map_err(|e| e.to_string()),
+        None => api.send_reply_tracked(&conv, &text).await.map_err(|e| e.to_string()),
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Credentials {
     pub app_id: String,

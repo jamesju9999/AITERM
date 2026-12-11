@@ -695,3 +695,107 @@ async fn each_bot_has_its_own_install_package_and_test() {
     assert!(bodies.iter().any(|b| b.contains(APP2)), "{bodies:?}");
     assert!(f.admin.teams_bot_test("ghost").await.is_err());
 }
+
+/// Bifrost 過版進度：MCP 拿到的一次性 token 只能把 `text` 發回這題的原對話。
+mod progress {
+    use super::*;
+    use aiterm_intake_server::progress;
+
+    async fn post(url: &str, token: Option<&str>, body: serde_json::Value) -> u16 {
+        let mut req = reqwest::Client::new().post(url).json(&body);
+        if let Some(t) = token {
+            req = req.bearer_auth(t);
+        }
+        req.send().await.unwrap().status().as_u16()
+    }
+
+    #[tokio::test]
+    async fn progress_text_goes_to_the_original_conversation_and_bad_or_expired_tokens_send_nothing() {
+        let f = teams_server("external").await;
+        mock_token(&f.ms).await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/v3/conversations/a%3A1xyz/activities$"))
+            .and(body_partial_json(json!({"type": "message", "text": "✅ 2/7「EGL 轉 Java」完成"})))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": "p1"})))
+            .expect(1)
+            .mount(&f.ms)
+            .await;
+        let it = draft_from_teams(&f).await;
+        let st = f.srv.state();
+        aiterm_intake_server::dbmcp::start(&st).unwrap();
+        let guard = progress::register(&st, &it.id).expect("內建埠已啟動");
+        let env = guard.env();
+        let (url, token) = (env[0].1.clone(), env[1].1.clone());
+        assert!(url.starts_with("http://127.0.0.1:") && url.ends_with("/internal/progress"), "{url}");
+        assert!(token.len() >= 32, "至少 128 位元");
+
+        assert_eq!(post(&url, None, json!({"text": "x"})).await, 401, "沒帶 token");
+        assert_eq!(post(&url, Some("wrong"), json!({"text": "x"})).await, 401, "錯的 token");
+        assert_eq!(post(&url, Some(&token), json!({"text": "  "})).await, 400, "空訊息");
+        assert_eq!(post(&url, Some(&token), json!({"text": "字".repeat(1001)})).await, 413, "太長");
+        // 收件對話只由 token 決定：請求裡帶其他欄位無效。
+        assert_eq!(post(&url, Some(&token), json!({"text": "✅ 2/7「EGL 轉 Java」完成", "conversation_id": "other", "serviceUrl": "http://evil"})).await, 204);
+
+        drop(guard);
+        assert_eq!(post(&url, Some(&token), json!({"text": "再來一則"})).await, 401, "處理結束後 token 失效");
+    }
+
+    /// 第一則發新訊息，之後把新的一行接在後面、改同一則（不洗版）。
+    #[tokio::test]
+    async fn later_progress_lines_update_the_same_message_instead_of_posting_new_ones() {
+        let f = teams_server("external").await;
+        mock_token(&f.ms).await;
+        Mock::given(method("POST")).and(path_regex(r"^/v3/conversations/a%3A1xyz/activities$")).and(body_partial_json(json!({"text": "⏳ 已送出"}))).respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": "p1"}))).expect(1).mount(&f.ms).await;
+        Mock::given(method("PUT"))
+            .and(path_regex(r"^/v3/conversations/a%3A1xyz/activities/p1$"))
+            .and(body_partial_json(json!({"text": "⏳ 已送出\n\n✅ 1/7 完成"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "p1"})))
+            .expect(1)
+            .mount(&f.ms)
+            .await;
+        let it = draft_from_teams(&f).await;
+        let st = f.srv.state();
+        aiterm_intake_server::dbmcp::start(&st).unwrap();
+        let guard = progress::register(&st, &it.id).unwrap();
+        let env = guard.env();
+        let (url, token) = (env[0].1.clone(), env[1].1.clone());
+        assert_eq!(post(&url, Some(&token), json!({"text": "⏳ 已送出"})).await, 204);
+        assert_eq!(post(&url, Some(&token), json!({"text": "✅ 1/7 完成"})).await, 204);
+    }
+
+    /// 更新被拒（訊息被刪、Teams 不給改）：這一行改成新訊息，之後改新的那則。
+    #[tokio::test]
+    async fn when_the_update_is_refused_the_line_goes_out_as_a_new_message() {
+        let f = teams_server("external").await;
+        mock_token(&f.ms).await;
+        Mock::given(method("POST")).and(path_regex(r"^/v3/conversations/a%3A1xyz/activities$")).and(body_partial_json(json!({"text": "第一行"}))).respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": "p1"}))).expect(1).mount(&f.ms).await;
+        Mock::given(method("PUT")).and(path_regex(r"^/v3/conversations/a%3A1xyz/activities/p1$")).respond_with(ResponseTemplate::new(404)).expect(1).mount(&f.ms).await;
+        Mock::given(method("POST")).and(path_regex(r"^/v3/conversations/a%3A1xyz/activities$")).and(body_partial_json(json!({"text": "第二行"}))).respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": "p2"}))).expect(1).mount(&f.ms).await;
+        let it = draft_from_teams(&f).await;
+        let st = f.srv.state();
+        aiterm_intake_server::dbmcp::start(&st).unwrap();
+        let guard = progress::register(&st, &it.id).unwrap();
+        let env = guard.env();
+        let (url, token) = (env[0].1.clone(), env[1].1.clone());
+        assert_eq!(post(&url, Some(&token), json!({"text": "第一行"})).await, 204);
+        assert_eq!(post(&url, Some(&token), json!({"text": "第二行"})).await, 204);
+    }
+
+    #[tokio::test]
+    async fn each_token_is_capped_at_fifty_messages() {
+        let f = teams_server("external").await;
+        mock_token(&f.ms).await;
+        Mock::given(method("POST")).and(path_regex(r"^/v3/conversations/.*/activities$")).respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": "p"}))).mount(&f.ms).await;
+        Mock::given(method("PUT")).and(path_regex(r"^/v3/conversations/.*/activities/p$")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "p"}))).mount(&f.ms).await;
+        let it = draft_from_teams(&f).await;
+        let st = f.srv.state();
+        aiterm_intake_server::dbmcp::start(&st).unwrap();
+        let guard = progress::register(&st, &it.id).unwrap();
+        let env = guard.env();
+        let (url, token) = (env[0].1.clone(), env[1].1.clone());
+        for i in 0..50 {
+            assert_eq!(post(&url, Some(&token), json!({"text": format!("第 {i} 則")})).await, 204);
+        }
+        assert_eq!(post(&url, Some(&token), json!({"text": "第 51 則"})).await, 429);
+    }
+}
