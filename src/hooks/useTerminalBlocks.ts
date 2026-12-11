@@ -1,3 +1,4 @@
+import { isInteractiveTuiCommand } from "../lib/tuiCommands";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Terminal, type IMarker } from "@xterm/xterm";
 import { writePty } from "../ipc/pty";
@@ -803,6 +804,10 @@ export function useTerminalBlocks(
     [sessionId, term, cwdRef, finalizeBlock, clearAllBlocks, onCommandStarted, hostPlatform],
   );
 
+  // 已知 AI CLI 執行中也視為原始鍵盤模式（舊 ConPTY 可能不轉送 Kitty push）。
+  const lastBlock = blocks[blocks.length - 1];
+  const isTuiCommandRunning = lastBlock?.status === "running" && isInteractiveTuiCommand(lastBlock.command);
+
   return {
     blocks,
     submitCommand,
@@ -811,7 +816,7 @@ export function useTerminalBlocks(
     appendOutput,
     setBlockGitInfo,
     isAlternateBuffer,
-    isRawKeyboardModeActive,
+    isRawKeyboardModeActive: isRawKeyboardModeActive || isTuiCommandRunning,
     termInstance: term,
     finalizeBlock,
     clearAllBlocks,

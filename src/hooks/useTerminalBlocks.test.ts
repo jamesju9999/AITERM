@@ -716,6 +716,38 @@ describe("useTerminalBlocks", () => {
     });
   });
 
+  describe("isRawKeyboardModeActive（已知 AI CLI 指令）", () => {
+    it("最後一張 running 區塊是 claude → true；結案後回 false", async () => {
+      const { result } = renderHook(() => useTerminalBlocks("session-1", term));
+      act(() => {
+        result.current.submitCommand("claude");
+      });
+      expect(result.current.isRawKeyboardModeActive).toBe(true);
+
+      await act(async () => {
+        await writeToTerm(term, "\x1b]133;D;0\x07");
+      });
+      expect(result.current.blocks[0].status).not.toBe("running");
+      expect(result.current.isRawKeyboardModeActive).toBe(false);
+    });
+
+    it("一般指令（ls）running 時維持 false", () => {
+      const { result } = renderHook(() => useTerminalBlocks("session-1", term));
+      act(() => {
+        result.current.submitCommand("ls");
+      });
+      expect(result.current.isRawKeyboardModeActive).toBe(false);
+    });
+
+    it("claude -p（非互動）維持 false", () => {
+      const { result } = renderHook(() => useTerminalBlocks("session-1", term));
+      act(() => {
+        result.current.submitCommand("claude -p hi");
+      });
+      expect(result.current.isRawKeyboardModeActive).toBe(false);
+    });
+  });
+
   describe("isRawKeyboardModeActive（Kitty keyboard protocol push/pop）", () => {
     it("收到 CSI > u（push）後變 true", async () => {
       const { result } = renderHook(() => useTerminalBlocks("session-1", term));
