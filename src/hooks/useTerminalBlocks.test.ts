@@ -731,6 +731,28 @@ describe("useTerminalBlocks", () => {
       expect(result.current.isRawKeyboardModeActive).toBe(false);
     });
 
+    it("已知 AI CLI running 時 isAlternateBuffer 也為 true（舊 ConPTY 吞掉 ?1049h，顯示要跟 Mac 一樣走全畫面 xterm）；結案後回 false", async () => {
+      const { result } = renderHook(() => useTerminalBlocks("session-1", term));
+      expect(result.current.isAlternateBuffer).toBe(false);
+      act(() => {
+        result.current.submitCommand("claude");
+      });
+      expect(result.current.isAlternateBuffer).toBe(true);
+
+      await act(async () => {
+        await writeToTerm(term, "\x1b]133;D;0\x07");
+      });
+      expect(result.current.isAlternateBuffer).toBe(false);
+    });
+
+    it("一般指令（ls）running 時 isAlternateBuffer 維持 false", () => {
+      const { result } = renderHook(() => useTerminalBlocks("session-1", term));
+      act(() => {
+        result.current.submitCommand("ls");
+      });
+      expect(result.current.isAlternateBuffer).toBe(false);
+    });
+
     it("一般指令（ls）running 時維持 false", () => {
       const { result } = renderHook(() => useTerminalBlocks("session-1", term));
       act(() => {

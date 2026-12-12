@@ -72,7 +72,7 @@ describe("接手後端已啟動指令的分頁（externalSessionId + externalCom
           <TerminalView
             tabId="tab-1"
             externalSessionId="adopted-session"
-            externalCommand="claude"
+            externalCommand="npm run long-task"
             registerCloseGuard={() => {}}
             unregisterCloseGuard={() => {}}
           />
@@ -116,7 +116,7 @@ describe("接手後端已啟動指令的分頁（externalSessionId + externalCom
             <TerminalView
               tabId="tab-3"
               externalSessionId="adopted-strict"
-              externalCommand="claude"
+              externalCommand="npm run long-task"
               registerCloseGuard={() => {}}
               unregisterCloseGuard={() => {}}
             />

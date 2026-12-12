@@ -804,7 +804,10 @@ export function useTerminalBlocks(
     [sessionId, term, cwdRef, finalizeBlock, clearAllBlocks, onCommandStarted, hostPlatform],
   );
 
-  // 已知 AI CLI 執行中也視為原始鍵盤模式（舊 ConPTY 可能不轉送 Kitty push）。
+  // 已知 AI CLI 執行中：視為原始鍵盤模式，顯示也走全畫面 xterm（同 alt-screen）。
+  // Mac 上 claude 會切 alternate buffer、整個畫面是真正的 xterm；舊版 ConPTY
+  // （Windows Server 2022）吞掉 ?1049h 與 Kitty push，兩個訊號都收不到，於是只剩隱形的
+  // xterm 加卡片——輸入法組字預覽與選字窗位置因此全錯。
   const lastBlock = blocks[blocks.length - 1];
   const isTuiCommandRunning = lastBlock?.status === "running" && isInteractiveTuiCommand(lastBlock.command);
 
@@ -815,7 +818,7 @@ export function useTerminalBlocks(
     adoptRunningBlock,
     appendOutput,
     setBlockGitInfo,
-    isAlternateBuffer,
+    isAlternateBuffer: isAlternateBuffer || isTuiCommandRunning,
     isRawKeyboardModeActive: isRawKeyboardModeActive || isTuiCommandRunning,
     termInstance: term,
     finalizeBlock,

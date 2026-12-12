@@ -63,7 +63,7 @@ beforeEach(() => {
 });
 
 describe("已知 AI CLI 送出後，焦點要落在 xterm 輸入元素", () => {
-  it("在輸入框送出 claude 之後 WarpInput 消失、xterm 的 textarea 持有焦點", async () => {
+  it("在輸入框送出 claude 之後 WarpInput 消失、xterm 的 textarea 持有焦點，且卡片列表隱藏（全畫面 xterm）", async () => {
     const { container } = render(
       <LocaleProvider>
         <MemoryRouter>
@@ -91,6 +91,7 @@ describe("已知 AI CLI 送出後，焦點要落在 xterm 輸入元素", () => {
     const helper = container.querySelector(".xterm-helper-textarea");
     expect(helper).not.toBeNull();
     expect(document.activeElement).toBe(helper);
+    expect(container.querySelector(".aiterm-block-list")).toBeNull();
   });
 
   async function submitClaude() {
@@ -139,19 +140,6 @@ describe("已知 AI CLI 送出後，焦點要落在 xterm 輸入元素", () => {
     });
     act(() => {
       fireEvent.focus(window);
-    });
-    expect(document.activeElement).toBe(helper);
-  });
-
-  it("點一下卡片（沒有選取文字）會把焦點拉回 xterm", async () => {
-    const { container, helper } = await submitClaude();
-    act(() => {
-      (document.activeElement as HTMLElement | null)?.blur();
-    });
-    const card = container.querySelector('[id^="aiterm-block-"]') as HTMLElement;
-    expect(card).not.toBeNull();
-    act(() => {
-      fireEvent.click(card);
     });
     expect(document.activeElement).toBe(helper);
   });
