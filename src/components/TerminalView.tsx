@@ -82,6 +82,8 @@ import { isRunningTaskTab } from "../lib/runningTaskTabRegistry";
 import { createStartupInjector, type StartupInjector } from "../lib/startupCommand";
 import { CloseConfirmDialog } from "./CloseConfirmDialog";
 import type { BusyProbe, BusyReason } from "../lib/busyProbe";
+import { InputDiagOverlay } from "./InputDiagOverlay";
+import { diagLog } from "../lib/inputDiag";
 import "./TerminalView.css";
 
 /**
@@ -1670,6 +1672,7 @@ export function TerminalView({ isActive = true, onToggleSidebar, isSidebarOpen =
     };
 
     term.onData((data) => {
+      diagLog(`onData len=${data.length} panel=${panelOpenRef.current} session=${!!sessionRef.current}`);
       // Panel owns keyboard while open — drop input.
       if (panelOpenRef.current) return;
 
@@ -1853,7 +1856,11 @@ export function TerminalView({ isActive = true, onToggleSidebar, isSidebarOpen =
           pendingThisChunk += ch;
         }
       }
-      if (toSend) writePty(session, toSend).catch(console.error);
+      if (toSend) {
+        writePty(session, toSend)
+          .then(() => diagLog(`writePty ok len=${toSend.length}`))
+          .catch((err) => { diagLog(`writePty FAIL ${String(err)}`); console.error(err); });
+      }
     });
 
     term.onResize(({ rows: r, cols: c }) => {
@@ -2554,6 +2561,7 @@ export function TerminalView({ isActive = true, onToggleSidebar, isSidebarOpen =
       </div>{/* end relative container */}
       {/* WarpInput (the actual typing box) stays pinned to the panel bottom regardless of
           block-list length. */}
+      <InputDiagOverlay state={`raw=${isRawKeyboardModeActive} alt=${isAlternateBuffer} blocks=${blocks.length} last=${blocks[blocks.length - 1]?.status ?? "-"}`} />
       {!(isAlternateBuffer || isRawKeyboardModeActive) && agentPhase && (
         <AgentStatusBar
           status={agentPhase}
