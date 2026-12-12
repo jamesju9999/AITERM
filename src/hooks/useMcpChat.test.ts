@@ -683,3 +683,74 @@ describe("useMcpChat", () => {
     });
   });
 });
+
+describe("useMcpChat：歷史預算與空回覆診斷", () => {
+  const say = (content: string) => ({ content, tool_calls: [], tool_calling_unsupported: false });
+  let n = 0;
+  const call = () => ({
+    content: null,
+    tool_calls: [{ id: `budget-${++n}`, tool_name: "aiterm_computer__computer_snapshot", server_id: "aiterm-computer", args: {} }],
+    tool_calling_unsupported: false,
+  });
+  const mount = () => renderHook(() => useMcpChat("session-budget", 100), { wrapper: LocaleProvider });
+  const lastHistory = () => vi.mocked(aiChat).mock.calls.at(-1)![0];
+  const chars = (h: { content?: unknown }[]) => h.reduce((a, m) => a + String(m.content ?? "").length, 0);
+
+  it("單一工具結果太長：送給模型的歷史被截短，畫面上的完整結果不變", async () => {
+    vi.mocked(aiChat).mockReset();
+    vi.mocked(executeMcpTool).mockResolvedValue({ content: "z".repeat(30_000), is_error: false });
+    vi.mocked(aiChat).mockResolvedValueOnce(call()).mockResolvedValueOnce(say("好了。"));
+    const { result } = mount();
+    await act(async () => { await result.current.sendMessage("看檔案", "all"); });
+
+    const toModel = String(lastHistory().at(-1)?.content);
+    expect(toModel).toContain("已省略");
+    expect(toModel.length).toBeLessThan(13_000);
+    const shown = result.current.messages.find((m) => m.role === "tool_result");
+    expect(String(shown?.content).length).toBe(30_000);
+  });
+
+  it("歷史超過預算：最舊的工具結果被壓，最後一則完整保留", async () => {
+    vi.mocked(aiChat).mockReset();
+    vi.mocked(executeMcpTool).mockImplementation(async () => ({ content: "r".repeat(11_000), is_error: false }));
+    for (let i = 0; i < 20; i++) vi.mocked(aiChat).mockResolvedValueOnce(call());
+    vi.mocked(aiChat).mockResolvedValueOnce(say("完成。"));
+    const { result } = mount();
+    await act(async () => { await result.current.sendMessage("一直讀", "all"); });
+
+    const h = lastHistory();
+    expect(chars(h)).toBeLessThanOrEqual(200_000 + 1_000);
+    const tools = h.filter((m) => String(m.content).startsWith("Tool result for"));
+    expect(String(tools[0].content).length).toBeLessThan(2_000);
+    expect(String(tools.at(-1)?.content).length).toBeGreaterThan(10_000);
+  });
+
+  it("回空內容：先壓縮歷史再重試（不消耗催促次數），重試成功就繼續", async () => {
+    vi.mocked(aiChat).mockReset();
+    vi.mocked(executeMcpTool).mockImplementation(async () => ({ content: "r".repeat(11_000), is_error: false }));
+    for (let i = 0; i < 14; i++) vi.mocked(aiChat).mockResolvedValueOnce(call()); // 約 154k 字：在預算內，但高於一半預算
+    vi.mocked(aiChat).mockResolvedValueOnce(say("")).mockResolvedValueOnce(say("完成。"));
+    const { result } = mount();
+    await act(async () => { await result.current.sendMessage("一直讀", "all"); });
+
+    expect(vi.mocked(aiChat)).toHaveBeenCalledTimes(16);
+    const emptyCallHistory = vi.mocked(aiChat).mock.calls[14][0];
+    const retryHistory = vi.mocked(aiChat).mock.calls[15][0];
+    expect(chars(retryHistory)).toBeLessThan(chars(emptyCallHistory));
+    expect(chars(retryHistory)).toBeLessThanOrEqual(100_000 + 1_000);
+    // 重試靠壓縮、不靠催促：歷史最後不是催促訊息。
+    expect(String(retryHistory.at(-1)?.content)).not.toMatch(/直接呼叫|call the tool/i);
+    expect(result.current.messages.at(-1)?.content).toBe("完成。");
+  });
+
+  it("空回覆警告附上診斷數字（第幾步、歷史約多少字）", async () => {
+    vi.mocked(aiChat).mockReset();
+    vi.mocked(aiChat).mockResolvedValue(say(""));
+    const { result } = mount();
+    await act(async () => { await result.current.sendMessage("幫我點", "all"); });
+    const last = String(result.current.messages.at(-1)?.content);
+    expect(last).toMatch(/沒有回應|no response/i);
+    expect(last).toMatch(/第\s*\d+\s*步|step\s*\d+/i);
+    expect(last).toMatch(/約\s*\d+\s*字|~\s*\d+\s*chars/i);
+  });
+});

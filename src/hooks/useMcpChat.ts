@@ -1,4 +1,5 @@
 // src/hooks/useMcpChat.ts
+import { capToolResult, compactHistory, historyChars, HISTORY_BUDGET_CHARS } from "../lib/historyBudget";
 import { useState, useCallback, useRef, useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { unlistenOnCleanup } from "../lib/eventSubscription";
@@ -176,6 +177,9 @@ export function useMcpChat(
       let iterHistory: ChatMessage[] = [...history];
       let iterations = 0;
       let nudges = 0;
+      // 歷史預算：壓縮過幾則舊工具結果、空回覆後已用掉幾次「壓縮重試」（最多 1 次）。
+      let compactedTotal = 0;
+      let compactRetries = 0;
       // 只有迴圈是因為次數用完才結束時才附上限訊息；剛好在最後一步給出最終答案不算。
       let hitLimit = true;
 
@@ -184,6 +188,9 @@ export function useMcpChat(
         iterations++;
         setStep(iterations);
         setPhase("thinking");
+        const budgeted = compactHistory(iterHistory, HISTORY_BUDGET_CHARS);
+        iterHistory = budgeted.history;
+        compactedTotal += budgeted.compacted;
         const system = typeof extraSystemPrompt === "function" ? extraSystemPrompt() : extraSystemPrompt;
         const toSend: ChatMessage[] = system ? [{ role: "system", content: system }, ...iterHistory] : iterHistory;
         const reply = await aiChat(toSend, sessionId, undefined, scope !== "none", locale, true, scope);
@@ -282,7 +289,7 @@ export function useMcpChat(
           const toolResultMsg: ChatMessage = {
             role: "user",
             content: executedResults
-              .map(({ tc, result }) => `Tool result for ${tc.tool_name}:\n${result}`)
+              .map(({ tc, result }) => `Tool result for ${tc.tool_name}:\n${capToolResult(result)}`)
               .join("\n\n"),
           };
 
@@ -292,6 +299,17 @@ export function useMcpChat(
 
         const finalText = reply.content ?? streamBufRef.current;
         const isEmpty = finalText.trim() === "";
+
+        // 空回覆很可能是歷史太長：先用一半預算再壓一次舊結果並重試（最多 1 次，且確實壓到東西才重試）。
+        if (isEmpty && compactRetries < 1) {
+          const tighter = compactHistory(iterHistory, HISTORY_BUDGET_CHARS / 2);
+          if (tighter.compacted > 0) {
+            compactRetries++;
+            compactedTotal += tighter.compacted;
+            iterHistory = tighter.history;
+            continue;
+          }
+        }
 
         // 模型沒呼叫工具就結束這一輪，有兩種常見情形，都讓任務停在半路：
         //  1. 只說「讓我先…」卻沒動手；2. 回了空內容（畫面上就是一顆空白氣泡）。
@@ -320,7 +338,13 @@ export function useMcpChat(
         // 催完還是空的：給明確的說明，而不是留一顆空白氣泡。
         setMessages(prev => [...prev, {
           role: "assistant" as const,
-          content: isEmpty ? t.mcp_empty_reply : finalText,
+          content: isEmpty
+            ? t.mcp_empty_reply +
+              t.mcp_empty_reply_detail
+                .replace("{step}", String(iterations))
+                .replace("{chars}", String(historyChars(iterHistory)))
+                .replace("{n}", String(compactedTotal))
+            : finalText,
           ...(isEmpty ? { notice: true } : {}),
         }]);
         hitLimit = false;
