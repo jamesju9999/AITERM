@@ -772,6 +772,41 @@ export function TerminalView({ isActive = true, onToggleSidebar, isSidebarOpen =
     if (isRawKeyboardModeActive) termRef.current?.focus();
   }, [isRawKeyboardModeActive]);
 
+  // 原始鍵盤模式（非 alt-screen）下，真正收鍵盤的是畫面外的 xterm，使用者看到的是卡片。
+  // 焦點一旦掉到 body（視窗切換、遠端桌面、點到不可聚焦的地方），沒有任何東西把它拉回來：
+  // 下面「打字跳回 WarpInput」的備援在這個模式是停用的，卡片又被 onMouseDown 排除，
+  // 結果是整個畫面打字沒反應（Windows Server 2022 實機 + 診斷浮層確認：按鍵 target=body）。
+  // 這裡補三個拉回焦點的時機：按鍵落在 body、視窗重新取得焦點、點卡片（沒有選取文字時）。
+  useEffect(() => {
+    if (!isRawKeyboardModeActive || isAlternateBuffer) return;
+    const refocus = () => {
+      const active = document.activeElement;
+      if (active && active !== document.body) return; // 別的元素持有焦點就不搶
+      if (searchOpen || bookmarksOpen || panelOpen || paletteOpen || preview.visible) return;
+      termRef.current?.focus();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey && e.shiftKey && e.key === "F12") return; // 診斷浮層
+      refocus();
+    };
+    const onWindowFocus = () => refocus();
+    const onClick = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest('[id^="aiterm-block-"]')) return;
+      if (target.closest("button, a, input, textarea, select")) return;
+      if (window.getSelection()?.isCollapsed === false) return; // 正在選取文字
+      termRef.current?.focus();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("focus", onWindowFocus);
+    window.addEventListener("click", onClick);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("focus", onWindowFocus);
+      window.removeEventListener("click", onClick);
+    };
+  }, [isRawKeyboardModeActive, isAlternateBuffer, searchOpen, bookmarksOpen, panelOpen, paletteOpen, preview.visible]);
+
   // 使用者點選卡片列表裡的文字來選取/複製（例如複製指令輸出的一段內容）
   // 之後，焦點通常會落在 document.body（一般的 div 沒有 tabIndex，選取
   // 文字不會移動焦點到任何元素上）——這時候如果直接開始打字想輸入下一個

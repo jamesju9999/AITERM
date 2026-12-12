@@ -92,4 +92,82 @@ describe("已知 AI CLI 送出後，焦點要落在 xterm 輸入元素", () => {
     expect(helper).not.toBeNull();
     expect(document.activeElement).toBe(helper);
   });
+
+  async function submitClaude() {
+    const utils = render(
+      <LocaleProvider>
+        <MemoryRouter>
+          <TerminalView tabId="tab-1" registerCloseGuard={() => {}} unregisterCloseGuard={() => {}} />
+        </MemoryRouter>
+      </LocaleProvider>,
+    );
+    const textarea = await waitFor(() => {
+      const el = utils.container.querySelector(".warp-input-textarea") as HTMLTextAreaElement | null;
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    act(() => {
+      textarea.focus();
+      fireEvent.change(textarea, { target: { value: "claude" } });
+    });
+    act(() => {
+      fireEvent.keyDown(textarea, { key: "Enter" });
+    });
+    await waitFor(() => {
+      expect(utils.container.querySelector(".warp-input-textarea")).toBeNull();
+    });
+    const helper = utils.container.querySelector(".xterm-helper-textarea") as HTMLTextAreaElement;
+    return { ...utils, helper };
+  }
+
+  it("焦點掉到 body 後，按下可列印字元會把焦點拉回 xterm", async () => {
+    const { helper } = await submitClaude();
+    act(() => {
+      (document.activeElement as HTMLElement | null)?.blur();
+    });
+    expect(document.activeElement).not.toBe(helper);
+    act(() => {
+      fireEvent.keyDown(document.body, { key: "1" });
+    });
+    expect(document.activeElement).toBe(helper);
+  });
+
+  it("視窗重新取得焦點時，把焦點拉回 xterm", async () => {
+    const { helper } = await submitClaude();
+    act(() => {
+      (document.activeElement as HTMLElement | null)?.blur();
+    });
+    act(() => {
+      fireEvent.focus(window);
+    });
+    expect(document.activeElement).toBe(helper);
+  });
+
+  it("點一下卡片（沒有選取文字）會把焦點拉回 xterm", async () => {
+    const { container, helper } = await submitClaude();
+    act(() => {
+      (document.activeElement as HTMLElement | null)?.blur();
+    });
+    const card = container.querySelector('[id^="aiterm-block-"]') as HTMLElement;
+    expect(card).not.toBeNull();
+    act(() => {
+      fireEvent.click(card);
+    });
+    expect(document.activeElement).toBe(helper);
+  });
+
+  it("別的輸入元素持有焦點時（例如搜尋列），不搶焦點", async () => {
+    const { helper } = await submitClaude();
+    const decoy = document.createElement("input");
+    document.body.appendChild(decoy);
+    act(() => {
+      decoy.focus();
+    });
+    act(() => {
+      fireEvent.keyDown(decoy, { key: "1" });
+    });
+    expect(document.activeElement).toBe(decoy);
+    expect(document.activeElement).not.toBe(helper);
+    document.body.removeChild(decoy);
+  });
 });
