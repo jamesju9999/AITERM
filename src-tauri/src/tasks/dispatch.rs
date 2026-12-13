@@ -137,6 +137,9 @@ pub const RESUME_PROMPT_CODEX: &str = "AITerm 剛才重新啟動，你的工作�
 /// Claude Code 的 TUI 用游標移動排版，PTY 輸出裡一個空白位元組都沒有
 /// （實測），所以比對只能在去空白之後做。
 const TRUST_YES_OPTION: &str = "Yes,Itrustthisfolder";
+/// 資料夾位在某個 git 程式庫裡時，新版 Claude Code 的選項多了「and its repository」
+/// （2.1.346 實測；派工的 worktree 一定是這種情況）。同樣已去掉所有空白。
+const TRUST_YES_REPO_OPTION: &str = "Yes,Itrustthisfolderanditsrepository";
 /// 目前選中的那一行的游標符號。
 const TRUST_CURSOR: char = '❯';
 
@@ -162,7 +165,8 @@ pub fn trust_prompt_keys(screen: &str) -> Option<Vec<u8>> {
     // 選項那一行就只有選項本身（可能前面帶游標符號），不是夾在句子裡的
     // 一段話——後者代表有人剛好提到這句話，不是信任畫面。
     let yes = lines.iter().position(|l| {
-        l.trim_start_matches(TRUST_CURSOR) == TRUST_YES_OPTION
+        let l = l.trim_start_matches(TRUST_CURSOR);
+        l == TRUST_YES_OPTION || l == TRUST_YES_REPO_OPTION
     })?;
     let cursor = lines.iter().position(|l| l.starts_with(TRUST_CURSOR))?;
 
@@ -915,6 +919,49 @@ Entertoconfirm·Esctocancel
         let already = REAL_TRUST_SCREEN
             .replace("❯No,exit\nYes,Itrustthisfolder", "No,exit\n❯Yes,Itrustthisfolder");
         assert_eq!(trust_prompt_keys(&already), Some(b"\r".to_vec()));
+    }
+
+    /// 資料夾屬於某個 git 程式庫時，新版 Claude Code 的選項文字多了「and its repository」
+    /// （2.1.346 實測，派工的 worktree 就是這種情況）。只認舊文字會什麼都不按，
+    /// claude 停在預設的 No, exit 上退出，之後的提示詞被打進 shell。
+    const REPO_TRUST_SCREEN: &str = "\
+Accessingworkspace:
+
+/Users/jamesju/Documents/CodeSample/StdTeamBoard/agents/88b65f38/reviews/eaf248d4
+
+Quicksafetycheck:Isthisaprojectyoucreatedoroneyoutrust?(Likeyourowncode,
+awell-knownopensourceproject,orworkfromyourteam).Ifnot,takeamomentto
+reviewwhat'sinthisfolderfirst.
+
+ClaudeCode'llbeabletoread,edit,andexecutefileshere.
+
+Securityguide
+
+Thisfolderispartoftherepositoryat:
+/Users/jamesju/Documents/CodeSample/StdTeamTest/app
+Sayingyestruststhatwholerepository,includinganythingaddedtherelater,andits
+settingscanruncommands.
+
+❯No,exit
+Yes,Itrustthisfolderanditsrepository
+
+Entertoconfirm·Esctocancel
+";
+
+    #[test]
+    fn trusts_the_folder_when_the_option_says_and_its_repository() {
+        assert_eq!(
+            trust_prompt_keys(REPO_TRUST_SCREEN),
+            Some([DOWN, b"\r"].concat())
+        );
+    }
+
+    /// 同一個新畫面，選項對調時仍然要往上，不能因為認得新文字就寫死方向。
+    #[test]
+    fn moves_up_on_the_repository_screen_when_the_options_are_swapped() {
+        let swapped = REPO_TRUST_SCREEN
+            .replace("❯No,exit\nYes,Itrustthisfolderanditsrepository", "Yes,Itrustthisfolderanditsrepository\n❯No,exit");
+        assert_eq!(trust_prompt_keys(&swapped), Some([UP, b"\r"].concat()));
     }
 
     /// 不是信任畫面就什麼都不送。
