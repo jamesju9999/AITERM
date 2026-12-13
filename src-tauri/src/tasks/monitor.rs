@@ -101,6 +101,29 @@ impl Default for Thresholds {
     }
 }
 
+/// 診斷用：監看程式每一輪判斷前看到的狀態。只在狀態變了才寫一行紀錄（見 `watch_with_quota`），
+/// 之後遇到「Agent 明明做完卻沒結案」時，可以從紀錄看出完成標記有沒有數到、
+/// 基準值被誰吸收掉、是不是被當成等額度／等決策／使用者接手。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WatchSnapshot {
+    marker: u64,
+    base_marker: u64,
+    bell: u64,
+    base_bell: u64,
+    waiting: bool,
+    holding: bool,
+    took_over: bool,
+}
+
+impl WatchSnapshot {
+    fn line(&self, tab_id: &str) -> String {
+        format!(
+            "watch {tab_id}: marker={}/{} bell={}/{} waiting={} holding={} took_over={}",
+            self.marker, self.base_marker, self.bell, self.base_bell, self.waiting, self.holding, self.took_over
+        )
+    }
+}
+
 pub async fn watch(
     pty: &PtyManager,
     tab_id: &str,
@@ -132,17 +155,29 @@ pub async fn watch_with_quota(
 ) -> TaskOutcome {
     let start = tokio::time::Instant::now();
     let exit_baseline = pty.last_exit_code(tab_id);
+    let mut last_snapshot: Option<WatchSnapshot> = None;
+    log::info!("watch {tab_id}: 開始 mode={mode:?} 標記基準={} bell基準={}", baselines.marker, baselines.bell);
     loop {
         // 1. external control signal
         match control.try_recv() {
-            Ok(WatchControl::Cancel) => return TaskOutcome::Cancelled,
-            Ok(WatchControl::MarkDone) => return TaskOutcome::Success,
-            Err(oneshot::error::TryRecvError::Closed) => return TaskOutcome::Cancelled,
+            Ok(WatchControl::Cancel) => {
+                log::info!("watch {tab_id}: 結案 Cancelled（外部取消）");
+                return TaskOutcome::Cancelled;
+            }
+            Ok(WatchControl::MarkDone) => {
+                log::info!("watch {tab_id}: 結案 Success（使用者按標記完成）");
+                return TaskOutcome::Success;
+            }
+            Err(oneshot::error::TryRecvError::Closed) => {
+                log::info!("watch {tab_id}: 結案 Cancelled（控制通道關閉）");
+                return TaskOutcome::Cancelled;
+            }
             Err(oneshot::error::TryRecvError::Empty) => {}
         }
 
         // Session gone (tab closed out from under us) — treat as cancelled.
         let Some(bell) = pty.bell_count(tab_id) else {
+            log::info!("watch {tab_id}: 結案 Cancelled（分頁不見了）");
             return TaskOutcome::Cancelled;
         };
         let marker = pty.marker_count(tab_id).unwrap_or(0);
@@ -160,8 +195,27 @@ pub async fn watch_with_quota(
             baselines.marker = marker;
         }
 
+        // 診斷：狀態變了才記一行（吸收基準之後的值，才看得出為什麼沒結案）。
+        let snapshot = WatchSnapshot {
+            marker,
+            base_marker: baselines.marker,
+            bell,
+            base_bell: baselines.bell,
+            waiting,
+            holding: holding_marker(),
+            took_over,
+        };
+        if last_snapshot.as_ref() != Some(&snapshot) {
+            log::info!("{}", snapshot.line(tab_id));
+            last_snapshot = Some(snapshot);
+        }
+
         // 2. reply signal — Auto mode only (see WatchMode::Interactive's doc).
         if mode == WatchMode::Auto && (marker > baselines.marker || bell > baselines.bell) {
+            log::info!(
+                "watch {tab_id}: 結案 Success（{}）",
+                if marker > baselines.marker { "完成標記" } else { "bell" }
+            );
             return TaskOutcome::Success;
         }
 
@@ -173,8 +227,10 @@ pub async fn watch_with_quota(
         if current_exit != exit_baseline {
             if let Some(code) = current_exit {
                 if code != 0 {
+                    log::info!("watch {tab_id}: 結案 Failed（離開碼 {code}）");
                     return TaskOutcome::Failed(format!("claude 以 exit code {code} 結束"));
                 }
+                log::info!("watch {tab_id}: 結案 Success（離開碼 0）");
                 return TaskOutcome::Success;
             }
         }
@@ -183,6 +239,7 @@ pub async fn watch_with_quota(
         let ran_ms = start.elapsed().as_millis() as u64;
         let quiet_ms = pty.ms_since_output(tab_id).unwrap_or(0);
         if mode == WatchMode::Auto && !waiting && !took_over && ran_ms >= thresholds.min_run_ms && quiet_ms >= thresholds.quiet_stuck_ms {
+            log::info!("watch {tab_id}: 結案 Failed（疑似卡住，安靜 {quiet_ms} ms）");
             return TaskOutcome::Failed(stuck_message(thresholds.quiet_stuck_ms));
         }
 
@@ -193,6 +250,24 @@ pub async fn watch_with_quota(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 診斷紀錄要能一眼看出為什麼沒結案：標記數／基準、bell、三個旗標都在同一行。
+    #[test]
+    fn the_diagnostic_line_shows_counts_baselines_and_flags() {
+        let snap = WatchSnapshot {
+            marker: 2,
+            base_marker: 1,
+            bell: 0,
+            base_bell: 0,
+            waiting: true,
+            holding: false,
+            took_over: true,
+        };
+        assert_eq!(
+            snap.line("tab-1"),
+            "watch tab-1: marker=2/1 bell=0/0 waiting=true holding=false took_over=true"
+        );
+    }
 
     #[test]
     fn the_stuck_message_states_the_configured_timeout() {
