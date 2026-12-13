@@ -125,24 +125,60 @@ pub fn openai_chat_url(provider_type: ProviderType, base_url: &str) -> String {
 /// pub（非 pub(crate)）是探勘測試需要的最小可見度提升——src-tauri/tests/ 下的
 /// 整合測試是獨立 crate。純粹放寬可見度，行為不變。見 usage_probe.rs。
 pub async fn get_valid_oauth_token(provider_id: &str, secrets: &SecretStore) -> Result<String, AiError> {
+    get_valid_oauth_token_for(provider_id, secrets, "unknown").await
+}
+
+/// 同一時間只准一個換新：Anthropic 的 refresh token 一次性，兩邊同時換，
+/// 後到的會拿到已作廢的舊 token 而失敗。
+static ANTHROPIC_REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn oauth_needs_refresh(provider_id: &str, secrets: &SecretStore) -> bool {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-
-    let needs_refresh = secrets
+    secrets
         .get(&format!("{provider_id}:oauth_expires_at"))
         .ok()
         .flatten()
         .and_then(|s| s.parse::<u64>().ok())
         .map(|exp| exp < now + 300) // refresh 5 min before expiry
-        .unwrap_or(false);
+        .unwrap_or(false)
+}
 
-    if needs_refresh {
-        if let Some(refresh_token) = secrets.get(&format!("{provider_id}:oauth_refresh")).ok().flatten() {
+/// 同 `get_valid_oauth_token`，多帶呼叫端標籤，換新紀錄才看得出是誰觸發。
+pub async fn get_valid_oauth_token_for(
+    provider_id: &str,
+    secrets: &SecretStore,
+    caller: &str,
+) -> Result<String, AiError> {
+    if oauth_needs_refresh(provider_id, secrets) {
+        let _guard = ANTHROPIC_REFRESH_LOCK.lock().await;
+        // 等鎖的期間別人可能已換好：重判一次，免得拿已作廢的 refresh token 再換。
+        if !oauth_needs_refresh(provider_id, secrets) {
+            log::info!("OAuth refresh skipped (already refreshed by another caller): provider={provider_id} caller={caller}");
+        } else if let Some(refresh_token) = secrets.get(&format!("{provider_id}:oauth_refresh")).ok().flatten() {
             match do_oauth_refresh(provider_id, &refresh_token, secrets).await {
-                Ok(access_token) => return Ok(access_token),
-                Err(e) => log::warn!("OAuth token refresh failed, using existing token: {e}"),
+                Ok(access_token) => {
+                    let exp = secrets
+                        .get(&format!("{provider_id}:oauth_expires_at"))
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    log::info!("OAuth refresh ok: provider={provider_id} caller={caller} expires_at={exp}");
+                    return Ok(access_token);
+                }
+                Err(e) if is_dead_refresh_token(&e) => {
+                    // refresh token 已被伺服器判定失效（過期／已被用掉）：留著過期的
+                    // access token 只會讓每次呼叫都回 401、畫面還顯示「已登入」。
+                    // 清掉整組憑證，設定畫面才會回到「需要登入」，呼叫端也得到明確錯誤。
+                    log::warn!("OAuth refresh token is no longer valid, clearing stored login: provider={provider_id} caller={caller} err={e}");
+                    let _ = secrets.delete(provider_id);
+                    let _ = secrets.delete(&format!("{provider_id}:oauth_refresh"));
+                    let _ = secrets.delete(&format!("{provider_id}:oauth_expires_at"));
+                    return Err(AiError::NotConfigured);
+                }
+                Err(e) => log::warn!("OAuth token refresh failed, using existing token: provider={provider_id} caller={caller} err={e}"),
             }
         }
     }
@@ -151,6 +187,11 @@ pub async fn get_valid_oauth_token(provider_id: &str, secrets: &SecretStore) -> 
         .get(provider_id)
         .map_err(secret_access_error)?
         .ok_or(AiError::NotConfigured)
+}
+
+/// 換新回應是 400 invalid_grant：refresh token 永久失效，重試也不會好。
+fn is_dead_refresh_token(err: &str) -> bool {
+    err.starts_with("HTTP 400") && err.contains("invalid_grant")
 }
 
 async fn do_oauth_refresh(provider_id: &str, refresh_token: &str, secrets: &SecretStore) -> Result<String, String> {
@@ -504,7 +545,7 @@ impl AiRouter {
             ProviderType::Anthropic => {
                 let is_oauth = provider_cfg.auth_method.as_deref() == Some("oauth");
                 let token = if is_oauth {
-                    get_valid_oauth_token(&provider_cfg.id, &self.secrets).await?
+                    get_valid_oauth_token_for(&provider_cfg.id, &self.secrets, "chat").await?
                 } else {
                     self.secrets
                         .get(&provider_cfg.id)
@@ -711,6 +752,18 @@ mod tests {
     /// `refresh_token_reused`. Guard that every part of the set lands.
     #[test]
     #[ignore = "requires OS keychain"]
+    fn dead_refresh_token_is_detected_only_for_invalid_grant() {
+        assert!(is_dead_refresh_token(
+            r#"HTTP 400: {"error": "invalid_grant", "error_description": "Refresh token expired"}"#
+        ));
+        // 暫時性錯誤不可清掉登入
+        assert!(!is_dead_refresh_token("HTTP 500: upstream error"));
+        assert!(!is_dead_refresh_token("HTTP 429: rate limited"));
+        assert!(!is_dead_refresh_token("Refresh request failed: connection reset"));
+        assert!(!is_dead_refresh_token(r#"HTTP 400: {"error": "invalid_request"}"#));
+    }
+
+    #[test]
     fn store_refreshed_secrets_persists_the_rotated_refresh_token() {
         let secrets = SecretStore::new();
         let id = "aiterm-test-refresh-rotation";

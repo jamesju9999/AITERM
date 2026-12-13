@@ -188,7 +188,7 @@ pub async fn source_for(
 
     match cfg.provider_type {
         ProviderType::Anthropic if is_oauth => {
-            let token = crate::ai::router::get_valid_oauth_token(provider_id, secrets).await?;
+            let token = crate::ai::router::get_valid_oauth_token_for(provider_id, secrets, "quota").await?;
             let base = cfg
                 .base_url
                 .clone()

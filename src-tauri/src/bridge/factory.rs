@@ -156,7 +156,7 @@ pub async fn build(
             let base = resolve_base_url(p, provider_id)?;
             let is_oauth = p.auth_method.as_deref() == Some("oauth");
             let token = if is_oauth {
-                crate::ai::router::get_valid_oauth_token(provider_id, secrets).await?
+                crate::ai::router::get_valid_oauth_token_for(provider_id, secrets, "bridge").await?
             } else {
                 secrets.get(provider_id).ok().flatten().unwrap_or_default()
             };
