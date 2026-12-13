@@ -747,11 +747,7 @@ mod tests {
     /// Uses a tokio (async-aware) mutex so it's safe to hold across `.await`.
     static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    /// The rotated refresh token used to be written with `let _ =`, so a failed
-    /// write left the spent one in place and the session died an hour later with
-    /// `refresh_token_reused`. Guard that every part of the set lands.
     #[test]
-    #[ignore = "requires OS keychain"]
     fn dead_refresh_token_is_detected_only_for_invalid_grant() {
         assert!(is_dead_refresh_token(
             r#"HTTP 400: {"error": "invalid_grant", "error_description": "Refresh token expired"}"#
@@ -763,7 +759,11 @@ mod tests {
         assert!(!is_dead_refresh_token(r#"HTTP 400: {"error": "invalid_request"}"#));
     }
 
+    /// The rotated refresh token used to be written with `let _ =`, so a failed
+    /// write left the spent one in place and the session died an hour later with
+    /// `refresh_token_reused`. Guard that every part of the set lands.
     #[test]
+    #[ignore = "requires OS keychain"]
     fn store_refreshed_secrets_persists_the_rotated_refresh_token() {
         let secrets = SecretStore::new();
         let id = "aiterm-test-refresh-rotation";
