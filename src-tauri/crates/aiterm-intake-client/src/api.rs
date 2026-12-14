@@ -354,6 +354,11 @@ impl Api {
         self.typed(reqwest::Method::POST, "/v1/line-export/attach", Some(body)).await
     }
 
+    /// 匯入 LINE「儲存聊天」文字檔的內容到某個群組的匯出資料夾（管理員）。
+    pub async fn line_export_import(&self, chat: &str, text: &str) -> Result<aiterm_intake_core::line_import::ImportResult, ClientError> {
+        self.typed(reqwest::Method::POST, "/v1/line-export/import", Some(serde_json::json!({ "chat": chat, "text": text }))).await
+    }
+
     // ---- 服務台問答 → 知識庫資料夾的匯出（`/v1/qa-export/*`）。成員可讀，其餘管理員專屬。
 
     pub async fn qa_export_status(&self) -> Result<aiterm_intake_core::qa_export::ExportStatus, ClientError> {

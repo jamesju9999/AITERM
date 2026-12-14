@@ -445,9 +445,20 @@ export interface IntakeLineExportStatus {
   root: string;
   run: IntakeLineExportRun;
 }
+export interface IntakeLineImportResult {
+  parsed: number;
+  added: number;
+  skipped: number;
+  ignored_system: number;
+  days: number;
+  first_day: string | null;
+  last_day: string | null;
+}
 export const intakeLineExportStatus = () => invoke<IntakeLineExportStatus>("intake_line_export_status");
 export const intakeLineExportSetConfig = (config: IntakeLineExportConfig) =>
   invoke<IntakeLineExportConfig>("intake_line_export_set_config", { config });
+export const intakeLineExportImport = (chat: string, text: string) =>
+  invoke<IntakeLineImportResult>("intake_line_export_import", { chat, text });
 export const intakeLineExportRun = () => invoke<IntakeLineExportRun>("intake_line_export_run");
 export const intakeLineExportAttach = (projectId: string, internal: boolean) =>
   invoke<{ path: string; added: boolean }>("intake_line_export_attach", { projectId, internal });

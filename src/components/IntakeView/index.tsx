@@ -2215,7 +2215,12 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
         </>
       ))}
       {group(t.intake_grp_handling, handlingField("line", t.intake_sec_line))}
-      <LineExportCard canEdit={!readOnly} remote={remote.connected} onError={onError} />
+      <LineExportCard canEdit={!readOnly} remote={remote.connected} projectId={projectId} onError={onError}
+        onAttached={(internal, path) => {
+          // 後端已把路徑存進這個專案；畫面上的設定也要跟著有，之後按「儲存設定」才不會把它蓋掉。
+          const ch = internal ? "internal" : "shared";
+          setCfg((c) => (c && !c.reference_folders[ch].includes(path) ? { ...c, reference_folders: { ...c.reference_folders, [ch]: [...c.reference_folders[ch], path] } } : c));
+        }} />
           </>
         )}
         {chanTab === "teams" && (

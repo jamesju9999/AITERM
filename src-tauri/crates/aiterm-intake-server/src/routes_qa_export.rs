@@ -9,18 +9,25 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 type St = State<Arc<AppState>>;
 
-/// 同一個行程只需要一個「正在匯出」的鎖。
-fn runtime() -> Arc<le::Runtime> {
-    static RT: OnceLock<Arc<le::Runtime>> = OnceLock::new();
-    RT.get_or_init(|| Arc::new(le::Runtime::default())).clone()
+/// 每個 server（以資料目錄區分）一把「正在匯出」的鎖：同一個 server 同時只跑一次匯出，
+/// 同一行程裡的多個測試 server 則互不影響。
+fn runtime(st: &Arc<AppState>) -> Arc<le::Runtime> {
+    static RTS: std::sync::Mutex<Vec<(std::path::PathBuf, Arc<le::Runtime>)>> = std::sync::Mutex::new(Vec::new());
+    let mut all = RTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, rt)) = all.iter().find(|(p, _)| *p == st.data_dir) {
+        return rt.clone();
+    }
+    let rt = Arc::new(le::Runtime::default());
+    all.push((st.data_dir.clone(), rt.clone()));
+    rt
 }
 
 pub fn host(st: &Arc<AppState>) -> Host {
-    Host { pool: st.pools.intake.clone(), root: st.data_dir.join(le::ROOT_DIR_NAME), rt: runtime(), notifier: st.events.clone() }
+    Host { pool: st.pools.intake.clone(), root: st.data_dir.join(le::ROOT_DIR_NAME), rt: runtime(st), notifier: st.events.clone() }
 }
 
 fn now() -> i64 {

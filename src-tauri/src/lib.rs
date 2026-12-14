@@ -684,6 +684,7 @@ pub fn run() {
             intake::commands::intake_line_export_set_config,
             intake::commands::intake_line_export_run,
             intake::commands::intake_line_export_attach,
+            intake::commands::intake_line_export_import,
             intake::commands::intake_qa_export_status,
             intake::commands::intake_qa_export_set_config,
             intake::commands::intake_qa_export_run,

@@ -959,6 +959,13 @@ pub async fn intake_line_export_attach(app: AppHandle, project_id: String, inter
     super::line_export::attach(&app, &lexp::AttachRequest { project_id, internal }).await
 }
 
+/// 匯入 LINE「儲存聊天」文字檔（前端讀檔後把內容送來）。
+#[tauri::command]
+pub async fn intake_line_export_import(app: AppHandle, chat: String, text: String, rs: State<'_, Arc<RemoteState>>) -> Result<aiterm_intake_core::line_import::ImportResult, String> {
+    remote_or!(rs, api => api.line_export_import(&chat, &text));
+    aiterm_intake_core::line_import::import_text(&super::line_export::host(&app)?, &chat, &text).await.map_err(super::line_export::err)
+}
+
 // ───────── 服務台問答 → 知識庫資料夾匯出（核心：aiterm_intake_core::qa_export）─────────
 // 本機走 `super::qa_export`（App data 的 qa-kb）；連 server 時操作 server 的匯出（管理員才能改）。
 use aiterm_intake_core::qa_export as qexp;

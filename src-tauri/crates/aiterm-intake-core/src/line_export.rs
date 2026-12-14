@@ -103,7 +103,7 @@ impl std::fmt::Display for ExportError {
 /// 每個宿主一份：同時只跑一次匯出（游標與檔案追加才不會互相踩）。
 #[derive(Default)]
 pub struct Runtime {
-    running: tokio::sync::Mutex<()>,
+    pub(crate) running: tokio::sync::Mutex<()>,
 }
 
 #[derive(Clone)]
@@ -161,7 +161,7 @@ pub async fn list_chats(pool: &SqlitePool, selected: &[String]) -> Vec<ChatChoic
 }
 
 /// 群組名稱：LINE 取得的名稱，其次白名單上的備註，都沒有就用編號。
-async fn chat_name(pool: &SqlitePool, chat: &str) -> String {
+pub(crate) async fn chat_name(pool: &SqlitePool, chat: &str) -> String {
     let id = chat.strip_prefix("line:").unwrap_or(chat);
     if let Ok(Some(n)) = line_store::get_name(pool, id).await {
         if !n.trim().is_empty() {
@@ -186,7 +186,7 @@ pub fn safe_name(name: &str) -> String {
 }
 
 /// 群組的輸出資料夾名：名稱＋編號末 6 碼（同名群組不會混在一起）。
-fn chat_dir(root: &Path, chat: &str, name: &str) -> PathBuf {
+pub(crate) fn chat_dir(root: &Path, chat: &str, name: &str) -> PathBuf {
     let id = chat.strip_prefix("line:").unwrap_or(chat);
     let tail: String = id.chars().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect();
     root.join(format!("{}-{tail}", safe_name(name)))
@@ -197,18 +197,23 @@ fn local(ts: i64) -> chrono::DateTime<chrono::Local> {
     chrono::Local.timestamp_opt(ts, 0).single().unwrap_or_else(|| chrono::Local.timestamp_opt(0, 0).unwrap())
 }
 
-/// 一則訊息的 Markdown 一行；多行內容後面的行縮排，仍屬同一則。
-fn render(m: &line_store::LineMessage) -> String {
-    let who = if m.outgoing != 0 { "（我方回覆）".to_string() } else { format!("{}：", if m.name.trim().is_empty() { "未具名" } else { m.name.trim() }) };
-    let mut lines = m.text.trim_end().lines();
+/// 一則訊息的 Markdown：`- HH:MM 發話者：內容`；多行內容後面的行縮排，仍屬同一則。
+/// `who` 是已經組好的「發話者：」或「（我方回覆）」。匯入 LINE 聊天記錄也用這個，兩邊的格式才一致、才能互相去重。
+pub(crate) fn entry(hm: &str, who: &str, text: &str) -> String {
+    let mut lines = text.trim_end().lines();
     let first = lines.next().unwrap_or("");
-    let mut s = format!("- {} {}{}", local(m.ts).format("%H:%M"), who, first);
+    let mut s = format!("- {hm} {who}{first}");
     for l in lines {
         s.push_str("\n  ");
         s.push_str(l);
     }
     s.push('\n');
     s
+}
+
+fn render(m: &line_store::LineMessage) -> String {
+    let who = if m.outgoing != 0 { "（我方回覆）".to_string() } else { format!("{}：", if m.name.trim().is_empty() { "未具名" } else { m.name.trim() }) };
+    entry(&local(m.ts).format("%H:%M").to_string(), &who, &m.text)
 }
 
 /// 匯出一個群組；回傳匯出幾則。游標只在檔案寫成功後前進。
