@@ -133,13 +133,13 @@ pub const RESUME_PROMPT: &str = "AITerm 剛才重新啟動，你的工作被中�
 pub const RESUME_PROMPT_CODEX: &str = "AITerm 剛才重新啟動，你的工作被中斷了。請先檢查目前的進度（看檔案、git status），\
 接著把這張卡做完。之前用 ask_human 問過但還沒拿到答案的問題已經取消；還需要的話請重新提問。";
 
-/// 信任畫面上「我信任這個資料夾」那一個選項的文字，**已去掉所有空白**。
-/// Claude Code 的 TUI 用游標移動排版，PTY 輸出裡一個空白位元組都沒有
-/// （實測），所以比對只能在去空白之後做。
-const TRUST_YES_OPTION: &str = "Yes,Itrustthisfolder";
-/// 資料夾位在某個 git 程式庫裡時，新版 Claude Code 的選項多了「and its repository」
-/// （2.1.346 實測；派工的 worktree 一定是這種情況）。同樣已去掉所有空白。
-const TRUST_YES_REPO_OPTION: &str = "Yes,Itrustthisfolderanditsrepository";
+/// 信任畫面上「我信任」那個選項：只認「以 `Yes,` 開頭、含 `trust`」，不比對完整句子
+/// ——Claude Code 已經改過一次措辭（多了 `and its repository`），整句比對每次都會失效。
+/// 同樣是去掉所有空白之後比對（TUI 的輸出裡一個空白位元組都沒有）。
+const TRUST_YES_PREFIX: &str = "Yes,";
+const TRUST_YES_KEYWORD: &str = "trust";
+/// 信任畫面一定有、其他 Yes/No 選單不會有的「拒絕」選項，用來確認真的是信任畫面。
+const TRUST_NO_OPTION: &str = "No,exit";
 /// 目前選中的那一行的游標符號。
 const TRUST_CURSOR: char = '❯';
 
@@ -164,9 +164,13 @@ pub fn trust_prompt_keys(screen: &str) -> Option<Vec<u8>> {
 
     // 選項那一行就只有選項本身（可能前面帶游標符號），不是夾在句子裡的
     // 一段話——後者代表有人剛好提到這句話，不是信任畫面。
+    let bare = |l: &String| l.trim_start_matches(TRUST_CURSOR).to_string();
+    if !lines.iter().any(|l| bare(l) == TRUST_NO_OPTION) {
+        return None;
+    }
     let yes = lines.iter().position(|l| {
-        let l = l.trim_start_matches(TRUST_CURSOR);
-        l == TRUST_YES_OPTION || l == TRUST_YES_REPO_OPTION
+        let l = bare(l);
+        l.starts_with(TRUST_YES_PREFIX) && l.contains(TRUST_YES_KEYWORD)
     })?;
     let cursor = lines.iter().position(|l| l.starts_with(TRUST_CURSOR))?;
 
@@ -962,6 +966,23 @@ Entertoconfirm·Esctocancel
         let swapped = REPO_TRUST_SCREEN
             .replace("❯No,exit\nYes,Itrustthisfolderanditsrepository", "Yes,Itrustthisfolderanditsrepository\n❯No,exit");
         assert_eq!(trust_prompt_keys(&swapped), Some([UP, b"\r"].concat()));
+    }
+
+    /// 措辭再改一次（只要仍是 Yes 開頭、含 trust，且有 No, exit）也要能過。
+    #[test]
+    fn accepts_any_yes_trust_wording() {
+        let reworded = REPO_TRUST_SCREEN.replace(
+            "Yes,Itrustthisfolderanditsrepository",
+            "Yes,Itrustthisworkspaceandeverythinginit",
+        );
+        assert_eq!(trust_prompt_keys(&reworded), Some([DOWN, b"\r"].concat()));
+    }
+
+    /// 別的 Yes/No 選單（沒有 No, exit）不能被當成信任畫面。
+    #[test]
+    fn ignores_other_yes_menus() {
+        let other = "Doyouwanttoproceed?\n❯Yes,Itrustthis\nNo,tellClaude\n";
+        assert_eq!(trust_prompt_keys(other), None);
     }
 
     /// 不是信任畫面就什麼都不送。
