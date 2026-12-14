@@ -13,6 +13,15 @@
 <a id="english"></a>
 # AITerm (English)
 
+**The problem:** AI coding tools are fast, but you still end up babysitting each task in a separate terminal. AITerm is an AI terminal that turns work into a queue — you write cards, it dispatches them to Claude Code / Codex, tracks the outcome and reports back.
+
+- 📋 **Task board** — queue cards, walk away, read the outcome
+- 👥 **Agent Collaboration** — engineers, reviewer, integrator and verifier working as a team on git worktrees
+- 🏠 **Local models** — Ollama / LM Studio, no token cost, nothing leaves your machine
+- 🔌 **MCP tools & Claude Code Bridge** — run Claude Code on any provider you configure
+- 🗄️ **Databases & knowledge base** — ask in plain language, get cited answers
+- 🖥️ **Cross-platform** — Windows, macOS, Linux
+
 A powerful, cross-platform AI-enhanced terminal built with **Tauri 2**, **React 19**, and **Rust**. AITerm seamlessly integrates the traditional command-line experience with advanced AI capabilities, autonomous agents, a task board that dispatches work to Claude Code on your behalf, **Agent Collaboration** that organizes several AI engineers into a team that builds, reviews, merges and verifies a project, and project requirement management.
 
 Beyond cloud providers, AITerm connects to **local models** (Ollama, LM Studio, oMLX, and other OpenAI-compatible endpoints) so inference runs on your own machine — **no API cost and nothing sent off-box** — which pays off for high-volume automation. It can also **bridge the Claude Code CLI to any provider** you have configured, so you run Claude Code on your OpenAI, Gemini, or local models.
@@ -162,6 +171,15 @@ docs/            # Specs and implementation plans
 <img alt="AITerm — AI 再厲害，工作還是得有人安排" src="assets/banner-zh.png" />
 
 # AITerm (繁體中文)
+
+**要解決的問題：**AI 寫程式很快，但你還是得在一個個終端機前顧著每項工作。AITerm 把工作變成佇列——寫好卡片，自動派給 Claude Code / Codex 執行、追蹤結果並回報。
+
+- 📋 **工作看板**：排進佇列就能離開，回來看結果
+- 👥 **Agent 協作**：工程師、審查者、整合者、驗收者組成團隊，各用 git worktree 並行
+- 🏠 **本地端模型**：Ollama / LM Studio，不花 token、資料不外送
+- 🔌 **MCP 工具與 Claude Code 橋接**：讓 Claude Code 跑在任何你設定的供應商上
+- 🗄️ **資料庫與知識庫**：用白話提問，答案附出處
+- 🖥️ **跨平台**：Windows、macOS、Linux
 
 一個強大且跨平台的 AI 智慧終端機，基於 **Tauri 2**、**React 19** 和 **Rust** 打造。AITerm 將傳統的命令列體驗與先進的 AI 能力、自主代理（Agent）、可自動把工作派給 Claude Code 執行的工作看板、讓好幾個 AI 工程師分工開發、互相審查、合併並實際驗收的 **Agent 協作**，以及專案需求管理完美結合。
 
