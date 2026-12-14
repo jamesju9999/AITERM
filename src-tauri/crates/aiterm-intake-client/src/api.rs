@@ -354,6 +354,27 @@ impl Api {
         self.typed(reqwest::Method::POST, "/v1/line-export/attach", Some(body)).await
     }
 
+    // ---- 服務台問答 → 知識庫資料夾的匯出（`/v1/qa-export/*`）。成員可讀，其餘管理員專屬。
+
+    pub async fn qa_export_status(&self) -> Result<aiterm_intake_core::qa_export::ExportStatus, ClientError> {
+        self.get("/v1/qa-export/status").await
+    }
+
+    pub async fn qa_export_set_config(&self, c: &aiterm_intake_core::qa_export::ExportConfig) -> Result<aiterm_intake_core::qa_export::ExportConfig, ClientError> {
+        self.typed(reqwest::Method::PUT, "/v1/qa-export/config", Some(serde_json::to_value(c).unwrap_or_default())).await
+    }
+
+    /// 立即匯出（等跑完才回）。已有一次在跑時回 `Server(說明)`。
+    pub async fn qa_export_run(&self) -> Result<aiterm_intake_core::qa_export::ExportRun, ClientError> {
+        self.typed(reqwest::Method::POST, "/v1/qa-export/run", None).await
+    }
+
+    /// 把這個專案自己的問答資料夾加進它的參考資料夾（`internal`＝僅內部那組）。
+    pub async fn qa_export_attach(&self, project_id: &str, internal: bool) -> Result<aiterm_intake_core::qa_export::AttachResult, ClientError> {
+        let body = serde_json::to_value(aiterm_intake_core::qa_export::AttachRequest { project_id: project_id.to_string(), internal }).unwrap_or_default();
+        self.typed(reqwest::Method::POST, "/v1/qa-export/attach", Some(body)).await
+    }
+
     /// 確認 server 的協定版本與此版本相容。
     pub async fn check_version(&self) -> Result<Hello, ClientError> {
         let hello: Hello = self.get("/v1/hello").await?;

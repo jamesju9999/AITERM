@@ -99,6 +99,7 @@ import { TelegramDetect } from "./TelegramDetect";
 import { TeamsBotCard } from "./TeamsBotCard";
 import { TeamsSyncCard } from "./TeamsSyncCard";
 import { LineExportCard } from "./LineExportCard";
+import { QaExportCard } from "./QaExportCard";
 import { displayAddress, validAddress } from "../../lib/intakeAddress";
 import { flowSteps } from "../../lib/intakeFlow";
 import "./index.css";
@@ -2539,6 +2540,12 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
         {hint(t.intake_refs_hint)}
         {refList("shared", t.intake_refs_shared, t.intake_refs_shared_label, t.intake_refs_shared_note)}
         {refList("internal", t.intake_refs_internal, t.intake_refs_internal_label, t.intake_refs_internal_note)}
+        <QaExportCard canEdit={!readOnly} remote={remote.connected} projectId={projectId} onError={onError}
+          onAttached={(internal, path) => {
+            // 後端已把路徑存進這個專案；畫面上的設定也要跟著有，之後按「儲存設定」才不會把它蓋掉。
+            const ch = internal ? "internal" : "shared";
+            setCfg((c) => (c && !c.reference_folders[ch].includes(path) ? { ...c, reference_folders: { ...c.reference_folders, [ch]: [...c.reference_folders[ch], path] } } : c));
+          }} />
       </section>
       )}
       {activeSec === "senders" && (

@@ -36,6 +36,7 @@ pub mod tabcd;
 pub mod teams;
 pub mod teams_sync;
 pub mod line_export;
+pub mod qa_export;
 pub use aiterm_intake_core::verify;
 pub mod web;
 

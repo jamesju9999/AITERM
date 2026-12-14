@@ -89,11 +89,11 @@ export function LineExportCard({ canEdit, remote, onError }: { canEdit: boolean;
               ))}
             </div>
           </div>
-          <div className="intake__field intake__field--inline">
-            <label>
+          <div className="intake__field intake__field--inline" style={{ flexWrap: "wrap", alignItems: "center", gap: 12 }}>
+            <label style={{ whiteSpace: "nowrap" }}>
               <input type="checkbox" disabled={!canEdit} checked={enabled} onChange={(e) => setEnabled(e.target.checked)} /> {t.intake_lexp_enable}
             </label>
-            <label>
+            <label style={{ whiteSpace: "nowrap" }}>
               {t.intake_lexp_interval}{" "}
               <input type="number" min={MIN_INTERVAL} disabled={!canEdit} value={interval} aria-label={t.intake_lexp_interval}
                 onChange={(e) => setIntervalMin(Number(e.target.value))} style={{ width: 80 }} />

@@ -161,6 +161,7 @@ pub fn start(st: &Arc<AppState>) {
                 tick_at(&st3, now()).await;
                 // LINE 群組匯出共用這個節奏（到點才真的跑，見 `line_export::tick`）。
                 crate::routes_line_export::tick_at(&st3, now()).await;
+                crate::routes_qa_export::tick_at(&st3, now()).await;
             });
         }
     });

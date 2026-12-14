@@ -959,6 +959,36 @@ pub async fn intake_line_export_attach(app: AppHandle, project_id: String, inter
     super::line_export::attach(&app, &lexp::AttachRequest { project_id, internal }).await
 }
 
+// ───────── 服務台問答 → 知識庫資料夾匯出（核心：aiterm_intake_core::qa_export）─────────
+// 本機走 `super::qa_export`（App data 的 qa-kb）；連 server 時操作 server 的匯出（管理員才能改）。
+use aiterm_intake_core::qa_export as qexp;
+
+#[tauri::command]
+pub async fn intake_qa_export_status(app: AppHandle, rs: State<'_, Arc<RemoteState>>) -> Result<qexp::ExportStatus, String> {
+    remote_or!(rs, api => api.qa_export_status());
+    Ok(qexp::status(&super::qa_export::host(&app)?).await)
+}
+
+#[tauri::command]
+pub async fn intake_qa_export_set_config(app: AppHandle, config: qexp::ExportConfig, rs: State<'_, Arc<RemoteState>>) -> Result<qexp::ExportConfig, String> {
+    remote_or!(rs, api => api.qa_export_set_config(&config));
+    qexp::save_config(&super::qa_export::host(&app)?, config).await.map_err(super::qa_export::err)
+}
+
+/// 立即匯出（等跑完才回）。
+#[tauri::command]
+pub async fn intake_qa_export_run(app: AppHandle, rs: State<'_, Arc<RemoteState>>) -> Result<qexp::ExportRun, String> {
+    remote_or!(rs, api => api.qa_export_run());
+    qexp::run(&super::qa_export::host(&app)?, super::qa_export::now()).await.map_err(super::qa_export::err)
+}
+
+/// 把這個專案自己的問答資料夾加進它的參考資料夾（`internal`＝僅內部那組）。
+#[tauri::command]
+pub async fn intake_qa_export_attach(app: AppHandle, project_id: String, internal: bool, rs: State<'_, Arc<RemoteState>>) -> Result<qexp::AttachResult, String> {
+    remote_or!(rs, api => api.qa_export_attach(&project_id, internal));
+    super::qa_export::attach(&app, &qexp::AttachRequest { project_id, internal }).await
+}
+
 // ───────── 連到 server（Client 模式）─────────
 
 #[tauri::command]

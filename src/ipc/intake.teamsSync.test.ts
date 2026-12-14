@@ -81,3 +81,21 @@ describe("intake LINE 匯出 ipc", () => {
     ]);
   });
 });
+
+describe("intake 服務台問答匯出 ipc", () => {
+  it("命令名稱與參數形狀對得上後端 intake_qa_export_*", async () => {
+    const { intakeQaExportStatus, intakeQaExportSetConfig, intakeQaExportRun, intakeQaExportAttach } = await import("./intake");
+    invoke.mockReset();
+    invoke.mockResolvedValue(undefined);
+    await intakeQaExportStatus();
+    await intakeQaExportSetConfig({ enabled: true, interval_minutes: 60, sources: ["email"] });
+    await intakeQaExportRun();
+    await intakeQaExportAttach("p1", true);
+    expect(invoke.mock.calls).toEqual([
+      ["intake_qa_export_status"],
+      ["intake_qa_export_set_config", { config: { enabled: true, interval_minutes: 60, sources: ["email"] } }],
+      ["intake_qa_export_run"],
+      ["intake_qa_export_attach", { projectId: "p1", internal: true }],
+    ]);
+  });
+});

@@ -43,6 +43,7 @@ pub mod routes_line;
 pub mod routes_teams;
 pub mod routes_teams_sync;
 pub mod routes_line_export;
+pub mod routes_qa_export;
 pub mod routes_board;
 pub mod routes_verify;
 pub mod routes_skills;

@@ -387,6 +387,39 @@ export const intakeTeamsForgetUnknown = (address: string, bot?: string) => invok
 /** Teams 應用程式安裝包（zip）。`icon`：自訂圖示（PNG 位元組），沒給用預設純色圖。 */
 export const intakeTeamsManifest = async (nameShort: string, nameFull: string, description: string, icon?: Uint8Array | null, bot?: string) =>
   new Uint8Array(await invoke<number[]>("intake_teams_manifest", { ...botArg(bot), nameShort, nameFull, description, icon: icon ? Array.from(icon) : null }));
+// ───────── 服務台問答 → 知識庫資料夾匯出（型別對應 aiterm_intake_core::qa_export）─────────
+export type IntakeQaSource = "email" | "telegram" | "web";
+export interface IntakeQaExportConfig {
+  enabled: boolean;
+  interval_minutes: number;
+  /** 要匯出的來源。 */
+  sources: IntakeQaSource[];
+}
+export interface IntakeQaSourceCount {
+  source: IntakeQaSource;
+  /** 符合匯出條件（已回覆結案、有回覆內容、屬於某專案）的題數。 */
+  eligible: number;
+  exported: number;
+}
+export interface IntakeQaExportRun {
+  last_run_at: number | null;
+  last_result: string | null;
+  last_error: string | null;
+  last_count: number;
+}
+export interface IntakeQaExportStatus {
+  config: IntakeQaExportConfig;
+  sources: IntakeQaSourceCount[];
+  root: string;
+  run: IntakeQaExportRun;
+}
+export const intakeQaExportStatus = () => invoke<IntakeQaExportStatus>("intake_qa_export_status");
+export const intakeQaExportSetConfig = (config: IntakeQaExportConfig) =>
+  invoke<IntakeQaExportConfig>("intake_qa_export_set_config", { config });
+export const intakeQaExportRun = () => invoke<IntakeQaExportRun>("intake_qa_export_run");
+export const intakeQaExportAttach = (projectId: string, internal: boolean) =>
+  invoke<{ path: string; added: boolean }>("intake_qa_export_attach", { projectId, internal });
+
 // ───────── LINE 群組 → 知識庫資料夾匯出（型別對應 aiterm_intake_core::line_export）─────────
 export interface IntakeLineExportConfig {
   enabled: boolean;
