@@ -332,6 +332,28 @@ impl Api {
         self.typed(reqwest::Method::POST, &format!("/v1/teams-sync/sources/{}/attach", enc(id)), Some(body)).await
     }
 
+    // ---- LINE 群組 → 知識庫資料夾的匯出（`/v1/line-export/*`）。成員可讀，其餘管理員專屬。
+
+    /// 設定、可勾選的群組、最近一次匯出結果。
+    pub async fn line_export_status(&self) -> Result<aiterm_intake_core::line_export::ExportStatus, ClientError> {
+        self.get("/v1/line-export/status").await
+    }
+
+    pub async fn line_export_set_config(&self, c: &aiterm_intake_core::line_export::ExportConfig) -> Result<aiterm_intake_core::line_export::ExportConfig, ClientError> {
+        self.typed(reqwest::Method::PUT, "/v1/line-export/config", Some(serde_json::to_value(c).unwrap_or_default())).await
+    }
+
+    /// 立即匯出（等跑完才回）。已有一次在跑時回 `Server(說明)`。
+    pub async fn line_export_run(&self) -> Result<aiterm_intake_core::line_export::ExportRun, ClientError> {
+        self.typed(reqwest::Method::POST, "/v1/line-export/run", None).await
+    }
+
+    /// 把輸出資料夾加進專案的參考資料夾（`internal`＝僅內部那組）。
+    pub async fn line_export_attach(&self, project_id: &str, internal: bool) -> Result<aiterm_intake_core::line_export::AttachResult, ClientError> {
+        let body = serde_json::to_value(aiterm_intake_core::line_export::AttachRequest { project_id: project_id.to_string(), internal }).unwrap_or_default();
+        self.typed(reqwest::Method::POST, "/v1/line-export/attach", Some(body)).await
+    }
+
     /// 確認 server 的協定版本與此版本相容。
     pub async fn check_version(&self) -> Result<Hello, ClientError> {
         let hello: Hello = self.get("/v1/hello").await?;

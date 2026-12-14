@@ -387,6 +387,38 @@ export const intakeTeamsForgetUnknown = (address: string, bot?: string) => invok
 /** Teams 應用程式安裝包（zip）。`icon`：自訂圖示（PNG 位元組），沒給用預設純色圖。 */
 export const intakeTeamsManifest = async (nameShort: string, nameFull: string, description: string, icon?: Uint8Array | null, bot?: string) =>
   new Uint8Array(await invoke<number[]>("intake_teams_manifest", { ...botArg(bot), nameShort, nameFull, description, icon: icon ? Array.from(icon) : null }));
+// ───────── LINE 群組 → 知識庫資料夾匯出（型別對應 aiterm_intake_core::line_export）─────────
+export interface IntakeLineExportConfig {
+  enabled: boolean;
+  interval_minutes: number;
+  /** 要匯出的群組（`line:<小寫編號>`）。 */
+  chats: string[];
+}
+export interface IntakeLineExportChat {
+  chat: string;
+  name: string;
+  messages: number;
+  selected: boolean;
+}
+export interface IntakeLineExportRun {
+  last_run_at: number | null;
+  last_result: string | null;
+  last_error: string | null;
+  last_count: number;
+}
+export interface IntakeLineExportStatus {
+  config: IntakeLineExportConfig;
+  chats: IntakeLineExportChat[];
+  root: string;
+  run: IntakeLineExportRun;
+}
+export const intakeLineExportStatus = () => invoke<IntakeLineExportStatus>("intake_line_export_status");
+export const intakeLineExportSetConfig = (config: IntakeLineExportConfig) =>
+  invoke<IntakeLineExportConfig>("intake_line_export_set_config", { config });
+export const intakeLineExportRun = () => invoke<IntakeLineExportRun>("intake_line_export_run");
+export const intakeLineExportAttach = (projectId: string, internal: boolean) =>
+  invoke<{ path: string; added: boolean }>("intake_line_export_attach", { projectId, internal });
+
 // ───────── Teams 頻道 → 知識庫定期同步（型別對應 aiterm_intake_core::teams_sync）─────────
 // 本機：refresh token 存系統鑰匙圈、輸出在 App data 的 teams-kb；連 server 時操作 server 的同步（管理員才能改）。
 

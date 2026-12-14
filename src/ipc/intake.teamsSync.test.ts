@@ -63,3 +63,21 @@ describe("intake Teams 同步 ipc", () => {
     ]);
   });
 });
+
+describe("intake LINE 匯出 ipc", () => {
+  it("命令名稱與參數形狀對得上後端 intake_line_export_*", async () => {
+    const { intakeLineExportStatus, intakeLineExportSetConfig, intakeLineExportRun, intakeLineExportAttach } = await import("./intake");
+    invoke.mockReset();
+    invoke.mockResolvedValue(undefined);
+    await intakeLineExportStatus();
+    await intakeLineExportSetConfig({ enabled: true, interval_minutes: 60, chats: ["line:c1"] });
+    await intakeLineExportRun();
+    await intakeLineExportAttach("p1", true);
+    expect(invoke.mock.calls).toEqual([
+      ["intake_line_export_status"],
+      ["intake_line_export_set_config", { config: { enabled: true, interval_minutes: 60, chats: ["line:c1"] } }],
+      ["intake_line_export_run"],
+      ["intake_line_export_attach", { projectId: "p1", internal: true }],
+    ]);
+  });
+});

@@ -86,6 +86,8 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) {
             let h2 = h.clone();
             tauri::async_runtime::spawn(async move {
                 tick_at(&h2, now()).await;
+                // LINE 群組匯出共用這個節奏（到點才真的跑）。
+                super::line_export::tick_at(&h2, now()).await;
             });
         }
     });

@@ -98,6 +98,7 @@ import { ServerMembersCard } from "./ServerMembersCard";
 import { TelegramDetect } from "./TelegramDetect";
 import { TeamsBotCard } from "./TeamsBotCard";
 import { TeamsSyncCard } from "./TeamsSyncCard";
+import { LineExportCard } from "./LineExportCard";
 import { displayAddress, validAddress } from "../../lib/intakeAddress";
 import { flowSteps } from "../../lib/intakeFlow";
 import "./index.css";
@@ -2213,6 +2214,7 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
         </>
       ))}
       {group(t.intake_grp_handling, handlingField("line", t.intake_sec_line))}
+      <LineExportCard canEdit={!readOnly} remote={remote.connected} onError={onError} />
           </>
         )}
         {chanTab === "teams" && (

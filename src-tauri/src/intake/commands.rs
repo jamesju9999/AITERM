@@ -929,6 +929,36 @@ pub async fn intake_teams_sync_attach(app: AppHandle, id: String, project_id: St
     super::teams_sync::attach(&app, &id, &tsync::AttachRequest { project_id, internal }).await
 }
 
+// ───────── LINE 群組 → 知識庫資料夾匯出（核心：aiterm_intake_core::line_export）─────────
+// 本機走 `super::line_export`（App data 的 line-kb）；連 server 時操作 server 的匯出（管理員才能改）。
+use aiterm_intake_core::line_export as lexp;
+
+#[tauri::command]
+pub async fn intake_line_export_status(app: AppHandle, rs: State<'_, Arc<RemoteState>>) -> Result<lexp::ExportStatus, String> {
+    remote_or!(rs, api => api.line_export_status());
+    Ok(lexp::status(&super::line_export::host(&app)?).await)
+}
+
+#[tauri::command]
+pub async fn intake_line_export_set_config(app: AppHandle, config: lexp::ExportConfig, rs: State<'_, Arc<RemoteState>>) -> Result<lexp::ExportConfig, String> {
+    remote_or!(rs, api => api.line_export_set_config(&config));
+    lexp::save_config(&super::line_export::host(&app)?, config).await.map_err(super::line_export::err)
+}
+
+/// 立即匯出（等跑完才回）。
+#[tauri::command]
+pub async fn intake_line_export_run(app: AppHandle, rs: State<'_, Arc<RemoteState>>) -> Result<lexp::ExportRun, String> {
+    remote_or!(rs, api => api.line_export_run());
+    lexp::run(&super::line_export::host(&app)?, super::line_export::now()).await.map_err(super::line_export::err)
+}
+
+/// 把輸出資料夾加進專案的參考資料夾（`internal`＝僅內部那組）。
+#[tauri::command]
+pub async fn intake_line_export_attach(app: AppHandle, project_id: String, internal: bool, rs: State<'_, Arc<RemoteState>>) -> Result<lexp::AttachResult, String> {
+    remote_or!(rs, api => api.line_export_attach(&project_id, internal));
+    super::line_export::attach(&app, &lexp::AttachRequest { project_id, internal }).await
+}
+
 // ───────── 連到 server（Client 模式）─────────
 
 #[tauri::command]
