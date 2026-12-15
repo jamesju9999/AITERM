@@ -329,7 +329,7 @@ async fn sender_allowed(pool: &SqlitePool, cands: &[Candidate], bot: &str, key: 
 /// 白名單內的寄件者：下載訊息附的圖片與檔案，並把結果寫進題目文字（成功幾個、失敗幾個）。
 /// 沒有附件、或寄件者不在白名單時原樣回傳，什麼都不下載。
 async fn fetch_attachments(st: &TeamsState, cands: &[Candidate], mut m: TeamsInbound) -> (TeamsInbound, Vec<crate::attach::Raw>) {
-    if m.attachments.is_empty() {
+    if m.attachments.is_empty() && m.channel_msg.is_none() {
         return (m, Vec::new());
     }
     if !sender_allowed(&st.pool, cands, &m.bot, &m.address()).await.unwrap_or(false) {
@@ -353,6 +353,24 @@ async fn fetch_attachments(st: &TeamsState, cands: &[Candidate], mut m: TeamsInb
                 failed += 1;
             }
         }
+    }
+    if let Some(cm) = m.channel_msg.clone() {
+        match api.channel_files(&cm).await {
+            Ok(cf) => {
+                for (i, (name, bytes)) in cf.files.into_iter().enumerate() {
+                    let name = if name.is_empty() { format!("teams-{}-file{}", m.activity_id, i + 1) } else { name };
+                    files.push(crate::attach::Raw { name, bytes });
+                }
+                failed += cf.failed;
+            }
+            Err(e) => {
+                log::warn!("Teams 頻道檔案讀取失敗：{e}");
+                failed += 1;
+            }
+        }
+    }
+    if files.is_empty() && failed == 0 {
+        return (m, files); // 只有訊號、實際沒有可下載的檔案：不加說明
     }
     let note = match (files.len(), failed) {
         (n, 0) => format!("（附 {n} 個圖片／檔案，請看附件）"),
@@ -460,6 +478,7 @@ mod tests {
             },
             attachments: vec![],
             bot: String::new(),
+            channel_msg: None,
         }
     }
     async fn go(p: &SqlitePool, cands: &[Candidate], m: &TeamsInbound) -> Ingested {
@@ -1095,12 +1114,67 @@ mod reply_tests {
             conv: conv(),
             attachments: vec![TeamsAttachment { name: "a.png".into(), url: "https://x/a.png".into(), auth: AttachAuth::BotToken, is_image: true }],
             bot: "b2".into(),
+            channel_msg: None,
         };
         let cands = vec![Candidate { id: "p2".into(), name: "乙".into(), cfg: Config { teams_enabled: true, teams_bot: "b2".into(), ..Config::default() } }];
         let (_m, files) = fetch_attachments(&st, &cands, m).await;
         assert_eq!(asked.lock().clone(), vec!["b2".to_string()], "用收到這則訊息的 Bot 的憑證下載");
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].bytes, b"bytes-of-b2");
+    }
+
+    #[tokio::test]
+    async fn channel_files_are_merged_into_the_attachments_and_the_note_counts_failures() {
+        use crate::teams_api::ChannelFiles;
+        use crate::teams_auth::StaticKeys;
+        use crate::teams_source::{ChannelMsg, TeamsInbound, TeamsKind};
+        struct Cf(Option<ChannelFiles>);
+        #[async_trait::async_trait]
+        impl TeamsApi for Cf {
+            async fn send_reply(&self, _c: &ConvRef, _t: &str) -> Result<(), TeamsSendError> {
+                Ok(())
+            }
+            async fn test_credentials(&self) -> Result<(), TeamsSendError> {
+                Ok(())
+            }
+            async fn channel_files(&self, _m: &ChannelMsg) -> Result<ChannelFiles, TeamsSendError> {
+                match &self.0 {
+                    Some(f) => Ok(ChannelFiles { files: f.files.clone(), failed: f.failed }),
+                    None => Err(TeamsSendError::Http { status: 403, detail: "x".into() }),
+                }
+            }
+        }
+        for (api_files, want_files, want_note) in [
+            (Some(ChannelFiles { files: vec![("Log.txt".into(), b"abc".to_vec())], failed: 1 }), 1usize, "（附 1 個圖片／檔案，另有 1 個下載失敗）"),
+            (None, 0, "（有 1 個圖片／檔案，但下載失敗，沒有附件）"),
+        ] {
+            let p = pool_with_draft(false).await;
+            config::save(&p, "p1", &Config { teams_enabled: true, ..Config::default() }).await.unwrap();
+            store::upsert_sender(&p, "p1", &crate::rules::Sender { address: "teams:aad-1".into(), level: Level::Internal, skip_auth: false }).await.unwrap();
+            let api: Arc<dyn TeamsApi> = Arc::new(Cf(api_files));
+            let st = TeamsState {
+                pool: p,
+                attach_root: std::env::temp_dir().join("aiterm-teams-test"),
+                keys: Arc::new(StaticKeys(vec![])),
+                stats: Arc::new(TeamsStats::default()),
+                clock: Arc::new(|| 0),
+                candidates: Box::new(|| Box::pin(async { Vec::new() })),
+                on_change: Box::new(|| {}),
+                api: Box::new(move |_bot| {
+                    let a = api.clone();
+                    Box::pin(async move { a })
+                }),
+            };
+            let m = TeamsInbound {
+                activity_id: "m9".into(), kind: TeamsKind::Channel, sender_aad: "aad-1".into(), sender_name: "T".into(), text: "請看 Log".into(), tenant: "t".into(),
+                conv: conv(), attachments: vec![], bot: String::new(),
+                channel_msg: Some(ChannelMsg { group_id: "g".into(), channel_id: "c".into(), root_id: "m9".into(), reply_id: None }),
+            };
+            let cands = vec![Candidate { id: "p1".into(), name: "甲".into(), cfg: Config { teams_enabled: true, ..Config::default() } }];
+            let (m2, files) = fetch_attachments(&st, &cands, m).await;
+            assert_eq!(files.len(), want_files);
+            assert!(m2.text.ends_with(want_note), "{}", m2.text);
+        }
     }
 
     fn bot(id: &str, enabled: bool, app_id: &str) -> crate::teams_bots::TeamsBot {

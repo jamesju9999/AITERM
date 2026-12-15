@@ -46,6 +46,22 @@ pub struct TeamsInbound {
     /// 這則訊息是哪個 Bot 收到的（`teams_bots` 的 id）；空字串視為 default。由入站流程依 audience 設定。
     #[serde(default)]
     pub bot: String,
+    /// 頻道訊息附了檔案：Bot 收到的 activity 不含檔案本身（檔案存在 SharePoint），要靠這組位置用 Graph 讀訊息再下載。
+    #[serde(default)]
+    pub channel_msg: Option<ChannelMsg>,
+}
+
+/// 用 Microsoft Graph 找回一則頻道訊息所需的位置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelMsg {
+    /// Team 的 Entra 群組 id（`channelData.team.aadGroupId`，GUID；不是 `19:…@thread.tacv2`）。
+    pub group_id: String,
+    /// `channelData.channel.id`。
+    pub channel_id: String,
+    /// 討論串根訊息 id。
+    pub root_id: String,
+    /// 這則是回覆時的回覆 id；根貼文為 `None`。
+    pub reply_id: Option<String>,
 }
 
 /// 附件怎麼下載：`downloadUrl` 本身已含授權（私訊上傳的檔案）；其餘的圖片要帶 Bot 的 token。
@@ -67,7 +83,7 @@ pub struct TeamsAttachment {
 /// 從 `attachments` 挑出能下載的圖片與檔案：
 /// - `application/vnd.microsoft.teams.file.download.info`：`content.downloadUrl` 是預先授權的短效連結（私訊上傳檔案）；
 /// - `image/*` 且有 `contentUrl`：貼上的圖片，要帶 Bot 的 token 下載。
-/// 其他（text/html 本文、mention 卡片、頻道裡的 SharePoint 連結）一律略過。
+/// 其他（text/html 本文、mention 卡片、頻道裡的 SharePoint 連結）一律略過；頻道檔案另由 [`channel_msg_of`] 判斷、走 Graph。
 fn parse_attachments(v: &Value) -> Vec<TeamsAttachment> {
     let mut out = Vec::new();
     for a in v.get("attachments").and_then(Value::as_array).into_iter().flatten() {
@@ -85,6 +101,31 @@ fn parse_attachments(v: &Value) -> Vec<TeamsAttachment> {
         }
     }
     out
+}
+
+/// 頻道訊息是不是附了檔案：附件有 `reference`（SharePoint 連結），或 text/html 本文裡有 `<attachment` 標籤。
+/// 官方文件沒有保證頻道 activity 會帶哪一種，所以兩種訊號都認；有訊號才多打一次 Graph。
+fn has_file_hint(v: &Value) -> bool {
+    v.get("attachments").and_then(Value::as_array).into_iter().flatten().any(|a| {
+        let ct = a.get("contentType").and_then(Value::as_str).unwrap_or_default();
+        ct == "reference" || (ct == "text/html" && a.get("content").and_then(Value::as_str).is_some_and(|c| c.contains("<attachment")))
+    })
+}
+
+/// 頻道且有檔案訊號、且拿得到 Team 的 Entra 群組 id 時，回傳 Graph 定位。
+fn channel_msg_of(v: &Value, activity_id: &str, conversation_id: &str, channel_id: Option<&str>) -> Option<ChannelMsg> {
+    let group = v.pointer("/channelData/team/aadGroupId").and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty())?;
+    let channel = channel_id?;
+    if !has_file_hint(v) {
+        return None;
+    }
+    let root = conversation_id.split(";messageid=").nth(1).map(|r| r.split(';').next().unwrap_or(r).trim()).filter(|r| !r.is_empty());
+    let (root_id, reply_id) = match root {
+        Some(r) if r != activity_id => (r.to_string(), Some(activity_id.to_string())),
+        Some(r) => (r.to_string(), None),
+        None => (activity_id.to_string(), None),
+    };
+    Some(ChannelMsg { group_id: group.to_string(), channel_id: channel.to_string(), root_id, reply_id })
 }
 
 impl TeamsInbound {
@@ -155,8 +196,9 @@ pub fn parse_activity(v: &Value, bot_app_id: &str) -> Result<TeamsInbound, Skip>
     let raw = v.get("text").and_then(Value::as_str).unwrap_or_default();
     let text = decode_entities(&remove_own_mentions(v, raw, bot_app_id)).trim().to_string();
     let attachments = parse_attachments(v);
+    let channel_msg = if kind == TeamsKind::Channel { channel_msg_of(v, &activity_id, &conversation_id, channel_id.as_deref()) } else { None };
     // 只有圖片／檔案、沒有文字的訊息也要收（內文由呼叫端補一句說明）。
-    if text.is_empty() && attachments.is_empty() {
+    if text.is_empty() && attachments.is_empty() && channel_msg.is_none() {
         return Err(Skip::EmptyText);
     }
     let reply_chain_id = if kind == TeamsKind::Channel { s("/channelData/replyChain/id") } else { None };
@@ -170,6 +212,7 @@ pub fn parse_activity(v: &Value, bot_app_id: &str) -> Result<TeamsInbound, Skip>
         conv: ConvRef { service_url, conversation_id, channel_id, reply_chain_id, activity_id, tenant },
         attachments,
         bot: String::new(),
+        channel_msg,
     })
 }
 
@@ -389,6 +432,46 @@ mod tests {
         let got = parse_activity(&v, APP).unwrap();
         assert_eq!(got.sender_aad, "29:1I9Is_Sx0O-Iy2rQ7Xz1lcaPKlO9eqmBRTBuW6XzkFtcjqx");
         assert_eq!(got.address(), "teams:29:1i9is_sx0o-iy2rq7xz1lcapklo9eqmbrtbuw6xzkftcjqx");
+    }
+
+    #[test]
+    fn a_channel_post_with_a_file_hint_gets_a_graph_locator() {
+        // 根貼文：本文 html 有 <attachment> 標籤（官方沒保證頻道 activity 帶哪種訊號，兩種都認）。
+        let mut v = channel_at_bot();
+        v["channelData"]["team"]["aadGroupId"] = json!("11111111-2222-3333-4444-555555555555");
+        v["attachments"] = json!([{ "contentType": "text/html", "content": "<p>log</p><attachment id=\"abc\"></attachment>" }]);
+        let m = parse_activity(&v, APP).unwrap().channel_msg.unwrap();
+        assert_eq!(m.group_id, "11111111-2222-3333-4444-555555555555");
+        assert_eq!(m.channel_id, "19:abc@thread.skype");
+        assert_eq!((m.root_id.as_str(), m.reply_id), ("1481567603816", None), "activity id 等於 messageid 就是根貼文");
+        // 回覆：conversation id 的 messageid 是根，activity id 是這則回覆。
+        let mut r = v.clone();
+        r["id"] = json!("1481567699999");
+        r["attachments"] = json!([{ "contentType": "reference", "contentUrl": "https://c.sharepoint.com/x.txt", "name": "x.txt" }]);
+        let m = parse_activity(&r, APP).unwrap().channel_msg.unwrap();
+        assert_eq!((m.root_id.as_str(), m.reply_id.as_deref()), ("1481567603816", Some("1481567699999")));
+    }
+
+    #[test]
+    fn no_graph_locator_without_a_hint_a_group_id_or_a_channel() {
+        let mut v = channel_at_bot();
+        v["channelData"]["team"]["aadGroupId"] = json!("g");
+        assert!(parse_activity(&v, APP).unwrap().channel_msg.is_none(), "沒有檔案訊號不多打 Graph");
+        let mut v = channel_at_bot();
+        v["attachments"] = json!([{ "contentType": "reference", "contentUrl": "https://c.sharepoint.com/x" }]);
+        assert!(parse_activity(&v, APP).unwrap().channel_msg.is_none(), "沒有 aadGroupId 就無法呼叫 Graph");
+        let mut v = personal();
+        v["attachments"] = json!([{ "contentType": "text/html", "content": "<attachment id=\"1\">" }]);
+        assert!(parse_activity(&v, APP).unwrap().channel_msg.is_none(), "私訊走原本的 file.download.info");
+    }
+
+    #[test]
+    fn a_file_only_channel_post_is_not_dropped_as_empty() {
+        let mut v = channel_at_bot();
+        v["text"] = json!("<at>Help Bot</at>");
+        v["channelData"]["team"]["aadGroupId"] = json!("g");
+        v["attachments"] = json!([{ "contentType": "reference", "contentUrl": "https://c.sharepoint.com/x" }]);
+        assert!(parse_activity(&v, APP).is_ok());
     }
 
     #[test]

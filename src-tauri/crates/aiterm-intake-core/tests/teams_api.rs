@@ -241,3 +241,58 @@ async fn no_error_message_contains_the_secret_or_the_token() {
     assert!(matches!(e, TeamsSendError::Http { status: 400, .. }));
     assert!(!msg.contains(SECRET) && !msg.contains(TOKEN), "{msg}");
 }
+
+#[tokio::test]
+async fn channel_files_are_read_through_graph_with_a_separate_token_and_downloaded_via_the_share_id() {
+    use aiterm_intake_core::teams_source::ChannelMsg;
+    let f = fx().await;
+    // Graph token：scope 不同，必須是獨立的一次取得。
+    Mock::given(method("POST"))
+        .and(path("/tid-1/oauth2/v2.0/token"))
+        .and(body_string_contains("scope=https%3A%2F%2Fgraph.microsoft.com%2F.default"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"expires_in":3600,"access_token":"GRAPH-TOKEN"})))
+        .expect(1)
+        .mount(&f.s)
+        .await;
+    let file_url = "https://contoso.sharepoint.com/sites/t/Shared%20Documents/Log_1.txt";
+    Mock::given(method("GET"))
+        .and(path("/v1.0/teams/grp-1/channels/19%3Ac%40thread.tacv2/messages/100"))
+        .and(header("authorization", "Bearer GRAPH-TOKEN"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"attachments":[
+            {"contentType":"reference","contentUrl":file_url,"name":"Log_1.txt"},
+            {"contentType":"reference","contentUrl":"http://127.0.0.1/evil","name":"evil.txt"},
+            {"contentType":"messageReference","name":"引用"}
+        ]})))
+        .expect(1)
+        .mount(&f.s)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v1.0/shares/{}/driveItem/content", aiterm_intake_core::teams_api::share_id(file_url))))
+        .and(header("authorization", "Bearer GRAPH-TOKEN"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"log body".to_vec()))
+        .expect(1)
+        .mount(&f.s)
+        .await;
+    let api = f.api.with_graph_base(&f.s.uri());
+    let m = ChannelMsg { group_id: "grp-1".into(), channel_id: "19:c@thread.tacv2".into(), root_id: "100".into(), reply_id: None };
+    let got = api.channel_files(&m).await.unwrap();
+    assert_eq!(got.files, vec![("Log_1.txt".to_string(), b"log body".to_vec())], "只下載 SharePoint 的 reference；http／IP 與其他類型略過");
+    assert_eq!(got.failed, 0);
+}
+
+#[tokio::test]
+async fn a_reply_is_read_from_the_replies_endpoint_and_graph_errors_name_the_missing_permission() {
+    use aiterm_intake_core::teams_source::ChannelMsg;
+    let f = fx().await;
+    Mock::given(method("POST")).and(path("/tid-1/oauth2/v2.0/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"expires_in":3600,"access_token":"GRAPH-TOKEN"})))
+        .mount(&f.s).await;
+    Mock::given(method("GET")).and(path("/v1.0/teams/g/channels/c/messages/100/replies/200"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({"error":{"code":"Forbidden","message":"nope"}})))
+        .expect(1).mount(&f.s).await;
+    let api = f.api.with_graph_base(&f.s.uri());
+    let m = ChannelMsg { group_id: "g".into(), channel_id: "c".into(), root_id: "100".into(), reply_id: Some("200".into()) };
+    let e = api.channel_files(&m).await.unwrap_err().to_string();
+    assert!(e.contains("403") && e.contains("ChannelMessage.Read.All"), "{e}");
+    assert!(!e.contains("GRAPH-TOKEN") && !e.contains(SECRET));
+}

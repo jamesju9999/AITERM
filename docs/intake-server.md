@@ -268,6 +268,18 @@ Server 可以自己用 Claude Code 處理題目（不必等成員領取）。結
 2. 啟用 LINE、設定埠（預設 8321）後，server 在 `--channel-bind`（預設 127.0.0.1）的該埠接 `/line/webhook`。LINE 要求 webhook 是公開的 HTTPS，請用反向代理（Caddy、nginx）或 Tunnel（ngrok、Cloudflare Tunnel）把公開網址轉到這個埠；若代理在另一台機器，用 `--channel-bind 0.0.0.0` 並自行限制來源。
 3. 把 LINE 的 webhook URL 設為 `https://<公開網址>/line/webhook`，並打開「Use webhook」。
 
+### Teams 頻道貼文的檔案
+
+私訊上傳的檔案與貼上的圖片，Bot 直接收得到。**頻道貼文上傳的檔案**存在 SharePoint，Bot 收到的 activity 不含檔案，要用 Microsoft Graph 讀取：
+
+1. 在 Azure 入口網站，該 Bot 的 Entra 應用程式 →「API 權限」→ 新增 Microsoft Graph 的**應用程式權限**：`ChannelMessage.Read.All` 與 `Files.Read.All`。
+2. 按「代表組織授與管理員同意」（需要全域管理員）。
+3. 不必重新安裝 Teams App，也不必改 manifest。
+
+沒授權時，檔案下載會失敗，題目文字會註明「有 N 個圖片／檔案，但下載失敗」，其他內容照常收進來。限制同其他附件：單檔 20 MB、每題 10 個檔、總共 60 MB。只有白名單內的寄件者才會下載。
+
+> 這條路徑的 Graph 呼叫已有單元測試，但**尚未用真實的 Teams 租戶驗證**（頻道 activity 實際帶哪種檔案訊號、Graph 權限是否足夠，都待實機確認）。
+
 ## 五、AI（用於題目分類與群組「是不是新問題」）
 
 ```bash

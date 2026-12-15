@@ -12,6 +12,8 @@ use std::time::Duration;
 pub const TEAMS_SECRET_ID: &str = "teams_bot_secret";
 pub const LOGIN_BASE: &str = "https://login.microsoftonline.com";
 pub const BOT_SCOPE: &str = "https://api.botframework.com/.default";
+pub const GRAPH_SCOPE: &str = "https://graph.microsoft.com/.default";
+pub const GRAPH_BASE: &str = "https://graph.microsoft.com";
 /// 單則上限 100 KB（官方建議 ≤80 KB）；我們以 UTF-8 位元組 60 KB 切段。
 pub const MAX_MESSAGE_BYTES: usize = 60_000;
 /// 最多重試幾次（429／412／5xx）。
@@ -71,6 +73,33 @@ pub trait TeamsApi: Send + Sync {
     async fn download(&self, _a: &crate::teams_source::TeamsAttachment, _service_url: &str) -> Result<Vec<u8>, TeamsSendError> {
         Err(TeamsSendError::NotConfigured)
     }
+    /// 頻道訊息附的檔案（存在 SharePoint）：用 Graph 讀訊息、再下載每個檔案。
+    /// 需要 Bot 的 Entra 應用程式有 Graph 應用程式權限 `ChannelMessage.Read.All` 與 `Files.Read.All`（管理員同意）。
+    /// 預設不支援。
+    async fn channel_files(&self, _m: &crate::teams_source::ChannelMsg) -> Result<ChannelFiles, TeamsSendError> {
+        Err(TeamsSendError::NotConfigured)
+    }
+}
+
+/// 頻道訊息檔案的下載結果。
+#[derive(Debug, Default)]
+pub struct ChannelFiles {
+    pub files: Vec<(String, Vec<u8>)>,
+    pub failed: usize,
+}
+
+/// Graph「分享連結」的編碼：`u!` ＋ base64url（無補位）的原始網址。
+pub fn share_id(url: &str) -> String {
+    use base64::Engine;
+    format!("u!{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(url.as_bytes()))
+}
+
+/// 檔案連結只接受 https、非 IP、非 localhost（實際下載由 Graph 代為取得，這裡只擋明顯不對的值）。
+fn graph_file_url_ok(url: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(url) else { return false };
+    let Some(host) = u.host_str() else { return false };
+    let literal_ip = host.parse::<std::net::IpAddr>().is_ok() || host.starts_with('[');
+    u.scheme() == "https" && !literal_ip && !host.eq_ignore_ascii_case("localhost")
 }
 
 /// 下載網址的安全檢查。Bot 的 token 只能送給 Bot Framework 自己的主機（與入站 `serviceUrl` 同主機、同協定）；
@@ -169,6 +198,10 @@ pub struct HttpTeamsApi {
     sleeper: Arc<dyn Sleeper>,
     /// (access token, 過期時間 Unix 秒)
     token: tokio::sync::Mutex<Option<(String, i64)>>,
+    /// Graph 用的 token（另一個 scope，要分開快取）。
+    graph_token: tokio::sync::Mutex<Option<(String, i64)>>,
+    /// Graph 端點（預設 [`GRAPH_BASE`]；測試指向 wiremock）。
+    graph_base: String,
     /// 只給測試：預先授權的下載連結允許 http／本機位址（假伺服器沒有 https）。
     allow_insecure_downloads: bool,
 }
@@ -190,12 +223,18 @@ impl HttpTeamsApi {
             clock: system_clock(),
             sleeper: Arc::new(TokioSleeper),
             token: tokio::sync::Mutex::new(None),
+            graph_token: tokio::sync::Mutex::new(None),
+            graph_base: GRAPH_BASE.to_string(),
             allow_insecure_downloads: false,
         }
     }
     #[doc(hidden)]
     pub fn with_insecure_downloads_for_test(mut self) -> Self {
         self.allow_insecure_downloads = true;
+        self
+    }
+    pub fn with_graph_base(mut self, base: &str) -> Self {
+        self.graph_base = base.trim_end_matches('/').to_string();
         self
     }
     pub fn with_login_base(mut self, base: &str) -> Self {
@@ -246,8 +285,16 @@ enum Outcome {
 
 impl HttpTeamsApi {
     async fn token(&self, force: bool) -> Result<String, TeamsSendError> {
+        self.scoped_token(&self.token, BOT_SCOPE, force).await
+    }
+
+    async fn graph_token(&self, force: bool) -> Result<String, TeamsSendError> {
+        self.scoped_token(&self.graph_token, GRAPH_SCOPE, force).await
+    }
+
+    async fn scoped_token(&self, slot: &tokio::sync::Mutex<Option<(String, i64)>>, scope: &str, force: bool) -> Result<String, TeamsSendError> {
         let now = (self.clock)();
-        let mut cache = self.token.lock().await;
+        let mut cache = slot.lock().await;
         if !force {
             if let Some((t, exp)) = cache.as_ref() {
                 if now < exp - TOKEN_EARLY_SECS {
@@ -259,7 +306,7 @@ impl HttpTeamsApi {
             "grant_type=client_credentials&client_id={}&client_secret={}&scope={}",
             enc(&self.app_id),
             enc(&self.secret),
-            enc(BOT_SCOPE)
+            enc(scope)
         );
         let url = format!("{}/{}/oauth2/v2.0/token", self.login_base, enc(&self.tenant_id));
         let res = self
@@ -402,6 +449,50 @@ impl TeamsApi for HttpTeamsApi {
 
     async fn test_credentials(&self) -> Result<(), TeamsSendError> {
         self.token(true).await.map(|_| ())
+    }
+
+    async fn channel_files(&self, m: &crate::teams_source::ChannelMsg) -> Result<ChannelFiles, TeamsSendError> {
+        let base = format!("{}/v1.0/teams/{}/channels/{}/messages/{}", self.graph_base, enc(&m.group_id), enc(&m.channel_id), enc(&m.root_id));
+        let url = match &m.reply_id {
+            Some(r) => format!("{base}/replies/{}", enc(r)),
+            None => base,
+        };
+        let token = self.graph_token(false).await?;
+        let res = self
+            .client
+            .get(&url)
+            .bearer_auth(&token)
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .map_err(|e| TeamsSendError::Network(format!("讀頻道訊息連線失敗：{}", e.without_url())))?;
+        let status = res.status().as_u16();
+        let text = res.text().await.unwrap_or_default();
+        if !(200..300).contains(&status) {
+            return Err(TeamsSendError::Http { status, detail: format!("讀頻道訊息失敗（需要 ChannelMessage.Read.All 並經管理員同意）：{}", detail_of(&text)) });
+        }
+        let v: Value = serde_json::from_str(&text).map_err(|_| TeamsSendError::Http { status, detail: "頻道訊息回應不是 JSON".into() })?;
+        let mut out = ChannelFiles::default();
+        for a in v.get("attachments").and_then(Value::as_array).into_iter().flatten() {
+            if a.get("contentType").and_then(Value::as_str) != Some("reference") {
+                continue;
+            }
+            let Some(file_url) = a.get("contentUrl").and_then(Value::as_str).filter(|u| graph_file_url_ok(u)) else { continue };
+            if out.files.len() + out.failed >= crate::attach::MAX_FILES {
+                break;
+            }
+            let name = a.get("name").and_then(Value::as_str).unwrap_or_default().trim().to_string();
+            let dl = format!("{}/v1.0/shares/{}/driveItem/content", self.graph_base, share_id(file_url));
+            let gtoken = self.graph_token(false).await?;
+            match fetch_bytes(&self.client, &dl, Some(&gtoken)).await {
+                Ok(bytes) => out.files.push((name, bytes)),
+                Err(e) => {
+                    log::warn!("Teams 頻道檔案下載失敗：{e}");
+                    out.failed += 1;
+                }
+            }
+        }
+        Ok(out)
     }
 
     async fn download(&self, a: &crate::teams_source::TeamsAttachment, service_url: &str) -> Result<Vec<u8>, TeamsSendError> {
