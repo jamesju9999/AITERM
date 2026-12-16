@@ -21,6 +21,7 @@ import {
   intakeLineChannelSetEnabled,
   intakeLineClearCredentials,
   intakeLineTestCredentials,
+  intakeLineImageTest,
   intakeLineForgetUnknown,
   intakeHeldCounts,
   intakeLineUnknown,
@@ -692,7 +693,7 @@ function Detail({ item, run, projects, remote, outbox }: { item: IntakeItem; run
           )}
         </section>
       )}
-      {hasReply && item.source === "teams" && <ReplyFiles itemId={item.id} editable={item.status === "draft" && !sending} refreshKey={`${item.status}:${item.updated_at}`} onBusy={setFilesBusy} />}
+      {hasReply && (item.source === "teams" || item.source === "line") && <ReplyFiles itemId={item.id} source={item.source} editable={item.status === "draft" && !sending} refreshKey={`${item.status}:${item.updated_at}`} onBusy={setFilesBusy} />}
 
       {hasActions && (
       <footer className="intake__footer">
@@ -1305,6 +1306,8 @@ function LineChannelCard({ ch, onChanged, onError, reveal }: { ch: IntakeLineCha
   const [copied, setCopied] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [testing, setTesting] = useState(false);
+  const [imgResult, setImgResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [imgTesting, setImgTesting] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (reveal) rootRef.current?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
@@ -1412,6 +1415,20 @@ function LineChannelCard({ ch, onChanged, onError, reveal }: { ch: IntakeLineCha
             </p>
             <p className="intake__meta intake__hint">{t.intake_line_channel_path_note}</p>
             <p className="intake__meta intake__hint">{t.intake_line_channel_step2_extra}</p>
+            <p className="intake__meta intake__hint">{t.intake_line_image_test_hint}</p>
+            <div className="intake__field intake__field--inline">
+              <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" disabled={imgTesting}
+                onClick={() => {
+                  setImgResult(null);
+                  setImgTesting(true);
+                  intakeLineImageTest(channelArg).then(setImgResult).catch((e) => setImgResult({ ok: false, message: errText(e) })).finally(() => setImgTesting(false));
+                }}>
+                {imgTesting ? t.intake_line_testing : t.intake_line_image_test}
+              </button>
+            </div>
+            {imgResult && (imgResult.ok
+              ? <div role="status" className="intake__test-result intake__test-result--ok"><span aria-hidden="true">✓</span><span>{imgResult.message}</span></div>
+              : <div role="alert" className="intake__test-result intake__test-result--fail"><span aria-hidden="true">✕</span><span>{imgResult.message}</span></div>)}
           </div>
         </li>
         <li className="intake__lc-step">

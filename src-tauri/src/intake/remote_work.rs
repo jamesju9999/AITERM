@@ -64,9 +64,9 @@ async fn build_prompt(api: &Api, rs: &RemoteState, pool: Option<&sqlx::SqlitePoo
     };
     let history = remote::get_history(api, &item.id).await;
     // 舊版 server 收不了附件：不告訴 Claude Code 可以附檔，免得標記混進回覆。
-    let files = if reply_attach::supports(&item.source) && remote::reply_files(api, &item.id).await.is_ok_and(|v| v.supported) {
+    let files = if reply_attach::can_attach(item, &refs) && remote::reply_files(api, &item.id).await.is_ok_and(|v| v.supported) {
         rs.set_attach_plan(&item.id, remote::AttachPlan { item: item.clone(), refs: refs.clone() });
-        reply_attach::begin(item, cwd)
+        reply_attach::begin(item, cwd, &refs)
     } else {
         String::new()
     };

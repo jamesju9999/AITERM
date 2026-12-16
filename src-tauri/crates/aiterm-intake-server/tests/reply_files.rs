@@ -65,7 +65,7 @@ async fn other_channels_other_states_and_personal_files_are_refused() {
     let pid = srv.project("甲").await;
     let m = srv.paired("小明", Role::Member).await;
     let body = json!({"name":"a.csv","data_b64":b64(b"a")});
-    add(&srv, &pid, "line", "line", store::DRAFT).await;
+    add(&srv, &pid, "line", "email", store::DRAFT).await;
     assert!(post(&m, "line", body.clone()).await.unwrap_err().contains("這個管道"));
     assert!(!view(&m, "line").await.supported);
     add(&srv, &pid, "done", "teams", store::DONE).await;
@@ -125,4 +125,19 @@ async fn a_client_that_hangs_up_does_not_leave_the_send_half_done() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert_eq!(status, store::DONE);
+}
+
+#[tokio::test]
+async fn a_line_draft_takes_up_to_four_pictures_and_nothing_else() {
+    let srv = TestServer::start().await;
+    let pid = srv.project("甲").await;
+    let m = srv.paired("小明", Role::Member).await;
+    add(&srv, &pid, "l", "line", store::DRAFT).await;
+    let v = view(&m, "l").await;
+    assert!(v.supported && v.images_only && !v.personal && v.max_files == 4);
+    assert!(post(&m, "l", json!({"name":"a.pdf","data_b64":b64(b"%PDF")})).await.unwrap_err().contains("LINE 回覆只能附圖片"));
+    for i in 0..4 {
+        post(&m, "l", json!({"name":format!("{i}.png"),"data_b64":b64(PNG)})).await.unwrap();
+    }
+    assert!(post(&m, "l", json!({"name":"5.png","data_b64":b64(PNG)})).await.unwrap_err().contains("最多附 4"));
 }

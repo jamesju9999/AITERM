@@ -181,6 +181,7 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     crate::teams_store::init(pool).await?;
     crate::held::init(pool).await?;
     crate::reply_files::init(pool).await?;
+    crate::line_public::init(pool).await?;
     Ok(())
 }
 
@@ -371,6 +372,7 @@ pub async fn delete_item(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Erro
     sqlx::query("DELETE FROM intake_attachments WHERE item_id = ?").bind(id).execute(pool).await?;
     crate::teams_store::delete_conv(pool, id).await?;
     crate::reply_files::delete_item(pool, id).await?;
+    crate::line_public::revoke_item(pool, id).await?;
     Ok(true)
 }
 

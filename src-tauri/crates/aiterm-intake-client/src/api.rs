@@ -131,6 +131,12 @@ impl Api {
         Ok((v["ok"].as_bool().unwrap_or(false), v["message"].as_str().unwrap_or_default().to_string()))
     }
 
+    /// 測試圖片回覆的公開網址（不發訊息）。
+    pub async fn line_image_test(&self, id: &str) -> Result<(bool, String), ClientError> {
+        let v = self.request_within(Duration::from_secs(60), reqwest::Method::POST, &format!("/v1/line/channels/{id}/image-test"), None).await?;
+        Ok((v["ok"].as_bool().unwrap_or(false), v["message"].as_str().unwrap_or_default().to_string()))
+    }
+
     /// Teams 機器人的狀態（不含 client secret）。
     pub async fn teams_status(&self) -> Result<aiterm_intake_core::teams_server::TeamsStatus, ClientError> {
         self.get("/v1/teams/status").await

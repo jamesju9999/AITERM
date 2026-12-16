@@ -47,6 +47,11 @@ pub struct LineState {
     pub on_change: Box<dyn Fn() + Send + Sync>,
 }
 
+/// 回覆圖片（每台看訊息的裝置直接來抓，沒有簽章可驗；靠長亂數代碼與期限）。
+async fn public_file(State(st): State<Arc<LineState>>, Path((token, kind)): Path<(String, String)>) -> axum::response::Response {
+    crate::line_public::serve(&st.pool, &st.attach_root, &token, &kind).await
+}
+
 async fn webhook_default(State(st): State<Arc<LineState>>, headers: HeaderMap, body: Bytes) -> StatusCode {
     webhook(DEFAULT_CHANNEL, st, headers, body).await
 }
@@ -322,6 +327,7 @@ pub fn router(st: Arc<LineState>) -> Router {
     Router::new()
         .route(WEBHOOK_PATH, post(webhook_default).layer(DefaultBodyLimit::max(MAX_BODY)))
         .route("/line/webhook/{channel}", post(webhook_named).layer(DefaultBodyLimit::max(MAX_BODY)))
+        .route("/line/files/{token}/{kind}", axum::routing::get(public_file))
         .with_state(st)
 }
 
@@ -341,24 +347,27 @@ pub async fn push_to(base: &str, token: &str, to: &str, text: &str) -> Result<()
 
 /// 送出一組已切好的段落（每次請求最多 `MAX_PER_REQUEST` 則）。
 pub async fn push_segments(base: &str, token: &str, to: &str, parts: &[String]) -> Result<(), String> {
-    let client = reqwest::Client::new();
     for batch in parts.chunks(MAX_PER_REQUEST) {
         let messages: Vec<_> = batch.iter().map(|t| serde_json::json!({ "type": "text", "text": t })).collect();
-        let res = client
-            .post(format!("{base}/v2/bot/message/push"))
-            .bearer_auth(token)
-            .json(&serde_json::json!({ "to": to, "messages": messages }))
-            .send()
-            .await
-            .map_err(|e| format!("LINE 回覆失敗：{e}"))?;
-        let status = res.status();
-        if !status.is_success() {
-            let detail = res.json::<serde_json::Value>().await.ok().and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_string)).unwrap_or_default();
-            let hint = if status.as_u16() == 429 { "（LINE 官方帳號本月訊息額度已用完）" } else { "" };
-            return Err(format!("LINE 回覆失敗：HTTP {status}{hint} {detail}").trim_end().to_string());
-        }
+        push_batch(base, token, to, messages, None).await?;
     }
     Ok(())
+}
+
+/// 一次 push 請求（最多 5 個訊息物件）。`retry_key` 相同的重送不會重複送給對方；LINE 回 409 代表上次已經收下，視為成功。
+pub async fn push_batch(base: &str, token: &str, to: &str, messages: Vec<serde_json::Value>, retry_key: Option<&str>) -> Result<(), String> {
+    let mut req = reqwest::Client::new().post(format!("{base}/v2/bot/message/push")).bearer_auth(token).timeout(std::time::Duration::from_secs(30)).json(&serde_json::json!({ "to": to, "messages": messages }));
+    if let Some(k) = retry_key {
+        req = req.header("X-Line-Retry-Key", k);
+    }
+    let res = req.send().await.map_err(|e| format!("LINE 回覆失敗：{e}"))?;
+    let status = res.status();
+    if status.is_success() || (retry_key.is_some() && status.as_u16() == 409) {
+        return Ok(());
+    }
+    let detail = res.json::<serde_json::Value>().await.ok().and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_string)).unwrap_or_default();
+    let hint = if status.as_u16() == 429 { "（LINE 官方帳號本月訊息額度已用完）" } else { "" };
+    Err(format!("LINE 回覆失敗：HTTP {status}{hint} {detail}").trim_end().to_string())
 }
 
 #[cfg(test)]

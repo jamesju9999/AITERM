@@ -308,6 +308,9 @@ export const intakeLineClearCredentials = (channel?: string) =>
   invoke<void>("intake_line_clear_credentials", channel ? { channel } : undefined);
 export const intakeLineTestCredentials = (channel?: string) =>
   invoke<{ ok: boolean; message: string }>("intake_line_test_credentials", channel ? { channel } : undefined);
+/** 測試圖片回覆的公開網址（不發訊息）。 */
+export const intakeLineImageTest = (channel?: string) =>
+  invoke<{ ok: boolean; message: string }>("intake_line_image_test", channel ? { channel } : undefined);
 export const intakeLineChannels = () => invoke<IntakeLineChannel[]>("intake_line_channels");
 export const intakeLineChannelAdd = (id: string, name: string) => invoke<void>("intake_line_channel_add", { id, name });
 export const intakeLineChannelRename = (id: string, name: string) => invoke<void>("intake_line_channel_rename", { id, name });
@@ -654,10 +657,13 @@ export interface IntakeReplyFile {
   web_url: string | null;
 }
 export interface IntakeReplyFilesView {
-  /** 這題能不能帶附件（目前只有 Teams；舊 server 一律 false）。 */
+  /** 這題能不能帶附件（Teams、LINE；舊 server 沒有這個功能時是 false）。 */
   supported: boolean;
   /** Teams 私訊：只能附圖片。 */
   personal: boolean;
+  /** 只能附圖片（Teams 私訊、LINE）。只支援 Teams 的舊 server 不會送。 */
+  images_only?: boolean;
+  max_files?: number;
   files: IntakeReplyFile[];
 }
 export const intakeReplyFiles = (itemId: string) => invoke<IntakeReplyFilesView>("intake_reply_files", { itemId });

@@ -652,6 +652,7 @@ pub fn run() {
             intake::commands::intake_line_channel_set_enabled,
             intake::commands::intake_line_channel_remove,
             intake::commands::intake_line_test_credentials,
+            intake::commands::intake_line_image_test,
             intake::commands::intake_teams_status,
             intake::commands::intake_teams_bots,
             intake::commands::intake_teams_bot_add,

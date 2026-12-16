@@ -155,6 +155,9 @@ pub async fn tick<R: Runtime>(app: &AppHandle<R>) {
         touched = true;
     }
     // Teams：過期的去重紀錄與已刪項目的回覆位址。
+    if let Err(e) = aiterm_intake_core::line_public::housekeeping(&db.pool, chrono::Utc::now().timestamp()).await {
+        log::warn!("intake: 清理過期的 LINE 圖片失敗：{e}");
+    }
     if let Err(e) = aiterm_intake_core::teams_store::housekeeping(&db.pool, chrono::Utc::now().timestamp()).await {
         log::warn!("intake: Teams 資料清理失敗：{e}");
     }
@@ -198,7 +201,7 @@ pub async fn tick<R: Runtime>(app: &AppHandle<R>) {
             let note = cfg.handling(&item.source).note_for(item.sender_level == "internal");
             let history = aiterm_intake_core::thread_ctx::build(&db.pool, &item, &cfg).await;
             let prompt = format!("{}{}{history}", dispatcher::build_prompt(&item, &images, note), dispatcher::refs_note(&cfg.refs_for(item.sender_level == "internal")));
-            let prompt = format!("{prompt}{}", reply_attach::begin(&item, pty.get_cwd(&tab).as_deref()));
+            let prompt = format!("{prompt}{}", reply_attach::begin(&item, pty.get_cwd(&tab).as_deref(), &cfg.refs_for(item.sender_level == "internal")));
             crate::tasks::dispatch::write_then_submit(&pty, &tab, &prompt).await
         } {
             rt.registry.release(&tab);
@@ -521,11 +524,8 @@ async fn line_send_with(pool: &sqlx::SqlitePool, api_base: &str, channel: &str, 
     // 用量只影響群組的 push 決定；私訊不必為此問 LINE。
     let usage_pct = if super::line_source::is_chat_key(sender) { ld::refresh_usage(pool, channel, &api, &policy, now, false).await.pct } else { None };
     let ctx = ld::Ctx { pool, channel, api: &api, policy: &policy, usage_pct, now };
-    // 已在「需人員處理」的項目再按一次寄出＝人員決定立即用 push 送出（會扣額度）。
-    if super::line_store::outbox_get(pool, item_id).await.map_err(|e| e.to_string())?.is_some_and(|r| r.state == "needs_staff" || (force && r.state == "waiting")) {
-        return ld::force_push(&ctx, item_id).await;
-    }
-    match ld::enqueue(&ctx, item_id, sender, &text).await? {
+    // 已在「需人員處理」的項目再按一次寄出＝人員決定立即用 push 送出（會扣額度）；`force` 時等待中的也一樣。
+    match ld::send_item(&ctx, &super::attach::root(), item_id, sender, &text, force).await? {
         Outcome::Delivered(_) | Outcome::Queued => {}
         Outcome::NeedsStaff(why) => store::set_error(pool, item_id, &format!("需人員處理：{why}")).await.map_err(|e| e.to_string())?,
     }

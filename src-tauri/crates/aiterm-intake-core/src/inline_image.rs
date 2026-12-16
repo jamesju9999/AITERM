@@ -24,15 +24,59 @@ fn uri(mime: &str, bytes: &[u8]) -> String {
     format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
-/// 處理成 `max_chars` 以內的 data URI。會花 CPU，非同步環境請放進 `spawn_blocking`。
-pub fn prepare(bytes: &[u8], max_chars: usize) -> Result<Inline, String> {
+fn reader(bytes: &[u8]) -> Result<ImageReader<Cursor<&[u8]>>, String> {
+    ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(|e| format!("圖片讀不出來：{e}"))
+}
+
+/// 檢查格式與像素數（不解碼）；回傳 MIME 與尺寸。
+fn inspect(bytes: &[u8]) -> Result<(&'static str, u32, u32), String> {
     let (mime, _) = crate::attach::sniff(bytes).ok_or("不是支援的圖片（PNG／JPEG／GIF／WebP）")?;
-    let bad = |e: image::ImageError| format!("圖片讀不出來：{e}");
-    let reader = || ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(|e| format!("圖片讀不出來：{e}"));
-    let (w, h) = reader()?.into_dimensions().map_err(bad)?;
+    let (w, h) = reader(bytes)?.into_dimensions().map_err(|e| format!("圖片讀不出來：{e}"))?;
     if u64::from(w) * u64::from(h) > MAX_PIXELS {
         return Err(format!("圖片太大（{w}×{h}）"));
     }
+    Ok((mime, w, h))
+}
+
+/// 解碼並套用 EXIF 方向（手機照片的方向寫在 EXIF，重新編碼後會遺失）；另回傳有沒有透明的像素。
+fn decode(bytes: &[u8]) -> Result<(DynamicImage, bool), String> {
+    let bad = |e: image::ImageError| format!("圖片讀不出來：{e}");
+    let mut r = reader(bytes)?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_PIXELS * 8);
+    r.limits(limits);
+    let mut dec = r.into_decoder().map_err(bad)?;
+    let orientation = dec.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(dec).map_err(bad)?;
+    img.apply_orientation(orientation);
+    let transparent = img.color().has_alpha() && img.to_rgba8().pixels().any(|p| p[3] < 255);
+    Ok((img, transparent))
+}
+
+/// 由大到小試，直到 `fits` 接受。
+fn shrink<T>(bytes: &[u8], sides: &[u32], fits: impl Fn(&'static str, Vec<u8>) -> Option<T>) -> Result<T, String> {
+    let (img, transparent) = decode(bytes)?;
+    for &side in sides {
+        let small = if img.width() > side || img.height() > side { img.resize(side, side, image::imageops::FilterType::Lanczos3) } else { img.clone() };
+        for (m, data) in encodings(&small, transparent) {
+            if let Some(t) = fits(m, data?) {
+                return Ok(t);
+            }
+        }
+    }
+    Err("圖片縮小後仍然太大".into())
+}
+
+/// 一律重新編碼成 PNG（有透明度）或 JPEG：照片內嵌的拍攝位置、裝置等資訊不會留下。會花 CPU。
+pub fn reencode(bytes: &[u8], max_side: u32, max_bytes: usize) -> Result<(&'static str, Vec<u8>), String> {
+    inspect(bytes)?;
+    let sides: Vec<u32> = [max_side, 2048, 1024, 768, 512].into_iter().filter(|s| *s <= max_side).collect();
+    shrink(bytes, &sides, |m, d| (d.len() <= max_bytes).then_some((m, d)))
+}
+
+/// 處理成 `max_chars` 以內的 data URI。會花 CPU，非同步環境請放進 `spawn_blocking`。
+pub fn prepare(bytes: &[u8], max_chars: usize) -> Result<Inline, String> {
+    let (mime, w, h) = inspect(bytes)?;
     let animated = mime == "image/gif" && image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).is_ok_and(|d| d.into_frames().take(2).filter(|f| f.is_ok()).count() > 1);
     if w <= MAX_SIDE && h <= MAX_SIDE && mime != "image/webp" && !animated {
         let u = uri(mime, bytes);
@@ -40,26 +84,10 @@ pub fn prepare(bytes: &[u8], max_chars: usize) -> Result<Inline, String> {
             return Ok(Inline { mime, data_url: u, transformed: false });
         }
     }
-    let mut r = reader()?;
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(MAX_PIXELS * 8);
-    r.limits(limits);
-    let mut dec = r.into_decoder().map_err(bad)?;
-    // 手機照片的方向寫在 EXIF，轉檔後會遺失，要先套用。
-    let orientation = dec.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
-    let mut img = DynamicImage::from_decoder(dec).map_err(bad)?;
-    img.apply_orientation(orientation);
-    let transparent = img.color().has_alpha() && img.to_rgba8().pixels().any(|p| p[3] < 255);
-    for side in [MAX_SIDE, 768, 512, 320, 200] {
-        let small = if img.width() > side || img.height() > side { img.resize(side, side, image::imageops::FilterType::Lanczos3) } else { img.clone() };
-        for (m, data) in encodings(&small, transparent) {
-            let u = uri(m, &data?);
-            if u.len() <= max_chars {
-                return Ok(Inline { mime: m, data_url: u, transformed: true });
-            }
-        }
-    }
-    Err("圖片縮小後仍然太大".into())
+    shrink(bytes, &[MAX_SIDE, 768, 512, 320, 200], |m, d| {
+        let u = uri(m, &d);
+        (u.len() <= max_chars).then_some(Inline { mime: m, data_url: u, transformed: true })
+    })
 }
 
 /// 依序嘗試的編碼：有透明度只用 PNG，其他用 JPEG（由好到差）。
@@ -99,7 +127,7 @@ mod tests {
             Rgba([b[0], b[1], b[2], alpha])
         }))
     }
-    fn decode(i: &Inline) -> DynamicImage {
+    fn decoded(i: &Inline) -> DynamicImage {
         let b64 = i.data_url.split_once(";base64,").unwrap().1;
         image::load_from_memory(&base64::engine::general_purpose::STANDARD.decode(b64).unwrap()).unwrap()
     }
@@ -117,7 +145,7 @@ mod tests {
         let b = enc(&noise(2000, 1000, 255), ImageFormat::Png);
         let i = prepare(&b, MAX_CHARS).unwrap();
         assert!(i.transformed && i.mime == "image/jpeg" && i.data_url.len() <= MAX_CHARS);
-        let d = decode(&i);
+        let d = decoded(&i);
         assert!(d.width() <= MAX_SIDE && d.width() == d.height() * 2, "{}x{}", d.width(), d.height());
         assert!(prepare(&b, SMALL_CHARS).unwrap().data_url.len() <= SMALL_CHARS);
     }
@@ -127,7 +155,7 @@ mod tests {
         let b = enc(&noise(30, 30, 100), ImageFormat::WebP);
         let i = prepare(&b, MAX_CHARS).unwrap();
         assert!(i.transformed && i.mime == "image/png");
-        assert_eq!(decode(&i).to_rgba8().get_pixel(0, 0)[3], 100);
+        assert_eq!(decoded(&i).to_rgba8().get_pixel(0, 0)[3], 100);
     }
 
     #[test]
@@ -159,5 +187,35 @@ mod tests {
         }
         b[29..33].copy_from_slice(&(!crc).to_be_bytes());
         assert!(prepare(&b, MAX_CHARS).unwrap_err().contains("圖片太大"));
+    }
+
+    /// 手機照片：EXIF 帶方向與拍攝位置。重新編碼後方向要對、其餘資訊不能留下。
+    #[test]
+    fn reencoding_drops_the_embedded_location_but_keeps_the_picture_upright() {
+        let mut jpg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 90).encode_image(&noise(60, 20, 255).to_rgb8()).unwrap();
+        // 最小的 EXIF：方向＝6（順時針 90 度），後面夾一段假的位置文字。
+        let mut tiff = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0".to_vec();
+        tiff.extend(b"GPS-25.0330N-121.5654E");
+        let mut app1 = b"Exif\0\0".to_vec();
+        app1.extend(tiff);
+        let mut with = jpg[..2].to_vec();
+        with.extend([0xFF, 0xE1]);
+        with.extend(((app1.len() + 2) as u16).to_be_bytes());
+        with.extend(&app1);
+        with.extend(&jpg[2..]);
+        assert!(with.windows(4).any(|w| w == b"GPS-"));
+        let (mime, out) = reencode(&with, 4096, 10_000_000).unwrap();
+        assert_eq!(mime, "image/jpeg");
+        assert!(!out.windows(4).any(|w| w == b"GPS-" || w == b"Exif"));
+        let d = image::load_from_memory(&out).unwrap();
+        assert_eq!((d.width(), d.height()), (20, 60), "方向要轉正");
+    }
+
+    #[test]
+    fn reencoding_respects_the_side_and_size_limits() {
+        let b = enc(&noise(1500, 900, 255), ImageFormat::Png);
+        let (_, out) = reencode(&b, 1024, 1_000_000).unwrap();
+        assert!(out.len() <= 1_000_000 && image::load_from_memory(&out).unwrap().width() <= 1024);
     }
 }

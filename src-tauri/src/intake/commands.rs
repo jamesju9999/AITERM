@@ -727,6 +727,16 @@ pub async fn intake_line_test_credentials(app: AppHandle, channel: Option<String
     Ok(super::line_server::test_credentials(&app, &channel).await)
 }
 
+/// 測試該頻道的圖片回覆：從公開網址抓一張臨時小圖，確認 LINE 抓得到。不發任何訊息。
+#[tauri::command]
+pub async fn intake_line_image_test(app: AppHandle, db: State<'_, IntakeDb>, channel: Option<String>, rs: State<'_, Arc<RemoteState>>) -> Result<super::line_server::TestResult, String> {
+    let channel = super::line_server::normalize_channel(channel.as_deref().unwrap_or("")).to_string();
+    if let Some(api) = rs.active() {
+        return api.line_image_test(&channel).await.map(|(ok, message)| super::line_server::TestResult { ok, message }).map_err(|e| super::remote::fail(&rs, e));
+    }
+    Ok(super::line_server::test_images(&app, &db.pool, &channel).await)
+}
+
 // ───────── Teams 機器人 ─────────
 
 /// Teams 設定頁要的狀態：憑證是否已設定（client secret 本身不外傳）、訊息端點網址、監聽與最近入站／驗證失敗。

@@ -233,6 +233,7 @@ dependencies = [
  "hmac",
  "hyper",
  "hyper-util",
+ "image",
  "log",
  "parking_lot",
  "png 0.17.16",

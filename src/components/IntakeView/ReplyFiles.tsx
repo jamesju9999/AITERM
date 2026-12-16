@@ -22,10 +22,10 @@ function readBase64(f: File): Promise<string> {
 }
 
 /**
- * 回覆要附的圖片與檔案（目前只有 Teams）。AI 提議的與人員加的都列在這裡，草稿時可以增刪，寄出後唯讀。
+ * 回覆要附的圖片與檔案（Teams、LINE）。AI 提議的與人員加的都列在這裡，草稿時可以增刪，寄出後唯讀。
  * 這個管道不支援、或連到還沒有這個功能的舊 server 時什麼都不顯示。
  */
-export function ReplyFiles({ itemId, editable, refreshKey, onBusy }: { itemId: string; editable: boolean; refreshKey: string | number; onBusy?: (busy: boolean) => void }) {
+export function ReplyFiles({ itemId, source, editable, refreshKey, onBusy }: { itemId: string; source: string; editable: boolean; refreshKey: string | number; onBusy?: (busy: boolean) => void }) {
   const { t } = useLocale();
   const [view, setView] = useState<IntakeReplyFilesView | null>(null);
   const [thumbs, setThumbs] = useState<Record<string, string>>({});
@@ -91,21 +91,24 @@ export function ReplyFiles({ itemId, editable, refreshKey, onBusy }: { itemId: s
   if (!view.supported || (!editable && view.files.length === 0)) return null;
 
   const note = (f: IntakeReplyFile) => (f.rejected ? t.intake_rfiles_rejected.replace("{why}", f.rejected) : f.origin === "ai" ? t.intake_rfiles_from_ai : t.intake_rfiles_from_staff);
-  const addLabel = view.personal ? t.intake_rfiles_add_image : t.intake_rfiles_add;
+  const imagesOnly = view.images_only || view.personal;
+  const full = !!view.max_files && view.files.filter((f) => !f.rejected).length >= view.max_files;
+  const hint = source === "line" ? t.intake_rfiles_hint_line.replace("{n}", String(view.max_files ?? 4)) : view.personal ? t.intake_rfiles_hint_personal : t.intake_rfiles_hint_channel;
+  const addLabel = imagesOnly ? t.intake_rfiles_add_image : t.intake_rfiles_add;
 
   return (
     <section className="intake__block" aria-label={t.intake_rfiles_title}>
       <div className="intake__block-head">
         <h4 className="intake__block-title">{t.intake_rfiles_title}</h4>
         {editable && (
-          <label className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" aria-disabled={busy}>
+          <label className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" aria-disabled={busy || full}>
             {busy ? t.intake_rfiles_busy : addLabel}
             <input
               type="file"
               multiple
               hidden
-              disabled={busy}
-              accept={view.personal ? IMAGE_TYPES : undefined}
+              disabled={busy || full}
+              accept={imagesOnly ? IMAGE_TYPES : undefined}
               aria-label={addLabel}
               onChange={(e) => {
                 const files = Array.from(e.target.files ?? []);
@@ -116,7 +119,7 @@ export function ReplyFiles({ itemId, editable, refreshKey, onBusy }: { itemId: s
           </label>
         )}
       </div>
-      {editable && <p className="intake__meta intake__hint">{view.personal ? t.intake_rfiles_hint_personal : t.intake_rfiles_hint_channel}</p>}
+      {editable && <p className="intake__meta intake__hint">{hint}</p>}
       {error && <p role="alert" className="intake__error">{error}</p>}
       {view.files.length > 0 && (
         <ul className="intake__files">

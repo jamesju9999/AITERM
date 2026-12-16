@@ -42,6 +42,7 @@ vi.mock("../../ipc/intake", async (orig) => ({
   intakeLineSetCredentials: vi.fn(() => Promise.resolve()),
   intakeLineClearCredentials: vi.fn(() => Promise.resolve()),
   intakeLineTestCredentials: vi.fn(() => Promise.resolve({ ok: true, message: "ok" })),
+  intakeLineImageTest: vi.fn(() => Promise.resolve({ ok: true, message: "圖片可以從外面讀取" })),
   intakeLineChannelAdd: vi.fn(() => Promise.resolve()),
   intakeLineChannelRename: vi.fn(() => Promise.resolve()),
   intakeLineChannelSetEnabled: vi.fn(() => Promise.resolve()),
@@ -1182,6 +1183,15 @@ describe("IntakeView", () => {
       expect(await c.findByRole("alert")).toHaveTextContent("token 無效");
       expect(c.queryByRole("status")).toBeNull();
       expect(ipc.intakeLineTestCredentials).toHaveBeenLastCalledWith("shop");
+    });
+
+    it("tests whether pictures can be read from outside, for that channel only", async () => {
+      vi.mocked(ipc.intakeLineImageTest).mockResolvedValueOnce({ ok: false, message: "LINE 抓不到圖片" });
+      await open([chan(), shop({ has_secret: true, has_token: true })]);
+      const c = await card("分店帳號");
+      fireEvent.click(c.getByRole("button", { name: t.intake_line_image_test }));
+      expect(await c.findByRole("alert")).toHaveTextContent("LINE 抓不到圖片");
+      expect(ipc.intakeLineImageTest).toHaveBeenLastCalledWith("shop");
     });
 
     it("while testing credentials the button shows a progress label and is disabled", async () => {

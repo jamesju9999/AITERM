@@ -128,15 +128,18 @@ pub struct View {
     pub supported: bool,
     /// Teams 私訊：只能附圖片。
     pub personal: bool,
+    /// 這題只能附圖片（Teams 私訊、LINE）。
+    #[serde(default)]
+    pub images_only: bool,
+    #[serde(default)]
+    pub max_files: usize,
     pub files: Vec<ReplyFile>,
 }
 
 pub async fn view(pool: &SqlitePool, item: &crate::store::IntakeItem) -> Result<View, sqlx::Error> {
-    if !crate::reply_attach::supports(&item.source) {
-        return Ok(View::default());
-    }
-    let personal = crate::teams_store::get_conv(pool, &item.id).await?.is_some_and(|c| c.channel_id.is_none());
-    Ok(View { supported: true, personal, files: list(pool, &item.id).await? })
+    let Some(caps) = crate::reply_attach::caps(&item.source) else { return Ok(View::default()) };
+    let personal = item.source == "teams" && crate::teams_store::get_conv(pool, &item.id).await?.is_some_and(|c| c.channel_id.is_none());
+    Ok(View { supported: true, personal, images_only: personal || caps.images_only, max_files: caps.max_files, files: list(pool, &item.id).await? })
 }
 
 /// 人員在草稿上加檔案（桌面與 server 共用的檢查）。
@@ -149,13 +152,28 @@ pub async fn add_staff(pool: &SqlitePool, root: &Path, item_id: &str, name: &str
     if item.status != crate::store::DRAFT {
         return Err("只有草稿可以加附件".into());
     }
-    if crate::teams_server::is_sending(pool, item_id) {
+    if is_sending(pool, item_id).await {
         return Err("這題正在寄送中，不能加附件".into());
     }
-    if v.personal && attach::sniff(bytes).is_none() {
-        return Err("Teams 私訊目前只能附圖片（PNG／JPEG／GIF／WebP）".into());
-    }
+    check_new(&item, &v, bytes)?;
     add(pool, root, item_id, STAFF, true, name, bytes).await
+}
+
+/// 這個管道收不收這個檔案（格式與數量）。
+pub fn check_new(item: &crate::store::IntakeItem, v: &View, bytes: &[u8]) -> Result<(), String> {
+    if v.images_only && attach::sniff(bytes).is_none() {
+        let who = if item.source == "teams" { "Teams 私訊目前" } else { "LINE 回覆" };
+        return Err(format!("{who}只能附圖片（PNG／JPEG／GIF／WebP）"));
+    }
+    if v.files.iter().filter(|f| f.rejected.is_none()).count() >= v.max_files {
+        return Err(format!("最多附 {} 個檔案", v.max_files));
+    }
+    Ok(())
+}
+
+/// 正在寄送（Teams 的寄送鎖，或 LINE outbox 已被認領）：附件清單已經定下來。
+async fn is_sending(pool: &SqlitePool, item_id: &str) -> bool {
+    crate::teams_server::is_sending(pool, item_id) || crate::line_store::outbox_get(pool, item_id).await.ok().flatten().is_some_and(|r| r.state == "sending")
 }
 
 /// 人員從草稿移除檔案（或清掉「被擋下」的提示）。
@@ -165,7 +183,7 @@ pub async fn remove_staff(pool: &SqlitePool, id: &str) -> Result<bool, String> {
     if item.is_some_and(|i| i.status != crate::store::DRAFT) {
         return Err("只有草稿可以移除附件".into());
     }
-    if crate::teams_server::is_sending(pool, &f.item_id) {
+    if is_sending(pool, &f.item_id).await {
         return Err("這題正在寄送中，不能移除附件".into());
     }
     if !delete(pool, id).await.map_err(|e| e.to_string())? {
@@ -200,6 +218,8 @@ pub async fn delete(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
     if !f.path.is_empty() {
         let _ = std::fs::remove_file(&f.path);
     }
+    // 等待送出的 LINE 回覆若含這張圖，網址失效後就不會再送。
+    crate::line_public::revoke_file(pool, id).await?;
     Ok(true)
 }
 

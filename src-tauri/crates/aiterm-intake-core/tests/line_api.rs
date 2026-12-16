@@ -1,4 +1,4 @@
-use aiterm_intake_core::line_delivery::{HttpLineApi, LineApi, Quota, ReplyError};
+use aiterm_intake_core::line_delivery::{HttpLineApi, LineApi, OutMessage, Quota, ReplyError};
 use wiremock::matchers::{body_partial_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -153,4 +153,26 @@ async fn reply_texts_with_button_puts_the_quick_reply_on_the_last_object_only() 
     // 0 個或超過 5 個物件不送。
     assert!(matches!(api(&s).reply_texts_with_button("rt", &texts(6), "查看回覆", "p=i1").await, Err(ReplyError::Other(_))));
     assert!(matches!(api(&s).reply_texts_with_button("rt", &[], "查看回覆", "p=i1").await, Err(ReplyError::Other(_))));
+}
+
+#[tokio::test]
+async fn pictures_are_sent_as_two_https_addresses_and_a_409_means_line_already_has_it() {
+    let s = MockServer::start().await;
+    let want = serde_json::json!({"messages":[{"type":"text","text":"a"},{"type":"image","originalContentUrl":"https://x/o","previewImageUrl":"https://x/p"}]});
+    let msgs = [OutMessage::Text("a".into()), OutMessage::Image { original: "https://x/o".into(), preview: "https://x/p".into() }];
+    Mock::given(method("POST")).and(path("/v2/bot/message/reply")).and(body_partial_json(want.clone())).respond_with(ResponseTemplate::new(200)).expect(1).mount(&s).await;
+    Mock::given(method("POST")).and(path("/v2/bot/message/push")).and(body_partial_json(want)).and(wiremock::matchers::header_exists("x-line-retry-key")).respond_with(ResponseTemplate::new(409)).expect(2).mount(&s).await;
+    api(&s).reply_messages("rt", &msgs).await.unwrap();
+    api(&s).push_messages("U1", &msgs, "k").await.unwrap();
+    api(&s).push_messages("U1", &msgs, "k").await.unwrap();
+    let keys: Vec<_> = s.received_requests().await.unwrap().iter().filter_map(|r| r.headers.get("x-line-retry-key").map(|v| v.to_str().unwrap().to_string())).collect();
+    assert_eq!(keys[0], keys[1]);
+}
+
+#[tokio::test]
+async fn the_public_address_is_read_from_line() {
+    let s = MockServer::start().await;
+    Mock::given(method("GET")).and(path("/v2/bot/channel/webhook/endpoint")).and(header("authorization", "Bearer tok")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"endpoint":"https://a.b/line/webhook","active":true}))).mount(&s).await;
+    assert_eq!(api(&s).public_base("default").await.as_deref(), Ok("https://a.b"));
+    assert!(api(&s).public_base("shop").await.is_err(), "登記的是別的頻道的路徑");
 }

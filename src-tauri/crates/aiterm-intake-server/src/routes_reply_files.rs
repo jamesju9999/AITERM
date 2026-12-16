@@ -67,6 +67,14 @@ async fn upload(State(st): St, Extension(me): Extension<Me>, Path(id): Path<Stri
                 Err(e) => internal(e),
             };
         }
+        match reply_files::view(pool, &item).await {
+            Ok(v) => {
+                if let Err(e) = reply_files::check_new(&item, &v, &bytes) {
+                    return bad(&e);
+                }
+            }
+            Err(e) => return internal(e),
+        }
         // 檔案來自成員的電腦，server 無從驗證來源：一律不可信，要人員確認過才寄。
         reply_files::add(pool, &root(&st), &id, reply_files::AI, false, &b.name, &bytes).await
     } else {

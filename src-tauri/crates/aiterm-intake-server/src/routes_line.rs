@@ -135,6 +135,19 @@ async fn test(State(st): St, Admin(_): Admin, Path(id): Path<String>) -> Respons
     Json(r).into_response()
 }
 
+/// 測試圖片回覆：從公開網址抓一張臨時小圖，確認 LINE 抓得到。不發訊息。
+async fn image_test(State(st): St, Admin(_): Admin, Path(id): Path<String>) -> Response {
+    if !line_channels::list(&st.pools.intake).await.iter().any(|c| c.id == id) {
+        return api_error(StatusCode::NOT_FOUND, "not found");
+    }
+    let api = line_delivery::api_for(&st.line_api_base.lock().clone(), secret(&st, &line_channels::token_id(&id)).as_deref());
+    let r = match aiterm_intake_core::line_public::test_channel(&st.pools.intake, &st.data_dir.join("attachments"), api.as_ref(), &id).await {
+        Ok(()) => TestResult { ok: true, message: "圖片可以從外面讀取".into() },
+        Err(m) => TestResult { ok: false, message: m },
+    };
+    Json(r).into_response()
+}
+
 pub fn routes() -> Router<Arc<AppState>> {
-    Router::new().route("/v1/line/channels", get(list).post(add)).route("/v1/line/channels/{id}", axum::routing::patch(patch).delete(remove)).route("/v1/line/channels/{id}/test", post(test))
+    Router::new().route("/v1/line/channels", get(list).post(add)).route("/v1/line/channels/{id}", axum::routing::patch(patch).delete(remove)).route("/v1/line/channels/{id}/test", post(test)).route("/v1/line/channels/{id}/image-test", post(image_test))
 }

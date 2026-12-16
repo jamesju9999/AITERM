@@ -266,6 +266,9 @@ pub async fn tick_once(st: &Arc<AppState>) -> bool {
         log::warn!("Teams 資料清理失敗：{e}");
     }
     // 白名單外訊息的暫存：過期的清掉。
+    if let Err(e) = aiterm_intake_core::line_public::housekeeping(&st.pools.intake, crate::db::now()).await {
+        log::warn!("server: 清理過期的 LINE 圖片失敗：{e}");
+    }
     if let Err(e) = aiterm_intake_core::held::housekeeping(&st.pools.intake, crate::db::now()).await {
         log::warn!("暫存訊息清理失敗：{e}");
     }

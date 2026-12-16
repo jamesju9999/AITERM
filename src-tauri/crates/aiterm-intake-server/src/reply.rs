@@ -69,14 +69,8 @@ pub async fn send_with(st: &AppState, item_id: &str, force: bool) -> Result<(), 
     // 用量只影響群組的 push 決定；私訊不必為此問 LINE。
     let usage_pct = if line_source::is_chat_key(&item.sender) { line_delivery::refresh_usage(&st.pools.intake, &channel, &api, &policy, now, false).await.pct } else { None };
     let ctx = line_delivery::Ctx { pool: &st.pools.intake, channel: &channel, api: &api, policy: &policy, usage_pct, now };
-    // 已在「需人員處理」的項目再按一次寄出＝人員決定立即用 push 送出（會扣額度）。
-    // 人員明確強制時，等待中（waiting）的也一樣立即 push；沒帶強制旗標的一般寄出只對 needs_staff 這樣做。
-    if aiterm_intake_core::line_store::outbox_get(&st.pools.intake, item_id).await.map_err(|e| e.to_string())?.is_some_and(|r| r.state == "needs_staff" || (force && r.state == "waiting")) {
-        line_delivery::force_push(&ctx, item_id).await?;
-        st.events.changed();
-        return Ok(());
-    }
-    match line_delivery::enqueue(&ctx, item_id, &item.sender, &text).await? {
+    // 已在「需人員處理」的項目再按一次寄出＝人員決定立即用 push 送出（會扣額度）；帶強制旗標時等待中的也一樣。
+    match line_delivery::send_item(&ctx, &st.data_dir.join("attachments"), item_id, &item.sender, &text, force).await? {
         line_delivery::Outcome::Delivered(_) | line_delivery::Outcome::Queued => {}
         line_delivery::Outcome::NeedsStaff(why) => store::set_error(&st.pools.intake, item_id, &format!("需人員處理：{why}")).await.map_err(|e| e.to_string())?,
     }

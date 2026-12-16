@@ -9,6 +9,8 @@ use hmac::{Hmac, Mac};
 use reqwest::Method;
 use serde_json::json;
 use sha2::Sha256;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const SECRET: &str = "s3cret";
 const GROUP: &str = "Cb345e5d492c48c02a3eaa279924c52d2";
@@ -533,4 +535,41 @@ async fn a_port_held_by_the_desktop_app_is_reported_in_the_status_with_advice() 
     let status: serde_json::Value = admin.get("/v1/status").await.unwrap();
     assert_eq!(status["line_listening"], true);
     assert!(status["line_bind_error"].is_null(), "{status}");
+}
+
+/// 回覆圖片由 LINE webhook 的同一個埠提供：對的代碼拿得到圖，猜的、刪題後的都是 404；webhook 照常運作。
+#[tokio::test]
+async fn reply_pictures_are_served_on_the_webhook_port_until_the_item_is_deleted() {
+    let (srv, admin, _pid, port) = line_server(&[GROUP]).await;
+    let (id, _) = line_draft(&srv, &admin).await;
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(9, 9, image::Rgb([1, 2, 3])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let f = aiterm_intake_core::line_public::publish(&srv.state().pools.intake, &srv.state().data_dir.join("attachments"), &id, "f", png.into_inner(), chrono::Utc::now().timestamp(), 600).await.unwrap();
+    let get = |t: String| async move { reqwest::get(format!("http://127.0.0.1:{port}/line/files/{t}/preview")).await.unwrap() };
+    assert_eq!(post_hook(port, "{}", None).await, 401, "webhook 還在，而且先等監聽起來");
+    let r = get(f.token.clone()).await;
+    assert_eq!((r.status().as_u16(), r.headers()["content-type"].to_str().unwrap()), (200, "image/jpeg"));
+    assert_eq!(get("A".repeat(43)).await.status().as_u16(), 404);
+    admin.request(reqwest::Method::DELETE, &format!("/v1/items/{id}"), None).await.unwrap();
+    assert_eq!(get(f.token).await.status().as_u16(), 404, "題目刪除後網址立即失效");
+}
+
+/// LINE 後台登記的網址不是我們的路徑時，測試與寄送都要說明原因，草稿保留、什麼都不送。
+#[tokio::test]
+async fn a_picture_reply_without_a_usable_public_address_says_why_and_sends_nothing() {
+    let (srv, admin, _pid, _port) = line_server(&[GROUP]).await;
+    let line = MockServer::start().await;
+    Mock::given(method("GET")).and(path("/v2/bot/channel/webhook/endpoint")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"endpoint":"https://x.example/other","active":true}))).mount(&line).await;
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200)).expect(0).mount(&line).await;
+    *srv.state().line_api_base.lock() = line.uri();
+    put_secret(&admin, "line_channel_access_token", "tok").await;
+    let (ok, why) = admin.line_image_test("default").await.unwrap();
+    assert!(!ok && why.contains("不是 AITerm 的路徑"), "{why}");
+    let (id, _) = line_draft(&srv, &admin).await;
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(9, 9, image::Rgb([1, 2, 3])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    aiterm_intake_core::reply_files::add_staff(&srv.state().pools.intake, &srv.state().data_dir.join("attachments"), &id, "a.png", &png.into_inner()).await.unwrap();
+    let e = admin.request(reqwest::Method::POST, &format!("/v1/items/{id}/reply"), None).await.unwrap_err().to_string();
+    assert!(e.contains("不是 AITerm 的路徑"), "{e}");
+    assert_eq!(status_of(&admin, &id).await, "draft");
 }

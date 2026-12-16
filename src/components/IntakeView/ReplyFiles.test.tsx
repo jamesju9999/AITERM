@@ -12,9 +12,9 @@ const t = translations["zh-TW"];
 function file(over: Partial<ipc.IntakeReplyFile>): ipc.IntakeReplyFile {
   return { id: "f1", item_id: "i", origin: "ai", trusted: true, display_name: "報表.csv", path: "/x", mime: "text/plain", size: 2048, rejected: null, sent_at: null, web_url: null, ...over };
 }
-function show(view: Partial<ipc.IntakeReplyFilesView>, editable = true) {
+function show(view: Partial<ipc.IntakeReplyFilesView>, editable = true, source = "teams") {
   vi.mocked(ipc.intakeReplyFiles).mockResolvedValue({ supported: true, personal: false, files: [], ...view });
-  return render(<LocaleProvider><ReplyFiles itemId="i" editable={editable} refreshKey={1} /></LocaleProvider>);
+  return render(<LocaleProvider><ReplyFiles itemId="i" source={source} editable={editable} refreshKey={1} /></LocaleProvider>);
 }
 
 describe("ReplyFiles", () => {
@@ -33,7 +33,7 @@ describe("ReplyFiles", () => {
 
   it("says so when the list cannot be read instead of looking like there are no attachments", async () => {
     vi.mocked(ipc.intakeReplyFiles).mockRejectedValue("連不上 server");
-    render(<LocaleProvider><ReplyFiles itemId="i" editable refreshKey={1} /></LocaleProvider>);
+    render(<LocaleProvider><ReplyFiles itemId="i" source="teams" editable refreshKey={1} /></LocaleProvider>);
     expect(await screen.findByRole("alert")).toHaveTextContent("連不上 server");
   });
 
@@ -61,6 +61,18 @@ describe("ReplyFiles", () => {
     show({ personal: true });
     expect((await screen.findByLabelText(t.intake_rfiles_add_image)).getAttribute("accept")).toContain("image/png");
     expect(screen.getByText(t.intake_rfiles_hint_personal)).toBeInTheDocument();
+  });
+
+  it("on LINE takes pictures only, explains the public address, and stops at the limit", async () => {
+    const pic = (n: number) => file({ id: `p${n}`, display_name: `${n}.png`, mime: "image/png" });
+    const { unmount } = show({ images_only: true, max_files: 4, files: [pic(1), pic(2), pic(3), file({ id: "r", rejected: "x" })] }, true, "line");
+    const input = await screen.findByLabelText(t.intake_rfiles_add_image);
+    expect(input).toBeEnabled();
+    expect(input.getAttribute("accept")).toContain("image/png");
+    expect(screen.getByText(t.intake_rfiles_hint_line.replace("{n}", "4"))).toBeInTheDocument();
+    unmount();
+    show({ images_only: true, max_files: 4, files: [pic(1), pic(2), pic(3), pic(4)] }, true, "line");
+    expect(await screen.findByLabelText(t.intake_rfiles_add_image)).toBeDisabled();
   });
 
   it("shows the reason when adding fails, and refuses oversized files without uploading", async () => {

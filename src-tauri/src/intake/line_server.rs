@@ -236,6 +236,14 @@ pub async fn test_credentials<R: Runtime>(app: &AppHandle<R>, channel: &str) -> 
     }
 }
 
+pub async fn test_images<R: Runtime>(app: &AppHandle<R>, pool: &sqlx::SqlitePool, channel: &str) -> TestResult {
+    let api = aiterm_intake_core::line_delivery::api_for(API_BASE, secret_of(app, &aiterm_intake_core::line_channels::token_id(channel)).as_deref());
+    match aiterm_intake_core::line_public::test_channel(pool, &super::attach::root(), api.as_ref(), channel).await {
+        Ok(()) => TestResult { ok: true, message: "圖片可以從外面讀取".into() },
+        Err(m) => TestResult { ok: false, message: m },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

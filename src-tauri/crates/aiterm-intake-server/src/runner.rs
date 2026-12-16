@@ -632,7 +632,7 @@ async fn process_inner(st: &Arc<AppState>, item: &IntakeItem) -> Result<Done, St
     attach.dirs.extend(extra.iter().cloned());
     let prompt = format!("{}{}{history}{}", dispatcher::build_prompt(item, &attachments, cfg.handling(&item.source).run_note(internal, matches!(mode, Mode::ReadOnly))), dispatcher::refs_note(&refs), skills.note());
 
-    let files_on = reply_attach::supports(&item.source);
+    let files_on = reply_attach::can_attach(item, &refs);
 
     match mode {
         // 驗收只由編排（`verifier::run_verify`）使用，問題收集的題目不會走到這裡。
@@ -642,9 +642,13 @@ async fn process_inner(st: &Arc<AppState>, item: &IntakeItem) -> Result<Done, St
             if files_on {
                 // 外部提問者不能產生新檔案；規則組不出來（路徑含特殊字元）也一樣，只能附既有檔案。
                 // 主機上的 Claude 設定若自己放行了寫入，拿掉禁止清單就等於整個專案都能寫：這時也不給。
-                let outbox = if internal && !settings_may_allow_writes(&work_dir) { reply_attach::prepare_outbox(&work_dir, &reply_attach::outbox_key(item)).ok() } else { None };
+                // 只能附圖片的管道（LINE）也不開放：這個模式只寫得出文字檔，產不出圖片。
+                let writable = internal && reply_attach::caps(&item.source).is_some_and(|c| !c.images_only) && !settings_may_allow_writes(&work_dir);
+                let outbox = if writable { reply_attach::prepare_outbox(&work_dir, &reply_attach::outbox_key(item)).ok() } else { None };
                 attach.write_rule = outbox.as_deref().and_then(reply_attach::outbox_rule);
-                prompt.push_str(&reply_attach::prompt_note(internal, outbox.as_deref().filter(|_| attach.write_rule.is_some())));
+                if let Some(caps) = reply_attach::caps(&item.source) {
+                    prompt.push_str(&reply_attach::prompt_note(internal, outbox.as_deref().filter(|_| attach.write_rule.is_some()), caps));
+                }
             }
             let run = exec_claude_attached(&settings, &work_dir, &mode, &attach, &prompt, None, &SessionUse::None).await;
             if run.is_err() && files_on {
@@ -659,7 +663,7 @@ async fn process_inner(st: &Arc<AppState>, item: &IntakeItem) -> Result<Done, St
             std::fs::create_dir_all(wt.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
             git(&work_dir, &["rev-parse", "--verify", "HEAD"]).await.map_err(|_| "工作資料夾不是有提交紀錄的 git 專案，無法開隔離的 worktree".to_string())?;
             git(&work_dir, &["worktree", "add", "-b", &branch, &wt.to_string_lossy(), "HEAD"]).await?;
-            let prompt = format!("{prompt}{}", reply_attach::begin(item, Some(&wt)));
+            let prompt = format!("{prompt}{}", reply_attach::begin(item, Some(&wt), &refs));
             let result = edit_in_worktree(st, item, &settings, &cfg, &mode, &wt, &attach, &prompt).await;
             match result {
                 Ok((reply, report, changed)) => {

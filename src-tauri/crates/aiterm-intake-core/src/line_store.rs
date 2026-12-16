@@ -39,9 +39,11 @@ pub async fn init(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     migrate_line_channel(pool).await?;
     sqlx::query("CREATE INDEX IF NOT EXISTS idx_line_tokens_chat ON line_tokens(line_channel, chat, received_at)").execute(pool).await?;
     // 認領時間（outbox 送出前原子認領用）。舊表沒有這欄；已存在時 SQLite 回「duplicate column name」，忽略。
-    if let Err(e) = sqlx::query("ALTER TABLE line_outbox ADD COLUMN claimed_at INTEGER NOT NULL DEFAULT 0").execute(pool).await {
-        if !e.to_string().contains("duplicate column") {
-            return Err(e);
+    for q in ["ALTER TABLE line_outbox ADD COLUMN claimed_at INTEGER NOT NULL DEFAULT 0", "ALTER TABLE line_outbox ADD COLUMN images TEXT NOT NULL DEFAULT ''"] {
+        if let Err(e) = sqlx::query(q).execute(pool).await {
+            if !e.to_string().contains("duplicate column") {
+                return Err(e);
+            }
         }
     }
     Ok(())
@@ -285,10 +287,19 @@ pub struct OutboxRow {
     pub note: String,
     /// 這筆屬於哪個 LINE 頻道（官方帳號）。
     pub line_channel: String,
+    /// 要一起送的圖片：`line_public_files.token` 的 JSON 陣列；空字串＝沒有圖片。拿到代碼就能看圖，不送到畫面。
+    #[serde(skip)]
+    pub images: String,
+}
+
+impl OutboxRow {
+    pub fn image_tokens(&self) -> Vec<String> {
+        serde_json::from_str(&self.images).unwrap_or_default()
+    }
 }
 
 pub async fn outbox_put(pool: &SqlitePool, row: &OutboxRow) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT OR REPLACE INTO line_outbox (item_id, chat, text, created_at, state, channel, push_after, ack_sent, cost_estimate, tries, note, line_channel) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+    sqlx::query("INSERT OR REPLACE INTO line_outbox (item_id, chat, text, created_at, state, channel, push_after, ack_sent, cost_estimate, tries, note, line_channel, images) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")
         .bind(&row.item_id)
         .bind(&row.chat)
         .bind(&row.text)
@@ -301,9 +312,21 @@ pub async fn outbox_put(pool: &SqlitePool, row: &OutboxRow) -> Result<(), sqlx::
         .bind(row.tries)
         .bind(&row.note)
         .bind(&row.line_channel)
+        .bind(&row.images)
         .execute(pool)
         .await?;
     Ok(())
+}
+
+/// 還沒開始送的項目換成人員最新的內容（文字與圖片）；狀態與等待時間不變。
+pub async fn outbox_set_content(pool: &SqlitePool, item_id: &str, text: &str, images: &str) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query("UPDATE line_outbox SET text = ?, images = ? WHERE item_id = ? AND state IN ('waiting','needs_staff')").bind(text).bind(images).bind(item_id).execute(pool).await?.rows_affected() == 1)
+}
+
+/// 有沒有還能用的免費 token（不取走）。
+pub async fn has_fresh_token(pool: &SqlitePool, line_channel: &str, chat: &str, now: i64, ttl: i64) -> Result<bool, sqlx::Error> {
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM line_tokens WHERE line_channel = ? AND chat = ? AND used = 0 AND received_at >= ?").bind(line_channel).bind(chat).bind(now - ttl).fetch_one(pool).await?;
+    Ok(n > 0)
 }
 
 pub async fn outbox_get(pool: &SqlitePool, item_id: &str) -> Result<Option<OutboxRow>, sqlx::Error> {
@@ -548,6 +571,7 @@ mod tests {
             cost_estimate: 0,
             tries: 0,
             note: String::new(),
+            images: String::new(),
             line_channel: "default".into(),
         }
     }
