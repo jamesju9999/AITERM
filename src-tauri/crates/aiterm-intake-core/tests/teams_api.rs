@@ -58,6 +58,7 @@ fn personal(s: &MockServer) -> ConvRef {
         reply_chain_id: None,
         activity_id: "act-1".into(),
         tenant: "tid-1".into(),
+        team_group_id: None,
     }
 }
 fn channel(s: &MockServer) -> ConvRef {
@@ -68,6 +69,7 @@ fn channel(s: &MockServer) -> ConvRef {
         reply_chain_id: Some("111".into()),
         activity_id: "111".into(),
         tenant: "tid-1".into(),
+        team_group_id: None,
     }
 }
 const P_PERSONAL: &str = "/amer/v3/conversations/a%3A1xyz/activities";

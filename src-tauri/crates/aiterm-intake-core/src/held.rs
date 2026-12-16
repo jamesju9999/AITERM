@@ -276,7 +276,7 @@ mod tests {
     #[tokio::test]
     async fn held_messages_come_back_oldest_first_and_keep_their_reply_address() {
         let p = pool().await;
-        let conv = ConvRef { service_url: "https://s/".into(), conversation_id: "c1".into(), channel_id: None, reply_chain_id: None, activity_id: "a1".into(), tenant: "t".into() };
+        let conv = ConvRef { service_url: "https://s/".into(), conversation_id: "c1".into(), channel_id: None, reply_chain_id: None, activity_id: "a1".into(), tenant: "t".into(), team_group_id: None };
         let mut b = held("teams:a", "2", 20);
         b.conv = Some(conv.clone());
         hold(&p, &b).await.unwrap();
@@ -290,7 +290,7 @@ mod tests {
 
     async fn teams_conv(p: &SqlitePool) -> ConvRef {
         let _ = p;
-        ConvRef { service_url: "https://s/".into(), conversation_id: "c1".into(), channel_id: None, reply_chain_id: None, activity_id: "a1".into(), tenant: "t".into() }
+        ConvRef { service_url: "https://s/".into(), conversation_id: "c1".into(), channel_id: None, reply_chain_id: None, activity_id: "a1".into(), tenant: "t".into(), team_group_id: None }
     }
 
     #[tokio::test]
@@ -420,7 +420,7 @@ mod tests {
     }
     fn teams_held(addr: &str, id: &str, at: i64, channel: bool) -> Held {
         let mut h = held(addr, id, at);
-        h.conv = Some(ConvRef { service_url: "https://s/".into(), conversation_id: format!("conv-{id}"), channel_id: channel.then(|| "19:c".into()), reply_chain_id: None, activity_id: id.into(), tenant: "t".into() });
+        h.conv = Some(ConvRef { service_url: "https://s/".into(), conversation_id: format!("conv-{id}"), channel_id: channel.then(|| "19:c".into()), reply_chain_id: None, activity_id: id.into(), tenant: "t".into(), team_group_id: None });
         h
     }
     const NOW: i64 = 1_800_000_000;

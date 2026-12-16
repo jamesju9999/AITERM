@@ -2,6 +2,9 @@
 use regex::Regex;
 use std::sync::OnceLock;
 
+/// `patterns()` 開頭有幾條是真正的機密；後面的是家目錄遮蔽。
+const SECRET_PATTERNS: usize = 3;
+
 fn patterns() -> &'static [(Regex, &'static str)] {
     static P: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
     P.get_or_init(|| {
@@ -25,9 +28,22 @@ pub fn redact(text: &str) -> String {
     out
 }
 
+/// 內容是否含疑似私鑰或金鑰（`redact` 的前幾條；不含「家目錄」，那只是隱私遮蔽、不是機密）。
+pub fn has_secret(text: &str) -> bool {
+    patterns().iter().take(SECRET_PATTERNS).any(|(re, _)| re.is_match(text))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_paths_are_not_secrets_but_keys_are() {
+        assert!(!has_secret("log at /Users/bob/x and C:\\Users\\bob\\y"));
+        assert!(has_secret("AKIAABCDEFGHIJKLMNOP"));
+        assert!(has_secret("-----BEGIN RSA PRIVATE KEY-----\nx\n-----END RSA PRIVATE KEY-----"));
+        assert!(has_secret("Authorization: Bearer abcdefghijklmnop1234"));
+    }
 
     #[test]
     fn masks_api_keys() {

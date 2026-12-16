@@ -306,7 +306,7 @@ mod tests {
         super::super::config::save_global(&pool, &g).await.unwrap();
         insert_item(&pool, NewItem { project_id: "", id: Some("t1"), source: "teams", sender: "teams:aad-1", level: Level::External, subject: "s", body: "b", message_id: "teams:a:1:m1", status: store::PENDING }).await.unwrap().unwrap();
         sqlx::query("UPDATE intake_items SET status = ? WHERE id = ?").bind(store::DRAFT).bind("t1").execute(&pool).await.unwrap();
-        let conv = ConvRef { service_url: ms.uri(), conversation_id: "a:1".into(), channel_id: None, reply_chain_id: None, activity_id: "m1".into(), tenant: "tid-1".into() };
+        let conv = ConvRef { service_url: ms.uri(), conversation_id: "a:1".into(), channel_id: None, reply_chain_id: None, activity_id: "m1".into(), tenant: "tid-1".into(), team_group_id: None };
         aiterm_intake_core::teams_store::put_conv(&pool, "t1", &conv).await.unwrap();
         pool
     }

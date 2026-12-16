@@ -27,6 +27,9 @@ pub struct ConvRef {
     /// 入站 activity 的 `id`，用來回覆到那一則。
     pub activity_id: String,
     pub tenant: String,
+    /// Team 的 Entra 群組 id（`channelData.team.aadGroupId`）；上傳檔案到頻道要用。舊資料沒有。
+    #[serde(default)]
+    pub team_group_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,7 +218,7 @@ pub fn parse_activity(v: &Value, bot_app_id: &str) -> Result<TeamsInbound, Skip>
         sender_name,
         text,
         tenant: tenant.clone(),
-        conv: ConvRef { service_url, conversation_id, channel_id, reply_chain_id, activity_id, tenant },
+        conv: ConvRef { service_url, conversation_id, channel_id, reply_chain_id, activity_id, tenant, team_group_id: s("/channelData/team/aadGroupId") },
         attachments,
         bot: String::new(),
         channel_msg,
@@ -361,6 +364,7 @@ mod tests {
                 reply_chain_id: Some("1481567603816".into()),
                 activity_id: "1481567603816".into(),
                 tenant: "tid-1".into(),
+                team_group_id: None,
             }
         );
         let back: ConvRef = serde_json::from_str(&serde_json::to_string(&got.conv).unwrap()).unwrap();

@@ -151,7 +151,7 @@ mod tests {
 
     async fn item(pool: &sqlx::SqlitePool, id: &str, source: &str, ms: &MockServer) {
         insert_item(pool, NewItem { project_id: "", id: Some(id), source, sender: "teams:aad-1", level: Level::External, subject: "s", body: "b", message_id: id, status: store::PENDING }).await.unwrap().unwrap();
-        let conv = ConvRef { service_url: ms.uri(), conversation_id: format!("c-{id}"), channel_id: None, reply_chain_id: None, activity_id: "m1".into(), tenant: "tid".into() };
+        let conv = ConvRef { service_url: ms.uri(), conversation_id: format!("c-{id}"), channel_id: None, reply_chain_id: None, activity_id: "m1".into(), tenant: "tid".into(), team_group_id: None };
         aiterm_intake_core::teams_store::put_conv(pool, id, &conv).await.unwrap();
     }
 

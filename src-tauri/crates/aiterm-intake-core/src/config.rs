@@ -11,6 +11,17 @@ pub enum DispatchMode {
     Manual,
 }
 
+/// Teams 回覆有附件時怎麼寄（每專案）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamsAttachMode {
+    /// 一律留成草稿，由人員確認後寄出。
+    #[default]
+    Confirm,
+    /// 附件全部來自可信來源時，跟著「自動寄出回覆」一起寄（見 `reply_attach::auto_send_block`）。
+    Auto,
+}
+
 /// 問題派送到哪裡處理。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -243,6 +254,8 @@ pub struct Config {
     pub teams_enabled: bool,
     /// 這個專案接哪個 Teams Bot；空字串＝default（沿用既有憑證）。每專案欄位，不屬於全域設定。
     pub teams_bot: String,
+    /// 回覆有附件時先確認還是自動寄出（每專案）。
+    pub teams_attach_mode: TeamsAttachMode,
     /// 以下 Teams 欄位是全域設定的鏡像（存在 `GlobalConfig`）。App ID／租戶 ID／公開網址是唯讀鏡像，只由
     /// `teams_server::set_credentials` 寫入；允許租戶與 issuer 由 `ops::set_config` 同步。client secret 不在這裡，在祕密庫。
     pub teams_app_id: String,
@@ -320,6 +333,7 @@ impl Default for Config {
             held_max_per_sender: 20,
             teams_enabled: false,
             teams_bot: String::new(),
+            teams_attach_mode: TeamsAttachMode::Confirm,
             teams_app_id: String::new(),
             teams_tenant_id: String::new(),
             teams_public_url: String::new(),

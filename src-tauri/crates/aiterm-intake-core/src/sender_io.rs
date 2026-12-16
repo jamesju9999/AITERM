@@ -466,7 +466,7 @@ mod tests {
         let mut c = crate::config::load(&p, "p1").await;
         c.teams_enabled = true;
         crate::config::save(&p, "p1", &c).await.unwrap();
-        let conv = crate::teams_source::ConvRef { service_url: "https://s/".into(), conversation_id: "c1".into(), channel_id: None, reply_chain_id: None, activity_id: "a1".into(), tenant: "t".into() };
+        let conv = crate::teams_source::ConvRef { service_url: "https://s/".into(), conversation_id: "c1".into(), channel_id: None, reply_chain_id: None, activity_id: "a1".into(), tenant: "t".into(), team_group_id: None };
         let h = crate::held::Held { source: "teams".into(), address: TEAMS.into(), channel: String::new(), message_id: "m1".into(), name: "甲".into(), text: "VPN 連不上".into(), chat: String::new(), user_id: String::new(), mentioned: false, conv: Some(conv), received_at: 100 };
         crate::held::hold(&p, &h).await.unwrap();
         let csv = format!("address,level,label,skip_auth\n{TEAMS},external,,false\n");

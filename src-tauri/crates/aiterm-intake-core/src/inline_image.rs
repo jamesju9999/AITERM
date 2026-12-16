@@ -1,0 +1,155 @@
+//! 把圖片處理成 Teams 訊息裡能直接顯示的大小與格式（data URI）。
+//! Teams 的限制：1024×1024、1 MB、PNG／JPEG／靜態 GIF；超過時 API 可能照收但畫不出來，所以送出前自己檢查。
+use base64::Engine;
+use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader};
+use std::io::Cursor;
+
+pub const MAX_SIDE: u32 = 1024;
+/// data URI 的長度上限（base64 後；原始約 750 KB）。官方沒說 1 MB 是編碼前還是後，取保守的。
+pub const MAX_CHARS: usize = 1_000_000;
+/// Teams 回 413 時改用的上限：讓整則訊息落在 80 KB 以內（官方對 base64 算不算進訊息大小說法不一）。
+pub const SMALL_CHARS: usize = 70_000;
+/// 解碼前先擋掉的像素總數（避免惡意圖片耗盡記憶體）。
+pub const MAX_PIXELS: u64 = 50_000_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inline {
+    pub mime: &'static str,
+    pub data_url: String,
+    /// 縮小過或轉過格式：頻道裡要另外附原檔。
+    pub transformed: bool,
+}
+
+fn uri(mime: &str, bytes: &[u8]) -> String {
+    format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+/// 處理成 `max_chars` 以內的 data URI。會花 CPU，非同步環境請放進 `spawn_blocking`。
+pub fn prepare(bytes: &[u8], max_chars: usize) -> Result<Inline, String> {
+    let (mime, _) = crate::attach::sniff(bytes).ok_or("不是支援的圖片（PNG／JPEG／GIF／WebP）")?;
+    let bad = |e: image::ImageError| format!("圖片讀不出來：{e}");
+    let reader = || ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(|e| format!("圖片讀不出來：{e}"));
+    let (w, h) = reader()?.into_dimensions().map_err(bad)?;
+    if u64::from(w) * u64::from(h) > MAX_PIXELS {
+        return Err(format!("圖片太大（{w}×{h}）"));
+    }
+    let animated = mime == "image/gif" && image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).is_ok_and(|d| d.into_frames().take(2).filter(|f| f.is_ok()).count() > 1);
+    if w <= MAX_SIDE && h <= MAX_SIDE && mime != "image/webp" && !animated {
+        let u = uri(mime, bytes);
+        if u.len() <= max_chars {
+            return Ok(Inline { mime, data_url: u, transformed: false });
+        }
+    }
+    let mut r = reader()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_PIXELS * 8);
+    r.limits(limits);
+    let mut dec = r.into_decoder().map_err(bad)?;
+    // 手機照片的方向寫在 EXIF，轉檔後會遺失，要先套用。
+    let orientation = dec.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(dec).map_err(bad)?;
+    img.apply_orientation(orientation);
+    let transparent = img.color().has_alpha() && img.to_rgba8().pixels().any(|p| p[3] < 255);
+    for side in [MAX_SIDE, 768, 512, 320] {
+        let small = if img.width() > side || img.height() > side { img.resize(side, side, image::imageops::FilterType::Lanczos3) } else { img.clone() };
+        for (m, data) in encodings(&small, transparent) {
+            let u = uri(m, &data?);
+            if u.len() <= max_chars {
+                return Ok(Inline { mime: m, data_url: u, transformed: true });
+            }
+        }
+    }
+    Err("圖片縮小後仍然太大".into())
+}
+
+/// 依序嘗試的編碼：有透明度只用 PNG，其他用 JPEG（由好到差）。
+fn encodings(img: &DynamicImage, transparent: bool) -> Vec<(&'static str, Result<Vec<u8>, String>)> {
+    let err = |e: image::ImageError| format!("圖片轉檔失敗：{e}");
+    if transparent {
+        let mut out = Cursor::new(Vec::new());
+        let r = DynamicImage::from(img.to_rgba8()).write_to(&mut out, ImageFormat::Png).map_err(err).map(|_| out.into_inner());
+        return vec![("image/png", r)];
+    }
+    let rgb = img.to_rgb8();
+    [85u8, 65]
+        .into_iter()
+        .map(|q| {
+            let mut out = Vec::new();
+            ("image/jpeg", image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, q).encode_image(&rgb).map_err(err).map(|_| out))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Rgba, RgbaImage};
+
+    fn enc(img: &DynamicImage, f: ImageFormat) -> Vec<u8> {
+        let mut o = Cursor::new(Vec::new());
+        img.write_to(&mut o, f).unwrap();
+        o.into_inner()
+    }
+    /// 雜訊圖：壓不小，才測得到大小上限。
+    fn noise(w: u32, h: u32, alpha: u8) -> DynamicImage {
+        let mut x = 12345u32;
+        DynamicImage::ImageRgba8(RgbaImage::from_fn(w, h, |_, _| {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            let b = x.to_be_bytes();
+            Rgba([b[0], b[1], b[2], alpha])
+        }))
+    }
+    fn decode(i: &Inline) -> DynamicImage {
+        let b64 = i.data_url.split_once(";base64,").unwrap().1;
+        image::load_from_memory(&base64::engine::general_purpose::STANDARD.decode(b64).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_small_picture_is_sent_exactly_as_it_is() {
+        for (f, m) in [(ImageFormat::Png, "image/png"), (ImageFormat::Gif, "image/gif")] {
+            let b = enc(&noise(40, 20, 255), f);
+            assert_eq!(prepare(&b, MAX_CHARS).unwrap(), Inline { mime: m, data_url: uri(m, &b), transformed: false });
+        }
+    }
+
+    #[test]
+    fn a_big_picture_is_shrunk_within_both_limits_keeping_its_shape() {
+        let b = enc(&noise(2000, 1000, 255), ImageFormat::Png);
+        let i = prepare(&b, MAX_CHARS).unwrap();
+        assert!(i.transformed && i.mime == "image/jpeg" && i.data_url.len() <= MAX_CHARS);
+        let d = decode(&i);
+        assert!(d.width() <= MAX_SIDE && d.width() == d.height() * 2, "{}x{}", d.width(), d.height());
+        assert!(prepare(&b, SMALL_CHARS).unwrap().data_url.len() <= SMALL_CHARS);
+    }
+
+    #[test]
+    fn webp_is_converted_and_transparency_survives() {
+        let b = enc(&noise(30, 30, 100), ImageFormat::WebP);
+        let i = prepare(&b, MAX_CHARS).unwrap();
+        assert!(i.transformed && i.mime == "image/png");
+        assert_eq!(decode(&i).to_rgba8().get_pixel(0, 0)[3], 100);
+    }
+
+    #[test]
+    fn an_animated_gif_becomes_a_still_picture() {
+        let mut out = Vec::new();
+        {
+            let mut e = image::codecs::gif::GifEncoder::new(&mut out);
+            for a in [0u8, 200] {
+                e.encode_frame(image::Frame::new(RgbaImage::from_pixel(10, 10, Rgba([a, 0, 0, 255])))).unwrap();
+            }
+        }
+        let i = prepare(&out, MAX_CHARS).unwrap();
+        assert!(i.transformed && i.mime != "image/gif");
+    }
+
+    #[test]
+    fn huge_dimensions_and_non_pictures_are_refused_before_decoding() {
+        assert!(prepare(b"hello", MAX_CHARS).unwrap_err().contains("不是支援"));
+        // 只改 PNG 檔頭的寬高（並重算 CRC 沒有必要：讀尺寸時就要擋下，不會解到資料）。
+        let mut b = enc(&noise(2, 2, 255), ImageFormat::Png);
+        b[16..20].copy_from_slice(&60_000u32.to_be_bytes());
+        b[20..24].copy_from_slice(&60_000u32.to_be_bytes());
+        assert!(prepare(&b, MAX_CHARS).is_err());
+    }
+}

@@ -149,6 +149,7 @@ mod tests {
             reply_chain_id: Some("1".into()),
             activity_id: "1".into(),
             tenant: "tid".into(),
+            team_group_id: None,
         }
     }
 

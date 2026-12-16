@@ -479,6 +479,7 @@ mod tests {
                 reply_chain_id: channel.then(|| "1".into()),
                 activity_id: activity.into(),
                 tenant: "tid-1".into(),
+                team_group_id: None,
             },
             attachments: vec![],
             bot: String::new(),
@@ -874,7 +875,7 @@ mod reply_tests {
     }
 
     fn conv() -> ConvRef {
-        ConvRef { service_url: "https://smba.trafficmanager.net/amer/".into(), conversation_id: "a:1xyz".into(), channel_id: None, reply_chain_id: None, activity_id: "m1".into(), tenant: "tid-1".into() }
+        ConvRef { service_url: "https://smba.trafficmanager.net/amer/".into(), conversation_id: "a:1xyz".into(), channel_id: None, reply_chain_id: None, activity_id: "m1".into(), tenant: "tid-1".into(), team_group_id: None }
     }
     async fn pool_with_draft(with_conv: bool) -> SqlitePool {
         let p = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
