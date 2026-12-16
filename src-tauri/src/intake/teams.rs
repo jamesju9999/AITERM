@@ -343,6 +343,23 @@ mod tests {
         assert_eq!((ext.status.as_str(), ext.error), (store::DRAFT, None), "外部預設不自動寄出");
     }
 
+    /// 本機流程：標記從回覆拿掉；有附件（這裡是被擋下的）就不自動寄，草稿說明原因。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_with_an_attachment_is_kept_for_confirmation_instead_of_being_sent() {
+        let app = tauri::test::mock_app();
+        let h = app.handle().clone();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        store::init_schema(&pool).await.unwrap();
+        h.manage(super::super::IntakeDb { pool: pool.clone() });
+        insert_item(&pool, NewItem { project_id: "", id: Some("a"), source: "teams", sender: "teams:aad-1", level: Level::Internal, subject: "s", body: "b", message_id: "a", status: store::PENDING }).await.unwrap().unwrap();
+        sqlx::query("UPDATE intake_items SET status = ?").bind(store::RUNNING).execute(&pool).await.unwrap();
+        super::super::runtime::complete(&h, "tab", "a", Some("答案\n[[attach:/nope/x.png]]".into())).await;
+        let it = store::get_item(&pool, "a").await.unwrap().unwrap();
+        assert_eq!((it.status.as_str(), it.reply_draft.as_deref()), (store::DRAFT, Some("答案")));
+        assert!(it.error.as_deref().is_some_and(|e| e.contains("沒有通過檢查")), "{:?}", it.error);
+        assert_eq!(aiterm_intake_core::reply_files::list(&pool, "a").await.unwrap().len(), 1);
+    }
+
     /// 有專案接 Teams、設了 App ID：LINE 的監聽（line_port）開起來並掛上 `/teams/messages`（沒簽章 401）；
     /// 關掉 Teams 後監聽不為 Teams 開。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

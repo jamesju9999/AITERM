@@ -441,6 +441,39 @@ pub async fn intake_attachment_text(db: State<'_, IntakeDb>, id: String, rs: Sta
     text_preview(&super::attach::root(), &row)
 }
 
+// ---- 回覆附件 ----
+
+#[tauri::command]
+pub async fn intake_reply_files(db: State<'_, IntakeDb>, item_id: String, rs: State<'_, Arc<RemoteState>>) -> Result<aiterm_intake_core::reply_files::View, String> {
+    remote_or!(rs, api => super::remote::reply_files(&api, &item_id));
+    let item = store::get_item(&db.pool, &item_id).await.map_err(e)?.ok_or("找不到項目")?;
+    aiterm_intake_core::reply_files::view(&db.pool, &item).await.map_err(e)
+}
+
+#[tauri::command]
+pub async fn intake_reply_file_add(app: AppHandle, db: State<'_, IntakeDb>, item_id: String, name: String, data_base64: String, rs: State<'_, Arc<RemoteState>>) -> Result<(), String> {
+    remote_or!(rs, api => super::remote::reply_file_add(&api, &item_id, &name, &data_base64));
+    aiterm_intake_core::reply_files::add_staff(&db.pool, &super::attach::root(), &item_id, &name, &b64_decode(&data_base64)?).await?;
+    changed(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn intake_reply_file_remove(app: AppHandle, db: State<'_, IntakeDb>, id: String, rs: State<'_, Arc<RemoteState>>) -> Result<(), String> {
+    remote_or!(rs, api => super::remote::reply_file_remove(&api, &id));
+    aiterm_intake_core::reply_files::remove_staff(&db.pool, &id).await?;
+    changed(&app);
+    Ok(())
+}
+
+/// 圖片的 `data:` URL（縮圖用）。
+#[tauri::command]
+pub async fn intake_reply_file_data(db: State<'_, IntakeDb>, id: String, rs: State<'_, Arc<RemoteState>>) -> Result<String, String> {
+    remote_or!(rs, api => super::remote::reply_file_data(&api, &id));
+    let f = aiterm_intake_core::reply_files::get(&db.pool, &id).await.map_err(e)?.ok_or("找不到附件")?;
+    data_url(&super::attach::root(), &f.as_attachment())
+}
+
 pub use aiterm_intake_core::attach::{data_url, text_preview, PREVIEW_BYTES};
 
 #[cfg(test)]

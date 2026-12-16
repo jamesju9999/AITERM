@@ -1,6 +1,7 @@
 //! 執行層：把登記表、佇列與實際的終端機分頁、郵件帳號接起來。
 use super::{board, classify, config, dispatcher, filter, rules, smtp, store, verify, IntakeDb, CHANGED_EVENT};
 use crate::ai::router::AiRouter;
+use aiterm_intake_core::reply_attach;
 use crate::claude_activity::ClaudeActivity;
 use crate::config::ConfigStore;
 use crate::pty::PtyManager;
@@ -197,6 +198,7 @@ pub async fn tick<R: Runtime>(app: &AppHandle<R>) {
             let note = cfg.handling(&item.source).note_for(item.sender_level == "internal");
             let history = aiterm_intake_core::thread_ctx::build(&db.pool, &item, &cfg).await;
             let prompt = format!("{}{}{history}", dispatcher::build_prompt(&item, &images, note), dispatcher::refs_note(&cfg.refs_for(item.sender_level == "internal")));
+            let prompt = format!("{prompt}{}", reply_attach::begin(&item, pty.get_cwd(&tab).as_deref()));
             crate::tasks::dispatch::write_then_submit(&pty, &tab, &prompt).await
         } {
             rt.registry.release(&tab);
@@ -265,7 +267,9 @@ async fn route_and_settle<R: Runtime>(app: &AppHandle<R>, pool: &sqlx::SqlitePoo
                 let cfg = config::load(pool, &item.project_id).await;
                 let auto = if item.sender_level == "internal" { cfg.reply_internal_auto } else { cfg.reply_external_auto };
                 if auto && success {
-                    if let Err(e) = send_reply(app, &item.id).await {
+                    if let Some(why) = reply_attach::auto_send_block_for(pool, &item.id, cfg.teams_attach_mode).await {
+                        store::set_error(pool, &item.id, why).await.ok();
+                    } else if let Err(e) = send_reply(app, &item.id).await {
                         store::set_error(pool, &item.id, &format!("自動寄出失敗：{e}")).await.ok();
                     }
                 } else if auto {
@@ -433,16 +437,21 @@ async fn finish_item<R: Runtime>(app: &AppHandle<R>, tab: &str, item_id: &str, a
     let Ok(Some(item)) = store::get_item(&db.pool, item_id).await else { return };
     let cfg = config::load(&db.pool, &item.project_id).await;
 
+    let cwd = app.try_state::<Arc<PtyManager>>().and_then(|p| p.get_cwd(tab));
+    let (answer, files) = reply_attach::finish(&item, cwd.as_deref(), &cfg.refs_for(item.sender_level == "internal"), &answer);
     let mut reply = filter::redact(&answer);
     let mut verified_ok = true;
     if item.kind.as_deref() == Some(classify::Kind::CodeChange.as_str()) {
-        let cwd = app.try_state::<Arc<PtyManager>>().and_then(|p| p.get_cwd(tab)).unwrap_or_default();
-        let report = verify::verify(&cwd, item.snapshot_head.as_deref(), &cfg.verify_command, Duration::from_secs(cfg.verify_timeout_secs.max(1))).await;
+        let report = verify::verify(&cwd.unwrap_or_default(), item.snapshot_head.as_deref(), &cfg.verify_command, Duration::from_secs(cfg.verify_timeout_secs.max(1))).await;
         verified_ok = report.passed();
         store::set_verification(&db.pool, item_id, &report.text(), verified_ok).await.ok();
         reply = format!("{reply}\n\n{}", filter::redact(&report.text()));
     }
 
+    // 附件要在變成草稿之前存好（畫面與自動寄出馬上會看）。
+    if let Some(g) = &files {
+        reply_attach::save(&db.pool, &super::attach::root(), item_id, g).await;
+    }
     // 一律先存成草稿；是否自動寄出另外判斷，寄失敗時草稿還在。
     if !matches!(store::finish(&db.pool, item_id, &reply, false).await, Ok(true)) {
         return;
@@ -454,7 +463,9 @@ async fn finish_item<R: Runtime>(app: &AppHandle<R>, tab: &str, item_id: &str, a
             store::set_error(&db.pool, item_id, "驗證未通過，已保留為草稿，請確認後再寄出").await.ok();
         }
     } else if auto {
-        if let Err(e) = send_reply(app, item_id).await {
+        if let Some(why) = reply_attach::auto_send_block_for(&db.pool, item_id, cfg.teams_attach_mode).await {
+            store::set_error(&db.pool, item_id, why).await.ok();
+        } else if let Err(e) = send_reply(app, item_id).await {
             store::set_error(&db.pool, item_id, &format!("自動寄出失敗：{e}")).await.ok();
         }
     }

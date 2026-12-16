@@ -8,6 +8,7 @@ use super::{dispatcher, verify, IntakeDb, CHANGED_EVENT};
 use crate::pty::PtyManager;
 use aiterm_intake_client::api::Api;
 use aiterm_intake_core::config::{Config, Handling, Note, RefFolders};
+use aiterm_intake_core::reply_attach;
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
@@ -53,7 +54,7 @@ fn usable_refs(refs: &RefFolders, internal: bool) -> Vec<String> {
 /// 題目的提示詞：與本機派送同一份（含診斷模式的提示與參考資料夾）；附件先下載到本機。
 /// 參考資料夾用的是**這台電腦**上設定的（見 `save_local_refs`），不是 server 設定裡的路徑。
 /// 同時回傳專案設定（讀不到就是 `None`，此時用較保守的「只診斷」，也不驗證）。
-async fn build_prompt(api: &Api, rs: &RemoteState, pool: Option<&sqlx::SqlitePool>, item: &IntakeItem) -> (String, Option<Config>) {
+async fn build_prompt(api: &Api, rs: &RemoteState, pool: Option<&sqlx::SqlitePool>, item: &IntakeItem, cwd: Option<&std::path::Path>) -> (String, Option<Config>) {
     let images = remote::download_attachments(api, &item.id, &rs.attach_root()).await;
     let cfg = remote::get_config(api, &item.project_id).await.ok().map(|v| v.config);
     let note = cfg.as_ref().map(|c| c.handling(&item.source).note_for(item.sender_level == "internal")).unwrap_or(Note::Diagnose);
@@ -62,7 +63,14 @@ async fn build_prompt(api: &Api, rs: &RemoteState, pool: Option<&sqlx::SqlitePoo
         None => Vec::new(),
     };
     let history = remote::get_history(api, &item.id).await;
-    (format!("{}{}{history}", dispatcher::build_prompt(item, &images, note), dispatcher::refs_note(&refs)), cfg)
+    // 舊版 server 收不了附件：不告訴 Claude Code 可以附檔，免得標記混進回覆。
+    let files = if reply_attach::supports(&item.source) && remote::reply_files(api, &item.id).await.is_ok_and(|v| v.supported) {
+        rs.set_attach_plan(&item.id, remote::AttachPlan { item: item.clone(), refs: refs.clone() });
+        reply_attach::begin(item, cwd)
+    } else {
+        String::new()
+    };
+    (format!("{}{}{history}{files}", dispatcher::build_prompt(item, &images, note), dispatcher::refs_note(&refs)), cfg)
 }
 
 /// 這題做完後要不要驗證：只有「要改程式」的才驗證——server 標了是提問、或這個管道設成只診斷，就不驗證；
@@ -76,7 +84,7 @@ pub async fn dispatch<R: Runtime>(app: &AppHandle<R>, api: &Api, rs: &RemoteStat
     rt.registry.assign(tab, &item.id);
     rs.track_claim(&item.id, tab);
     let pool = app.try_state::<IntakeDb>().map(|d| d.pool.clone());
-    let (prompt, cfg) = build_prompt(api, rs, pool.as_ref(), item).await;
+    let (prompt, cfg) = build_prompt(api, rs, pool.as_ref(), item, pty.get_cwd(tab).as_deref()).await;
     if wants_verify(item, cfg.as_ref()) {
         // 派工前記下 git HEAD，做完才知道改了哪些檔案。
         let snapshot = match pty.get_cwd(tab) {
@@ -196,9 +204,17 @@ pub async fn complete<R: Runtime>(app: &AppHandle<R>, item_id: &str, answer: Opt
         Some(a) if !a.trim().is_empty() => {
             let mut reply = a;
             let mut verification = None;
+            let cwd = app.try_state::<Arc<PtyManager>>().and_then(|p| p.get_cwd(&claim.tab));
+            if let Some(plan) = &claim.attach {
+                let (text, files) = reply_attach::finish(&plan.item, cwd.as_deref(), &plan.refs, &reply);
+                reply = text;
+                if let Some(g) = files {
+                    remote::submit_files(&api, item_id, &g).await;
+                }
+            }
             if let Some(plan) = &claim.verify {
                 // 在領取者自己的工作資料夾驗證；報告去敏後附在回覆最後，並把是否通過一起交回。
-                let cwd = app.try_state::<Arc<PtyManager>>().and_then(|p| p.get_cwd(&claim.tab)).unwrap_or_default();
+                let cwd = cwd.unwrap_or_default();
                 let report = verify::verify(&cwd, plan.snapshot.as_deref(), &plan.command, plan.timeout).await;
                 let text = aiterm_intake_core::filter::redact(&report.text());
                 reply = format!("{reply}\n\n{text}");
@@ -378,6 +394,28 @@ mod tests {
         assert_eq!((done.status.as_str(), done.reply_draft.as_deref()), (store::DRAFT, Some("請重開機再試試")), "變成草稿等人看過再寄出");
         assert!(r.rt.registry.running().is_empty(), "分頁釋放，可以領下一題");
         assert!(!r.rs.is_claimed(&item.id));
+        r.pty.close(&r.tab).ok();
+    }
+
+    /// 領來的 Teams 題目：提示詞說明怎麼附檔，做完先把檔案交給 server 再交結果，標記不留在回覆裡。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn files_the_ai_attached_go_to_the_server_with_the_answer_and_need_confirming() {
+        let work = tempfile::tempdir().unwrap();
+        let r = rig_in(Some(work.path())).await;
+        let item = r.add_item_as("給我報表", "teams", Level::Internal).await;
+        r.tick().await;
+        assert!(r.wait_for("[[attach:").await, "提示詞要說明怎麼附檔");
+        let out = reply_attach::outbox_path(work.path(), &item.id);
+        assert!(out.is_dir(), "輸出資料夾要先建好");
+        std::fs::write(out.join("報表.csv"), "a,b").unwrap();
+        let answer = format!("好了\n[[attach:{}]]\n[[attach:nope.txt]]", out.join("報表.csv").display());
+        runtime::complete(r.app.handle(), &r.tab, &item.id, Some(answer)).await;
+        let done = r.server_item(&item.id).await;
+        assert_eq!((done.status.as_str(), done.reply_draft.as_deref()), (store::DRAFT, Some("好了")));
+        let files = aiterm_intake_core::reply_files::list(&r.srv.state().pools.intake, &item.id).await.unwrap();
+        assert_eq!(files.iter().map(|f| (f.display_name.as_str(), f.trusted, f.rejected.is_some())).collect::<Vec<_>>(), vec![("報表.csv", false, false), ("nope.txt", false, true)]);
+        assert_eq!(std::fs::read(&files[0].path).unwrap(), b"a,b");
+        assert!(!out.exists(), "輸出資料夾要清掉");
         r.pty.close(&r.tab).ok();
     }
 

@@ -198,6 +198,29 @@ pub fn gather(text: &str, s: &Scope) -> Gathered {
     g
 }
 
+/// 派工前：這題支援附件就準備輸出資料夾，回傳要接在提示詞後面的說明（不支援就是空字串）。
+/// 給「Claude 在終端機分頁裡、本來就能寫檔」的情況；server 的唯讀模式另外要放行寫入，見 `outbox_rule`。
+pub fn begin(item: &crate::store::IntakeItem, cwd: Option<&Path>) -> String {
+    if !supports(&item.source) {
+        return String::new();
+    }
+    let internal = item.sender_level == "internal";
+    let outbox = cwd.filter(|_| internal).and_then(|c| prepare_outbox(c, &item.id).ok());
+    prompt_note(internal, outbox.as_deref())
+}
+
+/// 做完後：取出標記與檔案並清掉輸出資料夾。回傳要當回覆的文字（還沒遮蔽祕密）與附件；不支援附件的來源原樣回傳。
+pub fn finish(item: &crate::store::IntakeItem, cwd: Option<&Path>, refs: &[String], text: &str) -> (String, Option<Gathered>) {
+    if !supports(&item.source) {
+        return (text.to_string(), None);
+    }
+    let g = gather(text, &Scope { cwd, item_id: &item.id, refs, internal: item.sender_level == "internal" });
+    if let Some(c) = cwd {
+        clear_outbox(c, &item.id);
+    }
+    (g.text.clone(), Some(g))
+}
+
 /// 把 [`gather`] 的結果存進題目；先清掉上一輪 AI 提議的。
 pub async fn save(pool: &SqlitePool, root: &Path, item_id: &str, g: &Gathered) {
     reply_files::clear_ai(pool, item_id).await.ok();

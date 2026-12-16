@@ -575,14 +575,10 @@ struct Done {
     files: Option<Gathered>,
 }
 
-/// 支援回覆附件的來源：取出標記與檔案，並清掉輸出資料夾。回傳要當回覆的文字（已遮蔽祕密）與附件。
+/// 取出回覆附件，文字遮蔽祕密。
 fn take_files(item: &IntakeItem, cwd: &Path, refs: &[String], text: &str) -> (String, Option<Gathered>) {
-    if !reply_attach::supports(&item.source) {
-        return (aiterm_intake_core::filter::redact(text), None);
-    }
-    let g = reply_attach::gather(text, &reply_attach::Scope { cwd: Some(cwd), item_id: &item.id, refs, internal: item.sender_level == "internal" });
-    reply_attach::clear_outbox(cwd, &item.id);
-    (aiterm_intake_core::filter::redact(&g.text), Some(g))
+    let (text, files) = reply_attach::finish(item, Some(cwd), refs, text);
+    (aiterm_intake_core::filter::redact(&text), files)
 }
 
 async fn process_inner(st: &Arc<AppState>, item: &IntakeItem) -> Result<Done, String> {
@@ -637,11 +633,7 @@ async fn process_inner(st: &Arc<AppState>, item: &IntakeItem) -> Result<Done, St
             std::fs::create_dir_all(wt.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
             git(&work_dir, &["rev-parse", "--verify", "HEAD"]).await.map_err(|_| "工作資料夾不是有提交紀錄的 git 專案，無法開隔離的 worktree".to_string())?;
             git(&work_dir, &["worktree", "add", "-b", &branch, &wt.to_string_lossy(), "HEAD"]).await?;
-            let mut prompt = prompt;
-            if files_on {
-                let outbox = reply_attach::prepare_outbox(&wt, &item.id).ok();
-                prompt.push_str(&reply_attach::prompt_note(internal, outbox.as_deref()));
-            }
+            let prompt = format!("{prompt}{}", reply_attach::begin(item, Some(&wt)));
             let result = edit_in_worktree(st, item, &settings, &cfg, &mode, &wt, &attach, &prompt).await;
             match result {
                 Ok((reply, report, changed)) => {

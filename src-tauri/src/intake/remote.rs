@@ -1,5 +1,6 @@
 //! Client 模式：問題收集連到 aiterm-intake-server，看同一份清單與狀態。
 //! 連線中時本機的收訊（LINE、網頁表單、信箱、Telegram）與派送都停止，避免同一封信被本機和 server 各收一次。
+use aiterm_intake_core::reply_files::View;
 use super::commands::{ProjectSummary, ProjectsView, RefreshResult};
 use super::conn_store;
 use super::store::{self, AttachmentRow, IntakeItem};
@@ -58,6 +59,15 @@ pub struct Claim {
     pub last_beat: std::time::Instant,
     /// 做完後要驗證時的計畫（只有「要改程式」的題目才有）。
     pub verify: Option<VerifyPlan>,
+    /// 做完後要從回答取出附件交回 server（server 支援、而且這個管道能帶附件才有）。
+    pub attach: Option<AttachPlan>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AttachPlan {
+    pub item: IntakeItem,
+    /// 派工時帶給 Claude Code 的參考資料夾（這台電腦上的）。
+    pub refs: Vec<String>,
 }
 
 /// 領取時決定、做完後執行的驗證：驗證指令與逾時取自專案設定，`snapshot` 是派工前的 git HEAD。
@@ -161,13 +171,20 @@ impl RemoteState {
 
     /// 記下這題是從 server 領來、正在某個分頁處理。
     pub fn track_claim(&self, item_id: &str, tab: &str) {
-        self.claims.lock().insert(item_id.to_string(), Claim { tab: tab.to_string(), last_beat: std::time::Instant::now(), verify: None });
+        self.claims.lock().insert(item_id.to_string(), Claim { tab: tab.to_string(), last_beat: std::time::Instant::now(), verify: None, attach: None });
     }
 
     /// 這題做完後要驗證（要在 `track_claim` 之後呼叫）。
     pub fn set_verify_plan(&self, item_id: &str, plan: VerifyPlan) {
         if let Some(c) = self.claims.lock().get_mut(item_id) {
             c.verify = Some(plan);
+        }
+    }
+
+    /// 這題做完後要取出附件（要在 `track_claim` 之後呼叫）。
+    pub fn set_attach_plan(&self, item_id: &str, plan: AttachPlan) {
+        if let Some(c) = self.claims.lock().get_mut(item_id) {
+            c.attach = Some(plan);
         }
     }
 
@@ -549,6 +566,44 @@ pub async fn attachments(api: &Api, item_id: &str) -> Result<Vec<AttachmentRow>,
 
 pub async fn attachment(api: &Api, id: &str, kind: &str) -> Result<String, ClientError> {
     api.get(&format!("/v1/attachments/{}/{kind}", enc(id))).await
+}
+
+/// 回覆附件清單。舊版 server 沒有這個 API（404）就回「不支援」，不當成錯誤。
+pub async fn reply_files(api: &Api, item_id: &str) -> Result<View, ClientError> {
+    match api.get(&format!("/v1/items/{}/reply-files", enc(item_id))).await {
+        Err(ClientError::Server(m)) if m.starts_with("HTTP 404") => Ok(View::default()),
+        r => r,
+    }
+}
+
+pub async fn reply_file_add(api: &Api, item_id: &str, name: &str, data_b64: &str) -> Result<(), ClientError> {
+    api.request(Method::POST, &format!("/v1/items/{}/reply-files", enc(item_id)), Some(json!({ "name": name, "data_b64": data_b64 }))).await.map(|_| ())
+}
+
+pub async fn reply_file_remove(api: &Api, id: &str) -> Result<(), ClientError> {
+    api.request(Method::DELETE, &format!("/v1/reply-files/{}", enc(id)), None).await.map(|_| ())
+}
+
+pub async fn reply_file_data(api: &Api, id: &str) -> Result<String, ClientError> {
+    api.get(&format!("/v1/reply-files/{}/data", enc(id))).await
+}
+
+/// 把 AI 提議的附件交給 server（要在交結果之前，那時題目還是我領的）。傳不上去的改記成「被擋下」，讓人員知道少了什麼。
+pub async fn submit_files(api: &Api, item_id: &str, g: &aiterm_intake_core::reply_attach::Gathered) {
+    use base64::Engine;
+    let path = format!("/v1/items/{}/reply-files", enc(item_id));
+    let mut rejected = g.rejected.clone();
+    for p in &g.picks {
+        let body = json!({ "name": p.name, "data_b64": base64::engine::general_purpose::STANDARD.encode(&p.bytes), "origin": "ai" });
+        if let Err(e) = api.request(Method::POST, &path, Some(body)).await {
+            rejected.push((p.name.clone(), format!("傳到 server 失敗：{e}")));
+        }
+    }
+    for (name, why) in rejected {
+        if let Err(e) = api.request(Method::POST, &path, Some(json!({ "name": name, "origin": "ai", "rejected": why }))).await {
+            log::warn!("intake: 回報附件狀況失敗：{e}");
+        }
+    }
 }
 
 pub async fn check_folders(api: &Api, pid: &str, paths: &[String]) -> Result<Vec<super::refs::FolderCheck>, ClientError> {
