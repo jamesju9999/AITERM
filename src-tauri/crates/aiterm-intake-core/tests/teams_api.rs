@@ -274,7 +274,7 @@ async fn channel_files_are_read_through_graph_with_a_separate_token_and_download
         .mount(&f.s)
         .await;
     let api = f.api.with_graph_base(&f.s.uri());
-    let m = ChannelMsg { group_id: "grp-1".into(), channel_id: "19:c@thread.tacv2".into(), root_id: "100".into(), reply_id: None };
+    let m = ChannelMsg { group_id: "grp-1".into(), channel_id: "19:c@thread.tacv2".into(), root_id: "100".into(), reply_id: None, hinted: true, seen_types: vec![] };
     let got = api.channel_files(&m).await.unwrap();
     assert_eq!(got.files, vec![("Log_1.txt".to_string(), b"log body".to_vec())], "只下載 SharePoint 的 reference；http／IP 與其他類型略過");
     assert_eq!(got.failed, 0);
@@ -291,7 +291,7 @@ async fn a_reply_is_read_from_the_replies_endpoint_and_graph_errors_name_the_mis
         .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({"error":{"code":"Forbidden","message":"nope"}})))
         .expect(1).mount(&f.s).await;
     let api = f.api.with_graph_base(&f.s.uri());
-    let m = ChannelMsg { group_id: "g".into(), channel_id: "c".into(), root_id: "100".into(), reply_id: Some("200".into()) };
+    let m = ChannelMsg { group_id: "g".into(), channel_id: "c".into(), root_id: "100".into(), reply_id: Some("200".into()), hinted: true, seen_types: vec![] };
     let e = api.channel_files(&m).await.unwrap_err().to_string();
     assert!(e.contains("403") && e.contains("ChannelMessage.Read.All"), "{e}");
     assert!(!e.contains("GRAPH-TOKEN") && !e.contains(SECRET));

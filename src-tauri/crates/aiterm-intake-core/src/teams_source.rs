@@ -62,6 +62,13 @@ pub struct ChannelMsg {
     pub root_id: String,
     /// 這則是回覆時的回覆 id；根貼文為 `None`。
     pub reply_id: Option<String>,
+    /// activity 本身有檔案訊號（`reference` 附件或本文的 `<attachment`）。沒有訊號也會問 Graph（實機看到 activity 可能什麼都不帶），
+    /// 但這時讀不到只記 log，不在題目上寫「下載失敗」。
+    #[serde(default)]
+    pub hinted: bool,
+    /// activity 附件的 contentType（只供診斷 log，不含內容）。
+    #[serde(default)]
+    pub seen_types: Vec<String>,
 }
 
 /// 附件怎麼下載：`downloadUrl` 本身已含授權（私訊上傳的檔案）；其餘的圖片要帶 Bot 的 token。
@@ -116,16 +123,15 @@ fn has_file_hint(v: &Value) -> bool {
 fn channel_msg_of(v: &Value, activity_id: &str, conversation_id: &str, channel_id: Option<&str>) -> Option<ChannelMsg> {
     let group = v.pointer("/channelData/team/aadGroupId").and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty())?;
     let channel = channel_id?;
-    if !has_file_hint(v) {
-        return None;
-    }
+    let hinted = has_file_hint(v);
+    let seen_types: Vec<String> = v.get("attachments").and_then(Value::as_array).into_iter().flatten().map(|a| a.get("contentType").and_then(Value::as_str).unwrap_or("?").to_string()).collect();
     let root = conversation_id.split(";messageid=").nth(1).map(|r| r.split(';').next().unwrap_or(r).trim()).filter(|r| !r.is_empty());
     let (root_id, reply_id) = match root {
         Some(r) if r != activity_id => (r.to_string(), Some(activity_id.to_string())),
         Some(r) => (r.to_string(), None),
         None => (activity_id.to_string(), None),
     };
-    Some(ChannelMsg { group_id: group.to_string(), channel_id: channel.to_string(), root_id, reply_id })
+    Some(ChannelMsg { group_id: group.to_string(), channel_id: channel.to_string(), root_id, reply_id, hinted, seen_types })
 }
 
 impl TeamsInbound {
@@ -453,10 +459,11 @@ mod tests {
     }
 
     #[test]
-    fn no_graph_locator_without_a_hint_a_group_id_or_a_channel() {
+    fn graph_locator_needs_a_group_id_and_a_channel_but_not_a_hint() {
         let mut v = channel_at_bot();
         v["channelData"]["team"]["aadGroupId"] = json!("g");
-        assert!(parse_activity(&v, APP).unwrap().channel_msg.is_none(), "沒有檔案訊號不多打 Graph");
+        let m = parse_activity(&v, APP).unwrap().channel_msg.expect("沒有檔案訊號也要問 Graph：實機的 activity 可能什麼都不帶");
+        assert!(!m.hinted && m.seen_types.is_empty());
         let mut v = channel_at_bot();
         v["attachments"] = json!([{ "contentType": "reference", "contentUrl": "https://c.sharepoint.com/x" }]);
         assert!(parse_activity(&v, APP).unwrap().channel_msg.is_none(), "沒有 aadGroupId 就無法呼叫 Graph");

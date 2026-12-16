@@ -473,6 +473,8 @@ impl TeamsApi for HttpTeamsApi {
         }
         let v: Value = serde_json::from_str(&text).map_err(|_| TeamsSendError::Http { status, detail: "頻道訊息回應不是 JSON".into() })?;
         let mut out = ChannelFiles::default();
+        let types: Vec<&str> = v.get("attachments").and_then(Value::as_array).into_iter().flatten().map(|a| a.get("contentType").and_then(Value::as_str).unwrap_or("?")).collect();
+        log::info!("Teams Graph 訊息的附件類型：{types:?}");
         for a in v.get("attachments").and_then(Value::as_array).into_iter().flatten() {
             if a.get("contentType").and_then(Value::as_str) != Some("reference") {
                 continue;

@@ -355,8 +355,10 @@ async fn fetch_attachments(st: &TeamsState, cands: &[Candidate], mut m: TeamsInb
         }
     }
     if let Some(cm) = m.channel_msg.clone() {
+        log::info!("Teams 頻道貼文 {}：activity 附件類型 {:?}、檔案訊號 {}，向 Graph 查檔案", m.activity_id, cm.seen_types, cm.hinted);
         match api.channel_files(&cm).await {
             Ok(cf) => {
+                log::info!("Teams 頻道貼文 {}：Graph 找到 {} 個檔案、{} 個失敗", m.activity_id, cf.files.len(), cf.failed);
                 for (i, (name, bytes)) in cf.files.into_iter().enumerate() {
                     let name = if name.is_empty() { format!("teams-{}-file{}", m.activity_id, i + 1) } else { name };
                     files.push(crate::attach::Raw { name, bytes });
@@ -365,7 +367,9 @@ async fn fetch_attachments(st: &TeamsState, cands: &[Candidate], mut m: TeamsInb
             }
             Err(e) => {
                 log::warn!("Teams 頻道檔案讀取失敗：{e}");
-                failed += 1;
+                if cm.hinted {
+                    failed += 1; // activity 明明有檔案訊號才算「下載失敗」；沒訊號只是順便問一次
+                }
             }
         }
     }
@@ -1144,9 +1148,10 @@ mod reply_tests {
                 }
             }
         }
-        for (api_files, want_files, want_note) in [
-            (Some(ChannelFiles { files: vec![("Log.txt".into(), b"abc".to_vec())], failed: 1 }), 1usize, "（附 1 個圖片／檔案，另有 1 個下載失敗）"),
-            (None, 0, "（有 1 個圖片／檔案，但下載失敗，沒有附件）"),
+        for (api_files, hinted, want_files, want_note) in [
+            (Some(ChannelFiles { files: vec![("Log.txt".into(), b"abc".to_vec())], failed: 1 }), true, 1usize, "（附 1 個圖片／檔案，另有 1 個下載失敗）"),
+            (None, true, 0, "（有 1 個圖片／檔案，但下載失敗，沒有附件）"),
+            (None, false, 0, "請看 Log"), // 沒有檔案訊號、順便問 Graph 又失敗（例如沒權限）：不能在每則頻道訊息都寫「下載失敗」
         ] {
             let p = pool_with_draft(false).await;
             config::save(&p, "p1", &Config { teams_enabled: true, ..Config::default() }).await.unwrap();
@@ -1168,7 +1173,7 @@ mod reply_tests {
             let m = TeamsInbound {
                 activity_id: "m9".into(), kind: TeamsKind::Channel, sender_aad: "aad-1".into(), sender_name: "T".into(), text: "請看 Log".into(), tenant: "t".into(),
                 conv: conv(), attachments: vec![], bot: String::new(),
-                channel_msg: Some(ChannelMsg { group_id: "g".into(), channel_id: "c".into(), root_id: "m9".into(), reply_id: None }),
+                channel_msg: Some(ChannelMsg { group_id: "g".into(), channel_id: "c".into(), root_id: "m9".into(), reply_id: None, hinted, seen_types: vec![] }),
             };
             let cands = vec![Candidate { id: "p1".into(), name: "甲".into(), cfg: Config { teams_enabled: true, ..Config::default() } }];
             let (m2, files) = fetch_attachments(&st, &cands, m).await;
