@@ -141,14 +141,14 @@ fn sending_key(pool: &SqlitePool, item_id: &str) -> (usize, String) {
     (Arc::as_ptr(&pool.connect_options()) as usize, item_id.to_string())
 }
 
-/// 這題正在寄送：附件清單已經定下來，不能再增刪。
+/// 這題正在寄送（Teams 與 LINE 的人員寄送共用這個鎖）：附件清單已經定下來，不能再增刪。
 pub(crate) fn is_sending(pool: &SqlitePool, item_id: &str) -> bool {
     SENDING.lock().contains(&sending_key(pool, item_id))
 }
 
-struct SendGuard((usize, String));
+pub(crate) struct SendGuard((usize, String));
 impl SendGuard {
-    fn take(pool: &SqlitePool, item_id: &str) -> Option<Self> {
+    pub(crate) fn take(pool: &SqlitePool, item_id: &str) -> Option<Self> {
         let key = sending_key(pool, item_id);
         SENDING.lock().insert(key.clone()).then(|| Self(key))
     }

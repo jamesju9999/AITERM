@@ -319,7 +319,11 @@ pub fn auto_send_block(mode: TeamsAttachMode, files: &[ReplyFile]) -> Option<&'s
 
 /// [`auto_send_block`] 的資料庫版：桌面與 server 的自動寄出共用。
 pub async fn auto_send_block_for(pool: &SqlitePool, item_id: &str, mode: TeamsAttachMode) -> Option<&'static str> {
-    let auto = crate::store::get_item(pool, item_id).await.ok().flatten().and_then(|i| caps(&i.source)).is_none_or(|c| c.auto);
+    // 讀不到題目就不知道是哪個管道：保守當成不能自動寄。
+    let auto = match crate::store::get_item(pool, item_id).await {
+        Ok(Some(i)) => caps(&i.source).is_none_or(|c| c.auto),
+        _ => false,
+    };
     match reply_files::list(pool, item_id).await {
         Ok(f) if !auto && !f.is_empty() => Some("回覆有圖片，已保留為草稿，請確認後再寄出"),
         Ok(f) => auto_send_block(mode, &f),
@@ -459,6 +463,22 @@ mod tests {
     fn network_drive_paths_stay_absolute() {
         assert_eq!(plain(Path::new(r"\\?\UNC\srv\share\p")), r"\\srv\share\p");
         assert_eq!(plain(Path::new(r"\\?\C:\p")), r"C:\p");
+    }
+
+    /// LINE 的圖片不管專案怎麼設定、來源多可信，都不能自動寄出。
+    #[tokio::test]
+    async fn line_pictures_always_wait_for_a_person_even_in_auto_mode() {
+        use crate::store::{insert_item, NewItem, DRAFT};
+        let p = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        crate::store::init_schema(&p).await.unwrap();
+        let d = tempfile::tempdir().unwrap();
+        for s in ["line", "teams"] {
+            insert_item(&p, NewItem { project_id: "", id: Some(s), source: s, sender: "x", level: crate::rules::Level::Internal, subject: "s", body: "b", message_id: s, status: DRAFT }).await.unwrap();
+            assert_eq!(auto_send_block_for(&p, s, TeamsAttachMode::Auto).await, None, "沒有附件照舊");
+            reply_files::add(&p, d.path(), s, reply_files::AI, true, "a.png", b"x").await.unwrap();
+        }
+        assert!(auto_send_block_for(&p, "line", TeamsAttachMode::Auto).await.is_some());
+        assert_eq!(auto_send_block_for(&p, "teams", TeamsAttachMode::Auto).await, None);
     }
 
     fn file(trusted: bool, rejected: bool) -> ReplyFile {

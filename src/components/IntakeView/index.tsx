@@ -748,6 +748,7 @@ function Detail({ item, run, projects, remote, outbox }: { item: IntakeItem; run
             {outbox?.state === "waiting" && (
               <button
                 className="aiterm-btn aiterm-btn--secondary"
+                disabled={filesBusy || sending}
                 onBlur={() => setPushArmed(false)}
                 onClick={() => {
                   if (!pushArmed) {
@@ -755,10 +756,11 @@ function Detail({ item, run, projects, remote, outbox }: { item: IntakeItem; run
                     return;
                   }
                   setPushArmed(false);
+                  setSending(true);
                   void run(async () => {
                     await intakeUpdateDraft(item.id, draft);
                     await intakeSendReply(item.id, true);
-                  });
+                  }).finally(() => setSending(false));
                 }}
               >
                 {pushArmed ? t.intake_action_send_push_confirm : t.intake_action_send_push}

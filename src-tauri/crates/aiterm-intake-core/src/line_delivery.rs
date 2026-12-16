@@ -82,6 +82,8 @@ pub trait LineApi: Send + Sync {
     async fn public_base(&self, _channel: &str) -> Result<String, String> {
         Err("查不到 LINE 的 webhook 網址，無法傳圖片".into())
     }
+    /// 忘掉查過的公開網址（抓不到圖時：網址可能換了）。
+    fn forget_base(&self, _channel: &str) {}
     /// 從公開網址抓一次圖，確認 LINE 抓得到。
     async fn check_image(&self, url: &str, expected: &[u8], timeout: std::time::Duration) -> Result<(), String> {
         crate::line_public::fetch_matches(url, expected, timeout).await
@@ -231,8 +233,20 @@ impl LineApi for HttpLineApi {
     }
 
     async fn public_base(&self, channel: &str) -> Result<String, String> {
+        let key = self.base_key(channel);
+        if let Some((b, at)) = BASES.lock().get(&key) {
+            if at.elapsed() < BASE_TTL {
+                return Ok(b.clone());
+            }
+        }
         let v = self.get_json("/v2/bot/channel/webhook/endpoint").await.ok_or("查不到 LINE 的 webhook 網址（token 無效或連不上 LINE），無法傳圖片")?;
-        crate::line_public::base_from_endpoint(v.get("endpoint").and_then(|e| e.as_str()).unwrap_or_default(), channel)
+        let b = crate::line_public::base_from_endpoint(v.get("endpoint").and_then(|e| e.as_str()).unwrap_or_default(), channel)?;
+        BASES.lock().insert(key, (b.clone(), std::time::Instant::now()));
+        Ok(b)
+    }
+
+    fn forget_base(&self, channel: &str) {
+        BASES.lock().remove(&self.base_key(channel));
     }
 
     async fn member_count(&self, chat_id: &str) -> Option<u32> {
@@ -256,6 +270,17 @@ impl LineApi for HttpLineApi {
 
     async fn consumption(&self) -> Option<u64> {
         self.get_json("/v2/bot/message/quota/consumption").await?.get("totalUsage")?.as_u64()
+    }
+}
+
+/// 查過的公開網址：（API 位址＋token 的雜湊＋頻道）→（網址開頭, 何時查的）。延後送出時只有幾秒可用，不能每次都問 LINE。
+static BASES: parking_lot::Mutex<std::collections::BTreeMap<String, (String, std::time::Instant)>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+const BASE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+impl HttpLineApi {
+    fn base_key(&self, channel: &str) -> String {
+        use sha2::Digest;
+        format!("{:x}|{channel}", sha2::Sha256::digest(format!("{}|{}", self.base, self.token).as_bytes()))
     }
 }
 
@@ -297,6 +322,7 @@ use crate::line_store::{self, OutboxRow};
 use crate::store;
 use sqlx::SqlitePool;
 
+#[derive(Clone, Copy)]
 pub struct Ctx<'a> {
     pub pool: &'a SqlitePool,
     /// LINE 頻道（官方帳號）id；預設頻道是 `line_channels::DEFAULT_CHANNEL`。
@@ -356,10 +382,11 @@ pub fn decide_push(row: &OutboxRow, now: i64, is_group: bool, members: Option<u3
 /// 送出成功後的收尾：項目標為已寄出、群組記前情、記用量、清 outbox。
 async fn finalize(ctx: &Ctx<'_>, row: &OutboxRow, channel: Channel, msgs: &[OutMessage], est_cost: i64) -> Result<(), String> {
     let images = msgs.iter().filter(|m| matches!(m, OutMessage::Image { .. })).count();
-    if images > 0 {
-        crate::line_public::mark_sent(ctx.pool, &row.image_tokens()).await.map_err(db)?;
-    }
+    // 先把題目標成已寄出：之後任何一步出錯，都不會再送一次給客戶。
     store::mark_sent(ctx.pool, &row.item_id).await.map_err(db)?;
+    if images > 0 {
+        crate::line_public::mark_sent(ctx.pool, &row.image_tokens()).await.ok();
+    }
     if line_source::is_chat_key(&row.chat) {
         let text = if images > 0 { format!("{}\n（附 {images} 張圖片）", row.text) } else { row.text.clone() };
         let new = line_store::NewMessage { chat: &row.chat, msg_id: &format!("ai-{}", row.item_id), user_id: "", name: "AI 助理", text: &text, ts: ctx.now, outgoing: true };
@@ -371,14 +398,18 @@ async fn finalize(ctx: &Ctx<'_>, row: &OutboxRow, channel: Channel, msgs: &[OutM
 
 /// 這一筆要送的全部物件：文字在前、圖片在後。有圖片時先確認外面抓得到（LINE 對無效網址照樣回成功，客戶只會看到破圖）。
 /// 人員等待期間移除的圖片會略過。
-async fn messages_of(ctx: &Ctx<'_>, row: &OutboxRow, timeout: std::time::Duration) -> Result<Vec<OutMessage>, String> {
+/// `check`＝檢查最多花多久；`None`＝剛剛才檢查過，不再檢查。
+async fn messages_of(ctx: &Ctx<'_>, row: &OutboxRow, check: Option<std::time::Duration>) -> Result<Vec<OutMessage>, String> {
     let mut out: Vec<OutMessage> = segments(&row.text).into_iter().map(OutMessage::Text).collect();
     let mut files = Vec::new();
     for t in row.image_tokens() {
         files.extend(crate::line_public::get(ctx.pool, &t, ctx.now).await.map_err(db)?);
     }
     if !files.is_empty() {
-        let base = tokio::time::timeout(timeout, crate::line_public::verify(ctx.api, ctx.channel, &files, timeout)).await.map_err(|_| "確認圖片網址逾時".to_string())??;
+        let base = match check {
+            Some(t) => crate::line_public::verify(ctx.api, ctx.channel, &files, t).await?,
+            None => ctx.api.public_base(ctx.channel).await?,
+        };
         out.extend(files.iter().map(|f| OutMessage::Image { original: f.url(&base, "original"), preview: f.url(&base, "preview") }));
     }
     Ok(out)
@@ -394,9 +425,10 @@ fn push_cost(msgs: &[OutMessage], per: i64) -> i64 {
     msgs.len().div_ceil(MAX_PER_REQUEST) as i64 * per
 }
 
-/// 同一筆 outbox、同一份內容的重試用同一個值；重新排入（`created_at` 不同）或內容不同就是新的。
-fn push_key(row: &OutboxRow, msgs: &[OutMessage]) -> String {
-    format!("{}|{}|{}", row.item_id, row.created_at, serde_json::Value::Array(msgs.iter().map(OutMessage::json).collect()))
+/// 同一題、同一份內容（文字＋圖片）的重試用同一個值，不論是定時重試還是人員再按一次：
+/// 上次其實已經送到、只是我們沒收到回應時，LINE 會擋下第二份。內容不同就是新的。
+fn push_key(row: &OutboxRow) -> String {
+    format!("{}|{}|{}", row.item_id, row.images, row.text)
 }
 
 /// 失敗一次：tries + 1，達上限轉人工。
@@ -429,26 +461,35 @@ async fn send_reply(ctx: &Ctx<'_>, chat: &str, msgs: &[OutMessage]) -> Result<Re
 }
 
 /// 用免費 token 送出某聊天室 waiting 的項目。只送「整則能在一次 reply（≤5 物件）內送完」的項目。
-async fn deliver_free(ctx: &Ctx<'_>, chat: &str) -> Result<Vec<(String, Channel)>, String> {
+///
+/// 人員正在寄送的項目略過（它馬上會換成新內容）；`own` 是呼叫端自己正在寄的那一題。
+/// 先認領再檢查圖片：檢查要花幾秒，期間內容不能被改、也不能被別的路徑送出。
+async fn deliver_free(ctx: &Ctx<'_>, chat: &str, own: Option<&str>) -> Result<Vec<(String, Channel)>, String> {
     let rows = line_store::outbox_waiting_for_chat(ctx.pool, ctx.channel, chat).await.map_err(db)?;
-    let mut candidates: Vec<(OutboxRow, Vec<OutMessage>)> = Vec::new();
+    let mut items: Vec<(OutboxRow, Vec<OutMessage>)> = Vec::new();
     for r in rows {
+        let n = segments(&r.text).len();
+        if n == 0 || n + r.image_tokens().len() > MAX_PER_REQUEST || busy(ctx, &r.item_id, own) {
+            continue;
+        }
         // 有圖片的要先連外檢查：沒有免費 token 可用就別白忙。
         if !r.image_tokens().is_empty() && !line_store::has_fresh_token(ctx.pool, ctx.channel, chat, ctx.now, TOKEN_TTL_SECS).await.map_err(db)? {
             continue;
         }
-        match messages_of(ctx, &r, QUICK_CHECK).await {
-            Ok(m) if !m.is_empty() && m.len() <= MAX_PER_REQUEST => candidates.push((r, m)),
-            Ok(_) => {}
-            // 圖片現在抓不到：繼續等，不消耗 token。
-            Err(e) => log::warn!("intake: LINE 圖片暫時無法送出：{e}"),
-        }
-    }
-    // 每一個都要先認領成功才納入；認領不到＝別人正在送，跳過。
-    let mut items = Vec::with_capacity(candidates.len());
-    for c in candidates {
-        if line_store::outbox_claim(ctx.pool, &c.0.item_id, ctx.now, false).await.map_err(db)? {
-            items.push(c);
+        // 每一個都要先認領成功才納入；認領不到＝別人正在送，跳過。
+        let Some(r) = line_store::outbox_claim_row(ctx.pool, &r.item_id, ctx.now, false).await.map_err(db)? else { continue };
+        let why = match messages_of(ctx, &r, Some(QUICK_CHECK)).await {
+            Ok(m) if !m.is_empty() && m.len() <= MAX_PER_REQUEST => {
+                items.push((r, m));
+                continue;
+            }
+            Ok(_) => None,
+            Err(e) => Some(e),
+        };
+        // 圖片現在抓不到：放回去繼續等，不消耗 token。
+        line_store::outbox_release(ctx.pool, &r.item_id).await.map_err(db)?;
+        if let Some(e) = why {
+            log::warn!("intake: LINE 圖片暫時無法送出：{e}");
         }
     }
     if items.is_empty() {
@@ -487,14 +528,21 @@ async fn deliver_claimed(ctx: &Ctx<'_>, chat: &str, items: &[(OutboxRow, Vec<Out
     Ok(done)
 }
 
+/// 人員正在寄送這一題（`own` 除外）。
+fn busy(ctx: &Ctx<'_>, item_id: &str, own: Option<&str>) -> bool {
+    own != Some(item_id) && crate::teams_server::is_sending(ctx.pool, item_id)
+}
+
+/// 圖片的公開網址連不上時，多久後再試 push；從排入起超過「等待時間＋這個上限」還不行才轉人工。
+const IMAGE_RETRY_SECS: i64 = 60;
+const IMAGE_GIVE_UP_SECS: i64 = 1800;
+
 /// 兜底：到時間才問人數、依 `decide_push` 決定 push 或轉人工。回傳是否改變了狀態。
-async fn push_row(ctx: &Ctx<'_>, row: &OutboxRow) -> Result<bool, String> {
-    if ctx.now < row.push_after {
+async fn push_row(ctx: &Ctx<'_>, row: &OutboxRow, own: Option<&str>) -> Result<bool, String> {
+    if ctx.now < row.push_after || busy(ctx, &row.item_id, own) {
         return Ok(false);
     }
-    if !line_store::outbox_claim(ctx.pool, &row.item_id, ctx.now, false).await.map_err(db)? {
-        return Ok(false);
-    }
+    let Some(row) = &line_store::outbox_claim_row(ctx.pool, &row.item_id, ctx.now, false).await.map_err(db)? else { return Ok(false) };
     let result = push_row_claimed(ctx, row).await;
     // 還在 sending（等待中／失敗／出錯）就放回 waiting；已刪除或轉人工的不受影響。
     line_store::outbox_release(ctx.pool, &row.item_id).await.map_err(db)?;
@@ -521,10 +569,15 @@ async fn push_row_claimed(ctx: &Ctx<'_>, row: &OutboxRow) -> Result<bool, String
             Ok(true)
         }
         PushDecision::Push => {
-            let msgs = match messages_of(ctx, row, FULL_CHECK).await {
+            let msgs = match messages_of(ctx, row, Some(FULL_CHECK)).await {
                 Ok(m) => m,
+                // 通道短暫中斷不該讓客戶的回覆馬上轉人工（轉了就不能再用免費 token）。
+                Err(e) if ctx.now < row.created_at + i64::from(ctx.policy.push_after_secs) + IMAGE_GIVE_UP_SECS => {
+                    line_store::outbox_delay(ctx.pool, &row.item_id, ctx.now + IMAGE_RETRY_SECS, &e).await.map_err(db)?;
+                    return Ok(false);
+                }
                 Err(e) => {
-                    fail_once(ctx, &row.item_id, &e).await?;
+                    line_store::outbox_set_state(ctx.pool, &row.item_id, "needs_staff", "", 0, &e).await.map_err(db)?;
                     return Ok(true);
                 }
             };
@@ -532,7 +585,7 @@ async fn push_row_claimed(ctx: &Ctx<'_>, row: &OutboxRow) -> Result<bool, String
                 line_store::outbox_set_state(ctx.pool, &row.item_id, "needs_staff", "", 0, "回覆內容是空的").await.map_err(db)?;
                 return Ok(true);
             }
-            match ctx.api.push_messages(&to, &msgs, &push_key(row, &msgs)).await {
+            match ctx.api.push_messages(&to, &msgs, &push_key(row)).await {
                 Ok(()) => {
                     let per = if is_group { members.unwrap_or(0) as i64 } else { 1 };
                     finalize(ctx, row, Channel::Push, &msgs, push_cost(&msgs, per)).await?;
@@ -556,42 +609,47 @@ pub async fn enqueue(ctx: &Ctx<'_>, item_id: &str, chat: &str, text: &str) -> Re
 /// 人員按寄出（或自動寄出）時的入口，桌面與 server 共用：帶上草稿的圖片，再交給 [`enqueue`]。
 /// 已經轉人工、或 `force` 且還在等待的：用人員最新的內容直接 push。
 /// 圖片處理或檢查失敗就回 `Err`，什麼都不送，原本排著的也不動。
+///
+/// 整段期間持有這題的寄送鎖：處理與檢查圖片要花幾秒，期間不能有第二個人寄同一題、增刪圖片，
+/// 定時送出與「查看回覆」也會略過這題（否則客戶會收到兩份）。
 pub async fn send_item(ctx: &Ctx<'_>, root: &std::path::Path, item_id: &str, chat: &str, text: &str, force: bool) -> Result<Outcome, String> {
-    let before = line_store::outbox_get(ctx.pool, item_id).await.map_err(db)?;
-    if before.as_ref().is_some_and(|r| r.state == "sending") {
-        return Err("這題正在送出中".into());
-    }
-    let files: Vec<_> = crate::reply_files::list(ctx.pool, item_id).await.map_err(db)?.into_iter().filter(|f| f.rejected.is_none() && f.sent_at.is_none()).collect();
+    let _guard = crate::teams_server::SendGuard::take(ctx.pool, item_id).ok_or("這題正在寄送中，請稍候")?;
+    let started = std::time::Instant::now();
     let n = segments(text).len();
     if n == 0 {
         return Err("回覆內容是空的".into());
     }
+    let files: Vec<_> = crate::reply_files::list(ctx.pool, item_id).await.map_err(db)?.into_iter().filter(|f| f.rejected.is_none() && f.sent_at.is_none()).collect();
     if !files.is_empty() && n + files.len() > MAX_PER_REQUEST {
         return Err(format!("LINE 一次最多送 {MAX_PER_REQUEST} 則：文字占 {n} 則、圖片 {} 張，請減少圖片或縮短文字", files.len()));
     }
-    let published = crate::line_public::publish_all(ctx.pool, root, item_id, &files, ctx.now).await?;
-    let tokens: Vec<String> = published.iter().map(|p| p.token.clone()).collect();
-    let r = send_published(ctx, item_id, chat, text, force, &published, &tokens, before.as_ref()).await;
-    match &r {
-        // 沒被採用的公開複本立刻撤銷；成功的話撤掉上一次排入、已被取代的。
-        Err(_) | Ok(Outcome::NeedsStaff(_)) if line_store::outbox_get(ctx.pool, item_id).await.map_err(db)?.is_none_or(|o| o.image_tokens() != tokens) => crate::line_public::revoke(ctx.pool, &tokens).await.map_err(db)?,
-        _ => {
-            let old: Vec<String> = before.map(|b| b.image_tokens()).unwrap_or_default().into_iter().filter(|t| !tokens.contains(t)).collect();
-            crate::line_public::revoke(ctx.pool, &old).await.map_err(db)?;
-        }
+    // 同一張圖沿用之前發佈的網址：重試時內容才會和上次一樣，LINE 才擋得下重複的。
+    let (published, fresh) = crate::line_public::publish_all(ctx.pool, root, item_id, &files, ctx.now).await?;
+    let r = send_published(ctx, started, item_id, chat, text, force, &published).await;
+    // 這次新發佈、最後沒用到的立刻撤銷；已經排入 outbox 或已經送給客戶的要留著。
+    let queued = line_store::outbox_get(ctx.pool, item_id).await.map_err(db)?.map(|o| o.image_tokens()).unwrap_or_default();
+    let sent = store::get_item(ctx.pool, item_id).await.map_err(db)?.is_some_and(|i| i.status == store::DONE);
+    if !sent {
+        let unused: Vec<String> = fresh.into_iter().filter(|t| !queued.contains(t)).collect();
+        crate::line_public::revoke(ctx.pool, &unused).await.map_err(db)?;
     }
     r
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn send_published(ctx: &Ctx<'_>, item_id: &str, chat: &str, text: &str, force: bool, published: &[crate::line_public::Public], tokens: &[String], before: Option<&OutboxRow>) -> Result<Outcome, String> {
+async fn send_published(ctx: &Ctx<'_>, started: std::time::Instant, item_id: &str, chat: &str, text: &str, force: bool, published: &[crate::line_public::Public]) -> Result<Outcome, String> {
+    let mut images = String::new();
     if !published.is_empty() {
         crate::line_public::verify(ctx.api, ctx.channel, published, FULL_CHECK).await?;
+        images = serde_json::to_string(&published.iter().map(|p| &p.token).collect::<Vec<_>>()).map_err(|e| e.to_string())?;
     }
-    let images = if tokens.is_empty() { String::new() } else { serde_json::to_string(tokens).map_err(|e| e.to_string())? };
-    if before.is_some_and(|r| r.state == "needs_staff" || (force && r.state == "waiting")) {
-        line_store::outbox_set_content(ctx.pool, item_id, text, &images).await.map_err(db)?;
-        return force_push(ctx, item_id).await.map(|_| Outcome::Delivered(Channel::Push));
+    // 檢查可能花了幾十秒：認領時間要用現在，否則會被當成失聯的認領而放回去重送。
+    let ctx = &Ctx { now: ctx.now + started.elapsed().as_secs() as i64, ..*ctx };
+    let state = line_store::outbox_get(ctx.pool, item_id).await.map_err(db)?.map(|r| r.state).unwrap_or_default();
+    if state == "needs_staff" || (force && state == "waiting") {
+        if !line_store::outbox_set_content(ctx.pool, item_id, text, &images).await.map_err(db)? {
+            return Err("這題正在送出中，或剛剛已經送出".into());
+        }
+        return force_push_with(ctx, item_id, None).await.map(|_| Outcome::Delivered(Channel::Push));
     }
     enqueue_with(ctx, item_id, chat, text, &images).await
 }
@@ -605,11 +663,13 @@ async fn enqueue_with(ctx: &Ctx<'_>, item_id: &str, chat: &str, text: &str, imag
         return Ok(Outcome::NeedsStaff(format!("今日已達回覆上限 {cap} 則")));
     }
     let row = OutboxRow { item_id: item_id.into(), chat: chat.into(), text: text.into(), created_at: ctx.now, state: "waiting".into(), channel: String::new(), push_after: ctx.now + ctx.policy.push_after_secs as i64, ack_sent: 0, cost_estimate: 0, tries: 0, note: String::new(), line_channel: ctx.channel.into(), images: images.into() };
-    line_store::outbox_put(ctx.pool, &row).await.map_err(db)?;
-    let mut delivered = deliver_free(ctx, chat).await?;
+    if !line_store::outbox_enqueue(ctx.pool, &row).await.map_err(db)? {
+        return Err("這題正在送出中，或剛剛已經送出".into());
+    }
+    let mut delivered = deliver_free(ctx, chat, Some(item_id)).await?;
     if !delivered.iter().any(|(id, _)| id == item_id) && ctx.policy.push_after_secs == 0 {
         if let Some(r) = line_store::outbox_get(ctx.pool, item_id).await.map_err(db)?.filter(|r| r.state == "waiting") {
-            if push_row(ctx, &r).await? && line_store::outbox_get(ctx.pool, item_id).await.map_err(db)?.is_none() {
+            if push_row(ctx, &r, Some(item_id)).await? && line_store::outbox_get(ctx.pool, item_id).await.map_err(db)?.is_none() {
                 delivered.push((item_id.into(), Channel::Push));
             }
         }
@@ -626,24 +686,29 @@ async fn enqueue_with(ctx: &Ctx<'_>, item_id: &str, chat: &str, text: &str, imag
 /// 人員決定「立即用 push 送出」：無視等待時間、群組人數門檻與用量停止門檻。
 /// 失敗（含 429）時 outbox 與狀態都維持原樣並回 `Err`。人數查得到就記群組成本，查不到記 0。
 pub async fn force_push(ctx: &Ctx<'_>, item_id: &str) -> Result<(), String> {
-    let row = line_store::outbox_get(ctx.pool, item_id)
+    force_push_with(ctx, item_id, Some(FULL_CHECK)).await
+}
+
+async fn force_push_with(ctx: &Ctx<'_>, item_id: &str, check: Option<std::time::Duration>) -> Result<(), String> {
+    let before = line_store::outbox_get(ctx.pool, item_id)
         .await
         .map_err(db)?
         .filter(|r| r.state == "waiting" || r.state == "needs_staff")
         .ok_or("這題沒有等待送出的 LINE 回覆")?;
-    let is_group = line_source::is_chat_key(&row.chat);
-    let to = line_source::reply_target(&row.chat).ok_or("無法判斷要回覆的 LINE 聊天室")?;
-    let msgs = messages_of(ctx, &row, FULL_CHECK).await?;
-    if msgs.is_empty() {
-        return Err("回覆內容是空的".into());
-    }
-    if !line_store::outbox_claim(ctx.pool, item_id, ctx.now, true).await.map_err(db)? {
-        return Err("這題正在送出中".into());
-    }
-    let result = force_push_claimed(ctx, &row, &to, &msgs, is_group).await;
+    let is_group = line_source::is_chat_key(&before.chat);
+    let to = line_source::reply_target(&before.chat).ok_or("無法判斷要回覆的 LINE 聊天室")?;
+    // 先認領再檢查圖片：檢查要花幾秒，期間不能被別的路徑送出，圖片也不能被移除。
+    let Some(row) = line_store::outbox_claim_row(ctx.pool, item_id, ctx.now, true).await.map_err(db)? else {
+        return Err("這題正在送出中，或剛剛已經送出".into());
+    };
+    let result = match messages_of(ctx, &row, check).await {
+        Ok(m) if m.is_empty() => Err("回覆內容是空的".into()),
+        Ok(m) => force_push_claimed(ctx, &row, &to, &m, is_group).await,
+        Err(e) => Err(e),
+    };
     if result.is_err() {
         // 失敗要「狀態維持原樣」：還原成認領前的狀態（可能是 needs_staff，不能一律放回 waiting）。
-        line_store::outbox_restore(ctx.pool, &row).await.map_err(db)?;
+        line_store::outbox_restore(ctx.pool, &before).await.map_err(db)?;
     }
     result
 }
@@ -659,14 +724,14 @@ async fn force_push_claimed(ctx: &Ctx<'_>, row: &OutboxRow, to: &str, msgs: &[Ou
             }
         }
     }
-    ctx.api.push_messages(to, msgs, &push_key(row, msgs)).await?;
+    ctx.api.push_messages(to, msgs, &push_key(row)).await?;
     let per = if is_group { members.unwrap_or(0) as i64 } else { 1 };
     finalize(ctx, row, Channel::Push, msgs, push_cost(msgs, per)).await
 }
 
 /// 某聊天室剛有新 token（webhook 呼叫）：沖刷該聊天室所有 waiting。回傳實際送出的 item_id 清單。
 pub async fn flush_chat(ctx: &Ctx<'_>, chat: &str) -> Result<Vec<String>, String> {
-    Ok(deliver_free(ctx, chat).await?.into_iter().map(|(id, _)| id).collect())
+    Ok(deliver_free(ctx, chat, None).await?.into_iter().map(|(id, _)| id).collect())
 }
 
 /// 第二期按鈕上的文字與 postback 資料格式。這幾句是唯一會出現在 LINE 的系統文字；不含任何用量／額度資訊。
@@ -736,21 +801,20 @@ pub async fn on_postback(ctx: &Ctx<'_>, pb: &line_source::Postback) -> Result<bo
         if row.state == "waiting" && segs.is_empty() {
             return Ok(false);
         }
-        let msgs = if row.state != "waiting" {
-            Vec::new()
-        } else {
-            match messages_of(ctx, &row, QUICK_CHECK).await {
-                Ok(m) => m,
+        // 先原子認領；認領不到（別人正在送）就當作「還在處理中」往下走，不重複送。
+        let claimed = if row.state == "waiting" && !busy(ctx, item_id, None) { line_store::outbox_claim_row(ctx.pool, item_id, ctx.now, false).await.map_err(db)? } else { None };
+        if let Some(row) = claimed {
+            let segs = segments(&row.text);
+            let msgs = match messages_of(ctx, &row, Some(QUICK_CHECK)).await {
+                Ok(m) if !m.is_empty() => m,
                 // 圖片現在抓不到：先請對方稍後再點，別送出破圖。
-                Err(e) => {
-                    log::warn!("intake: LINE 圖片暫時無法送出：{e}");
+                r => {
+                    line_store::outbox_release(ctx.pool, item_id).await.map_err(db)?;
+                    log::warn!("intake: LINE 圖片暫時無法送出：{}", r.err().unwrap_or_default());
                     log_err("回覆「還在處理中」", ctx.api.reply_with_button(token, WORKING_TEXT, BUTTON_LABEL, &data).await);
                     return Ok(true);
                 }
-            }
-        };
-        // 先原子認領；認領不到（別人正在送）就當作「還在處理中」往下走，不重複送。
-        if row.state == "waiting" && line_store::outbox_claim(ctx.pool, item_id, ctx.now, false).await.map_err(db)? {
+            };
             let sent: Result<(), String> = async {
             if msgs.len() <= MAX_PER_REQUEST {
                 match ctx.api.reply_messages(token, &msgs).await {
@@ -795,6 +859,7 @@ pub async fn on_postback(ctx: &Ctx<'_>, pb: &line_source::Postback) -> Result<bo
 pub async fn tick(ctx: &Ctx<'_>) -> Result<usize, String> {
     // 認領超過 STALE_CLAIM_SECS 視為失聯（程式當掉等），放回 waiting 讓它能再送。
     line_store::outbox_reclaim_stale(ctx.pool, ctx.now, STALE_CLAIM_SECS).await.map_err(db)?;
+    let started = std::time::Instant::now();
     let mut changed = 0;
     let mut chats: Vec<String> = vec![];
     for r in line_store::outbox_waiting(ctx.pool, ctx.channel).await.map_err(db)? {
@@ -803,9 +868,11 @@ pub async fn tick(ctx: &Ctx<'_>) -> Result<usize, String> {
         }
     }
     for chat in chats {
-        changed += deliver_free(ctx, &chat).await?.len();
+        // 前面的聊天室檢查圖片可能花了一些時間：認領時間要用現在。
+        let ctx = &Ctx { now: ctx.now + started.elapsed().as_secs() as i64, ..*ctx };
+        changed += deliver_free(ctx, &chat, None).await?.len();
         for r in line_store::outbox_waiting_for_chat(ctx.pool, ctx.channel, &chat).await.map_err(db)? {
-            if push_row(ctx, &r).await? {
+            if push_row(ctx, &r, None).await? {
                 changed += 1;
             }
         }
@@ -1915,10 +1982,24 @@ mod image_tests {
         reachable: Mutex<bool>,
         push_err: Mutex<Option<String>>,
         checks: Mutex<usize>,
+        /// 有值時，檢查圖片會停住直到放行（模擬檢查花了好幾秒）。
+        gate: Mutex<Option<std::sync::Arc<tokio::sync::Semaphore>>>,
     }
     impl Api {
+        /// 讓之後的圖片檢查停住；回傳放行用的把手。
+        fn hold(&self) -> std::sync::Arc<tokio::sync::Semaphore> {
+            let g = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+            *self.gate.lock() = Some(g.clone());
+            g
+        }
+        /// 等到有檢查正停在那裡。
+        async fn checking(&self, more_than: usize) {
+            while *self.checks.lock() <= more_than {
+                tokio::task::yield_now().await;
+            }
+        }
         fn new() -> Self {
-            Self { sent: Default::default(), keys: Default::default(), buttons: Default::default(), reachable: Mutex::new(true), push_err: Default::default(), checks: Default::default() }
+            Self { gate: Default::default(), sent: Default::default(), keys: Default::default(), buttons: Default::default(), reachable: Mutex::new(true), push_err: Default::default(), checks: Default::default() }
         }
         /// 例如 `["reply:文字,圖"]`。
         fn log(&self) -> Vec<String> {
@@ -1946,6 +2027,10 @@ mod image_tests {
         async fn public_base(&self, _: &str) -> Result<String, String> { Ok("https://pub.example".into()) }
         async fn check_image(&self, _: &str, _: &[u8], _: std::time::Duration) -> Result<(), String> {
             *self.checks.lock() += 1;
+            let g = self.gate.lock().clone();
+            if let Some(g) = g {
+                g.acquire().await.unwrap().forget();
+            }
             if *self.reachable.lock() { Ok(()) } else { Err("LINE 抓不到圖片".into()) }
         }
     }
@@ -2044,15 +2129,26 @@ mod image_tests {
     }
 
     #[tokio::test]
-    async fn pictures_that_stay_unreachable_end_up_with_staff() {
+    async fn a_short_outage_only_delays_the_push_and_a_long_one_goes_to_staff() {
         let f = Fx::new(USER, 1).await;
         f.send(1000, USER, "x", false).await.unwrap();
         *f.api.reachable.lock() = false;
-        for n in 0..5 {
-            tick(&f.ctx(1700 + n)).await.unwrap();
+        for n in 0..10 {
+            tick(&f.ctx(1700 + n * 3)).await.unwrap();
         }
         let r = line_store::outbox_get(&f.p, "i").await.unwrap().unwrap();
-        assert!(r.state == "needs_staff" && r.note.contains("抓不到"), "{r:?}");
+        assert_eq!((r.state.as_str(), r.tries), ("waiting", 0), "通道斷 30 秒不該轉人工");
+        assert!(r.note.contains("抓不到"));
+        // 通道恢復、客戶又說話：照樣能免費送。
+        *f.api.reachable.lock() = true;
+        f.token(USER, 1735).await;
+        assert_eq!(flush_chat(&f.ctx(1736), USER).await.unwrap(), vec!["i"]);
+
+        let f = Fx::new(USER, 1).await;
+        f.send(1000, USER, "x", false).await.unwrap();
+        *f.api.reachable.lock() = false;
+        tick(&f.ctx(1000 + 600 + IMAGE_GIVE_UP_SECS)).await.unwrap();
+        assert_eq!(line_store::outbox_get(&f.p, "i").await.unwrap().unwrap().state, "needs_staff");
         assert!(f.api.log().is_empty());
     }
 
@@ -2085,16 +2181,100 @@ mod image_tests {
     }
 
     #[tokio::test]
-    async fn a_retried_push_uses_the_same_key_and_a_new_draft_does_not() {
+    async fn retries_by_the_timer_or_by_a_person_share_one_key_until_the_draft_changes() {
         let f = Fx::new(USER, 1).await;
         f.send(1000, USER, "x", false).await.unwrap();
-        *f.api.push_err.lock() = Some("逾時".into());
+        *f.api.push_err.lock() = Some("逾時（其實 LINE 已經收下）".into());
         tick(&f.ctx(1700)).await.unwrap();
-        tick(&f.ctx(1701)).await.unwrap();
+        f.send(1701, USER, "x", true).await.unwrap_err();
+        f.send(1702, USER, "x", false).await.unwrap();
+        f.send(1703, USER, "x", true).await.unwrap_err();
+        assert_eq!(f.public().await, 1, "沿用同一個網址：先送到的那份圖片不能變破圖");
         *f.api.push_err.lock() = None;
-        f.send(1702, USER, "改過", true).await.unwrap();
+        f.send(1704, USER, "改過", true).await.unwrap();
         let k = f.api.keys.lock().clone();
-        assert!(k[0] == k[1] && k[1] != k[2] && uuid::Uuid::parse_str(&k[0]).is_ok(), "{k:?}");
+        assert!(k[0] == k[1] && k[1] == k[2] && k[2] != k[3] && uuid::Uuid::parse_str(&k[0]).is_ok(), "{k:?}");
+    }
+
+    /// 檢查圖片的那幾秒裡，客戶說話、點按鈕、定時器、第二個人按寄出，都不能讓客戶收到兩份。
+    #[tokio::test]
+    async fn nothing_else_sends_or_changes_the_reply_while_its_pictures_are_being_checked() {
+        for force in [false, true] {
+            let f = Fx::new(USER, 1).await;
+            let extra = f.add(9).await;
+            f.send(1000, USER, "舊", false).await.unwrap();
+            let (gate, n) = (f.api.hold(), *f.api.checks.lock());
+            let (r, _) = tokio::join!(f.send(1700, USER, "新", force), async {
+                f.api.checking(n).await;
+                f.token(USER, 1700).await;
+                assert!(flush_chat(&f.ctx(1701), USER).await.unwrap().is_empty());
+                tick(&f.ctx(1701)).await.unwrap();
+                let pb = line_source::Postback { chat: None, user_id: "U0123456789abcdef0123456789abcdef".into(), reply_token: "b".into(), data: button_data("i"), ts: 0 };
+                on_postback(&f.ctx(1701), &pb).await.unwrap();
+                assert!(f.send(1701, USER, "第二個人", force).await.unwrap_err().contains("寄送中"));
+                assert!(reply_files::remove_staff(&f.p, &extra).await.unwrap_err().contains("寄送中"));
+                assert!(f.api.log().is_empty(), "{:?}", f.api.log());
+                gate.add_permits(100);
+            });
+            r.unwrap();
+            assert_eq!(f.api.log(), vec![if force { "push:新,圖,圖" } else { "reply:新,圖,圖" }]);
+            assert_eq!((f.status().await.as_str(), f.public().await), (store::DONE, 2), "送出的圖片網址要留著");
+        }
+    }
+
+    /// 反過來：定時送出正在檢查圖片時，人員不能改內容或再寄一次。
+    #[tokio::test]
+    async fn a_timed_send_in_progress_locks_the_row_against_staff() {
+        let f = Fx::new(USER, 1).await;
+        let extra = f.add(9).await;
+        f.send(1000, USER, "x", false).await.unwrap();
+        let (gate, n) = (f.api.hold(), *f.api.checks.lock());
+        let ctx = f.ctx(1700);
+        tokio::join!(async { tick(&ctx).await.unwrap() }, async {
+            f.api.checking(n).await;
+            assert!(reply_files::remove_staff(&f.p, &extra).await.unwrap_err().contains("寄送中"));
+            *f.api.gate.lock() = None;
+            assert!(f.send(1701, USER, "新", false).await.unwrap_err().contains("正在送出中"));
+            gate.add_permits(100);
+        });
+        assert_eq!(f.api.log(), vec!["push:x,圖,圖"]);
+        assert_eq!(f.public().await, 2);
+    }
+
+    #[tokio::test]
+    async fn an_item_deleted_during_the_check_or_while_waiting_is_never_sent() {
+        let f = Fx::new(USER, 1).await;
+        let (gate, n) = (f.api.hold(), *f.api.checks.lock());
+        let (r, _) = tokio::join!(f.send(1000, USER, "x", false), async {
+            f.api.checking(n).await;
+            assert!(store::delete_item(&f.p, "i").await.unwrap());
+            gate.add_permits(100);
+        });
+        assert!(r.is_err());
+        assert!(line_store::outbox_get(&f.p, "i").await.unwrap().is_none());
+
+        let f = Fx::new(USER, 1).await;
+        f.send(1000, USER, "x", false).await.unwrap();
+        store::delete_item(&f.p, "i").await.unwrap();
+        tick(&f.ctx(1700)).await.unwrap();
+        assert!(f.api.log().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_daily_cap_leaves_no_public_copies_and_merged_replies_keep_their_own_pictures() {
+        let mut f = Fx::new(GROUP, 1).await;
+        f.pol.daily_cap_per_chat = 1;
+        line_store::insert_message(&f.p, &line_store::NewMessage { chat: GROUP, msg_id: "ai-z", user_id: "", name: "AI 助理", text: "x", ts: 1000, outgoing: true }).await.unwrap();
+        assert!(matches!(f.send(1000, GROUP, "x", false).await.unwrap(), Outcome::NeedsStaff(_)));
+        assert_eq!(f.public().await, 0);
+
+        let f = Fx::new(USER, 1).await;
+        store::insert_item(&f.p, store::NewItem { project_id: "", id: Some("j"), source: "line", sender: USER, level: Level::External, subject: "s", body: "b", message_id: "j", status: store::DRAFT }).await.unwrap().unwrap();
+        f.send(1000, USER, "甲", false).await.unwrap();
+        enqueue(&f.ctx(1001), "j", USER, "乙").await.unwrap();
+        f.token(USER, 1005).await;
+        assert_eq!(flush_chat(&f.ctx(1006), USER).await.unwrap().len(), 2);
+        assert_eq!(f.api.log(), vec!["reply:甲,圖,乙"]);
     }
 
     #[tokio::test]

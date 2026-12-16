@@ -75,6 +75,13 @@ async fn webhook(channel_id: &str, st: Arc<LineState>, headers: HeaderMap, body:
     if parsed.messages.is_empty() && parsed.joined.is_empty() && parsed.postbacks.is_empty() {
         return StatusCode::OK;
     }
+    // 放到獨立的工作裡：送圖片前要連外檢查，LINE 等不及斷線時這個處理函式會被丟掉，送到一半的回覆不能跟著中斷。
+    let (st, channel_id) = (st.clone(), channel_id.to_string());
+    tokio::spawn(async move { process(st, &channel_id, parsed).await }).await.unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+async fn process(st: Arc<LineState>, channel_id: &str, parsed: line_source::Parsed) -> StatusCode {
+    let Some(ch) = st.channels.get(channel_id) else { return StatusCode::NOT_FOUND };
     // 只有接這個頻道的專案才是候選：別的頻道的白名單與專案不會被牽扯進來。
     let cands: Vec<Candidate> = (st.candidates)().await.into_iter().filter(|c| line_channels::channel_of(&c.cfg) == channel_id).collect();
     // 回非 2xx 會讓 LINE 重送，所以資料庫暫時出錯時回 500 是對的；重送由去重擋下。

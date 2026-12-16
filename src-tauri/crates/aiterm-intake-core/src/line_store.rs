@@ -362,6 +362,34 @@ pub async fn outbox_claim(pool: &SqlitePool, item_id: &str, now: i64, allow_need
     Ok(sqlx::query(sql).bind(now).bind(item_id).execute(pool).await?.rows_affected() == 1)
 }
 
+/// 同 [`outbox_claim`]，並回傳認領當下的內容（認領前讀到的可能已經被人員改過）。回傳列的 `state` 是 `sending`。
+pub async fn outbox_claim_row(pool: &SqlitePool, item_id: &str, now: i64, allow_needs_staff: bool) -> Result<Option<OutboxRow>, sqlx::Error> {
+    if !outbox_claim(pool, item_id, now, allow_needs_staff).await? {
+        return Ok(None);
+    }
+    outbox_get(pool, item_id).await
+}
+
+/// 排入（或換成最新內容）。題目已經不是草稿（送出了、刪掉了），或同一題正在送，就不寫入並回 `false`。
+pub async fn outbox_enqueue(pool: &SqlitePool, row: &OutboxRow) -> Result<bool, sqlx::Error> {
+    let r = sqlx::query(
+        "INSERT INTO line_outbox (item_id, chat, text, created_at, state, channel, push_after, line_channel, images)
+         SELECT ?, ?, ?, ?, 'waiting', '', ?, ?, ? WHERE EXISTS (SELECT 1 FROM intake_items WHERE id = ? AND status = 'draft')
+         ON CONFLICT(item_id) DO UPDATE SET chat = excluded.chat, text = excluded.text, created_at = excluded.created_at, state = 'waiting', channel = '', push_after = excluded.push_after,
+           ack_sent = 0, cost_estimate = 0, tries = 0, note = '', line_channel = excluded.line_channel, images = excluded.images, claimed_at = 0
+         WHERE line_outbox.state != 'sending'",
+    )
+    .bind(&row.item_id).bind(&row.chat).bind(&row.text).bind(row.created_at).bind(row.push_after).bind(&row.line_channel).bind(&row.images).bind(&row.item_id)
+    .execute(pool).await?;
+    Ok(r.rows_affected() == 1)
+}
+
+/// 這次先不 push，晚點再試（例如圖片的公開網址暫時連不上）；不算送出失敗。
+pub async fn outbox_delay(pool: &SqlitePool, item_id: &str, push_after: i64, note: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE line_outbox SET push_after = ?, note = ? WHERE item_id = ?").bind(push_after).bind(note).bind(item_id).execute(pool).await?;
+    Ok(())
+}
+
 /// 送失敗或不送了：sending → waiting（其他狀態不動）。
 pub async fn outbox_release(pool: &SqlitePool, item_id: &str) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE line_outbox SET state = 'waiting', claimed_at = 0 WHERE item_id = ? AND state = 'sending'").bind(item_id).execute(pool).await?;

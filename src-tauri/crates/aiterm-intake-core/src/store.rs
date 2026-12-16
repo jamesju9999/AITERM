@@ -373,6 +373,8 @@ pub async fn delete_item(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Erro
     crate::teams_store::delete_conv(pool, id).await?;
     crate::reply_files::delete_item(pool, id).await?;
     crate::line_public::revoke_item(pool, id).await?;
+    // 還在等待送出的 LINE 回覆也要取消：題目都刪了不該再送給客戶。
+    crate::line_store::outbox_delete(pool, id).await?;
     Ok(true)
 }
 

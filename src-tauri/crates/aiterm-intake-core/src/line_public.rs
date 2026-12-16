@@ -85,23 +85,35 @@ pub async fn publish(pool: &SqlitePool, root: &Path, item_id: &str, file_id: &st
     Ok(f)
 }
 
-/// 發佈一題的全部圖片；任何一張失敗就全部撤銷。
-pub async fn publish_all(pool: &SqlitePool, root: &Path, item_id: &str, files: &[ReplyFile], now: i64) -> Result<Vec<Public>, String> {
+/// 發佈一題的全部圖片；已經發佈過、還沒過期的沿用同一個網址並延長期限。
+/// 回傳（全部, 這次新發佈的代碼）；任何一張失敗就撤銷這次新發佈的。
+pub async fn publish_all(pool: &SqlitePool, root: &Path, item_id: &str, files: &[ReplyFile], now: i64) -> Result<(Vec<Public>, Vec<String>), String> {
     let mut out: Vec<Public> = Vec::new();
+    let mut fresh: Vec<String> = Vec::new();
     for f in files {
+        let have: Option<Public> = sqlx::query_as(&format!("{COLS} WHERE file_id = ? AND item_id = ? AND expires_at > ? ORDER BY rowid DESC LIMIT 1")).bind(&f.id).bind(item_id).bind(now).fetch_optional(pool).await.map_err(|e| e.to_string())?;
+        if let Some(mut p) = have.filter(|p| Path::new(&p.original_path).exists() && Path::new(&p.preview_path).exists()) {
+            p.expires_at = now + KEEP_SECS;
+            sqlx::query("UPDATE line_public_files SET expires_at = ? WHERE token = ?").bind(p.expires_at).bind(&p.token).execute(pool).await.map_err(|e| e.to_string())?;
+            out.push(p);
+            continue;
+        }
         let r = match std::fs::read(&f.path) {
             Ok(b) => publish(pool, root, item_id, &f.id, b, now, KEEP_SECS).await,
             Err(e) => Err(format!("讀不到圖片：{e}")),
         };
         match r {
-            Ok(p) => out.push(p),
+            Ok(p) => {
+                fresh.push(p.token.clone());
+                out.push(p);
+            }
             Err(e) => {
-                revoke(pool, &out.iter().map(|p| p.token.clone()).collect::<Vec<_>>()).await.ok();
+                revoke(pool, &fresh).await.ok();
                 return Err(format!("「{}」{e}", f.display_name));
             }
         }
     }
-    Ok(out)
+    Ok((out, fresh))
 }
 
 pub async fn get(pool: &SqlitePool, token: &str, now: i64) -> Result<Option<Public>, sqlx::Error> {
@@ -163,8 +175,12 @@ fn missing() -> Response {
     StatusCode::NOT_FOUND.into_response()
 }
 
+/// 同時最多處理幾個圖片請求（每個最多讀 10 MB 進記憶體）。
+static SERVING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+
 /// `GET /line/files/{token}/{kind}` 的本體。
 pub async fn serve(pool: &SqlitePool, root: &Path, token: &str, kind: &str) -> Response {
+    let Ok(_permit) = SERVING.acquire().await else { return missing() };
     let now = chrono::Utc::now().timestamp();
     let Ok(Some(f)) = get(pool, token, now).await else { return missing() };
     let path = match kind {
@@ -218,20 +234,33 @@ pub async fn fetch_matches(url: &str, expected: &[u8], timeout: Duration) -> Res
     }
 }
 
-/// 確認這些圖片現在從外面抓得到；回傳公開網址的開頭。
+/// 確認這些圖片現在從外面抓得到（同時檢查，全部加起來不超過 `timeout`）；回傳公開網址的開頭。
 pub async fn verify(api: &dyn LineApi, channel: &str, files: &[Public], timeout: Duration) -> Result<String, String> {
-    let base = api.public_base(channel).await?;
-    for f in files {
-        let bytes = tokio::fs::read(&f.preview_path).await.map_err(|e| format!("讀不到圖片：{e}"))?;
-        api.check_image(&f.url(&base, "preview"), &bytes, timeout).await?;
+    let work = async {
+        let base = api.public_base(channel).await?;
+        let checks = files.iter().map(|f| {
+            let url = f.url(&base, "preview");
+            async move {
+                let bytes = tokio::fs::read(&f.preview_path).await.map_err(|e| format!("讀不到圖片：{e}"))?;
+                api.check_image(&url, &bytes, timeout).await
+            }
+        });
+        futures_util::future::try_join_all(checks).await?;
+        Ok(base)
+    };
+    let r = tokio::time::timeout(timeout, work).await.unwrap_or_else(|_| Err("LINE 抓不到圖片：從公開網址讀取太慢，逾時了".into()));
+    if r.is_err() {
+        // 網址可能換了（例如重開了不同的通道）：下次重新問 LINE。
+        api.forget_base(channel);
     }
-    Ok(base)
+    r
 }
 
 /// 設定頁的「測試圖片回覆」：臨時發佈一張小圖、從外面抓一次就撤銷。不發任何訊息。
 pub async fn test_channel(pool: &SqlitePool, root: &Path, api: &dyn LineApi, channel: &str) -> Result<(), String> {
     let mut png = std::io::Cursor::new(Vec::new());
     image::RgbImage::from_pixel(8, 8, image::Rgb([0, 160, 90])).write_to(&mut png, image::ImageFormat::Png).map_err(|e| e.to_string())?;
+    api.forget_base(channel);
     let f = publish(pool, root, "line-image-test", "", png.into_inner(), chrono::Utc::now().timestamp(), 120).await?;
     let r = verify(api, channel, std::slice::from_ref(&f), Duration::from_secs(10)).await.map(|_| ());
     revoke(pool, &[f.token]).await.ok();
