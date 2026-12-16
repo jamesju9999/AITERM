@@ -63,7 +63,7 @@ impl LineServer {
     }
 }
 
-fn secret_of<R: Runtime>(app: &AppHandle<R>, id: &str) -> Option<String> {
+pub(super) fn secret_of<R: Runtime>(app: &AppHandle<R>, id: &str) -> Option<String> {
     app.try_state::<Arc<crate::secret::SecretStore>>()?.get(id).ok().flatten().filter(|s| !s.trim().is_empty())
 }
 

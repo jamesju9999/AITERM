@@ -35,6 +35,7 @@ pub mod line_server;
 pub mod port_diag;
 pub mod line_delivery;
 pub mod line_public;
+pub mod notices;
 pub mod line_export;
 pub mod line_import;
 pub mod qa_export;

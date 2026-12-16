@@ -799,3 +799,27 @@ mod progress {
         assert_eq!(post(&url, Some(&token), json!({"text": "第 51 則"})).await, 429);
     }
 }
+
+/// 處理中提示走真的 HTTP：在同一串發一則、隨狀態改同一則；私訊另外送「正在輸入」。
+#[tokio::test]
+async fn the_processing_notice_is_one_message_that_is_edited_until_the_answer_is_out() {
+    use aiterm_intake_core::{notices, store};
+    let f = teams_server("internal").await;
+    if let Some(h) = f.srv.state().channels.notices.lock().take() {
+        h.abort(); // 自己逐步驅動
+    }
+    let svc = f.ms.uri();
+    Mock::given(method("POST")).and(path_regex("/oauth2/")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"expires_in":3600,"access_token":"T"}))).expect(1).mount(&f.ms).await;
+    Mock::given(method("POST")).and(path("/v3/conversations/a%3A1xyz/activities")).and(body_partial_json(json!({"type":"message","text":notices::WORKING}))).respond_with(ResponseTemplate::new(201).set_body_json(json!({"id":"n1"}))).expect(1).mount(&f.ms).await;
+    Mock::given(method("POST")).and(path("/v3/conversations/a%3A1xyz/activities")).and(body_partial_json(json!({"type":"typing"}))).respond_with(ResponseTemplate::new(201).set_body_json(json!({"id":"t"}))).expect(2).mount(&f.ms).await;
+    Mock::given(method("PUT")).and(path("/v3/conversations/a%3A1xyz/activities/n1")).and(body_partial_json(json!({"text":notices::FINISHED}))).respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"n1"}))).expect(1).mount(&f.ms).await;
+    assert_eq!(post_teams(f.port, Some(&bearer(KEY_A, &svc)), &activity("m1", AAD, &svc)).await, 200);
+    let id = wait_items(&f.admin, &f.pid, 1).await[0].id.clone();
+    let mut pulse = notices::Pulse::default();
+    for status in [store::RUNNING, store::DONE] {
+        sqlx::query("UPDATE intake_items SET status = ? WHERE id = ?").bind(status).bind(&id).execute(&f.srv.state().pools.intake).await.unwrap();
+        for _ in 0..2 {
+            aiterm_intake_server::notices::tick_once(f.srv.state(), &mut pulse).await;
+        }
+    }
+}

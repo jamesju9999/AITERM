@@ -176,3 +176,10 @@ async fn the_public_address_is_read_from_line() {
     assert_eq!(api(&s).public_base("default").await.as_deref(), Ok("https://a.b"));
     assert!(api(&s).public_base("shop").await.is_err(), "登記的是別的頻道的路徑");
 }
+
+#[tokio::test]
+async fn the_loading_animation_names_the_user_and_the_seconds() {
+    let s = MockServer::start().await;
+    Mock::given(method("POST")).and(path("/v2/bot/chat/loading/start")).and(header("authorization", "Bearer tok")).and(body_partial_json(serde_json::json!({"chatId":"U1","loadingSeconds":20}))).respond_with(ResponseTemplate::new(202).set_body_json(serde_json::json!({}))).expect(1).mount(&s).await;
+    api(&s).show_loading("U1", 20).await.unwrap();
+}

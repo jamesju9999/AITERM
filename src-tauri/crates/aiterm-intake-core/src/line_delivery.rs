@@ -82,6 +82,10 @@ pub trait LineApi: Send + Sync {
     async fn public_base(&self, _channel: &str) -> Result<String, String> {
         Err("查不到 LINE 的 webhook 網址，無法傳圖片".into())
     }
+    /// 一對一聊天顯示載入動畫（`secs` 是 5 的倍數，5～60）。不是訊息，不計費。預設什麼都不做。
+    async fn show_loading(&self, _user: &str, _secs: u32) -> Result<(), String> {
+        Ok(())
+    }
     /// 忘掉查過的公開網址（抓不到圖時：網址可能換了）。
     fn forget_base(&self, _channel: &str) {}
     /// 從公開網址抓一次圖，確認 LINE 抓得到。
@@ -243,6 +247,12 @@ impl LineApi for HttpLineApi {
         let b = crate::line_public::base_from_endpoint(v.get("endpoint").and_then(|e| e.as_str()).unwrap_or_default(), channel)?;
         BASES.lock().insert(key, (b.clone(), std::time::Instant::now()));
         Ok(b)
+    }
+
+    async fn show_loading(&self, user: &str, secs: u32) -> Result<(), String> {
+        let res = reqwest::Client::new().post(format!("{}/v2/bot/chat/loading/start", self.base)).bearer_auth(&self.token).timeout(QUERY_TIMEOUT)
+            .json(&serde_json::json!({ "chatId": user, "loadingSeconds": secs })).send().await.map_err(|e| e.to_string())?;
+        if res.status().is_success() { Ok(()) } else { Err(format!("HTTP {}", res.status())) }
     }
 
     fn forget_base(&self, channel: &str) {

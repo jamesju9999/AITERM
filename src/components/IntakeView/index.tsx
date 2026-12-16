@@ -2136,6 +2136,11 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
         {t.intake_set_line}
       </label>
       {hint(t.intake_set_line_hint)}
+      <label className="intake__field">
+        <input type="checkbox" aria-label={t.intake_set_line_notice} checked={cfg.line_notice ?? true} onChange={(e) => set("line_notice", e.target.checked)} />
+        {t.intake_set_line_notice}
+      </label>
+      {hint(t.intake_set_line_notice_hint)}
       {group(t.intake_grp_connect, (
         <>
       <LineChannelsSection channels={lineChannels} onChanged={reloadLineStatus} onError={onError} />
@@ -2257,6 +2262,22 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
         {t.intake_set_teams}
       </label>
       {hint(t.intake_set_teams_hint)}
+      <label className="intake__field">
+        <input type="checkbox" aria-label={t.intake_set_teams_notice} checked={cfg.teams_notice ?? true} onChange={(e) => set("teams_notice", e.target.checked)} />
+        {t.intake_set_teams_notice}
+      </label>
+      {hint(t.intake_set_teams_notice_hint)}
+      {(cfg.teams_notice ?? true) && (
+        <details className="intake__more">
+          <summary>{t.intake_notice_texts}</summary>
+          {([["notice_received", t.intake_notice_received, t.intake_notice_received_ph], ["notice_working", t.intake_notice_working, t.intake_notice_working_ph], ["notice_review", t.intake_notice_review, t.intake_notice_review_ph]] as const).map(([key, label, ph]) => (
+            <label key={key} className="intake__field">
+              {label}
+              <input aria-label={label} maxLength={300} placeholder={ph} value={cfg[key] ?? ""} onChange={(e) => set(key, e.target.value)} />
+            </label>
+          ))}
+        </details>
+      )}
       <label className="intake__field">
         {t.intake_set_teams_attach}
         <select aria-label={t.intake_set_teams_attach} value={cfg.teams_attach_mode ?? "confirm"} onChange={(e) => set("teams_attach_mode", e.target.value as "confirm" | "auto")}>

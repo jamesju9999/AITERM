@@ -256,6 +256,13 @@ pub struct Config {
     pub teams_bot: String,
     /// 回覆有附件時先確認還是自動寄出（每專案）。
     pub teams_attach_mode: TeamsAttachMode,
+    /// 處理中提示（見 `notices`）：Teams 發一則提示並隨狀態更新；LINE 一對一顯示載入動畫。每專案。
+    pub teams_notice: bool,
+    pub line_notice: bool,
+    /// Teams 提示的文字（收到／AI 處理中／等人員確認）；空白＝預設。
+    pub notice_received: String,
+    pub notice_working: String,
+    pub notice_review: String,
     /// 以下 Teams 欄位是全域設定的鏡像（存在 `GlobalConfig`）。App ID／租戶 ID／公開網址是唯讀鏡像，只由
     /// `teams_server::set_credentials` 寫入；允許租戶與 issuer 由 `ops::set_config` 同步。client secret 不在這裡，在祕密庫。
     pub teams_app_id: String,
@@ -334,6 +341,11 @@ impl Default for Config {
             teams_enabled: false,
             teams_bot: String::new(),
             teams_attach_mode: TeamsAttachMode::Confirm,
+            teams_notice: true,
+            line_notice: true,
+            notice_received: String::new(),
+            notice_working: String::new(),
+            notice_review: String::new(),
             teams_app_id: String::new(),
             teams_tenant_id: String::new(),
             teams_public_url: String::new(),

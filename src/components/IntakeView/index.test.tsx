@@ -1468,6 +1468,19 @@ describe("IntakeView", () => {
       return tab;
     }
 
+    it("shows the processing notice as on by default and saves a custom text or turning it off", async () => {
+      await openTeamsTab();
+      const box = screen.getByLabelText(t.intake_set_teams_notice) as HTMLInputElement;
+      expect(box.checked).toBe(true); // 舊後端沒有這個欄位：預設開
+      fireEvent.change(screen.getByLabelText(t.intake_notice_working), { target: { value: "處理中喔" } });
+      fireEvent.click(box);
+      expect(screen.queryByLabelText(t.intake_notice_working)).toBeNull();
+      fireEvent.click(screen.getByRole("tab", { name: new RegExp(t.intake_sec_line) }));
+      fireEvent.click(screen.getByLabelText(t.intake_set_line_notice));
+      fireEvent.click(screen.getByText(t.intake_set_save));
+      await waitFor(() => expect(ipc.intakeSetConfig).toHaveBeenCalledWith("p1", expect.objectContaining({ teams_notice: false, line_notice: false, notice_working: "處理中喔" }), expect.anything()));
+    });
+
     it("lets the project choose how replies with attachments are sent, and warns before automatic sending", async () => {
       await openTeamsTab();
       const sel = screen.getByLabelText(t.intake_set_teams_attach) as HTMLSelectElement;

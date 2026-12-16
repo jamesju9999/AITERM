@@ -67,6 +67,10 @@ pub trait TeamsApi: Send + Sync {
     async fn update_message(&self, _conv: &ConvRef, _message_id: &str, _text: &str) -> Result<(), TeamsSendError> {
         Err(TeamsSendError::Http { status: 0, detail: "不支援更新訊息".into() })
     }
+    /// 顯示「正在輸入…」（幾秒後自動消失）。預設什麼都不做。
+    async fn send_typing(&self, _conv: &ConvRef) -> Result<(), TeamsSendError> {
+        Ok(())
+    }
     /// 用 client credentials 取一次 token（不送訊息），成功＝憑證有效。
     async fn test_credentials(&self) -> Result<(), TeamsSendError>;
     /// 下載訊息附的圖片／檔案（上限 [`crate::attach::MAX_BYTES`]）。預設不支援（測試用的假實作不必處理）。
@@ -500,6 +504,10 @@ impl TeamsApi for HttpTeamsApi {
 
     async fn test_credentials(&self) -> Result<(), TeamsSendError> {
         self.token(true).await.map(|_| ())
+    }
+
+    async fn send_typing(&self, conv: &ConvRef) -> Result<(), TeamsSendError> {
+        self.send_bodies(conv, &[serde_json::json!({"type": "typing"})]).await.map(|_| ())
     }
 
     async fn send_image(&self, conv: &ConvRef, name: &str, img: &crate::inline_image::Inline) -> Result<(), TeamsSendError> {

@@ -28,6 +28,8 @@ pub struct Channels {
     email: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub email_health: Mutex<crate::imap::Health>,
     telegram: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// 處理中提示的迴圈。
+    pub notices: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub telegram_health: Mutex<crate::telegram::Health>,
     /// 「偵測聊天室」的偵測窗結束時間（unix 秒）；窗內即使沒人需要輪詢也輪詢，並記下出現過的聊天室。
     pub telegram_detect_until: Mutex<i64>,
@@ -313,6 +315,9 @@ pub fn start_telegram(st: &Arc<AppState>) {
 }
 
 pub fn stop(st: &AppState) {
+    if let Some(h) = st.channels.notices.lock().take() {
+        h.abort();
+    }
     if let Some(h) = st.channels.telegram.lock().take() {
         h.abort();
     }
