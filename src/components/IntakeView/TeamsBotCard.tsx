@@ -510,6 +510,7 @@ export function TeamsBotCard({ canEdit, onError, projectId, projectName, botId, 
                 </button>
               </details>
               <p className="intake__meta intake__hint">{t.intake_teams_after_install}</p>
+              <p className="intake__meta intake__hint">{t.intake_teams_files_hint}</p>
             </details>
           </div>
         </li>

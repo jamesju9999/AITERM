@@ -36,6 +36,18 @@
 ## manifest 與安裝
 - 根層必要：`manifestVersion`、`version`、`id`(GUID)、`developer{name≤32,websiteUrl,privacyUrl,termsOfUseUrl}`、`name{short≤30,full≤100}`、`description{short≤80,full≤4000}`、`icons{outline 32x32,color 192x192}`、`accentColor`。`bots[]`：`botId`、`scopes`（`personal`／`team`／`groupChat`）。最新 schema 1.31。**實機（2026-12-03）：manifest 1.16 被 Teams 桌面版拒收**（對話框只寫「無法解析應用程式清單」，展開才看到真因：要求 `supportsChannelFeatures=tier1`）。該欄位是**頂層**屬性，從 **1.25** 起才有；改用 1.25＋`"supportsChannelFeatures":"tier1"` 後上傳成功。Developer Portal 匯入 1.16 的 zip 只當發佈警告（仍可匯入），但 Teams 用戶端直接上傳會當成錯誤——兩邊嚴格度不同，要以用戶端為準。zip 的壓縮方式（Stored vs Deflate）尚未單獨驗證：成功的 C 版是系統 `zip` 的 Deflate，程式輸出的 Stored 版（D）待驗。
 
+## 私訊檔案的驗證新規定（2026-12-16 查證）
+來源：https://learn.microsoft.com/en-us/microsoftteams/platform/bots/how-to/bots-filesv4 （2026-12-12 更新；內容於 2026-11-20 大改）
+
+- **現況：我們不支援私訊檔案。** manifest 是 `supportsFiles: false`，官方寫明此時使用者在私訊裡無法附檔。`teams_source.rs` 雖有解析 `file.download.info`，用我們的安裝包走不到。
+- 只影響私訊檔案的 `downloadUrl`／`uploadUrl`。Bot Framework token 可繼續用 client secret；Graph（頻道檔案）與圖片附件不使用這兩種網址。
+- 時程：
+  - 現在：網址帶 `tempauth` 參數，有沒有 token 都能用。
+  - **2027-01-15**：RSC 權限 `File.ReadSelected.User`（只下載）、`File.ReadWriteSelected.User`（含上傳）開放。**在此之前寫進 manifest 會讓 App 裝不起來**，已安裝的人也會停在舊版。
+  - **2027-03-01**：`tempauth` 取消，沒帶 token、或 token 是用 client secret 取得的，一律 401。
+- 日後支援時要做：`supportsFiles: true`；在 Bot 的應用程式註冊加憑證、同盟身分識別（FIC）或受控識別；token 的 scope 是 `https://<網址的主機>/.default`，下載與每次上傳請求都要帶；manifest 的 `authorization.permissions.resourceSpecific` 加上述 RSC 權限（類型 `Application`）。
+- 決定：私訊檔案另立一案，等 2027-01-15 之後再做。
+
 ## 實機驗證紀錄（2026-12-03，私訊情境）
 - 已驗證：Azure Bot（F0、單租戶、新建 App）＋Microsoft Teams 通道＋訊息端點 `https://aiterm.ngrok.app/teams/messages`（ngrok 固定網域可用）→ 真實 Teams 私訊打進來，入站 JWT（單租戶）驗證通過、200；未知寄件者記錄（`from.aadObjectId`、顯示名稱）；去重；加入白名單後開題、AI 處理 done、回覆位址已存；使用者確認回覆送回 Teams。
 - Teams 管理的 Developer Portal 註冊單租戶 Bot 實測失敗兩次（「The dependent service could not complete the request」），並在租戶留下孤兒 Entra 應用程式；改走 Azure Bot（需 Azure 訂用帳戶，F0 免費）才成功。
