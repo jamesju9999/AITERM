@@ -637,8 +637,17 @@ async fn a_code_change_item_gets_the_connections_too_and_keeps_its_edit_tools() 
 // ───────── Teams 回覆附件 ─────────
 
 const TID: &str = "feedbeef-0001";
-/// 假的 Claude：輸出資料夾存在、而且工具真的放行寫入時才產生檔案（真的 Claude 也寫不進沒放行的地方）。
-const WRITE_OUT: &str = "case \"$ALLOWED\" in *'.aiterm-reply/feedbeef/**)'*|*,Edit,*) echo 'a,b' > .aiterm-reply/feedbeef/r.csv;; esac";
+/// 假的 Claude：工具真的放行寫入時才在輸出資料夾產生 `r.csv`（真的 Claude 也寫不進沒放行的地方）。
+/// `@OUT@` 會換成這一輪的輸出資料夾（名稱帶領取時間，測試事先不知道）。
+fn teams_fake(result: &str) -> Fake {
+    let result = result.replace('\n', "\\\\n").replace("@OUT@", "%s");
+    Fake::new(
+        &format!(
+            "OUT=$(ls -d .aiterm-reply/feedbeef-*/ 2>/dev/null); OUT=${{OUT%/}}\ncase \"$ALLOWED\" in *'.aiterm-reply/feedbeef-'*'/**)'*|*,Edit,*) echo 'a,b' > \"$OUT/r.csv\";; esac\nprintf '{{\"type\":\"result\",\"is_error\":false,\"result\":\"{result}\"}}' \"$OUT\"\nexit 0"
+        ),
+        "",
+    )
+}
 
 async fn teams_item(r: &Rig, level: Level, kind: &str) -> IntakeItem {
     let p = &r.srv.state().pools.intake;
@@ -652,7 +661,7 @@ async fn files(r: &Rig) -> Vec<aiterm_intake_core::reply_files::ReplyFile> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_read_only_teams_item_can_write_only_its_output_folder_and_the_file_becomes_a_draft_attachment() {
-    let fake = Fake::new(WRITE_OUT, "好了\\\\n[[attach:.aiterm-reply/feedbeef/r.csv]]\\\\n[[attach:app.txt]]\\\\n[[attach:.env]]");
+    let fake = teams_fake("好了\n[[attach:@OUT@/r.csv]]\n[[attach:app.txt]]\n[[attach:.env]]");
     let r = rig(&fake, true, "").await;
     std::fs::write(r.work_path().join(".env"), "A=1").unwrap();
     teams_item(&r, Level::Internal, "question").await;
@@ -660,7 +669,8 @@ async fn a_read_only_teams_item_can_write_only_its_output_folder_and_the_file_be
     let done = r.settle(TID).await;
     assert_eq!((done.status.as_str(), done.reply_draft.as_deref()), (store::DRAFT, Some("好了")), "標記不能留在回覆裡");
     let root = r.work_path().canonicalize().unwrap();
-    assert_eq!(fake.arg_after("--allowedTools"), format!("Read,Grep,Glob,Edit(/{}/.aiterm-reply/feedbeef/**)", root.display()));
+    let allowed = fake.arg_after("--allowedTools");
+    assert!(allowed.starts_with(&format!("Read,Grep,Glob,Edit(/{}/.aiterm-reply/feedbeef-", root.display())) && allowed.ends_with("/**)"), "{allowed}");
     let denied = fake.arg_after("--disallowedTools");
     assert!(denied.split(',').any(|d| d == "Bash") && !denied.split(',').any(|d| d == "Write" || d == "Edit"), "{denied}");
     let f = files(&r).await;
@@ -671,7 +681,7 @@ async fn a_read_only_teams_item_can_write_only_its_output_folder_and_the_file_be
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_outside_question_gets_no_write_access_and_no_project_files() {
-    let fake = Fake::new(WRITE_OUT, "好\\\\n[[attach:app.txt]]");
+    let fake = teams_fake("好\n[[attach:app.txt]]");
     let r = rig(&fake, true, "").await;
     teams_item(&r, Level::External, "question").await;
     runner::tick_once(r.srv.state()).await;
@@ -684,7 +694,7 @@ async fn an_outside_question_gets_no_write_access_and_no_project_files() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn files_made_in_a_worktree_are_kept_but_never_committed_or_counted_as_a_change() {
-    let fake = Fake::new(WRITE_OUT, "好\\\\n[[attach:.aiterm-reply/feedbeef/r.csv]]");
+    let fake = teams_fake("好\n[[attach:@OUT@/r.csv]]");
     let r = rig_with(&fake, true, "", |c| c.channel_handling.teams = aiterm_intake_core::config::Handling::Edit).await;
     teams_item(&r, Level::Internal, "code_change").await;
     runner::tick_once(r.srv.state()).await;
@@ -698,13 +708,13 @@ async fn files_made_in_a_worktree_are_kept_but_never_committed_or_counted_as_a_c
 async fn automatic_sending_stops_for_attachments_unless_the_project_allows_it_and_they_are_trusted() {
     use aiterm_intake_core::config::TeamsAttachMode::{Auto, Confirm};
     for (mode, result, needle) in [
-        (Confirm, "好\\\\n[[attach:.aiterm-reply/feedbeef/r.csv]]", "回覆有附件"),
-        (Auto, "好\\\\n[[attach:app.txt]]", "專案資料夾"),
+        (Confirm, "好\n[[attach:@OUT@/r.csv]]", "回覆有附件"),
+        (Auto, "好\n[[attach:app.txt]]", "專案資料夾"),
         // 通過附件這關才會真的去寄；這裡沒有設定 Bot，所以寄送本身會失敗。
-        (Auto, "好\\\\n[[attach:.aiterm-reply/feedbeef/r.csv]]", "自動寄出失敗"),
+        (Auto, "好\n[[attach:@OUT@/r.csv]]", "自動寄出失敗"),
         (Confirm, "沒有附件", "自動寄出失敗"),
     ] {
-        let fake = Fake::new(WRITE_OUT, result);
+        let fake = teams_fake(result);
         let r = rig_with(&fake, true, "", |c| c.teams_attach_mode = mode).await;
         teams_item(&r, Level::Internal, "question").await;
         runner::tick_once(r.srv.state()).await;
@@ -719,4 +729,30 @@ async fn automatic_sending_stops_for_attachments_unless_the_project_allows_it_an
         }
         assert!(err.as_deref().is_some_and(|e| e.contains(needle)), "{mode:?} {result}: {err:?}");
     }
+}
+
+/// server 還在處理時被管理員放回、成員領走並完成：server 遲到的結果不採用，也不能動到成員那一輪的附件。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_result_never_touches_the_files_of_whoever_took_over() {
+    let gate = tempfile::tempdir().unwrap();
+    let go = gate.path().join("go");
+    let fake = Fake::new(&format!("while [ ! -f '{}' ]; do sleep 0.05; done", go.display()), "遲到的答案");
+    let r = rig(&fake, true, "").await;
+    teams_item(&r, Level::Internal, "question").await;
+    runner::tick_once(r.srv.state()).await;
+    let member = r.srv.paired("小明", Role::Member).await;
+    r.admin.request(Method::POST, &format!("/v1/items/{TID}/release"), None).await.unwrap();
+    member.request(Method::POST, &format!("/v1/items/{TID}/claim"), None).await.unwrap();
+    member.request(Method::POST, &format!("/v1/items/{TID}/reply-files"), Some(json!({"name":"m.csv","data_b64":"YQ==","origin":"ai"}))).await.unwrap();
+    member.request(Method::POST, &format!("/v1/items/{TID}/result"), Some(json!({"reply":"成員的答案"}))).await.unwrap();
+    std::fs::write(&go, "").unwrap();
+    for _ in 0..200 {
+        if r.srv.state().runner.running() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(r.srv.state().runner.running(), 0);
+    assert_eq!(r.get(TID).await.reply_draft.as_deref(), Some("成員的答案"));
+    assert_eq!(files(&r).await.iter().map(|f| f.display_name.clone()).collect::<Vec<_>>(), vec!["m.csv"]);
 }

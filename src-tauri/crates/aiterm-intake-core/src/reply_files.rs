@@ -149,6 +149,9 @@ pub async fn add_staff(pool: &SqlitePool, root: &Path, item_id: &str, name: &str
     if item.status != crate::store::DRAFT {
         return Err("只有草稿可以加附件".into());
     }
+    if crate::teams_server::is_sending(pool, item_id) {
+        return Err("這題正在寄送中，不能加附件".into());
+    }
     if v.personal && attach::sniff(bytes).is_none() {
         return Err("Teams 私訊目前只能附圖片（PNG／JPEG／GIF／WebP）".into());
     }
@@ -162,6 +165,9 @@ pub async fn remove_staff(pool: &SqlitePool, id: &str) -> Result<bool, String> {
     if item.is_some_and(|i| i.status != crate::store::DRAFT) {
         return Err("只有草稿可以移除附件".into());
     }
+    if crate::teams_server::is_sending(pool, &f.item_id) {
+        return Err("這題正在寄送中，不能移除附件".into());
+    }
     if !delete(pool, id).await.map_err(|e| e.to_string())? {
         return Err("這個檔案已經送出，不能移除".into());
     }
@@ -169,12 +175,12 @@ pub async fn remove_staff(pool: &SqlitePool, id: &str) -> Result<bool, String> {
 }
 
 /// 記下 AI 想附、但被擋下的檔案與原因（畫面要告訴人員）。
-pub async fn add_rejected(pool: &SqlitePool, item_id: &str, name: &str, reason: &str) -> Result<(), sqlx::Error> {
+pub async fn add_rejected(pool: &SqlitePool, item_id: &str, name: &str, reason: &str) -> Result<String, sqlx::Error> {
     let f = ReplyFile {
         id: uuid::Uuid::new_v4().to_string(), item_id: item_id.into(), origin: AI.into(), trusted: false, display_name: clean_name(name), path: String::new(), mime: String::new(), size: 0,
         rejected: Some(reason.chars().take(200).collect()), sent_at: None, web_url: None,
     };
-    insert(pool, &f).await
+    insert(pool, &f).await.map(|_| f.id)
 }
 
 async fn insert(pool: &SqlitePool, f: &ReplyFile) -> Result<(), sqlx::Error> {

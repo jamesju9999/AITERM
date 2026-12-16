@@ -692,7 +692,7 @@ function Detail({ item, run, projects, remote, outbox }: { item: IntakeItem; run
           )}
         </section>
       )}
-      {hasReply && item.source === "teams" && <ReplyFiles itemId={item.id} editable={item.status === "draft"} refreshKey={`${item.status}:${item.updated_at}`} onBusy={setFilesBusy} />}
+      {hasReply && item.source === "teams" && <ReplyFiles itemId={item.id} editable={item.status === "draft" && !sending} refreshKey={`${item.status}:${item.updated_at}`} onBusy={setFilesBusy} />}
 
       {hasActions && (
       <footer className="intake__footer">

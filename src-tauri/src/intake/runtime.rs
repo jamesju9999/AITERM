@@ -438,7 +438,7 @@ async fn finish_item<R: Runtime>(app: &AppHandle<R>, tab: &str, item_id: &str, a
     let cfg = config::load(&db.pool, &item.project_id).await;
 
     let cwd = app.try_state::<Arc<PtyManager>>().and_then(|p| p.get_cwd(tab));
-    let (answer, files) = reply_attach::finish(&item, cwd.as_deref(), &cfg.refs_for(item.sender_level == "internal"), &answer);
+    let (answer, files) = reply_attach::finish(&item, cwd.as_deref(), &cfg.refs_for(item.sender_level == "internal"), false, &answer);
     let mut reply = filter::redact(&answer);
     let mut verified_ok = true;
     if item.kind.as_deref() == Some(classify::Kind::CodeChange.as_str()) {

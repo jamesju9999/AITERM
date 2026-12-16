@@ -136,11 +136,20 @@ pub async fn api_for_item(pool: &SqlitePool, secrets: &dyn Secrets, item_id: &st
 /// 正在寄送的題目（資料庫, 題目 id）：上傳檔案可能花一段時間，擋掉重複按寄出。
 static SENDING: parking_lot::Mutex<std::collections::BTreeSet<(usize, String)>> = parking_lot::Mutex::new(std::collections::BTreeSet::new());
 
+/// 同一個連線池的複本共用同一份選項，拿它的位址當作「哪個資料庫」。
+fn sending_key(pool: &SqlitePool, item_id: &str) -> (usize, String) {
+    (Arc::as_ptr(&pool.connect_options()) as usize, item_id.to_string())
+}
+
+/// 這題正在寄送：附件清單已經定下來，不能再增刪。
+pub(crate) fn is_sending(pool: &SqlitePool, item_id: &str) -> bool {
+    SENDING.lock().contains(&sending_key(pool, item_id))
+}
+
 struct SendGuard((usize, String));
 impl SendGuard {
     fn take(pool: &SqlitePool, item_id: &str) -> Option<Self> {
-        // 同一個連線池的複本共用同一份選項，拿它的位址當作「哪個資料庫」。
-        let key = (Arc::as_ptr(&pool.connect_options()) as usize, item_id.to_string());
+        let key = sending_key(pool, item_id);
         SENDING.lock().insert(key.clone()).then(|| Self(key))
     }
 }
@@ -155,23 +164,40 @@ impl Drop for SendGuard {
 /// 不經 LINE 的送達階梯、不記 LINE 用量；送出的內容只有回覆本身（遮蔽祕密後）與附件，不附任何用量或額度資訊。
 ///
 /// 有附件時的順序：先檢查、處理與上傳全部檔案（任何一個失敗就什麼都不送）→ 文字（含檔案連結）→ 圖片逐張。
-/// 文字或圖片送到一半失敗時會記下進度，重試只送還沒送的。
+/// 文字或圖片送到一半失敗時會記下進度，重試只送還沒送的；之後才加的頻道檔案另送一則只有連結的訊息。
 pub async fn send_item_reply(pool: &SqlitePool, api: &dyn TeamsApi, item_id: &str, body: &str) -> Result<(), String> {
     let _guard = SendGuard::take(pool, item_id).ok_or("這題正在寄送中，請稍候")?;
+    // 拿到鎖之後再看一次狀態：前一個寄送可能剛好完成，不能再送一遍。
+    if store::get_item(pool, item_id).await.map_err(|e| e.to_string())?.is_none_or(|i| i.status != store::DRAFT) {
+        return Err("只有草稿可以寄出".into());
+    }
     let conv = teams_store::get_conv(pool, item_id).await.map_err(|e| e.to_string())?.ok_or("找不到這題的 Teams 對話位址（資料已刪除或是舊資料），無法回覆")?;
     let db = |e: sqlx::Error| e.to_string();
     let files: Vec<ReplyFile> = reply_files::list(pool, item_id).await.map_err(db)?.into_iter().filter(|f| f.rejected.is_none()).collect();
-    let images = prepare_files(pool, api, &conv, item_id, &files).await?;
+    // 比對的是本文，不含連結：連結會因為補上傳、移除附件而變，不能因此把整段回覆再送一次。
+    let body = crate::filter::redact(body);
+    let text_sent = reply_files::sent_text(pool, item_id).await.map_err(db)?.as_deref() == Some(body.as_str());
+    let images = prepare_files(pool, api, &conv, item_id, &files, text_sent).await?;
 
-    let mut text = crate::filter::redact(body);
-    let links: Vec<String> = reply_files::list(pool, item_id).await.map_err(db)?.iter().filter_map(|f| f.web_url.as_ref().map(|u| link(&f.display_name, u))).collect();
-    if !links.is_empty() {
-        text = format!("{}\n\n附件：\n\n{}", text.trim_end(), links.join("\n"));
+    // 文字已經送過的話，只補「還沒告訴對方」的檔案連結。
+    let links: Vec<String> = reply_files::list(pool, item_id).await.map_err(db)?.iter()
+        .filter(|f| !text_sent || (f.sent_at.is_none() && !f.is_image()))
+        .filter_map(|f| f.web_url.as_ref().map(|u| link(&f.display_name, u)))
+        .collect();
+    let mut parts: Vec<String> = Vec::new();
+    if !text_sent {
+        parts.push(if links.is_empty() { body.clone() } else { body.trim_end().to_string() });
     }
-    if reply_files::sent_text(pool, item_id).await.map_err(db)?.as_deref() != Some(text.as_str()) {
-        api.send_reply(&conv, &text).await.map_err(|e| e.to_string())?;
+    if !links.is_empty() {
+        parts.push(format!("附件：\n\n{}", links.join("\n")));
+    }
+    if !parts.is_empty() {
+        api.send_reply(&conv, &parts.join("\n\n")).await.map_err(|e| e.to_string())?;
         if !images.is_empty() {
-            reply_files::set_sent_text(pool, item_id, &text).await.map_err(db)?;
+            reply_files::set_sent_text(pool, item_id, &body).await.map_err(db)?;
+        }
+        for f in files.iter().filter(|f| f.sent_at.is_none() && !f.is_image()) {
+            reply_files::mark_sent(pool, &f.id).await.map_err(db)?;
         }
     }
     let total = images.len();
@@ -179,9 +205,6 @@ pub async fn send_item_reply(pool: &SqlitePool, api: &dyn TeamsApi, item_id: &st
         if let Err(e) = send_one_image(api, &conv, &f, img).await {
             return Err(format!("文字已送出，還有 {} 張圖片未送（{}：{e}）。再按一次寄出只會補送圖片", total - n, f.display_name));
         }
-        reply_files::mark_sent(pool, &f.id).await.map_err(db)?;
-    }
-    for f in files.iter().filter(|f| f.sent_at.is_none() && !f.is_image()) {
         reply_files::mark_sent(pool, &f.id).await.map_err(db)?;
     }
     store::mark_sent(pool, item_id).await.map_err(|e| e.to_string())?;
@@ -212,7 +235,7 @@ fn read_stored(f: &ReplyFile) -> Result<Vec<u8>, String> {
 
 /// 檢查並處理還沒送的附件：圖片轉成能直接顯示的大小，頻道檔案（與被縮小的圖片原檔）上傳並記下連結。
 /// 回傳要逐張送的圖片。全部處理好才回 `Ok`，呼叫端在這之前什麼都不能送。
-async fn prepare_files(pool: &SqlitePool, api: &dyn TeamsApi, conv: &ConvRef, item_id: &str, files: &[ReplyFile]) -> Result<Vec<(ReplyFile, crate::inline_image::Inline)>, String> {
+async fn prepare_files(pool: &SqlitePool, api: &dyn TeamsApi, conv: &ConvRef, item_id: &str, files: &[ReplyFile], text_sent: bool) -> Result<Vec<(ReplyFile, crate::inline_image::Inline)>, String> {
     let channel = conv.channel_id.as_deref();
     if channel.is_none() {
         if let Some(f) = files.iter().find(|f| f.sent_at.is_none() && !f.is_image()) {
@@ -225,7 +248,8 @@ async fn prepare_files(pool: &SqlitePool, api: &dyn TeamsApi, conv: &ConvRef, it
         if f.is_image() {
             let bytes = read_stored(f)?;
             let img = tokio::task::spawn_blocking(move || crate::inline_image::prepare(&bytes, crate::inline_image::MAX_CHARS)).await.map_err(|e| e.to_string())?.map_err(|e| format!("「{}」{e}", f.display_name))?;
-            if img.transformed && channel.is_some() && conv.team_group_id.is_some() {
+            // 原檔連結只跟著文字一起送；文字已經送過就不再補傳。
+            if img.transformed && !text_sent && channel.is_some() && conv.team_group_id.is_some() {
                 uploads.push(f);
             }
             images.push((f.clone(), img));
@@ -1434,6 +1458,47 @@ mod reply_tests {
         send_item_reply(&p, &api, "i1", "x").await.unwrap();
         assert_eq!(api.take(), vec!["image:2.png:小"], "不重傳檔案、不重送文字與第一張圖");
         assert_eq!(item_status(&p).await, store::DONE);
+    }
+
+    /// 第一次：原圖上傳失敗、圖片也失敗；重試時原圖上傳變成功，也不能把整段文字再送一次。
+    #[tokio::test]
+    async fn a_retry_never_resends_the_text_just_because_a_link_changed() {
+        let (p, d) = (channel_pool(Some("grp")).await, tempfile::tempdir().unwrap());
+        put(&p, d.path(), "big.png", &png(1100)).await;
+        let first = Rec { fail_upload: true, ..Default::default() };
+        first.fail_image.lock().push_back(Some(TeamsSendError::Network("斷線".into())));
+        send_item_reply(&p, &first, "i1", "x").await.unwrap_err();
+        let api = Rec::default();
+        send_item_reply(&p, &api, "i1", "x").await.unwrap();
+        let log = api.take();
+        assert!(log.len() == 1 && log[0].starts_with("image:big.png"), "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn after_a_partial_send_removing_the_picture_finishes_and_a_new_file_only_sends_its_link() {
+        let (p, d, api) = (channel_pool(Some("grp")).await, tempfile::tempdir().unwrap(), Rec::default());
+        let big = put(&p, d.path(), "big.png", &png(1100)).await;
+        api.fail_image.lock().push_back(Some(TeamsSendError::Network("斷線".into())));
+        send_item_reply(&p, &api, "i1", "x").await.unwrap_err();
+        api.take();
+        assert!(reply_files::delete(&p, &big.id).await.unwrap());
+        put(&p, d.path(), "new.csv", b"n").await;
+        send_item_reply(&p, &api, "i1", "x").await.unwrap();
+        let log = api.take();
+        assert!(log.len() == 2 && log[0].starts_with("upload:") && log[1].starts_with("text:附件：") && log[1].contains("new.csv"), "{log:?}");
+        assert_eq!(item_status(&p).await, store::DONE);
+        assert!(send_item_reply(&p, &api, "i1", "x").await.unwrap_err().contains("草稿"), "已經寄出的不能再寄一次");
+    }
+
+    #[tokio::test]
+    async fn attachments_are_locked_while_the_reply_is_being_sent() {
+        let (p, d) = (channel_pool(Some("grp")).await, tempfile::tempdir().unwrap());
+        let f = put(&p, d.path(), "a.csv", b"a").await;
+        let g = SendGuard::take(&p, "i1").unwrap();
+        assert!(reply_files::add_staff(&p, d.path(), "i1", "b.csv", b"b").await.unwrap_err().contains("寄送中"));
+        assert!(reply_files::remove_staff(&p, &f.id).await.unwrap_err().contains("寄送中"));
+        drop(g);
+        assert!(reply_files::remove_staff(&p, &f.id).await.unwrap());
     }
 
     #[tokio::test]

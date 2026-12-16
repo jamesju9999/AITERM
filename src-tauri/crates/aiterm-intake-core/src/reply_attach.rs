@@ -13,40 +13,65 @@ pub const OUTBOX_DIR: &str = ".aiterm-reply";
 /// 回答只有附件、沒有文字時補上的一句。
 pub const ONLY_FILES: &str = "請見附件。";
 
-pub fn outbox_path(cwd: &Path, item_id: &str) -> PathBuf {
-    cwd.join(OUTBOX_DIR).join(item_id.chars().take(8).collect::<String>())
+/// 這一輪處理用的資料夾名稱：帶領取時間，同一題被放回又重新領取時，前後兩輪不會共用資料夾。
+pub fn outbox_key(item: &crate::store::IntakeItem) -> String {
+    let short: String = item.id.chars().take(8).collect();
+    match item.claimed_at {
+        Some(t) => format!("{short}-{t}"),
+        None => short,
+    }
 }
 
+pub fn outbox_path(cwd: &Path, key: &str) -> PathBuf {
+    cwd.join(OUTBOX_DIR).join(key)
+}
+
+/// 沒收尾就中斷的（分頁關掉、程式結束）留下的資料夾，超過這個時間就清掉。
+const STALE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
 /// 建立輸出資料夾，並放一份忽略全部的 `.gitignore`，免得進 commit 或被修復驗證算成改動。回傳真實路徑。
-pub fn prepare_outbox(cwd: &Path, item_id: &str) -> std::io::Result<PathBuf> {
+pub fn prepare_outbox(cwd: &Path, key: &str) -> std::io::Result<PathBuf> {
     let parent = cwd.join(OUTBOX_DIR);
     if parent.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(std::io::Error::other("輸出資料夾是連結，不使用"));
     }
-    let dir = outbox_path(cwd, item_id);
-    clear_outbox(cwd, item_id);
+    for e in std::fs::read_dir(&parent).into_iter().flatten().flatten() {
+        let old = e.metadata().is_ok_and(|m| m.is_dir() && m.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d > STALE));
+        if old {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+    let dir = outbox_path(cwd, key);
+    clear_outbox(cwd, key);
     std::fs::create_dir_all(&dir)?;
     std::fs::write(parent.join(".gitignore"), "*\n")?;
     dir.canonicalize()
 }
 
 /// 收完檔案後清掉；沒有別題在用就連上層一起刪。
-pub fn clear_outbox(cwd: &Path, item_id: &str) {
+pub fn clear_outbox(cwd: &Path, key: &str) {
     let parent = cwd.join(OUTBOX_DIR);
     if parent.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
         return;
     }
-    let _ = std::fs::remove_dir_all(outbox_path(cwd, item_id));
+    let _ = std::fs::remove_dir_all(outbox_path(cwd, key));
     let only_ignore = std::fs::read_dir(&parent).is_ok_and(|d| d.flatten().all(|e| e.file_name() == ".gitignore"));
     if only_ignore {
-        let _ = std::fs::remove_dir_all(&parent);
+        // 上層用「只刪空資料夾」的方式刪：這時剛好有別題建了資料夾就刪不掉，把 .gitignore 補回去。
+        let _ = std::fs::remove_file(parent.join(".gitignore"));
+        if std::fs::remove_dir(&parent).is_err() && parent.is_dir() {
+            let _ = std::fs::write(parent.join(".gitignore"), "*\n");
+        }
     }
 }
 
 /// Windows 的 `canonicalize` 會加 `\\?\`，給人與 AI 看的路徑拿掉它。
 fn plain(p: &Path) -> String {
     let s = p.to_string_lossy();
-    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+    match s.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}"), // 網路磁碟：少了開頭的 `\\` 會變成相對路徑
+        None => s.strip_prefix(r"\\?\").unwrap_or(&s).to_string(),
+    }
 }
 
 /// 只放行寫入這個資料夾的 `--allowedTools` 規則（`Edit(...)` 也管 Write 工具；寫成 `Write(...)` 無效，2026-12-16 實測）。
@@ -113,7 +138,11 @@ pub fn extract(text: &str) -> (String, Vec<String>) {
 pub struct Scope<'a> {
     /// Claude 的工作目錄（相對路徑從這裡算）。
     pub cwd: Option<&'a Path>,
-    pub item_id: &'a str,
+    /// 輸出資料夾的名稱（[`outbox_key`]）。
+    pub outbox: &'a str,
+    /// Claude 的工具是不是真的被限制成唯讀（server 的唯讀模式）。桌面分頁裡「不要改檔案」只是提示詞：
+    /// 外部提問者可能誘導它把別的檔案複製進參考資料夾，所以不算可信來源。
+    pub read_only: bool,
     /// 這個提問者身分可用的參考資料夾（`~` 與相對路徑都可以）。
     pub refs: &'a [String],
     pub internal: bool,
@@ -165,10 +194,10 @@ fn check(raw: &str, s: &Scope) -> Result<Pick, String> {
     }
     let under = |root: &Path| root.canonicalize().is_ok_and(|r| real.starts_with(r));
     let in_refs = s.refs.iter().filter_map(|r| expand(r, s.cwd)).any(|r| under(&r));
-    let in_outbox = s.cwd.is_some_and(|c| under(&outbox_path(c, s.item_id)));
+    let in_outbox = s.cwd.is_some_and(|c| under(&outbox_path(c, s.outbox)));
     let in_project = s.cwd.is_some_and(under);
     let trusted = match (in_refs, in_outbox, in_project) {
-        (true, _, _) => true,
+        (true, _, _) => s.internal || s.read_only,
         _ if !s.internal => return Err("外部提問者只能附參考資料夾裡的檔案".into()),
         (_, true, _) => true,
         (_, _, true) => false,
@@ -178,9 +207,14 @@ fn check(raw: &str, s: &Scope) -> Result<Pick, String> {
         return Err(format!("超過單檔上限 {} MB", attach::MAX_BYTES / 1024 / 1024));
     }
     let bytes = std::fs::read(&real).map_err(|e| format!("讀不到檔案：{e}"))?;
-    if attach::looks_like_text(&bytes) && crate::filter::has_secret(&String::from_utf8_lossy(&bytes)) {
+    // 不管是不是純文字都掃；拿掉 NUL 之後 UTF-16 的英數字就跟一般文字一樣，比對得到。
+    let visible: Vec<u8> = bytes.iter().copied().filter(|b| *b != 0).collect();
+    let visible = String::from_utf8_lossy(&visible);
+    if crate::filter::has_secret(&visible) {
         return Err("內容含有疑似金鑰，不附上".into());
     }
+    // 「password = …」這類寫法常是誤判（說明文件、程式碼），不擋下，但一定要人員看過。
+    let trusted = trusted && !crate::filter::mentions_credential(&visible);
     Ok(Pick { name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(), bytes, trusted })
 }
 
@@ -205,33 +239,38 @@ pub fn begin(item: &crate::store::IntakeItem, cwd: Option<&Path>) -> String {
         return String::new();
     }
     let internal = item.sender_level == "internal";
-    let outbox = cwd.filter(|_| internal).and_then(|c| prepare_outbox(c, &item.id).ok());
+    let outbox = cwd.filter(|_| internal).and_then(|c| prepare_outbox(c, &outbox_key(item)).ok());
     prompt_note(internal, outbox.as_deref())
 }
 
 /// 做完後：取出標記與檔案並清掉輸出資料夾。回傳要當回覆的文字（還沒遮蔽祕密）與附件；不支援附件的來源原樣回傳。
-pub fn finish(item: &crate::store::IntakeItem, cwd: Option<&Path>, refs: &[String], text: &str) -> (String, Option<Gathered>) {
+/// `read_only` 見 [`Scope::read_only`]。
+pub fn finish(item: &crate::store::IntakeItem, cwd: Option<&Path>, refs: &[String], read_only: bool, text: &str) -> (String, Option<Gathered>) {
     if !supports(&item.source) {
         return (text.to_string(), None);
     }
-    let g = gather(text, &Scope { cwd, item_id: &item.id, refs, internal: item.sender_level == "internal" });
+    let g = gather(text, &Scope { cwd, outbox: &outbox_key(item), read_only, refs, internal: item.sender_level == "internal" });
     if let Some(c) = cwd {
-        clear_outbox(c, &item.id);
+        clear_outbox(c, &outbox_key(item));
     }
     (g.text.clone(), Some(g))
 }
 
-/// 把 [`gather`] 的結果存進題目；先清掉上一輪 AI 提議的。
-pub async fn save(pool: &SqlitePool, root: &Path, item_id: &str, g: &Gathered) {
+/// 把 [`gather`] 的結果存進題目；先清掉上一輪 AI 提議的。回傳這次存的 id：結果最後沒被採用時只刪這些。
+pub async fn save(pool: &SqlitePool, root: &Path, item_id: &str, g: &Gathered) -> Vec<String> {
     reply_files::clear_ai(pool, item_id).await.ok();
+    let mut ids = Vec::new();
+    let mut rejected = g.rejected.clone();
     for p in &g.picks {
-        if let Err(why) = reply_files::add(pool, root, item_id, reply_files::AI, p.trusted, &p.name, &p.bytes).await {
-            reply_files::add_rejected(pool, item_id, &p.name, &why).await.ok();
+        match reply_files::add(pool, root, item_id, reply_files::AI, p.trusted, &p.name, &p.bytes).await {
+            Ok(f) => ids.push(f.id),
+            Err(why) => rejected.push((p.name.clone(), why)),
         }
     }
-    for (name, why) in &g.rejected {
-        reply_files::add_rejected(pool, item_id, name, why).await.ok();
+    for (name, why) in &rejected {
+        ids.extend(reply_files::add_rejected(pool, item_id, name, why).await.ok());
     }
+    ids
 }
 
 /// 因為附件而不能自動寄出的原因；可以自動寄就回 `None`（其他條件由呼叫端判斷）。
@@ -243,7 +282,7 @@ pub fn auto_send_block(mode: TeamsAttachMode, files: &[ReplyFile]) -> Option<&'s
     } else if mode == TeamsAttachMode::Confirm {
         Some("回覆有附件，已保留為草稿，請確認後再寄出")
     } else if files.iter().any(|f| !f.trusted) {
-        Some("有附件來自專案資料夾或成員的電腦，已保留為草稿，請確認後再寄出")
+        Some("有附件需要人員確認（來自專案資料夾、成員的電腦，或內容像是含有密碼），已保留為草稿，請確認後再寄出")
     } else {
         None
     }
@@ -283,7 +322,7 @@ mod tests {
     /// 回傳 `Ok(trusted)` 或被擋的原因。
     fn one(f: &Fx, internal: bool, p: &Path) -> Result<bool, String> {
         let refs = vec![f.refs.to_string_lossy().into_owned()];
-        let g = gather(&format!("答\n[[attach:{}]]", p.display()), &Scope { cwd: Some(&f.cwd), item_id: ID, refs: &refs, internal });
+        let g = gather(&format!("答\n[[attach:{}]]", p.display()), &Scope { cwd: Some(&f.cwd), outbox: ID, read_only: true, refs: &refs, internal });
         assert_eq!(g.picks.len() + g.rejected.len(), 1);
         g.picks.first().map(|p| p.trusted).ok_or_else(|| g.rejected[0].1.clone())
     }
@@ -346,6 +385,35 @@ mod tests {
         assert!(one(&f, true, &f.refs.join("n.txt")).unwrap_err().contains("金鑰"));
         std::fs::write(f.refs.join("log.txt"), "/Users/bob/app.log").unwrap();
         assert_eq!(one(&f, true, &f.refs.join("log.txt")), Ok(true), "家目錄路徑不是機密");
+    }
+
+    #[test]
+    fn keys_hidden_in_other_encodings_are_found_and_passwords_need_a_person() {
+        let f = fx();
+        let utf16: Vec<u8> = [0xFF, 0xFE].into_iter().chain("key=ghp_abcdefghijklmnopqrstuvwxyz".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        std::fs::write(f.refs.join("u.txt"), utf16).unwrap();
+        assert!(one(&f, true, &f.refs.join("u.txt")).unwrap_err().contains("金鑰"));
+        let mut big5 = vec![0xB1, 0x4B, 0xBD, 0x58, b' '];
+        big5.extend(b"sk-abcdefghijklmnop1234");
+        std::fs::write(f.refs.join("b.txt"), big5).unwrap();
+        assert!(one(&f, true, &f.refs.join("b.txt")).is_err());
+        std::fs::write(f.refs.join("p.txt"), "DB_PASSWORD=hunter22").unwrap();
+        assert_eq!(one(&f, true, &f.refs.join("p.txt")), Ok(false));
+    }
+
+    #[test]
+    fn where_the_tools_are_not_really_read_only_an_outsiders_files_need_a_person() {
+        let f = fx();
+        let refs = vec![f.refs.to_string_lossy().into_owned()];
+        let g = |internal| gather(&format!("[[attach:{}]]", f.refs.join("a.txt").display()), &Scope { cwd: Some(&f.cwd), outbox: ID, read_only: false, refs: &refs, internal }).picks[0].trusted;
+        assert!(!g(false), "外部：可能是被誘導複製進來的");
+        assert!(g(true));
+    }
+
+    #[test]
+    fn network_drive_paths_stay_absolute() {
+        assert_eq!(plain(Path::new(r"\\?\UNC\srv\share\p")), r"\\srv\share\p");
+        assert_eq!(plain(Path::new(r"\\?\C:\p")), r"C:\p");
     }
 
     fn file(trusted: bool, rejected: bool) -> ReplyFile {

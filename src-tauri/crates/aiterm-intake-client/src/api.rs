@@ -58,7 +58,12 @@ impl Api {
 
     /// 通用呼叫。成功回 JSON（沒有內容就是 `Null`）。
     pub async fn request(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value, ClientError> {
-        let mut req = self.http.request(method, format!("{}{}", self.base, path)).bearer_auth(&self.token);
+        self.request_within(Duration::from_secs(30), method, path, body).await
+    }
+
+    /// 同 `request`，但可以等比較久：上傳大檔案、或 server 要先把附件傳到別處才會回應的呼叫。
+    pub async fn request_within(&self, timeout: Duration, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value, ClientError> {
+        let mut req = self.http.request(method, format!("{}{}", self.base, path)).bearer_auth(&self.token).timeout(timeout);
         if let Some(b) = body {
             req = req.json(&b);
         }

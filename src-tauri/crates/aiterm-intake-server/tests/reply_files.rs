@@ -97,3 +97,32 @@ async fn only_the_claimer_can_hand_in_ai_files_and_they_are_never_trusted() {
     b.request(Method::POST, "/v1/items/q/claim", None).await.unwrap();
     assert!(view(&b, "q").await.files.is_empty());
 }
+
+/// 按寄出的人中途斷線：server 仍要把這次寄送做完並記下來，否則下次再按會重複送給對方。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_hangs_up_does_not_leave_the_send_half_done() {
+    use wiremock::matchers::{method, path_regex};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let srv = TestServer::start().await;
+    let ms = MockServer::start().await;
+    *srv.state().teams_login_base.lock() = ms.uri();
+    let admin = srv.paired("小華", Role::Admin).await;
+    let pid = srv.project("甲").await;
+    admin.teams_set_credentials(&aiterm_intake_core::teams_server::Credentials { app_id: "app".into(), tenant_id: "tid".into(), secret: "s".into(), public_url: String::new() }).await.unwrap();
+    Mock::given(method("POST")).and(path_regex("/oauth2/")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"expires_in":3600,"access_token":"T"}))).mount(&ms).await;
+    Mock::given(method("POST")).and(path_regex("/v3/conversations/")).respond_with(ResponseTemplate::new(201).set_body_json(json!({"id":"1"})).set_delay(std::time::Duration::from_millis(1200))).expect(1).mount(&ms).await;
+    add(&srv, &pid, "d", "teams", store::DRAFT).await;
+    conv(&srv, "d", false, &ms.uri()).await;
+    store::update_draft(&srv.state().pools.intake, "d", "好").await.unwrap();
+    let hung_up = admin.request_within(std::time::Duration::from_millis(400), Method::POST, "/v1/items/d/reply", None).await;
+    assert!(hung_up.is_err(), "這個測試要真的中途斷線");
+    let mut status = String::new();
+    for _ in 0..100 {
+        status = store::get_item(&srv.state().pools.intake, "d").await.unwrap().unwrap().status;
+        if status == store::DONE {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(status, store::DONE);
+}

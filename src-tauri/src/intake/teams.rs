@@ -360,6 +360,34 @@ mod tests {
         assert_eq!(aiterm_intake_core::reply_files::list(&pool, "a").await.unwrap().len(), 1);
     }
 
+    /// 本機流程：AI 從參考資料夾附的檔案存進題目；「先確認」留草稿，「自動」才往下寄（這裡沒設 Bot，所以寄送本身失敗）；
+    /// 外部提問者的附件在桌面一律要確認（分頁裡的唯讀只是提示詞）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_project_setting_decides_whether_a_reply_with_files_is_sent_automatically() {
+        use aiterm_intake_core::config::{Config, RefFolders, TeamsAttachMode::{self, Auto, Confirm}};
+        let refs = tempfile::tempdir().unwrap();
+        std::fs::write(refs.path().join("faq.txt"), "hello").unwrap();
+        for (n, mode, level, want) in [(0, Confirm, Level::Internal, "回覆有附件"), (1, Auto, Level::Internal, "自動寄出失敗"), (2, Auto, Level::External, "需要人員確認")] {
+            let mode: TeamsAttachMode = mode;
+            let app = tauri::test::mock_app();
+            let h = app.handle().clone();
+            let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+            store::init_schema(&pool).await.unwrap();
+            h.manage(super::super::IntakeDb { pool: pool.clone() });
+            let cfg = Config { teams_attach_mode: mode, reply_internal_auto: true, reply_external_auto: true, reference_folders: RefFolders { shared: vec![refs.path().to_string_lossy().into()], internal: vec![] }, ..Default::default() };
+            super::super::config::save(&pool, "p", &cfg).await.unwrap();
+            let id = format!("test-reply-files-{}-{n}", uuid::Uuid::new_v4());
+            insert_item(&pool, NewItem { project_id: "p", id: Some(&id), source: "teams", sender: "teams:aad-1", level, subject: "s", body: "b", message_id: &id, status: store::PENDING }).await.unwrap().unwrap();
+            sqlx::query("UPDATE intake_items SET status = ?").bind(store::RUNNING).execute(&pool).await.unwrap();
+            super::super::runtime::complete(&h, "tab", &id, Some(format!("答案\n[[attach:{}]]", refs.path().join("faq.txt").display()))).await;
+            let it = store::get_item(&pool, &id).await.unwrap().unwrap();
+            let files = aiterm_intake_core::reply_files::list(&pool, &id).await.unwrap();
+            super::super::attach::remove_dir(&super::super::attach::root(), &id);
+            assert_eq!((it.status.as_str(), it.reply_draft.as_deref(), files.len()), (store::DRAFT, Some("答案"), 1));
+            assert!(it.error.as_deref().is_some_and(|e| e.contains(want)), "{mode:?} {level:?}: {:?}", it.error);
+        }
+    }
+
     /// 有專案接 Teams、設了 App ID：LINE 的監聽（line_port）開起來並掛上 `/teams/messages`（沒簽章 401）；
     /// 關掉 Teams 後監聽不為 Teams 開。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

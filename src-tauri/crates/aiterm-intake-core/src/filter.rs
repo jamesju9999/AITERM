@@ -33,9 +33,23 @@ pub fn has_secret(text: &str) -> bool {
     patterns().iter().take(SECRET_PATTERNS).any(|(re, _)| re.is_match(text))
 }
 
+/// 內容像是寫著密碼（`password = …`、`client_secret: …`）。誤判很多，只用來決定「要不要人員看過」，不用來擋下。
+pub fn mentions_credential(text: &str) -> bool {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r#"(?i)(?:passw(?:or)?d|pwd|secret|api[_-]?key|access[_-]?key|token|密碼|密鑰|金鑰)["'\s]{0,3}[:=：]\s*["']?[^\s"',;]{6,}"#).unwrap()).is_match(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn written_down_passwords_are_noticed_but_plain_prose_is_not() {
+        for t in ["DB_PASSWORD=hunter22", "\"client_secret\": \"abcdef123\"", "密碼：abc12345", "api-key: 1234567"] {
+            assert!(mentions_credential(t), "{t}");
+        }
+        assert!(!mentions_credential("忘記密碼請洽資訊室；reset your password in Settings"));
+    }
 
     #[test]
     fn home_paths_are_not_secrets_but_keys_are() {

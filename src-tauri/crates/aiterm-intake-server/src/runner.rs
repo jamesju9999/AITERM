@@ -529,9 +529,11 @@ async fn process(st: Arc<AppState>, item: IntakeItem) {
         Ok(done) => {
             let v = done.verification.as_ref().map(|(t, ok)| (t.as_str(), *ok));
             // 附件要在變成草稿之前就存好（畫面與自動寄出馬上會看）；租約已被收回就不存，免得混進別人的結果。
+            let mut saved = Vec::new();
             if let Some(g) = &done.files {
-                if store::get_item(pool, &item.id).await.ok().flatten().is_some_and(|i| i.status == store::RUNNING && i.claimed_by.as_deref() == Some(WHO)) {
-                    reply_attach::save(pool, &st.data_dir.join("attachments"), &item.id, g).await;
+                // 領取時間也要一樣：被放回後又由 server 自己重領，是另一輪。
+                if store::get_item(pool, &item.id).await.ok().flatten().is_some_and(|i| i.status == store::RUNNING && i.claimed_by.as_deref() == Some(WHO) && i.claimed_at == item.claimed_at) {
+                    saved = reply_attach::save(pool, &st.data_dir.join("attachments"), &item.id, g).await;
                 }
             }
             // 分支與「待合併」要跟著變成草稿一起寫入（同一個 UPDATE），不然別人會看到「已完成卻沒有分支」。
@@ -542,8 +544,9 @@ async fn process(st: Arc<AppState>, item: IntakeItem) {
                     send_reply = done.branch.is_none();
                 }
                 _ => {
-                    if done.files.is_some() && store::get_item(pool, &item.id).await.ok().flatten().is_some_and(|i| i.status != store::RUNNING) {
-                        aiterm_intake_core::reply_files::clear_ai(pool, &item.id).await.ok();
+                    // 只刪這一輪存的；別人那一輪的附件不能動。
+                    for id in &saved {
+                        aiterm_intake_core::reply_files::delete(pool, id).await.ok();
                     }
                     // 租約已被收回：結果不採用，別留下沒人管的分支。
                     if let (Some(branch), Some(wd)) = (&done.branch, done.work_dir.as_ref()) {
@@ -575,9 +578,31 @@ struct Done {
     files: Option<Gathered>,
 }
 
+/// Claude Code 會讀到的設定檔裡，有沒有東西可能放行寫檔（允許規則，或能核准工具的 hook）。
+/// 這些設定會和我們給的 `--allowedTools` 合併；平常靠禁止清單壓過它們，但放行輸出資料夾時禁止清單不能列 Edit／Write。
+/// 讀不懂的設定檔也當成有。
+fn settings_may_allow_writes(cwd: &Path) -> bool {
+    let mut dirs: Vec<PathBuf> = cwd.ancestors().map(|d| d.join(".claude")).collect();
+    dirs.extend(std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from));
+    dirs.extend(dirs::home_dir().map(|h| h.join(".claude")));
+    let mut files: Vec<PathBuf> = dirs.iter().flat_map(|d| [d.join("settings.json"), d.join("settings.local.json")]).collect();
+    files.extend(["/Library/Application Support/ClaudeCode/managed-settings.json", "/etc/claude-code/managed-settings.json", r"C:\Program Files\ClaudeCode\managed-settings.json"].map(PathBuf::from));
+    files.iter().any(|f| match std::fs::read_to_string(f) {
+        Ok(t) => allows_writes(&t),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound && e.kind() != std::io::ErrorKind::NotADirectory,
+    })
+}
+
+fn allows_writes(settings: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(settings) else { return !settings.trim().is_empty() };
+    let rule = v.pointer("/permissions/allow").and_then(|a| a.as_array()).into_iter().flatten().filter_map(|r| r.as_str()).any(|r| ["Edit", "Write", "MultiEdit", "NotebookEdit", "*"].iter().any(|t| r.trim().starts_with(t)));
+    let hook = ["PreToolUse", "PermissionRequest"].iter().any(|h| v.pointer(&format!("/hooks/{h}")).and_then(|x| x.as_array()).is_some_and(|a| !a.is_empty()));
+    rule || hook
+}
+
 /// 取出回覆附件，文字遮蔽祕密。
-fn take_files(item: &IntakeItem, cwd: &Path, refs: &[String], text: &str) -> (String, Option<Gathered>) {
-    let (text, files) = reply_attach::finish(item, Some(cwd), refs, text);
+fn take_files(item: &IntakeItem, cwd: &Path, refs: &[String], read_only: bool, text: &str) -> (String, Option<Gathered>) {
+    let (text, files) = reply_attach::finish(item, Some(cwd), refs, read_only, text);
     (aiterm_intake_core::filter::redact(&text), files)
 }
 
@@ -616,15 +641,16 @@ async fn process_inner(st: &Arc<AppState>, item: &IntakeItem) -> Result<Done, St
             let mut prompt = prompt;
             if files_on {
                 // 外部提問者不能產生新檔案；規則組不出來（路徑含特殊字元）也一樣，只能附既有檔案。
-                let outbox = if internal { reply_attach::prepare_outbox(&work_dir, &item.id).ok() } else { None };
+                // 主機上的 Claude 設定若自己放行了寫入，拿掉禁止清單就等於整個專案都能寫：這時也不給。
+                let outbox = if internal && !settings_may_allow_writes(&work_dir) { reply_attach::prepare_outbox(&work_dir, &reply_attach::outbox_key(item)).ok() } else { None };
                 attach.write_rule = outbox.as_deref().and_then(reply_attach::outbox_rule);
                 prompt.push_str(&reply_attach::prompt_note(internal, outbox.as_deref().filter(|_| attach.write_rule.is_some())));
             }
             let run = exec_claude_attached(&settings, &work_dir, &mode, &attach, &prompt, None, &SessionUse::None).await;
             if run.is_err() && files_on {
-                reply_attach::clear_outbox(&work_dir, &item.id);
+                reply_attach::clear_outbox(&work_dir, &reply_attach::outbox_key(item));
             }
-            let (reply, files) = take_files(item, &work_dir, &refs, &run?.text);
+            let (reply, files) = take_files(item, &work_dir, &refs, true, &run?.text);
             Ok(Done { reply, verification: None, branch: None, work_dir: None, files })
         }
         Mode::Edit { .. } => {
@@ -639,7 +665,7 @@ async fn process_inner(st: &Arc<AppState>, item: &IntakeItem) -> Result<Done, St
                 Ok((reply, report, changed)) => {
                     let verification = Some((aiterm_intake_core::filter::redact(&report.text()), report.passed()));
                     // 沒有改動時 worktree 馬上會被刪：要先把檔案取出來。
-                    let (reply, files) = take_files(item, &wt, &refs, &reply);
+                    let (reply, files) = take_files(item, &wt, &refs, false, &reply);
                     let reply = format!("{reply}\n\n{}", verification.as_ref().map(|v| v.0.clone()).unwrap_or_default());
                     if changed {
                         Ok(Done { reply, verification, branch: Some(branch), work_dir: Some(work_dir), files })
@@ -767,6 +793,21 @@ mod third_party_args_tests {
             id: id.into(), name: id.into(), enabled: true, transport: Transport::Http, command: String::new(), args: vec![], env_keys: vec![],
             url: "https://x.example/mcp".into(), header_keys: vec![], tools: ToolsPolicy { mode, names: names.iter().map(|s| s.to_string()).collect() },
         }
+    }
+
+    #[test]
+    fn host_settings_that_could_let_claude_write_turn_the_output_folder_off() {
+        for t in [r#"{"permissions":{"allow":["Edit(src/**)"]}}"#, r#"{"permissions":{"allow":["Bash(ls)","Write"]}}"#, r#"{"hooks":{"PreToolUse":[{"matcher":"Edit"}]}}"#, "{壞掉的"] {
+            assert!(allows_writes(t), "{t}");
+        }
+        for t in ["", "{}", r#"{"permissions":{"allow":["Read","Bash(git status)"],"deny":["Write"]},"hooks":{"Stop":[{}]}}"#] {
+            assert!(!allows_writes(t), "{t}");
+        }
+        let d = tempfile::tempdir().unwrap();
+        let sub = d.path().join("a/b");
+        std::fs::create_dir_all(sub.join(".claude")).unwrap();
+        std::fs::write(sub.join(".claude/settings.local.json"), r#"{"permissions":{"allow":["Write"]}}"#).unwrap();
+        assert!(settings_may_allow_writes(&sub));
     }
 
     fn attach_for(defs: &[McpServerDef]) -> Attach {

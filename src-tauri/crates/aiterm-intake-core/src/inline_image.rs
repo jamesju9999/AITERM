@@ -146,10 +146,18 @@ mod tests {
     #[test]
     fn huge_dimensions_and_non_pictures_are_refused_before_decoding() {
         assert!(prepare(b"hello", MAX_CHARS).unwrap_err().contains("不是支援"));
-        // 只改 PNG 檔頭的寬高（並重算 CRC 沒有必要：讀尺寸時就要擋下，不會解到資料）。
+        // 只改 PNG 檔頭的寬高，並重算檔頭的 CRC：要確定是被像素上限擋下，不是因為檔案壞掉。
         let mut b = enc(&noise(2, 2, 255), ImageFormat::Png);
         b[16..20].copy_from_slice(&60_000u32.to_be_bytes());
         b[20..24].copy_from_slice(&60_000u32.to_be_bytes());
-        assert!(prepare(&b, MAX_CHARS).is_err());
+        let mut crc = !0u32;
+        for x in &b[12..29] {
+            crc ^= u32::from(*x);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            }
+        }
+        b[29..33].copy_from_slice(&(!crc).to_be_bytes());
+        assert!(prepare(&b, MAX_CHARS).unwrap_err().contains("圖片太大"));
     }
 }

@@ -63,7 +63,7 @@ async fn upload(State(st): St, Extension(me): Extension<Me>, Path(id): Path<Stri
         }
         if let Some(why) = b.rejected {
             return match reply_files::add_rejected(pool, &id, &b.name, &why).await {
-                Ok(()) => StatusCode::CREATED.into_response(),
+                Ok(_) => StatusCode::CREATED.into_response(),
                 Err(e) => internal(e),
             };
         }

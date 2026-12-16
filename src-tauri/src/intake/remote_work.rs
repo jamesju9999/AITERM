@@ -200,13 +200,23 @@ pub async fn complete<R: Runtime>(app: &AppHandle<R>, item_id: &str, answer: Opt
     let Some(claim) = rs.take_claim(item_id) else {
         return false;
     };
+    // 已經不在續約清單裡，但上傳附件與驗證可能超過租約：交出結果之前自己續，否則題目會被收回、答案作廢。
+    let beat = {
+        let (api, id) = (api.clone(), item_id.to_string());
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(HEARTBEAT_EVERY).await;
+                remote::heartbeat(&api, &id).await.ok();
+            }
+        })
+    };
     let sent = match answer {
         Some(a) if !a.trim().is_empty() => {
             let mut reply = a;
             let mut verification = None;
             let cwd = app.try_state::<Arc<PtyManager>>().and_then(|p| p.get_cwd(&claim.tab));
             if let Some(plan) = &claim.attach {
-                let (text, files) = reply_attach::finish(&plan.item, cwd.as_deref(), &plan.refs, &reply);
+                let (text, files) = reply_attach::finish(&plan.item, cwd.as_deref(), &plan.refs, false, &reply);
                 reply = text;
                 if let Some(g) = files {
                     remote::submit_files(&api, item_id, &g).await;
@@ -224,6 +234,7 @@ pub async fn complete<R: Runtime>(app: &AppHandle<R>, item_id: &str, answer: Opt
         }
         _ => remote::submit_error(&api, item_id, "無法取得 Agent 的回答").await,
     };
+    beat.abort();
     if let Err(e) = sent {
         // 常見原因是租約逾期、題目已被收回；結果不會被採用。
         log::warn!("intake: 交回 server 失敗：{e}");
@@ -405,7 +416,7 @@ mod tests {
         let item = r.add_item_as("給我報表", "teams", Level::Internal).await;
         r.tick().await;
         assert!(r.wait_for("[[attach:").await, "提示詞要說明怎麼附檔");
-        let out = reply_attach::outbox_path(work.path(), &item.id);
+        let out = reply_attach::outbox_path(work.path(), &reply_attach::outbox_key(&r.server_item(&item.id).await));
         assert!(out.is_dir(), "輸出資料夾要先建好");
         std::fs::write(out.join("報表.csv"), "a,b").unwrap();
         let answer = format!("好了\n[[attach:{}]]\n[[attach:nope.txt]]", out.join("報表.csv").display());

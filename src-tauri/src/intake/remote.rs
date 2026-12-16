@@ -557,7 +557,8 @@ pub async fn update_draft(api: &Api, id: &str, draft: &str) -> Result<bool, Clie
 
 pub async fn send_reply(api: &Api, id: &str, force: bool) -> Result<(), ClientError> {
     let q = if force { "?force=true" } else { "" };
-    api.request(Method::POST, &format!("/v1/items/{}/reply{q}", enc(id)), None).await.map(|_| ())
+    // Teams 的附件要先由 server 上傳到 SharePoint，可能要好幾分鐘。
+    api.request_within(Duration::from_secs(900), Method::POST, &format!("/v1/items/{}/reply{q}", enc(id)), None).await.map(|_| ())
 }
 
 pub async fn attachments(api: &Api, item_id: &str) -> Result<Vec<AttachmentRow>, ClientError> {
@@ -568,6 +569,9 @@ pub async fn attachment(api: &Api, id: &str, kind: &str) -> Result<String, Clien
     api.get(&format!("/v1/attachments/{}/{kind}", enc(id))).await
 }
 
+/// 上傳一個附件最多等多久（20 MB 走慢速網路也要傳得完）。
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// 回覆附件清單。舊版 server 沒有這個 API（404）就回「不支援」，不當成錯誤。
 pub async fn reply_files(api: &Api, item_id: &str) -> Result<View, ClientError> {
     match api.get(&format!("/v1/items/{}/reply-files", enc(item_id))).await {
@@ -577,7 +581,7 @@ pub async fn reply_files(api: &Api, item_id: &str) -> Result<View, ClientError> 
 }
 
 pub async fn reply_file_add(api: &Api, item_id: &str, name: &str, data_b64: &str) -> Result<(), ClientError> {
-    api.request(Method::POST, &format!("/v1/items/{}/reply-files", enc(item_id)), Some(json!({ "name": name, "data_b64": data_b64 }))).await.map(|_| ())
+    api.request_within(UPLOAD_TIMEOUT, Method::POST, &format!("/v1/items/{}/reply-files", enc(item_id)), Some(json!({ "name": name, "data_b64": data_b64 }))).await.map(|_| ())
 }
 
 pub async fn reply_file_remove(api: &Api, id: &str) -> Result<(), ClientError> {
@@ -595,7 +599,7 @@ pub async fn submit_files(api: &Api, item_id: &str, g: &aiterm_intake_core::repl
     let mut rejected = g.rejected.clone();
     for p in &g.picks {
         let body = json!({ "name": p.name, "data_b64": base64::engine::general_purpose::STANDARD.encode(&p.bytes), "origin": "ai" });
-        if let Err(e) = api.request(Method::POST, &path, Some(body)).await {
+        if let Err(e) = api.request_within(UPLOAD_TIMEOUT, Method::POST, &path, Some(body)).await {
             rejected.push((p.name.clone(), format!("傳到 server 失敗：{e}")));
         }
     }
@@ -979,6 +983,16 @@ mod tests {
     use aiterm_intake_server::testkit::TestServer;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tauri::Listener;
+
+    /// 還沒有回覆附件 API 的 server 對這個網址回空的 404：畫面要當成「不支援」，不是錯誤；真的找不到題目仍是錯誤。
+    #[tokio::test]
+    async fn a_server_without_reply_files_is_unsupported_not_an_error() {
+        let srv = TestServer::start().await;
+        let api = srv.paired("小明", Role::Member).await;
+        let unknown = api.get::<serde_json::Value>("/v1/no-such-route").await.unwrap_err();
+        assert!(matches!(&unknown, ClientError::Server(m) if m.starts_with("HTTP 404")), "沒有這個路由時的回應：{unknown:?}");
+        assert!(matches!(reply_files(&api, "nope").await, Err(ClientError::Server(m)) if m == "not found"));
+    }
 
     async fn local_pool() -> sqlx::SqlitePool {
         let p = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();

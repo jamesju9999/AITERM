@@ -412,17 +412,22 @@ async fn reply(State(st): St, Extension(me): Extension<Me>, Path(id): Path<Strin
     if item_of(&st, &id).await.is_none() {
         return not_found();
     }
-    match crate::reply::send_with(&st, &id, q.force).await {
-        Ok(()) => {
-            crate::audit::record(&st.pools.server, &me.name, "item.reply", &id).await;
-            StatusCode::NO_CONTENT.into_response()
+    // 放到獨立的工作裡：對方斷線時這個處理函式會被丟掉，寄送不能跟著中斷在「Teams 已收下、我們還沒記下」的地方，
+    // 否則下次按寄出會重複送。
+    let sending = tokio::spawn(async move {
+        match crate::reply::send_with(&st, &id, q.force).await {
+            Ok(()) => {
+                crate::audit::record(&st.pools.server, &me.name, "item.reply", &id).await;
+                StatusCode::NO_CONTENT.into_response()
+            }
+            Err(msg) => {
+                store::set_error(&st.pools.intake, &id, &format!("寄出失敗：{msg}")).await.ok();
+                st.events.changed();
+                bad(&msg)
+            }
         }
-        Err(msg) => {
-            store::set_error(&st.pools.intake, &id, &format!("寄出失敗：{msg}")).await.ok();
-            st.events.changed();
-            bad(&msg)
-        }
-    }
+    });
+    sending.await.unwrap_or_else(internal)
 }
 
 // ---- 領取處理（成員用自己的電腦處理題目）----
