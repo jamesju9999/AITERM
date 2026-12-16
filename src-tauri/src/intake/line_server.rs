@@ -11,6 +11,8 @@ use tauri::{AppHandle, Manager, Runtime};
 pub struct LineServer {
     handle: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     listening: AtomicBool,
+    /// 最近一次綁定埠失敗的說明（含占用者與建議做法）；成功綁定或停止後清掉。
+    bind_error: Mutex<Option<String>>,
     /// 監聽在跑而且有專案接 Teams（`/teams/messages` 有掛上）。
     teams_on: AtomicBool,
     /// Teams 入站統計（最近入站、最近驗證失敗原因）；監聽重啟後仍保留。
@@ -27,6 +29,7 @@ impl Default for LineServer {
         Self {
             handle: Mutex::new(None),
             listening: AtomicBool::new(false),
+            bind_error: Mutex::new(None),
             teams_on: AtomicBool::new(false),
             teams_stats: Default::default(),
             teams_keys: Mutex::new(Arc::new(HttpKeySource::new(OPENID_METADATA_URL, system_clock()))),
@@ -43,6 +46,11 @@ impl LineServer {
         }
         self.listening.store(false, Ordering::SeqCst);
         self.teams_on.store(false, Ordering::SeqCst);
+        *self.bind_error.lock() = None;
+    }
+
+    pub fn bind_error(&self) -> Option<String> {
+        self.bind_error.lock().clone()
     }
 
     /// LINE 的 webhook 在聽。
@@ -79,6 +87,7 @@ pub async fn restart<R: Runtime>(app: &AppHandle<R>) {
     }
     server.listening.store(false, Ordering::SeqCst);
     server.teams_on.store(false, Ordering::SeqCst);
+    *server.bind_error.lock() = None;
     let Some(db) = app.try_state::<super::IntakeDb>() else { return };
     let mut runtimes = std::collections::HashMap::new();
     for c in lc::list(&db.pool).await {
@@ -106,7 +115,9 @@ pub async fn restart<R: Runtime>(app: &AppHandle<R>) {
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => l,
         Err(e) => {
-            log::warn!("intake line: 無法綁定 {addr}：{e}");
+            let msg = aiterm_intake_core::port_diag::explain_bind_failure(aiterm_intake_core::port_diag::Kind::Desktop, addr, &e).await;
+            log::error!("intake line: 無法綁定 {addr}：{e}。{msg}");
+            *server.bind_error.lock() = Some(msg);
             return;
         }
     };
@@ -128,7 +139,7 @@ pub async fn restart<R: Runtime>(app: &AppHandle<R>) {
             let _ = a_change.emit(super::CHANGED_EVENT, ());
         }),
     });
-    let mut routes = router(st);
+    let mut routes = router(st).merge(aiterm_intake_core::port_diag::ping_router(aiterm_intake_core::port_diag::Kind::Desktop));
     if teams_wanted {
         routes = routes.merge(aiterm_intake_core::teams_server::router(super::teams::state(app, &db.pool, &server)));
     }
@@ -162,6 +173,8 @@ pub struct Status {
     pub has_token: bool,
     pub port: u16,
     pub listening: bool,
+    /// 埠綁不上時的說明與建議做法；沒問題時為 null。
+    pub bind_error: Option<String>,
     /// 本月用量、等待中的回覆、花費最多的聊天室（不含憑證）。上面的舊欄位與這些都對應 default 頻道。
     #[serde(flatten)]
     pub delivery: aiterm_intake_core::line_delivery::DeliveryStatus,
@@ -201,6 +214,7 @@ pub async fn status<R: Runtime>(app: &AppHandle<R>) -> Status {
         has_token: secret_of(app, LINE_TOKEN_ID).is_some(),
         port,
         listening: app.try_state::<Arc<LineServer>>().is_some_and(|s| s.listening()),
+        bind_error: app.try_state::<Arc<LineServer>>().and_then(|s| s.bind_error()),
         line_channels: channel_statuses(app).await,
     }
 }
@@ -245,6 +259,7 @@ mod tests {
             has_token: true,
             port: 8317,
             listening: true,
+            bind_error: None,
             delivery: Default::default(),
             line_channels: vec![aiterm_intake_core::line_channels::ChannelStatus {
                 id: "default".into(),

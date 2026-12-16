@@ -2138,7 +2138,8 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
       {cfg.line_enabled && lineStatus && !lineStatus.has_secret && <p className="intake__error">{t.intake_line_need_secret}</p>}
       {/* 設定還沒儲存時 server／本機根本還沒開始聽，這時說「埠號被占用」是誤報；存了還沒在聽才是真的問題。 */}
       {cfg.line_enabled && lineStatus?.has_secret && !lineStatus.listening && dirty && <p className="intake__meta intake__warn">{t.intake_line_unsaved_hint}</p>}
-      {cfg.line_enabled && lineStatus?.has_secret && !lineStatus.listening && !dirty && <p className="intake__error">{t.intake_line_not_listening}</p>}
+      {lineStatus?.bind_error && !dirty && <p className="intake__error" role="alert">{lineStatus.bind_error}</p>}
+      {cfg.line_enabled && lineStatus?.has_secret && !lineStatus.listening && !dirty && !lineStatus.bind_error && <p className="intake__error">{t.intake_line_not_listening}</p>}
       {cfg.line_enabled && lineStatus?.has_secret && !lineStatus.has_token && <p className="intake__error">{t.intake_line_need_token}</p>}
         </>
       ))}

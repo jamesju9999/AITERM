@@ -19,6 +19,8 @@ pub const TICK_EVERY: Duration = Duration::from_secs(30);
 pub struct Channels {
     line: Mutex<Option<tokio::task::JoinHandle<()>>>,
     line_on: AtomicBool,
+    /// 最近一次綁定埠失敗的說明（含占用者與建議做法）；重新載入時清掉。
+    line_bind_error: Mutex<Option<String>>,
     /// 監聽在跑而且有專案接 Teams（`/teams/messages` 有掛上）。
     teams_on: AtomicBool,
     ticker: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -38,6 +40,10 @@ pub struct Channels {
 
 pub fn web_listening(st: &AppState) -> bool {
     st.channels.web_on.load(Ordering::SeqCst)
+}
+
+pub fn line_bind_error(st: &AppState) -> Option<String> {
+    st.channels.line_bind_error.lock().clone()
 }
 
 pub fn line_listening(st: &AppState) -> bool {
@@ -129,6 +135,7 @@ pub async fn reload(st: &Arc<AppState>) {
     }
     st.channels.line_on.store(false, Ordering::SeqCst);
     st.channels.teams_on.store(false, Ordering::SeqCst);
+    *st.channels.line_bind_error.lock() = None;
     let cands = candidates(st).await;
     let line_base = st.line_api_base.lock().clone();
     let mut runtimes = std::collections::HashMap::new();
@@ -156,7 +163,9 @@ pub async fn reload(st: &Arc<AppState>) {
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => l,
         Err(e) => {
-            log::warn!("LINE webhook 無法綁定 {addr}：{e}");
+            let msg = aiterm_intake_core::port_diag::explain_bind_failure(aiterm_intake_core::port_diag::Kind::Server, addr, &e).await;
+            log::error!("LINE／Teams webhook 無法綁定 {addr}：{e}。{msg}");
+            *st.channels.line_bind_error.lock() = Some(msg);
             return;
         }
     };
@@ -172,7 +181,7 @@ pub async fn reload(st: &Arc<AppState>) {
         }),
         on_change: Box::new(move || for_change.events.changed()),
     });
-    let mut app = line_server::router(state);
+    let mut app = line_server::router(state).merge(aiterm_intake_core::port_diag::ping_router(aiterm_intake_core::port_diag::Kind::Server));
     if teams_wanted {
         let (for_cands, for_change, for_api) = (st.clone(), st.clone(), st.clone());
         let teams = Arc::new(teams_server::TeamsState {

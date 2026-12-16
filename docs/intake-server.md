@@ -280,6 +280,18 @@ Server 可以自己用 Claude Code 處理題目（不必等成員領取）。結
 
 > 這條路徑的 Graph 呼叫已有單元測試，但**尚未用真實的 Teams 租戶驗證**（頻道 activity 實際帶哪種檔案訊號、Graph 權限是否足夠，都待實機確認）。
 
+### 埠被占用（桌面版與 server 在同一台機器）
+
+LINE 與 Teams 共用 `line_port`（預設 8321）。桌面版在**本機模式**也會開這個埠，所以同一台機器上桌面版與 server 同時接收時，後啟動的那個綁不上。桌面版連到 server（遠端模式）時會自動放掉本機監聽，不會衝突。
+
+綁不上時，設定頁的 LINE 區塊會出現紅色提示（server 的 `GET /v1/status` 也帶 `line_bind_error`，log 為 error 層級），內容會指名占用者並給處理方式：
+
+- 占用者是桌面版：把桌面版切到「連線到 server」，或取消桌面版專案的 LINE／Teams 接收，或改其中一邊的埠號。
+- 占用者是 server：讓桌面版連線到該 server，不要兩邊同時收。
+- 占用者不是（這個版本的）AITerm：提示用 `lsof -nP -iTCP:埠號 -sTCP:LISTEN`（Windows 用 `netstat -ano | findstr :埠號`）找出程式，或換埠。
+
+處理完在設定頁按「儲存設定」會重新綁定。辨識占用者靠監聽上的 `GET /aiterm/ping`；舊版 AITerm 沒有這條路徑，會被歸為「不是這個版本的 AITerm」。
+
 ## 五、AI（用於題目分類與群組「是不是新問題」）
 
 ```bash

@@ -229,6 +229,8 @@ export interface IntakeLineStatus {
   port: number;
   /** webhook 伺服器是否正在本機聽。 */
   listening: boolean;
+  /** 埠綁不上時的說明（占用者與建議做法）；沒問題時為 null，舊版 server 不會帶這個欄位。 */
+  bind_error?: string | null;
   /** 本月用量；只顯示在 AITerm 畫面，絕不送進 LINE 訊息。 */
   usage: IntakeLineUsage;
   /** 等待送達的回覆。 */

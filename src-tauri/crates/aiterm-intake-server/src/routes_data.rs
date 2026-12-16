@@ -868,6 +868,9 @@ pub struct StatusView {
     pub has_line_token: bool,
     pub line_listening: bool,
     pub line_port: u16,
+    /// 埠綁不上時的說明與建議做法；舊版 server 沒有這個欄位。
+    #[serde(default)]
+    pub line_bind_error: Option<String>,
     #[serde(default)]
     pub web_listening: bool,
     #[serde(default)]
@@ -906,6 +909,7 @@ async fn status(State(st): St) -> Response {
         has_line_token: st.secrets.get(aiterm_intake_core::line_server::LINE_TOKEN_ID).is_some(),
         line_listening: crate::channels::line_listening(&st),
         line_port: config::load_global(&st.pools.intake).await.line_port,
+        line_bind_error: crate::channels::line_bind_error(&st),
         web_listening: crate::channels::web_listening(&st),
         web_port: config::load_global(&st.pools.intake).await.web_port,
         mail_configured: crate::mail::configured(&crate::mail::load(&st.pools.intake).await, st.secrets.as_ref()),

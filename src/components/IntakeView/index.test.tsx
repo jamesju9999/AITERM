@@ -1413,6 +1413,18 @@ describe("IntakeView", () => {
     expect(screen.getByText(t.intake_line_need_token)).toBeInTheDocument();
   });
 
+  it("shows who holds the port and what to do instead of the generic message when the bind failed", async () => {
+    const advice = "LINE／Teams 的 webhook 埠 8321 綁不上，目前收不到任何訊息。占用者：這台電腦上的 AITerm 服務台 server。建議：讓桌面版連線到該 server。";
+    vi.mocked(ipc.intakeList).mockResolvedValue([]);
+    vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ line_enabled: true }));
+    vi.mocked(ipc.intakeLineStatus).mockResolvedValue({ has_secret: true, has_token: true, port: 8321, listening: false, bind_error: advice, usage: { limited: false, limit: null, used: null, pct: null, fetched_at: 0, warn: false, stop_group_push: false }, outbox: [], top_chats: [] });
+    wrap();
+    fireEvent.click(await screen.findByText(t.intake_settings));
+    fireEvent.click(await screen.findByRole("tab", { name: new RegExp(t.intake_sec_line) }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(advice);
+    expect(screen.queryByText(t.intake_line_not_listening)).toBeNull();
+  });
+
   it("warns when the selected mailbox account has receiving disabled, and not when it is enabled", async () => {
     const acc = { id: "acc", email: "me@example.com", imap_host: "h", imap_port: 993, smtp_host: "s", smtp_port: 587, username: "u", poll_interval_secs: 300 };
     vi.mocked(ipc.intakeList).mockResolvedValue([]);

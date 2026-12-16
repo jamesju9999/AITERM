@@ -506,3 +506,31 @@ async fn a_project_alone_on_a_secretless_channel_does_not_start_the_webhook() {
     let status: serde_json::Value = admin.get("/v1/status").await.unwrap();
     assert_eq!(status["line_listening"], true);
 }
+
+/// 這台機器上桌面版已經占住埠：server 的狀態要說出「綁不上」、占用者是桌面版、該怎麼處理，而不是只在 log 裡寫一行。
+#[tokio::test]
+async fn a_port_held_by_the_desktop_app_is_reported_in_the_status_with_advice() {
+    use aiterm_intake_core::port_diag::{ping_router, Kind};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(l, ping_router(Kind::Desktop)).await.unwrap() });
+
+    let srv = TestServer::start().await;
+    let admin = srv.paired("小華", Role::Admin).await;
+    let pid = srv.project("範例科技").await;
+    admin.request(Method::PUT, "/v1/secrets/line_channel_secret", Some(json!({"value": SECRET}))).await.unwrap();
+    let cfg = Config { line_enabled: true, line_port: port, ..Config::default() };
+    admin.request(Method::PUT, &format!("/v1/projects/{pid}/config"), Some(json!({"config": cfg, "telegram_default": false}))).await.unwrap();
+
+    let status: serde_json::Value = admin.get("/v1/status").await.unwrap();
+    assert_eq!(status["line_listening"], false);
+    let msg = status["line_bind_error"].as_str().expect("綁不上要有說明");
+    assert!(msg.contains(&port.to_string()) && msg.contains("桌面版") && msg.contains("連線到 server"), "{msg}");
+
+    // 換到空的埠重新儲存後，錯誤要清掉、監聽恢復。
+    let cfg = Config { line_enabled: true, line_port: free_port(), ..Config::default() };
+    admin.request(Method::PUT, &format!("/v1/projects/{pid}/config"), Some(json!({"config": cfg, "telegram_default": false}))).await.unwrap();
+    let status: serde_json::Value = admin.get("/v1/status").await.unwrap();
+    assert_eq!(status["line_listening"], true);
+    assert!(status["line_bind_error"].is_null(), "{status}");
+}

@@ -569,6 +569,9 @@ struct ServerStatus {
     has_line_token: bool,
     line_listening: bool,
     line_port: u16,
+    /// 舊版 server 沒有這個欄位：容錯為沒有。
+    #[serde(default)]
+    line_bind_error: Option<String>,
     #[serde(flatten)]
     delivery: aiterm_intake_core::line_delivery::DeliveryStatus,
     /// 舊版 server 沒有這個欄位：容錯為空。
@@ -578,7 +581,7 @@ struct ServerStatus {
 
 pub async fn line_status(api: &Api) -> Result<super::line_server::Status, ClientError> {
     let s: ServerStatus = api.get("/v1/status").await?;
-    Ok(super::line_server::Status { has_secret: s.has_line_secret, has_token: s.has_line_token, port: s.line_port, listening: s.line_listening, delivery: s.delivery, line_channels: s.line_channels })
+    Ok(super::line_server::Status { has_secret: s.has_line_secret, has_token: s.has_line_token, port: s.line_port, listening: s.line_listening, bind_error: s.line_bind_error, delivery: s.delivery, line_channels: s.line_channels })
 }
 
 pub async fn set_secret(api: &Api, id: &str, value: &str) -> Result<(), ClientError> {
