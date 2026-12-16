@@ -141,6 +141,8 @@ export interface IntakeConfig {
   teams_enabled?: boolean;
   /** 這個專案接哪個 Teams Bot；空＝default。 */
   teams_bot?: string;
+  /** Teams 回覆有附件時：先確認（預設）或跟著自動寄出。 */
+  teams_attach_mode?: "confirm" | "auto";
   /** 以下是全域 Teams 設定的唯讀鏡像：App ID／租戶 ID／公開網址只能用 intakeTeamsSetCredentials 改，儲存專案設定不會改到它們。 */
   teams_app_id?: string;
   teams_tenant_id?: string;
@@ -634,6 +636,35 @@ export const intakeAttachments = (itemId: string) => invoke<IntakeAttachment[]>(
 /** 純文字附件（log、txt…）的前 64KB，給預覽。 */
 export const intakeAttachmentText = (id: string) => invoke<string>("intake_attachment_text", { id });
 export const intakeAttachmentData = (id: string) => invoke<string>("intake_attachment_data", { id });
+
+/** 回覆要附的一個檔案。 */
+export interface IntakeReplyFile {
+  id: string;
+  item_id: string;
+  origin: "ai" | "staff";
+  trusted: boolean;
+  display_name: string;
+  path: string;
+  mime: string;
+  size: number;
+  /** 有值＝AI 想附但被擋下的原因（沒有檔案）。 */
+  rejected: string | null;
+  sent_at: number | null;
+  /** 已上傳到頻道 SharePoint 的連結。 */
+  web_url: string | null;
+}
+export interface IntakeReplyFilesView {
+  /** 這題能不能帶附件（目前只有 Teams；舊 server 一律 false）。 */
+  supported: boolean;
+  /** Teams 私訊：只能附圖片。 */
+  personal: boolean;
+  files: IntakeReplyFile[];
+}
+export const intakeReplyFiles = (itemId: string) => invoke<IntakeReplyFilesView>("intake_reply_files", { itemId });
+export const intakeReplyFileAdd = (itemId: string, name: string, dataBase64: string) => invoke<void>("intake_reply_file_add", { itemId, name, dataBase64 });
+export const intakeReplyFileRemove = (id: string) => invoke<void>("intake_reply_file_remove", { id });
+/** 圖片的 `data:` URL。 */
+export const intakeReplyFileData = (id: string) => invoke<string>("intake_reply_file_data", { id });
 
 // ───────── 連到 server（Client 模式）─────────
 

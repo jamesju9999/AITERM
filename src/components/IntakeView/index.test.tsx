@@ -78,6 +78,10 @@ vi.mock("../../ipc/intake", async (orig) => ({
   intakeAttachments: vi.fn(() => Promise.resolve([])),
   intakeAttachmentData: vi.fn(),
   intakeAttachmentText: vi.fn(),
+  intakeReplyFiles: vi.fn(() => Promise.resolve({ supported: false, personal: false, files: [] })),
+  intakeReplyFileAdd: vi.fn(() => Promise.resolve()),
+  intakeReplyFileRemove: vi.fn(() => Promise.resolve()),
+  intakeReplyFileData: vi.fn(() => Promise.resolve("data:image/png;base64,AA")),
   intakeRemoteStatus: vi.fn(() => Promise.resolve({ connected: false, online: false, addr: "", name: "", role: null, error: null })),
   intakeRemotePair: vi.fn(),
   intakeRemoteClaim: vi.fn(() => Promise.resolve()),
@@ -1453,6 +1457,32 @@ describe("IntakeView", () => {
       fireEvent.click(tab);
       return tab;
     }
+
+    it("lets the project choose how replies with attachments are sent, and warns before automatic sending", async () => {
+      await openTeamsTab();
+      const sel = screen.getByLabelText(t.intake_set_teams_attach) as HTMLSelectElement;
+      expect(sel.value).toBe("confirm"); // 舊後端沒有這個欄位：預設先確認
+      expect(screen.queryByText(t.intake_set_teams_attach_warn)).toBeNull();
+      fireEvent.change(sel, { target: { value: "auto" } });
+      expect(screen.getByText(t.intake_set_teams_attach_warn)).toBeInTheDocument();
+      fireEvent.click(screen.getByText(t.intake_set_save));
+      await waitFor(() => expect(ipc.intakeSetConfig).toHaveBeenCalledWith("p1", expect.objectContaining({ teams_attach_mode: "auto" }), expect.anything()));
+    });
+
+    it("shows reply attachments on a Teams draft and blocks a second send while one is running", async () => {
+      vi.mocked(ipc.intakeList).mockResolvedValue([item({ source: "teams", status: "draft", reply_draft: "好" })]);
+      vi.mocked(ipc.intakeReplyFiles).mockResolvedValueOnce({ supported: true, personal: false, files: [] });
+      let done: () => void = () => {};
+      vi.mocked(ipc.intakeSendReply).mockImplementationOnce(() => new Promise<void>((r) => { done = r; }));
+      wrap();
+      fireEvent.click(await screen.findByText("壞掉了"));
+      expect(await screen.findByText(t.intake_rfiles_title)).toBeInTheDocument();
+      fireEvent.click(screen.getByText(t.intake_action_send));
+      expect(await screen.findByText(t.intake_action_sending)).toBeDisabled();
+      await waitFor(() => expect(ipc.intakeSendReply).toHaveBeenCalledTimes(1));
+      await act(async () => done());
+      expect(await screen.findByText(t.intake_action_send)).toBeEnabled();
+    });
 
     it("has its own channel tab with the bot card, and saving the project carries teams_enabled, the handling choice and the advanced lists", async () => {
       const tab = await openTeamsTab();

@@ -96,6 +96,7 @@ import { useLocale } from "../../contexts/LocaleContext";
 import { ServerProjectsCard } from "./ServerProjectsCard";
 import { ServerMembersCard } from "./ServerMembersCard";
 import { TelegramDetect } from "./TelegramDetect";
+import { ReplyFiles } from "./ReplyFiles";
 import { TeamsBotCard } from "./TeamsBotCard";
 import { TeamsSyncCard } from "./TeamsSyncCard";
 import { LineExportCard } from "./LineExportCard";
@@ -592,6 +593,9 @@ function Detail({ item, run, projects, remote, outbox }: { item: IntakeItem; run
   const [draft, setDraft] = useState(item.reply_draft ?? "");
   const [preview, setPreview] = useState(false);
   const [pushArmed, setPushArmed] = useState(false);
+  // 附件還在上傳、或正在寄送（頻道檔案要先傳到 SharePoint，可能要一段時間）時不能再按寄出。
+  const [filesBusy, setFilesBusy] = useState(false);
+  const [sending, setSending] = useState(false);
   const [assignTo, setAssignTo] = useState("");
   const hasReply = (item.status === "draft" || item.status === "done") && item.reply_draft !== null;
   // 沒有任何可按的按鈕（例如已完成的題目）就不顯示底部操作列，回覆卡片可以一路貼到面板底部。
@@ -688,6 +692,7 @@ function Detail({ item, run, projects, remote, outbox }: { item: IntakeItem; run
           )}
         </section>
       )}
+      {hasReply && item.source === "teams" && <ReplyFiles itemId={item.id} editable={item.status === "draft"} refreshKey={`${item.status}:${item.updated_at}`} onBusy={setFilesBusy} />}
 
       {hasActions && (
       <footer className="intake__footer">
@@ -728,14 +733,16 @@ function Detail({ item, run, projects, remote, outbox }: { item: IntakeItem; run
           <>
             <button
               className="aiterm-btn aiterm-btn--primary"
-              onClick={() =>
+              disabled={filesBusy || sending}
+              onClick={() => {
+                setSending(true);
                 void run(async () => {
                   await intakeUpdateDraft(item.id, draft);
                   await intakeSendReply(item.id);
-                })
-              }
+                }).finally(() => setSending(false));
+              }}
             >
-              {outbox?.state === "needs_staff" ? t.intake_action_send_push : t.intake_action_send}
+              {sending ? t.intake_action_sending : outbox?.state === "needs_staff" ? t.intake_action_send_push : t.intake_action_send}
             </button>
             {outbox?.state === "waiting" && (
               <button
@@ -2231,6 +2238,15 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
         {t.intake_set_teams}
       </label>
       {hint(t.intake_set_teams_hint)}
+      <label className="intake__field">
+        {t.intake_set_teams_attach}
+        <select aria-label={t.intake_set_teams_attach} value={cfg.teams_attach_mode ?? "confirm"} onChange={(e) => set("teams_attach_mode", e.target.value as "confirm" | "auto")}>
+          <option value="confirm">{t.intake_set_teams_attach_confirm}</option>
+          <option value="auto">{t.intake_set_teams_attach_auto}</option>
+        </select>
+      </label>
+      {hint(t.intake_set_teams_attach_hint)}
+      {cfg.teams_attach_mode === "auto" && <p className="intake__meta intake__warn">{t.intake_set_teams_attach_warn}</p>}
       {group(t.intake_grp_connect, <TeamsBotCard canEdit={!readOnly} onError={onError} projectId={projectId} projectName={projectName} botId={cfg.teams_bot ?? ""} onBind={bindTeamsBot} />)}
       <details className="intake__more">
         <summary>{t.intake_teams_advanced}</summary>

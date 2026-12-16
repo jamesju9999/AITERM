@@ -189,6 +189,10 @@
 .intake__file-row { display: flex; align-items: center; gap: 8px; padding: 6px 10px; font-size: 13px; }
 .intake__file-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .intake__file-actions { margin-left: auto; display: flex; gap: 6px; flex: none; }
+.intake__file--rejected { opacity: 0.75; }
+.intake__rfile-thumb { width: 40px; height: 40px; object-fit: cover; border-radius: 4px; flex: none; }
+.intake__rfile-note { white-space: normal; }
+.intake__rfile-url { padding: 0 10px 6px; word-break: break-all; user-select: text; }
 .intake__file-preview { margin: 0; padding: 8px 10px; max-height: 240px; overflow: auto; font-size: 12px; line-height: 1.5; white-space: pre-wrap; word-break: break-all; border-top: 1px solid var(--border, #2a2a2a); }
 
 /* 清單頂端的重新整理鈕 */
