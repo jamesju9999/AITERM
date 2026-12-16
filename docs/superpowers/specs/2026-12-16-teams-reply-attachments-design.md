@@ -171,6 +171,6 @@ Teams 若已收下訊息但回應遺失，重試仍可能重複一則，這點�
 
 ## 9. 權限
 
-頻道檔案需要 `Files.ReadWrite.All`（應用程式，管理員同意）；「ARESPP顧問」已授與。圖片不需要新權限。Teams App 安裝包不必更新。
+頻道檔案需要 `Files.ReadWrite.All`（應用程式，管理員同意），要加在專案所接 Bot 的那個應用程式上。圖片不需要新權限。Teams App 安裝包不必更新。
 
 此權限涵蓋全租用戶的 SharePoint 與 OneDrive，Bot 的 client secret 要妥善保管。沒授與時，圖片與文字回覆不受影響。
