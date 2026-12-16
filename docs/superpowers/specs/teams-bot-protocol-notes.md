@@ -32,6 +32,7 @@
 
 ## 訊息
 - 單則上限 100 KB（官方建議 ≤80 KB，UTF-16 計）；`textFormat`：`markdown`（預設基本子集）、`extendedmarkdown`（官方推薦，逐則設定）、`xml`、`plain`。Typing：`{"type":"typing"}`。
+- 圖片附件用 base64 data URI（`contentType`＋`contentUrl`）：**私訊實機（2026-12-16）data URI 約 99 萬字元仍被接受且顯示正常**，不受 100 KB 上限限制（官方兩份文件說法矛盾，以實測為準）。官方上限 1024×1024、1 MB。頻道未測。
 
 ## manifest 與安裝
 - 根層必要：`manifestVersion`、`version`、`id`(GUID)、`developer{name≤32,websiteUrl,privacyUrl,termsOfUseUrl}`、`name{short≤30,full≤100}`、`description{short≤80,full≤4000}`、`icons{outline 32x32,color 192x192}`、`accentColor`。`bots[]`：`botId`、`scopes`（`personal`／`team`／`groupChat`）。最新 schema 1.31。**實機（2026-12-03）：manifest 1.16 被 Teams 桌面版拒收**（對話框只寫「無法解析應用程式清單」，展開才看到真因：要求 `supportsChannelFeatures=tier1`）。該欄位是**頂層**屬性，從 **1.25** 起才有；改用 1.25＋`"supportsChannelFeatures":"tier1"` 後上傳成功。Developer Portal 匯入 1.16 的 zip 只當發佈警告（仍可匯入），但 Teams 用戶端直接上傳會當成錯誤——兩邊嚴格度不同，要以用戶端為準。zip 的壓縮方式（Stored vs Deflate）尚未單獨驗證：成功的 C 版是系統 `zip` 的 Deflate，程式輸出的 Stored 版（D）待驗。
