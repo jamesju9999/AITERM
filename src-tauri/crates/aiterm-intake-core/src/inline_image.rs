@@ -50,7 +50,7 @@ pub fn prepare(bytes: &[u8], max_chars: usize) -> Result<Inline, String> {
     let mut img = DynamicImage::from_decoder(dec).map_err(bad)?;
     img.apply_orientation(orientation);
     let transparent = img.color().has_alpha() && img.to_rgba8().pixels().any(|p| p[3] < 255);
-    for side in [MAX_SIDE, 768, 512, 320] {
+    for side in [MAX_SIDE, 768, 512, 320, 200] {
         let small = if img.width() > side || img.height() > side { img.resize(side, side, image::imageops::FilterType::Lanczos3) } else { img.clone() };
         for (m, data) in encodings(&small, transparent) {
             let u = uri(m, &data?);
@@ -71,7 +71,7 @@ fn encodings(img: &DynamicImage, transparent: bool) -> Vec<(&'static str, Result
         return vec![("image/png", r)];
     }
     let rgb = img.to_rgb8();
-    [85u8, 65]
+    [85u8, 65, 40]
         .into_iter()
         .map(|q| {
             let mut out = Vec::new();

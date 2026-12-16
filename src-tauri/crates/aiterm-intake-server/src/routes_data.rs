@@ -439,6 +439,7 @@ async fn claim(State(st): St, Extension(me): Extension<Me>, Path(id): Path<Strin
     match store::claim_item(&st.pools.intake, &id, &me.name, crate::db::now()).await {
         Ok(true) => {
             crate::audit::record(&st.pools.server, &me.name, "item.claim", &id).await;
+            aiterm_intake_core::reply_files::clear_ai(&st.pools.intake, &id).await.ok(); // 上一輪留下的提議不算數
             st.events.changed();
             match item_of(&st, &id).await {
                 Some(i) => Json(i).into_response(),
@@ -455,6 +456,7 @@ async fn claim_next(State(st): St, Extension(me): Extension<Me>, Path(pid): Path
     match store::claim_next_for(&st.pools.intake, &pid, &me.name, crate::db::now()).await {
         Ok(Some(i)) => {
             crate::audit::record(&st.pools.server, &me.name, "item.claim", &i.id).await;
+            aiterm_intake_core::reply_files::clear_ai(&st.pools.intake, &i.id).await.ok();
             st.events.changed();
             Json(Some(i)).into_response()
         }

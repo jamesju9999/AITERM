@@ -4,11 +4,12 @@
 use crate::config::{Config, GlobalConfig};
 use crate::host::Secrets;
 use crate::queue::{self, Ingested};
+use crate::reply_files::{self, ReplyFile};
 use crate::rules::{self, Level};
 use crate::teams_api::{HttpTeamsApi, NoCredentialsApi, TeamsApi, TEAMS_SECRET_ID};
 use crate::teams_auth::{Clock, KeySource};
 use crate::teams_inbound::{self, InboundOutcome};
-use crate::teams_source::TeamsInbound;
+use crate::teams_source::{ConvRef, TeamsInbound};
 use crate::telegram_source::{subject_of, Candidate};
 use crate::{config, store, teams_store};
 use axum::body::Bytes;
@@ -132,15 +133,134 @@ pub async fn api_for_item(pool: &SqlitePool, secrets: &dyn Secrets, item_id: &st
     Ok(api_for_bot(&bot, crate::teams_bots::secret_of(secrets, &bot.id).as_deref(), login_base))
 }
 
+/// 正在寄送的題目（資料庫, 題目 id）：上傳檔案可能花一段時間，擋掉重複按寄出。
+static SENDING: parking_lot::Mutex<std::collections::BTreeSet<(usize, String)>> = parking_lot::Mutex::new(std::collections::BTreeSet::new());
+
+struct SendGuard((usize, String));
+impl SendGuard {
+    fn take(pool: &SqlitePool, item_id: &str) -> Option<Self> {
+        // 同一個連線池的複本共用同一份選項，拿它的位址當作「哪個資料庫」。
+        let key = (Arc::as_ptr(&pool.connect_options()) as usize, item_id.to_string());
+        SENDING.lock().insert(key.clone()).then(|| Self(key))
+    }
+}
+impl Drop for SendGuard {
+    fn drop(&mut self) {
+        SENDING.lock().remove(&self.0);
+    }
+}
+
 /// 寄出一題 Teams 項目的回覆：用開題時存的回覆位址送（Markdown），成功才標成已寄出。
 /// 失敗回 `Err`（項目維持草稿，宿主把原因寫進項目的錯誤欄位，人員可再按寄出重試）；這裡不重試、不重複送。
-/// 不經 LINE 的送達階梯、不記 LINE 用量；送出的內容只有回覆本身（遮蔽祕密後），不附任何用量或額度資訊。
+/// 不經 LINE 的送達階梯、不記 LINE 用量；送出的內容只有回覆本身（遮蔽祕密後）與附件，不附任何用量或額度資訊。
+///
+/// 有附件時的順序：先檢查、處理與上傳全部檔案（任何一個失敗就什麼都不送）→ 文字（含檔案連結）→ 圖片逐張。
+/// 文字或圖片送到一半失敗時會記下進度，重試只送還沒送的。
 pub async fn send_item_reply(pool: &SqlitePool, api: &dyn TeamsApi, item_id: &str, body: &str) -> Result<(), String> {
+    let _guard = SendGuard::take(pool, item_id).ok_or("這題正在寄送中，請稍候")?;
     let conv = teams_store::get_conv(pool, item_id).await.map_err(|e| e.to_string())?.ok_or("找不到這題的 Teams 對話位址（資料已刪除或是舊資料），無法回覆")?;
-    let text = crate::filter::redact(body);
-    api.send_reply(&conv, &text).await.map_err(|e| e.to_string())?;
+    let db = |e: sqlx::Error| e.to_string();
+    let files: Vec<ReplyFile> = reply_files::list(pool, item_id).await.map_err(db)?.into_iter().filter(|f| f.rejected.is_none()).collect();
+    let images = prepare_files(pool, api, &conv, item_id, &files).await?;
+
+    let mut text = crate::filter::redact(body);
+    let links: Vec<String> = reply_files::list(pool, item_id).await.map_err(db)?.iter().filter_map(|f| f.web_url.as_ref().map(|u| link(&f.display_name, u))).collect();
+    if !links.is_empty() {
+        text = format!("{}\n\n附件：\n\n{}", text.trim_end(), links.join("\n"));
+    }
+    if reply_files::sent_text(pool, item_id).await.map_err(db)?.as_deref() != Some(text.as_str()) {
+        api.send_reply(&conv, &text).await.map_err(|e| e.to_string())?;
+        if !images.is_empty() {
+            reply_files::set_sent_text(pool, item_id, &text).await.map_err(db)?;
+        }
+    }
+    let total = images.len();
+    for (n, (f, img)) in images.into_iter().enumerate() {
+        if let Err(e) = send_one_image(api, &conv, &f, img).await {
+            return Err(format!("文字已送出，還有 {} 張圖片未送（{}：{e}）。再按一次寄出只會補送圖片", total - n, f.display_name));
+        }
+        reply_files::mark_sent(pool, &f.id).await.map_err(db)?;
+    }
+    for f in files.iter().filter(|f| f.sent_at.is_none() && !f.is_image()) {
+        reply_files::mark_sent(pool, &f.id).await.map_err(db)?;
+    }
     store::mark_sent(pool, item_id).await.map_err(|e| e.to_string())?;
+    reply_files::clear_sent_text(pool, item_id).await.ok();
     Ok(())
+}
+
+/// Markdown 連結；檔名與網址裡會弄壞語法的字元先處理掉。
+fn link(name: &str, url: &str) -> String {
+    let name: String = name.chars().flat_map(|c| if matches!(c, '[' | ']' | '\\' | '*' | '_' | '`' | '<' | '>') { vec!['\\', c] } else { vec![c] }).collect();
+    format!("- [{name}]({})", url.replace('(', "%28").replace(')', "%29").replace(' ', "%20"))
+}
+
+/// 上傳到 SharePoint 的檔名：加上題目與檔案的短 id，不會蓋到別人的檔案；重試時固定同名，不會多出一份。
+fn upload_name(item_id: &str, f: &ReplyFile) -> String {
+    let short = |s: &str, n: usize| s.chars().take(n).collect::<String>();
+    let clean: String = f.display_name.chars().map(|c| if "\"*:<>?/\\|#%~&{}".contains(c) { '_' } else { c }).collect();
+    let (stem, ext) = match clean.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, format!(".{}", e.trim())),
+        _ => (clean.as_str(), String::new()),
+    };
+    format!("{}-{}-{}{ext}", stem.trim().trim_matches('.'), short(item_id, 8), short(&f.id, 4))
+}
+
+fn read_stored(f: &ReplyFile) -> Result<Vec<u8>, String> {
+    std::fs::read(&f.path).map_err(|e| format!("讀不到附件「{}」：{e}", f.display_name))
+}
+
+/// 檢查並處理還沒送的附件：圖片轉成能直接顯示的大小，頻道檔案（與被縮小的圖片原檔）上傳並記下連結。
+/// 回傳要逐張送的圖片。全部處理好才回 `Ok`，呼叫端在這之前什麼都不能送。
+async fn prepare_files(pool: &SqlitePool, api: &dyn TeamsApi, conv: &ConvRef, item_id: &str, files: &[ReplyFile]) -> Result<Vec<(ReplyFile, crate::inline_image::Inline)>, String> {
+    let channel = conv.channel_id.as_deref();
+    if channel.is_none() {
+        if let Some(f) = files.iter().find(|f| f.sent_at.is_none() && !f.is_image()) {
+            return Err(format!("Teams 私訊目前只能附圖片，請先移除「{}」再寄出", f.display_name));
+        }
+    }
+    let mut images = Vec::new();
+    let mut uploads = Vec::new();
+    for f in files.iter().filter(|f| f.sent_at.is_none()) {
+        if f.is_image() {
+            let bytes = read_stored(f)?;
+            let img = tokio::task::spawn_blocking(move || crate::inline_image::prepare(&bytes, crate::inline_image::MAX_CHARS)).await.map_err(|e| e.to_string())?.map_err(|e| format!("「{}」{e}", f.display_name))?;
+            if img.transformed && channel.is_some() && conv.team_group_id.is_some() {
+                uploads.push(f);
+            }
+            images.push((f.clone(), img));
+        } else {
+            uploads.push(f);
+        }
+    }
+    for f in uploads.into_iter().filter(|f| f.web_url.is_none()) {
+        let (Some(ch), Some(group)) = (channel, conv.team_group_id.as_deref()) else {
+            return Err("這是舊題目，缺少團隊識別碼，無法上傳檔案到頻道；請移除檔案後再寄出".into());
+        };
+        let url = match api.upload_channel_file(group, ch, &upload_name(item_id, f), read_stored(f)?).await {
+            Ok(u) => u,
+            // 圖片本身仍會直接顯示，只是少了原尺寸的連結；不要為此擋住回覆。
+            Err(e) if f.is_image() => {
+                log::warn!("Teams 圖片原檔上傳失敗，只送縮小版：{e}");
+                continue;
+            }
+            Err(e) => return Err(format!("「{}」{e}", f.display_name)),
+        };
+        reply_files::set_url(pool, &f.id, &url).await.map_err(|e| e.to_string())?;
+    }
+    Ok(images)
+}
+
+/// 送一張圖片；Teams 說訊息太大（413）就改用更小的版本再送一次。
+async fn send_one_image(api: &dyn TeamsApi, conv: &ConvRef, f: &ReplyFile, img: crate::inline_image::Inline) -> Result<(), String> {
+    match api.send_image(conv, &f.display_name, &img).await {
+        Err(crate::teams_api::TeamsSendError::TooLarge) if img.data_url.len() > crate::inline_image::SMALL_CHARS => {
+            let bytes = read_stored(f)?;
+            let small = tokio::task::spawn_blocking(move || crate::inline_image::prepare(&bytes, crate::inline_image::SMALL_CHARS)).await.map_err(|e| e.to_string())??;
+            api.send_image(conv, &f.display_name, &small).await.map_err(|e| e.to_string())
+        }
+        r => r.map_err(|e| e.to_string()),
+    }
 }
 
 /// 處理途中把進度送回這題的原對話（頻道回在同一串）。與 `send_item_reply` 不同：不標已寄出、不影響題目狀態；
@@ -1209,5 +1329,176 @@ mod reply_tests {
         assert!(!wanted(&[bot("default", true, "app-1"), bot("b2", true, "")], &[&on_b2]), "Bot 沒 App ID");
         assert!(!wanted(&[bot("default", true, "app-1")], &[&on_b2]), "專案接的 Bot 不存在");
         assert!(wanted(&bots, &[&on_default]));
+    }
+
+    // ───────── 回覆附件 ─────────
+
+    /// 依序記下每個動作；可以指定第幾次送圖失敗。
+    #[derive(Default)]
+    struct Rec {
+        log: parking_lot::Mutex<Vec<String>>,
+        fail_upload: bool,
+        fail_image: parking_lot::Mutex<std::collections::VecDeque<Option<TeamsSendError>>>,
+    }
+    #[async_trait::async_trait]
+    impl TeamsApi for Rec {
+        async fn send_reply(&self, _c: &ConvRef, text: &str) -> Result<(), TeamsSendError> {
+            self.log.lock().push(format!("text:{text}"));
+            Ok(())
+        }
+        async fn test_credentials(&self) -> Result<(), TeamsSendError> {
+            Ok(())
+        }
+        async fn send_image(&self, _c: &ConvRef, name: &str, img: &crate::inline_image::Inline) -> Result<(), TeamsSendError> {
+            let small = if img.data_url.len() <= crate::inline_image::SMALL_CHARS { "小" } else { "大" };
+            self.log.lock().push(format!("image:{name}:{small}"));
+            match self.fail_image.lock().pop_front().flatten() {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        }
+        async fn upload_channel_file(&self, g: &str, c: &str, name: &str, _b: Vec<u8>) -> Result<String, TeamsSendError> {
+            self.log.lock().push(format!("upload:{g}:{c}:{name}"));
+            if self.fail_upload { Err(TeamsSendError::Http { status: 403, detail: "需要 Files.ReadWrite.All".into() }) } else { Ok(format!("https://c.sharepoint.com/{}", name.replace(' ', "%20"))) }
+        }
+    }
+    impl Rec {
+        fn take(&self) -> Vec<String> {
+            std::mem::take(&mut *self.log.lock())
+        }
+    }
+    async fn channel_pool(group: Option<&str>) -> SqlitePool {
+        let p = pool_with_draft(false).await;
+        let c = ConvRef { channel_id: Some("19:c".into()), team_group_id: group.map(str::to_string), ..conv() };
+        teams_store::put_conv(&p, "i1", &c).await.unwrap();
+        p
+    }
+    fn png(side: u32) -> Vec<u8> {
+        let mut x = 7u32;
+        let img = image::RgbImage::from_fn(side, side, |_, _| {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            let b = x.to_be_bytes();
+            image::Rgb([b[0], b[1], b[2]])
+        });
+        let mut o = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut o, image::ImageFormat::Png).unwrap();
+        o.into_inner()
+    }
+    async fn put(p: &SqlitePool, d: &Path, name: &str, b: &[u8]) -> ReplyFile {
+        reply_files::add(p, d, "i1", reply_files::STAFF, true, name, b).await.unwrap()
+    }
+    async fn item_status(p: &SqlitePool) -> String {
+        store::get_item(p, "i1").await.unwrap().unwrap().status
+    }
+
+    #[tokio::test]
+    async fn channel_files_are_uploaded_first_then_the_text_with_links_then_the_pictures() {
+        let (p, d, api) = (channel_pool(Some("grp")).await, tempfile::tempdir().unwrap(), Rec::default());
+        let img = put(&p, d.path(), "圖.png", &png(20)).await;
+        let f = put(&p, d.path(), "報表 [1]#.csv", b"a,b").await;
+        send_item_reply(&p, &api, "i1", "結果如下").await.unwrap();
+        let up = format!("報表 [1]_-i1-{}.csv", &f.id[..4]);
+        assert_eq!(api.take(), vec![
+            format!("upload:grp:19:c:{up}"),
+            format!("text:結果如下\n\n附件：\n\n- [報表 \\[1\\]#.csv](https://c.sharepoint.com/{})", up.replace(' ', "%20")),
+            "image:圖.png:小".to_string(),
+        ]);
+        assert_eq!(item_status(&p).await, store::DONE);
+        let after = reply_files::list(&p, "i1").await.unwrap();
+        assert!(after.iter().all(|x| x.sent_at.is_some()) && after.iter().any(|x| x.id == img.id && x.web_url.is_none()));
+    }
+
+    #[tokio::test]
+    async fn a_failed_upload_sends_nothing_and_keeps_the_draft() {
+        let (p, d) = (channel_pool(Some("grp")).await, tempfile::tempdir().unwrap());
+        let api = Rec { fail_upload: true, ..Default::default() };
+        put(&p, d.path(), "圖.png", &png(20)).await;
+        put(&p, d.path(), "a.csv", b"a").await;
+        let e = send_item_reply(&p, &api, "i1", "x").await.unwrap_err();
+        assert!(e.contains("a.csv") && e.contains("Files.ReadWrite.All"), "{e}");
+        assert!(api.take().iter().all(|l| l.starts_with("upload:")), "文字與圖片都不能送");
+        assert_eq!(item_status(&p).await, store::DRAFT);
+    }
+
+    #[tokio::test]
+    async fn retrying_after_a_picture_failed_sends_only_what_is_missing() {
+        let (p, d, api) = (channel_pool(Some("grp")).await, tempfile::tempdir().unwrap(), Rec::default());
+        put(&p, d.path(), "1.png", &png(10)).await;
+        put(&p, d.path(), "2.png", &png(11)).await;
+        put(&p, d.path(), "a.csv", b"a").await;
+        api.fail_image.lock().extend([None, Some(TeamsSendError::Network("斷線".into()))]);
+        let e = send_item_reply(&p, &api, "i1", "x").await.unwrap_err();
+        assert!(e.contains("文字已送出") && e.contains("1 張"), "{e}");
+        assert_eq!(item_status(&p).await, store::DRAFT);
+        api.take();
+        send_item_reply(&p, &api, "i1", "x").await.unwrap();
+        assert_eq!(api.take(), vec!["image:2.png:小"], "不重傳檔案、不重送文字與第一張圖");
+        assert_eq!(item_status(&p).await, store::DONE);
+    }
+
+    #[tokio::test]
+    async fn changing_the_text_after_a_partial_send_sends_the_new_text() {
+        let (p, d, api) = (channel_pool(Some("grp")).await, tempfile::tempdir().unwrap(), Rec::default());
+        put(&p, d.path(), "1.png", &png(10)).await;
+        api.fail_image.lock().push_back(Some(TeamsSendError::Network("斷線".into())));
+        send_item_reply(&p, &api, "i1", "舊").await.unwrap_err();
+        api.take();
+        send_item_reply(&p, &api, "i1", "新").await.unwrap();
+        assert_eq!(api.take(), vec!["text:新", "image:1.png:小"]);
+    }
+
+    #[tokio::test]
+    async fn personal_chats_take_pictures_but_refuse_files_before_sending_anything() {
+        let (p, d, api) = (pool_with_draft(true).await, tempfile::tempdir().unwrap(), Rec::default());
+        put(&p, d.path(), "圖.png", &png(10)).await;
+        let f = put(&p, d.path(), "a.csv", b"a").await;
+        assert!(send_item_reply(&p, &api, "i1", "x").await.unwrap_err().contains("只能附圖片"));
+        assert!(api.take().is_empty());
+        reply_files::delete(&p, &f.id).await.unwrap();
+        send_item_reply(&p, &api, "i1", "x").await.unwrap();
+        assert_eq!(api.take(), vec!["text:x", "image:圖.png:小"]);
+    }
+
+    #[tokio::test]
+    async fn an_old_item_without_the_team_id_can_send_pictures_but_not_files() {
+        let (p, d, api) = (channel_pool(None).await, tempfile::tempdir().unwrap(), Rec::default());
+        let f = put(&p, d.path(), "a.csv", b"a").await;
+        assert!(send_item_reply(&p, &api, "i1", "x").await.unwrap_err().contains("舊題目"));
+        reply_files::delete(&p, &f.id).await.unwrap();
+        put(&p, d.path(), "圖.png", &png(10)).await;
+        send_item_reply(&p, &api, "i1", "x").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_shrunk_picture_links_to_the_original_but_a_failed_original_does_not_block_it() {
+        for fail in [false, true] {
+            let (p, d) = (channel_pool(Some("grp")).await, tempfile::tempdir().unwrap());
+            let api = Rec { fail_upload: fail, ..Default::default() };
+            put(&p, d.path(), "big.png", &png(1100)).await;
+            send_item_reply(&p, &api, "i1", "x").await.unwrap();
+            let log = api.take();
+            assert!(log[0].starts_with("upload:") && log[2].starts_with("image:big.png"), "{log:?}");
+            assert_eq!(log[1].contains("sharepoint"), !fail, "{log:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_picture_teams_calls_too_large_is_sent_again_smaller() {
+        let (p, d, api) = (pool_with_draft(true).await, tempfile::tempdir().unwrap(), Rec::default());
+        put(&p, d.path(), "n.png", &png(400)).await;
+        api.fail_image.lock().push_back(Some(TeamsSendError::TooLarge));
+        send_item_reply(&p, &api, "i1", "x").await.unwrap();
+        assert_eq!(api.take(), vec!["text:x", "image:n.png:大", "image:n.png:小"]);
+    }
+
+    #[tokio::test]
+    async fn rejected_entries_are_ignored_when_sending_and_a_second_send_at_once_is_refused() {
+        let (p, api) = (pool_with_draft(true).await, Rec::default());
+        reply_files::add_rejected(&p, "i1", ".env", "機密").await.unwrap();
+        let g = SendGuard::take(&p.clone(), "i1").unwrap();
+        assert!(send_item_reply(&p, &api, "i1", "x").await.unwrap_err().contains("寄送中"));
+        drop(g);
+        send_item_reply(&p, &api, "i1", "x").await.unwrap();
+        assert_eq!(api.take(), vec!["text:x"]);
     }
 }

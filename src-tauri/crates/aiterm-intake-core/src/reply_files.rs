@@ -121,6 +121,53 @@ pub async fn add(pool: &SqlitePool, root: &Path, item_id: &str, origin: &str, tr
     Ok(f)
 }
 
+/// 畫面要的整份資料。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct View {
+    /// 這題能不能帶附件（目前只有 Teams）；舊版 server 沒有這個功能時桌面回 false。
+    pub supported: bool,
+    /// Teams 私訊：只能附圖片。
+    pub personal: bool,
+    pub files: Vec<ReplyFile>,
+}
+
+pub async fn view(pool: &SqlitePool, item: &crate::store::IntakeItem) -> Result<View, sqlx::Error> {
+    if !crate::reply_attach::supports(&item.source) {
+        return Ok(View::default());
+    }
+    let personal = crate::teams_store::get_conv(pool, &item.id).await?.is_some_and(|c| c.channel_id.is_none());
+    Ok(View { supported: true, personal, files: list(pool, &item.id).await? })
+}
+
+/// 人員在草稿上加檔案（桌面與 server 共用的檢查）。
+pub async fn add_staff(pool: &SqlitePool, root: &Path, item_id: &str, name: &str, bytes: &[u8]) -> Result<ReplyFile, String> {
+    let item = crate::store::get_item(pool, item_id).await.map_err(|e| e.to_string())?.ok_or("找不到項目")?;
+    let v = view(pool, &item).await.map_err(|e| e.to_string())?;
+    if !v.supported {
+        return Err("這個管道的回覆不能帶附件".into());
+    }
+    if item.status != crate::store::DRAFT {
+        return Err("只有草稿可以加附件".into());
+    }
+    if v.personal && attach::sniff(bytes).is_none() {
+        return Err("Teams 私訊目前只能附圖片（PNG／JPEG／GIF／WebP）".into());
+    }
+    add(pool, root, item_id, STAFF, true, name, bytes).await
+}
+
+/// 人員從草稿移除檔案（或清掉「被擋下」的提示）。
+pub async fn remove_staff(pool: &SqlitePool, id: &str) -> Result<bool, String> {
+    let Some(f) = get(pool, id).await.map_err(|e| e.to_string())? else { return Ok(false) };
+    let item = crate::store::get_item(pool, &f.item_id).await.map_err(|e| e.to_string())?;
+    if item.is_some_and(|i| i.status != crate::store::DRAFT) {
+        return Err("只有草稿可以移除附件".into());
+    }
+    if !delete(pool, id).await.map_err(|e| e.to_string())? {
+        return Err("這個檔案已經送出，不能移除".into());
+    }
+    Ok(true)
+}
+
 /// 記下 AI 想附、但被擋下的檔案與原因（畫面要告訴人員）。
 pub async fn add_rejected(pool: &SqlitePool, item_id: &str, name: &str, reason: &str) -> Result<(), sqlx::Error> {
     let f = ReplyFile {

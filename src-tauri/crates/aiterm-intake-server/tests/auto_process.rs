@@ -633,3 +633,90 @@ async fn a_code_change_item_gets_the_connections_too_and_keeps_its_edit_tools() 
     assert!(allowed.contains("Edit") && allowed.contains("Bash(true)") && allowed.split(',').any(|t| t == "mcp__aiterm-db"), "{allowed}");
     assert!(fake.read("mcp.json").contains("aiterm-db"));
 }
+
+// ───────── Teams 回覆附件 ─────────
+
+const TID: &str = "feedbeef-0001";
+/// 假的 Claude：輸出資料夾存在、而且工具真的放行寫入時才產生檔案（真的 Claude 也寫不進沒放行的地方）。
+const WRITE_OUT: &str = "case \"$ALLOWED\" in *'.aiterm-reply/feedbeef/**)'*|*,Edit,*) echo 'a,b' > .aiterm-reply/feedbeef/r.csv;; esac";
+
+async fn teams_item(r: &Rig, level: Level, kind: &str) -> IntakeItem {
+    let p = &r.srv.state().pools.intake;
+    store::insert_item(p, NewItem { project_id: &r.pid, id: Some(TID), source: "teams", sender: "teams:aad-1", level, subject: "報表", body: "給我報表", message_id: TID, status: store::QUEUED }).await.unwrap().unwrap();
+    store::set_kind(p, TID, kind, None).await.unwrap();
+    r.get(TID).await
+}
+async fn files(r: &Rig) -> Vec<aiterm_intake_core::reply_files::ReplyFile> {
+    aiterm_intake_core::reply_files::list(&r.srv.state().pools.intake, TID).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_only_teams_item_can_write_only_its_output_folder_and_the_file_becomes_a_draft_attachment() {
+    let fake = Fake::new(WRITE_OUT, "好了\\\\n[[attach:.aiterm-reply/feedbeef/r.csv]]\\\\n[[attach:app.txt]]\\\\n[[attach:.env]]");
+    let r = rig(&fake, true, "").await;
+    std::fs::write(r.work_path().join(".env"), "A=1").unwrap();
+    teams_item(&r, Level::Internal, "question").await;
+    runner::tick_once(r.srv.state()).await;
+    let done = r.settle(TID).await;
+    assert_eq!((done.status.as_str(), done.reply_draft.as_deref()), (store::DRAFT, Some("好了")), "標記不能留在回覆裡");
+    let root = r.work_path().canonicalize().unwrap();
+    assert_eq!(fake.arg_after("--allowedTools"), format!("Read,Grep,Glob,Edit(/{}/.aiterm-reply/feedbeef/**)", root.display()));
+    let denied = fake.arg_after("--disallowedTools");
+    assert!(denied.split(',').any(|d| d == "Bash") && !denied.split(',').any(|d| d == "Write" || d == "Edit"), "{denied}");
+    let f = files(&r).await;
+    assert_eq!(f.iter().map(|x| (x.display_name.as_str(), x.trusted, x.rejected.is_some())).collect::<Vec<_>>(), vec![("r.csv", true, false), ("app.txt", false, false), ("env", false, true)]);
+    assert_eq!(std::fs::read_to_string(&f[0].path).unwrap(), "a,b\n");
+    assert!(!root.join(".aiterm-reply").exists(), "輸出資料夾要清掉");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_outside_question_gets_no_write_access_and_no_project_files() {
+    let fake = Fake::new(WRITE_OUT, "好\\\\n[[attach:app.txt]]");
+    let r = rig(&fake, true, "").await;
+    teams_item(&r, Level::External, "question").await;
+    runner::tick_once(r.srv.state()).await;
+    r.settle(TID).await;
+    assert_eq!(fake.arg_after("--allowedTools"), "Read,Grep,Glob");
+    assert!(fake.arg_after("--disallowedTools").contains("Write"));
+    let f = files(&r).await;
+    assert!(f.len() == 1 && f[0].rejected.as_deref().is_some_and(|w| w.contains("外部")), "{f:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn files_made_in_a_worktree_are_kept_but_never_committed_or_counted_as_a_change() {
+    let fake = Fake::new(WRITE_OUT, "好\\\\n[[attach:.aiterm-reply/feedbeef/r.csv]]");
+    let r = rig_with(&fake, true, "", |c| c.channel_handling.teams = aiterm_intake_core::config::Handling::Edit).await;
+    teams_item(&r, Level::Internal, "code_change").await;
+    runner::tick_once(r.srv.state()).await;
+    let done = r.settle(TID).await;
+    assert!(fake.arg_after("--allowedTools").contains(",Edit,"), "這題要真的走可改檔案模式");
+    assert_eq!(done.branch, None, "只產生附件不算改了專案");
+    assert_eq!(files(&r).await.len(), 1, "worktree 刪掉之前就要取出檔案");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automatic_sending_stops_for_attachments_unless_the_project_allows_it_and_they_are_trusted() {
+    use aiterm_intake_core::config::TeamsAttachMode::{Auto, Confirm};
+    for (mode, result, needle) in [
+        (Confirm, "好\\\\n[[attach:.aiterm-reply/feedbeef/r.csv]]", "回覆有附件"),
+        (Auto, "好\\\\n[[attach:app.txt]]", "專案資料夾"),
+        // 通過附件這關才會真的去寄；這裡沒有設定 Bot，所以寄送本身會失敗。
+        (Auto, "好\\\\n[[attach:.aiterm-reply/feedbeef/r.csv]]", "自動寄出失敗"),
+        (Confirm, "沒有附件", "自動寄出失敗"),
+    ] {
+        let fake = Fake::new(WRITE_OUT, result);
+        let r = rig_with(&fake, true, "", |c| c.teams_attach_mode = mode).await;
+        teams_item(&r, Level::Internal, "question").await;
+        runner::tick_once(r.srv.state()).await;
+        r.settle(TID).await;
+        let mut err = None;
+        for _ in 0..100 {
+            err = r.get(TID).await.error;
+            if err.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(err.as_deref().is_some_and(|e| e.contains(needle)), "{mode:?} {result}: {err:?}");
+    }
+}

@@ -136,6 +136,10 @@ pub async fn auto_reply(st: &AppState, item_id: &str, success: bool) {
         note(st, item_id, "沒有成功，已保留為草稿，請確認後再寄出").await;
         return;
     }
+    if let Some(why) = aiterm_intake_core::reply_attach::auto_send_block_for(pool, item_id, cfg.teams_attach_mode).await {
+        note(st, item_id, why).await;
+        return;
+    }
     if let Err(e) = crate::reply::send(st, item_id).await {
         note(st, item_id, &format!("自動寄出失敗：{e}")).await;
     }

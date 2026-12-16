@@ -298,3 +298,51 @@ async fn a_reply_is_read_from_the_replies_endpoint_and_graph_errors_name_the_mis
     assert!(e.contains("403") && e.contains("ChannelMessage.Read.All"), "{e}");
     assert!(!e.contains("GRAPH-TOKEN") && !e.contains(SECRET));
 }
+
+fn inline() -> aiterm_intake_core::inline_image::Inline {
+    aiterm_intake_core::inline_image::Inline { mime: "image/png", data_url: "data:image/png;base64,AAAA".into(), transformed: false }
+}
+
+#[tokio::test]
+async fn a_picture_is_posted_as_an_attachment_in_the_same_thread_with_the_same_fallback() {
+    let f = fx().await;
+    mount_token(&f.s, 1).await;
+    let want = serde_json::json!({"type":"message","attachments":[{"contentType":"image/png","contentUrl":"data:image/png;base64,AAAA","name":"圖.png"}]});
+    Mock::given(method("POST")).and(path(P_CHAIN)).respond_with(ResponseTemplate::new(404)).expect(1).mount(&f.s).await;
+    Mock::given(method("POST")).and(path(P_FALLBACK)).and(body_partial_json(want.clone())).respond_with(ok()).expect(1).mount(&f.s).await;
+    Mock::given(method("POST")).and(path(P_PERSONAL)).and(body_partial_json(want)).respond_with(ok()).expect(1).mount(&f.s).await;
+    f.api.send_image(&channel(&f.s), "圖.png", &inline()).await.unwrap();
+    f.api.send_image(&personal(&f.s), "圖.png", &inline()).await.unwrap();
+}
+
+async fn mount_graph_token(s: &MockServer, times: u64) {
+    Mock::given(method("POST")).and(path("/tid-1/oauth2/v2.0/token")).and(body_string_contains("graph.microsoft.com"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"expires_in":3600,"access_token":"GRAPH-TOKEN"})))
+        .expect(times).mount(s).await;
+}
+
+#[tokio::test]
+async fn a_channel_file_is_put_into_the_channels_folder_and_its_link_comes_back() {
+    let f = fx().await;
+    mount_graph_token(&f.s, 1).await;
+    Mock::given(method("GET")).and(path("/v1.0/teams/g-1/channels/19%3Ac%40thread.tacv2/filesFolder")).and(header("authorization", "Bearer GRAPH-TOKEN"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id":"FOLDER","parentReference":{"driveId":"b!D"}}))).expect(1).mount(&f.s).await;
+    // 第一次 503：要重試。
+    Mock::given(method("PUT")).and(path("/v1.0/drives/b%21D/items/FOLDER:/%E5%A0%B1%E8%A1%A8.csv:/content")).respond_with(ResponseTemplate::new(503)).up_to_n_times(1).expect(1).mount(&f.s).await;
+    Mock::given(method("PUT")).and(path("/v1.0/drives/b%21D/items/FOLDER:/%E5%A0%B1%E8%A1%A8.csv:/content")).and(wiremock::matchers::body_bytes(b"a,b".to_vec()))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"webUrl":"https://c.sharepoint.com/x.csv"}))).expect(1).mount(&f.s).await;
+    let api = f.api.with_graph_base(&f.s.uri());
+    assert_eq!(api.upload_channel_file("g-1", "19:c@thread.tacv2", "報表.csv", b"a,b".to_vec()).await.unwrap(), "https://c.sharepoint.com/x.csv");
+}
+
+#[tokio::test]
+async fn a_refused_upload_names_the_permission_and_asks_for_a_fresh_token_next_time() {
+    let f = fx().await;
+    mount_graph_token(&f.s, 2).await;
+    Mock::given(method("GET")).respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({"error":{"code":"accessDenied","message":"no"}}))).expect(2).mount(&f.s).await;
+    let api = f.api.with_graph_base(&f.s.uri());
+    for _ in 0..2 {
+        let e = api.upload_channel_file("g", "c", "a.csv", b"a".to_vec()).await.unwrap_err().to_string();
+        assert!(e.contains("Files.ReadWrite.All") && !e.contains("GRAPH-TOKEN"), "{e}");
+    }
+}

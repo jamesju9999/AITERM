@@ -79,6 +79,15 @@ pub trait TeamsApi: Send + Sync {
     async fn channel_files(&self, _m: &crate::teams_source::ChannelMsg) -> Result<ChannelFiles, TeamsSendError> {
         Err(TeamsSendError::NotConfigured)
     }
+    /// 送一則只有一張圖片的訊息到 `conv`（圖片要先用 `inline_image::prepare` 處理過）。預設不支援。
+    async fn send_image(&self, _conv: &ConvRef, _name: &str, _img: &crate::inline_image::Inline) -> Result<(), TeamsSendError> {
+        Err(TeamsSendError::NotConfigured)
+    }
+    /// 上傳檔案到頻道的 SharePoint 資料夾，回傳可以點開的連結。同名檔案會被覆蓋，檔名由呼叫端保證不同。
+    /// 需要 Bot 的 Entra 應用程式有 Graph 應用程式權限 `Files.ReadWrite.All`（管理員同意）。預設不支援。
+    async fn upload_channel_file(&self, _group_id: &str, _channel_id: &str, _name: &str, _bytes: Vec<u8>) -> Result<String, TeamsSendError> {
+        Err(TeamsSendError::NotConfigured)
+    }
 }
 
 /// 頻道訊息檔案的下載結果。
@@ -337,12 +346,7 @@ impl HttpTeamsApi {
 
     /// POST 一則 activity：429 依 Retry-After（上限 30 秒）、412／5xx 指數退避，最多重試 3 次；401 清 token 重試一次。
     /// 連線錯誤不重試（可能已送達，避免重複）。
-    async fn post(&self, url: &str, text: &str) -> Outcome {
-        self.request(reqwest::Method::POST, url, text).await
-    }
-
-    async fn request(&self, http_method: reqwest::Method, url: &str, text: &str) -> Outcome {
-        let body = serde_json::json!({"type": "message", "text": text, "textFormat": "markdown"});
+    async fn request(&self, http_method: reqwest::Method, url: &str, body: &Value) -> Outcome {
         let mut retries = 0u32;
         let mut reauthed = false;
         loop {
@@ -350,7 +354,7 @@ impl HttpTeamsApi {
                 Ok(t) => t,
                 Err(e) => return Outcome::Err(e),
             };
-            let res = match self.client.request(http_method.clone(), url).bearer_auth(&token).json(&body).timeout(Duration::from_secs(30)).send().await {
+            let res = match self.client.request(http_method.clone(), url).bearer_auth(&token).json(body).timeout(Duration::from_secs(30)).send().await {
                 Ok(r) => r,
                 Err(e) => return Outcome::Err(TeamsSendError::Network(e.without_url().to_string())),
             };
@@ -386,9 +390,56 @@ impl HttpTeamsApi {
     }
 }
 
+fn markdown_body(text: &str) -> Value {
+    serde_json::json!({"type": "message", "text": text, "textFormat": "markdown"})
+}
+
 impl HttpTeamsApi {
-    /// 送出（超過上限會分段）；回傳第一段的訊息 id。
+    /// 呼叫 Graph 並取回 JSON。401 換一次 token；429／5xx 有限重試。
+    async fn graph_json(&self, http_method: reqwest::Method, url: &str, body: Option<Vec<u8>>) -> Result<Value, TeamsSendError> {
+        let mut retries = 0u32;
+        let mut reauthed = false;
+        loop {
+            let token = self.graph_token(false).await?;
+            let mut req = self.client.request(http_method.clone(), url).bearer_auth(&token).timeout(Duration::from_secs(180));
+            if let Some(b) = &body {
+                req = req.header("content-type", "application/octet-stream").body(b.clone());
+            }
+            let res = req.send().await.map_err(|e| TeamsSendError::Network(format!("上傳檔案連線失敗：{}", e.without_url())))?;
+            let status = res.status().as_u16();
+            let retry_after = res.headers().get("retry-after").and_then(|h| h.to_str().ok()).and_then(|s| s.trim().parse::<u64>().ok());
+            let text = res.text().await.unwrap_or_default();
+            if (200..300).contains(&status) {
+                return serde_json::from_str(&text).map_err(|_| TeamsSendError::Http { status, detail: "上傳檔案的回應不是 JSON".into() });
+            }
+            match status {
+                401 if !reauthed => {
+                    reauthed = true;
+                    *self.graph_token.lock().await = None;
+                }
+                429 | 500..=599 if retries < MAX_RETRIES => {
+                    let wait = if status == 429 { Duration::from_secs(retry_after.unwrap_or(1).min(MAX_RETRY_AFTER_SECS)) } else { Duration::from_millis(500 * (1u64 << retries)) };
+                    retries += 1;
+                    self.sleeper.sleep(wait).await;
+                }
+                401 | 403 => {
+                    // 權限可能剛授與：丟掉快取的 token，下次重試才拿得到新的權限。
+                    *self.graph_token.lock().await = None;
+                    return Err(TeamsSendError::Http { status, detail: format!("上傳檔案到頻道被拒絕（Bot 的應用程式需要 Files.ReadWrite.All 應用程式權限，並經管理員同意）：{}", detail_of(&text)) });
+                }
+                _ => return Err(TeamsSendError::Http { status, detail: format!("上傳檔案到頻道失敗：{}", detail_of(&text)) }),
+            }
+        }
+    }
+
+    /// 送出文字（超過上限會分段）；回傳第一段的訊息 id。
     async fn send_inner(&self, conv: &ConvRef, text: &str) -> Result<Option<String>, TeamsSendError> {
+        let bodies: Vec<Value> = split_utf8(text, MAX_MESSAGE_BYTES).iter().map(|p| markdown_body(p)).collect();
+        self.send_bodies(conv, &bodies).await
+    }
+
+    /// 依序把每個訊息本體送到 `conv`；回傳第一則的 id。
+    async fn send_bodies(&self, conv: &ConvRef, bodies: &[Value]) -> Result<Option<String>, TeamsSendError> {
         let base = format!("{}/v3/conversations", conv.service_url.trim().trim_end_matches('/'));
         let to_activity = format!("{base}/{}/activities/{}", enc(&conv.conversation_id), enc(&conv.activity_id));
         let personal = conv.channel_id.is_none();
@@ -401,8 +452,8 @@ impl HttpTeamsApi {
             }
         };
         let mut first_id = None;
-        for (n, part) in split_utf8(text, MAX_MESSAGE_BYTES).into_iter().enumerate() {
-            match self.post(&url, &part).await {
+        for (n, part) in bodies.iter().enumerate() {
+            match self.request(reqwest::Method::POST, &url, part).await {
                 Outcome::Ok(id) => {
                     if n == 0 {
                         first_id = id;
@@ -412,7 +463,7 @@ impl HttpTeamsApi {
                 Outcome::Err(TeamsSendError::Http { status: 400 | 404, detail }) if url != to_activity && !personal => {
                     log::warn!("Teams replyChains 失敗（{detail}），改用 activities/{{id}} 回覆（待實機驗證落點）");
                     url = to_activity.clone();
-                    match self.post(&url, &part).await {
+                    match self.request(reqwest::Method::POST, &url, part).await {
                         Outcome::Ok(id) => {
                             if n == 0 {
                                 first_id = id;
@@ -441,7 +492,7 @@ impl TeamsApi for HttpTeamsApi {
     /// `PUT /v3/conversations/{對話}/activities/{訊息 id}`。頻道串裡的對話 id 帶 `;messageid=`，原樣使用。
     async fn update_message(&self, conv: &ConvRef, message_id: &str, text: &str) -> Result<(), TeamsSendError> {
         let url = format!("{}/v3/conversations/{}/activities/{}", conv.service_url.trim().trim_end_matches('/'), enc(&conv.conversation_id), enc(message_id));
-        match self.request(reqwest::Method::PUT, &url, text).await {
+        match self.request(reqwest::Method::PUT, &url, &markdown_body(text)).await {
             Outcome::Ok(_) => Ok(()),
             Outcome::Err(e) => Err(e),
         }
@@ -449,6 +500,22 @@ impl TeamsApi for HttpTeamsApi {
 
     async fn test_credentials(&self) -> Result<(), TeamsSendError> {
         self.token(true).await.map(|_| ())
+    }
+
+    async fn send_image(&self, conv: &ConvRef, name: &str, img: &crate::inline_image::Inline) -> Result<(), TeamsSendError> {
+        let body = serde_json::json!({"type": "message", "attachments": [{"contentType": img.mime, "contentUrl": img.data_url, "name": name}]});
+        self.send_bodies(conv, &[body]).await.map(|_| ())
+    }
+
+    async fn upload_channel_file(&self, group_id: &str, channel_id: &str, name: &str, bytes: Vec<u8>) -> Result<String, TeamsSendError> {
+        let folder = self.graph_json(reqwest::Method::GET, &format!("{}/v1.0/teams/{}/channels/{}/filesFolder", self.graph_base, enc(group_id), enc(channel_id)), None).await?;
+        let (Some(drive), Some(id)) = (folder.pointer("/parentReference/driveId").and_then(Value::as_str), folder.get("id").and_then(Value::as_str)) else {
+            return Err(TeamsSendError::Http { status: 200, detail: "頻道檔案資料夾的回應缺少 id".into() });
+        };
+        // 單檔上限 20 MB，簡單上傳（上限 250 MB）就夠；upload session 的應用程式權限要 Sites.ReadWrite.All，不用。
+        let url = format!("{}/v1.0/drives/{}/items/{}:/{}:/content", self.graph_base, enc(drive), enc(id), enc(name));
+        let item = self.graph_json(reqwest::Method::PUT, &url, Some(bytes)).await?;
+        item.get("webUrl").and_then(Value::as_str).filter(|u| graph_file_url_ok(u)).map(str::to_string).ok_or_else(|| TeamsSendError::Http { status: 200, detail: "上傳後沒有拿到檔案連結".into() })
     }
 
     async fn channel_files(&self, m: &crate::teams_source::ChannelMsg) -> Result<ChannelFiles, TeamsSendError> {

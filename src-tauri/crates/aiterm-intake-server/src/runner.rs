@@ -9,6 +9,7 @@ use crate::state::AppState;
 use aiterm_intake_core::classify::{self, Kind};
 use aiterm_intake_core::config::{self, Handling};
 use aiterm_intake_core::dispatcher;
+use aiterm_intake_core::reply_attach::{self, Gathered};
 use aiterm_intake_core::store::{self, IntakeItem};
 use aiterm_intake_core::verify;
 use serde::{Deserialize, Serialize};
@@ -235,6 +236,8 @@ pub struct Attach {
     /// 追加到 `--disallowedTools` 的項目（例如第三方 MCP 伺服器 `deny` 模式排除的工具）。
     pub disallow: Vec<String>,
     pub env: Vec<(String, String)>,
+    /// 唯讀模式下唯一可以寫入的資料夾（`reply_attach::outbox_rule` 的規則）；`None`＝完全不能寫。
+    pub write_rule: Option<String>,
 }
 
 impl Attach {
@@ -250,6 +253,9 @@ pub fn claude_args_with(s: &RunnerSettings, mode: &Mode, extra_dirs: &[String], 
 pub fn claude_args_attached(s: &RunnerSettings, mode: &Mode, attach: &Attach, session: &SessionUse) -> Vec<String> {
     let extra_dirs = &attach.dirs;
     let (mut allowed, mut disallowed) = match mode {
+        // 禁止清單優先於允許清單：要放行單一資料夾，Edit／Write 就不能列在禁止清單裡；
+        // `dontAsk` 下沒列進允許清單的位置仍然一律被擋（2026-12-16 以 claude 2.1.346 實測）。
+        Mode::ReadOnly if attach.write_rule.is_some() => (format!("Read,Grep,Glob,{}", attach.write_rule.as_deref().unwrap_or_default()), "Bash,MultiEdit,NotebookEdit,WebFetch,WebSearch,Task".to_string()),
         Mode::ReadOnly => ("Read,Grep,Glob".to_string(), "Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch,Task".to_string()),
         Mode::Edit { verify_command } => {
             let mut a = "Read,Grep,Glob,Edit,Write,MultiEdit".to_string();
@@ -522,6 +528,12 @@ async fn process(st: Arc<AppState>, item: IntakeItem) {
     match outcome {
         Ok(done) => {
             let v = done.verification.as_ref().map(|(t, ok)| (t.as_str(), *ok));
+            // 附件要在變成草稿之前就存好（畫面與自動寄出馬上會看）；租約已被收回就不存，免得混進別人的結果。
+            if let Some(g) = &done.files {
+                if store::get_item(pool, &item.id).await.ok().flatten().is_some_and(|i| i.status == store::RUNNING && i.claimed_by.as_deref() == Some(WHO)) {
+                    reply_attach::save(pool, &st.data_dir.join("attachments"), &item.id, g).await;
+                }
+            }
             // 分支與「待合併」要跟著變成草稿一起寫入（同一個 UPDATE），不然別人會看到「已完成卻沒有分支」。
             match store::finish_claim_with_branch(pool, &item.id, WHO, &done.reply, v, done.branch.as_deref(), now).await {
                 Ok(true) => {
@@ -530,6 +542,9 @@ async fn process(st: Arc<AppState>, item: IntakeItem) {
                     send_reply = done.branch.is_none();
                 }
                 _ => {
+                    if done.files.is_some() && store::get_item(pool, &item.id).await.ok().flatten().is_some_and(|i| i.status != store::RUNNING) {
+                        aiterm_intake_core::reply_files::clear_ai(pool, &item.id).await.ok();
+                    }
                     // 租約已被收回：結果不採用，別留下沒人管的分支。
                     if let (Some(branch), Some(wd)) = (&done.branch, done.work_dir.as_ref()) {
                         discard(&st, wd, &item.id, branch).await;
@@ -556,6 +571,18 @@ struct Done {
     verification: Option<(String, bool)>,
     branch: Option<String>,
     work_dir: Option<PathBuf>,
+    /// AI 提議的回覆附件（這個來源不支援附件就是 `None`）。
+    files: Option<Gathered>,
+}
+
+/// 支援回覆附件的來源：取出標記與檔案，並清掉輸出資料夾。回傳要當回覆的文字（已遮蔽祕密）與附件。
+fn take_files(item: &IntakeItem, cwd: &Path, refs: &[String], text: &str) -> (String, Option<Gathered>) {
+    if !reply_attach::supports(&item.source) {
+        return (aiterm_intake_core::filter::redact(text), None);
+    }
+    let g = reply_attach::gather(text, &reply_attach::Scope { cwd: Some(cwd), item_id: &item.id, refs, internal: item.sender_level == "internal" });
+    reply_attach::clear_outbox(cwd, &item.id);
+    (aiterm_intake_core::filter::redact(&g.text), Some(g))
 }
 
 async fn process_inner(st: &Arc<AppState>, item: &IntakeItem) -> Result<Done, String> {
@@ -584,12 +611,25 @@ async fn process_inner(st: &Arc<AppState>, item: &IntakeItem) -> Result<Done, St
     attach.dirs.extend(extra.iter().cloned());
     let prompt = format!("{}{}{history}{}", dispatcher::build_prompt(item, &attachments, cfg.handling(&item.source).run_note(internal, matches!(mode, Mode::ReadOnly))), dispatcher::refs_note(&refs), skills.note());
 
+    let files_on = reply_attach::supports(&item.source);
+
     match mode {
         // 驗收只由編排（`verifier::run_verify`）使用，問題收集的題目不會走到這裡。
         Mode::Verify { .. } => Err("內部錯誤：題目不應該用驗收模式處理".to_string()),
         Mode::ReadOnly => {
-            let text = exec_claude_attached(&settings, &work_dir, &mode, &attach, &prompt, None, &SessionUse::None).await?.text;
-            Ok(Done { reply: aiterm_intake_core::filter::redact(&text), verification: None, branch: None, work_dir: None })
+            let mut prompt = prompt;
+            if files_on {
+                // 外部提問者不能產生新檔案；規則組不出來（路徑含特殊字元）也一樣，只能附既有檔案。
+                let outbox = if internal { reply_attach::prepare_outbox(&work_dir, &item.id).ok() } else { None };
+                attach.write_rule = outbox.as_deref().and_then(reply_attach::outbox_rule);
+                prompt.push_str(&reply_attach::prompt_note(internal, outbox.as_deref().filter(|_| attach.write_rule.is_some())));
+            }
+            let run = exec_claude_attached(&settings, &work_dir, &mode, &attach, &prompt, None, &SessionUse::None).await;
+            if run.is_err() && files_on {
+                reply_attach::clear_outbox(&work_dir, &item.id);
+            }
+            let (reply, files) = take_files(item, &work_dir, &refs, &run?.text);
+            Ok(Done { reply, verification: None, branch: None, work_dir: None, files })
         }
         Mode::Edit { .. } => {
             let branch = branch_name(&item.id);
@@ -597,16 +637,23 @@ async fn process_inner(st: &Arc<AppState>, item: &IntakeItem) -> Result<Done, St
             std::fs::create_dir_all(wt.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
             git(&work_dir, &["rev-parse", "--verify", "HEAD"]).await.map_err(|_| "工作資料夾不是有提交紀錄的 git 專案，無法開隔離的 worktree".to_string())?;
             git(&work_dir, &["worktree", "add", "-b", &branch, &wt.to_string_lossy(), "HEAD"]).await?;
+            let mut prompt = prompt;
+            if files_on {
+                let outbox = reply_attach::prepare_outbox(&wt, &item.id).ok();
+                prompt.push_str(&reply_attach::prompt_note(internal, outbox.as_deref()));
+            }
             let result = edit_in_worktree(st, item, &settings, &cfg, &mode, &wt, &attach, &prompt).await;
             match result {
                 Ok((reply, report, changed)) => {
                     let verification = Some((aiterm_intake_core::filter::redact(&report.text()), report.passed()));
-                    let reply = format!("{}\n\n{}", aiterm_intake_core::filter::redact(&reply), verification.as_ref().map(|v| v.0.clone()).unwrap_or_default());
+                    // 沒有改動時 worktree 馬上會被刪：要先把檔案取出來。
+                    let (reply, files) = take_files(item, &wt, &refs, &reply);
+                    let reply = format!("{reply}\n\n{}", verification.as_ref().map(|v| v.0.clone()).unwrap_or_default());
                     if changed {
-                        Ok(Done { reply, verification, branch: Some(branch), work_dir: Some(work_dir) })
+                        Ok(Done { reply, verification, branch: Some(branch), work_dir: Some(work_dir), files })
                     } else {
                         discard(st, &work_dir, &item.id, &branch).await;
-                        Ok(Done { reply, verification, branch: None, work_dir: None })
+                        Ok(Done { reply, verification, branch: None, work_dir: None, files })
                     }
                 }
                 Err(e) => {
