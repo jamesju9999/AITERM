@@ -383,7 +383,9 @@ async fn the_thread_is_read_root_first_sorted_and_without_bots_deleted_or_later_
     mount_graph_token(&f.s, 1).await;
     let m = |id: &str, who: &str, html: &str| serde_json::json!({"id":id,"messageType":"message","deletedDateTime":null,"from":{"application":null,"user":{"id":"AAD-X","displayName":who}},"body":{"contentType":"html","content":html}});
     let root = "/v1.0/teams/g/channels/c/messages/100000";
-    Mock::given(method("GET")).and(path(root)).respond_with(ResponseTemplate::new(200).set_body_json(m("100000", "李四", "<p>主題 &amp; 說明</p>"))).expect(1).mount(&f.s).await;
+    let mut first = m("100000", "李四", "<p>主題 &amp; 說明</p>");
+    first["subject"] = "標題".into();
+    Mock::given(method("GET")).and(path(root)).respond_with(ResponseTemplate::new(200).set_body_json(first)).expect(1).mount(&f.s).await;
     let mut bot = m("102000", "x", "機器人");
     bot["from"] = serde_json::json!({"application":{"displayName":"Bot"},"user":null});
     let mut gone = m("103000", "x", "刪掉的");
@@ -395,6 +397,6 @@ async fn the_thread_is_read_root_first_sorted_and_without_bots_deleted_or_later_
     let api = f.api.with_graph_base(&f.s.uri());
     let cm = ChannelMsg { group_id: "g".into(), channel_id: "c".into(), root_id: "100000".into(), reply_id: Some("105000".into()), hinted: false, seen_types: vec![] };
     let got = api.thread_messages(&cm).await.unwrap();
-    assert_eq!(got.iter().map(|t| (t.author.as_str(), t.text.as_str(), t.root, t.at)).collect::<Vec<_>>(), vec![("李四", "主題 & 說明", true, 100), ("甲", "第一", false, 101), ("乙", "第二", false, 104)]);
+    assert_eq!(got.iter().map(|t| (t.author.as_str(), t.text.as_str(), t.root, t.at)).collect::<Vec<_>>(), vec![("李四", "標題\n主題 & 說明", true, 100), ("甲", "第一", false, 101), ("乙", "第二", false, 104)]);
     assert_eq!(got[0].address, "teams:aad-x", "與白名單同樣小寫");
 }

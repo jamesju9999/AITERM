@@ -444,6 +444,11 @@ fn thread_msg_of(v: &Value) -> Option<crate::teams_source::ThreadMsg> {
     let user = v.pointer("/from/user").filter(|u| !u.is_null())?;
     let content = v.pointer("/body/content").and_then(Value::as_str).unwrap_or_default();
     let text = if v.pointer("/body/contentType").and_then(Value::as_str) == Some("text") { content.trim().to_string() } else { aiterm_teams::html::html_to_text(content) };
+    // 貼文的標題另外放在 subject，不在內文裡。
+    let text = match v.get("subject").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => format!("{s}\n{text}").trim_end().to_string(),
+        None => text,
+    };
     if text.is_empty() {
         return None;
     }
