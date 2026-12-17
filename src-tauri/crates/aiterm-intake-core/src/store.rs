@@ -299,6 +299,23 @@ pub async fn list_thread_history(pool: &SqlitePool, project_id: &str, thread_key
     .fetch_all(pool).await
 }
 
+/// 同一個 Teams 討論串裡，比 `item` 早、已交給 AI 的題目（不含待核准與已退回的），新的在前。`prefix` 是討論串的 `message_id` 開頭。
+pub async fn list_teams_thread(pool: &SqlitePool, item: &IntakeItem, prefix: &str, since: i64, internal_only: bool, limit: i64) -> Result<Vec<IntakeItem>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT * FROM intake_items WHERE project_id = ? AND source = 'teams' AND substr(message_id, 1, length(?)) = ? AND status IN (?,?,?,?,?)
+           AND rowid < (SELECT rowid FROM intake_items WHERE id = ?) AND created_at >= ? AND (NOT ? OR sender_level = 'internal')
+         ORDER BY rowid DESC LIMIT ?",
+    )
+    .bind(&item.project_id).bind(prefix).bind(prefix).bind(DONE).bind(DRAFT).bind(QUEUED).bind(RUNNING).bind(ON_BOARD)
+    .bind(&item.id).bind(since).bind(internal_only).bind(limit)
+    .fetch_all(pool).await
+}
+
+/// 這個討論串裡所有題目的 `message_id`（不分專案與狀態）。
+pub async fn teams_thread_ids(pool: &SqlitePool, prefix: &str) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT message_id FROM intake_items WHERE source = 'teams' AND substr(message_id, 1, length(?)) = ?").bind(prefix).bind(prefix).fetch_all(pool).await
+}
+
 /// 以 `message_id` 去重：已存在回 `None`。
 pub async fn insert_item(pool: &SqlitePool, n: NewItem<'_>) -> Result<Option<IntakeItem>, sqlx::Error> {
     let id = n.id.map(str::to_string).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());

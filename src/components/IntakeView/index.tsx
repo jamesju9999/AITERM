@@ -2279,6 +2279,21 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
         </details>
       )}
       <label className="intake__field">
+        <input type="checkbox" aria-label={t.intake_set_teams_mention} checked={cfg.teams_mention ?? true} onChange={(e) => set("teams_mention", e.target.checked)} />
+        {t.intake_set_teams_mention}
+      </label>
+      {hint(t.intake_set_teams_mention_hint)}
+      <label className="intake__field">
+        {t.intake_set_teams_thread}
+        <select aria-label={t.intake_set_teams_thread} value={cfg.teams_thread ?? "asked"} disabled={!(cfg.thread_context ?? true)} onChange={(e) => set("teams_thread", e.target.value as "asker" | "asked" | "all")}>
+          <option value="asked">{t.intake_set_teams_thread_asked}</option>
+          <option value="all">{t.intake_set_teams_thread_all}</option>
+          <option value="asker">{t.intake_set_teams_thread_asker}</option>
+        </select>
+      </label>
+      {hint(t.intake_set_teams_thread_hint)}
+      {cfg.teams_thread === "all" && <p className="intake__meta intake__warn">{t.intake_set_teams_thread_warn}</p>}
+      <label className="intake__field">
         {t.intake_set_teams_attach}
         <select aria-label={t.intake_set_teams_attach} value={cfg.teams_attach_mode ?? "confirm"} onChange={(e) => set("teams_attach_mode", e.target.value as "confirm" | "auto")}>
           <option value="confirm">{t.intake_set_teams_attach_confirm}</option>

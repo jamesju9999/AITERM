@@ -346,3 +346,55 @@ async fn a_refused_upload_names_the_permission_and_asks_for_a_fresh_token_next_t
         assert!(e.contains("Files.ReadWrite.All") && !e.contains("GRAPH-TOKEN"), "{e}");
     }
 }
+
+fn who(aad: Option<&str>) -> aiterm_intake_core::teams_api::Addressee {
+    aiterm_intake_core::teams_api::Addressee { aad: aad.map(str::to_string), name: "王<小>_明".into() }
+}
+
+#[tokio::test]
+async fn a_mention_carries_a_matching_entity_only_on_the_first_part() {
+    let f = fx().await;
+    mount_token(&f.s, 1).await;
+    Mock::given(method("POST")).and(path(P_CHAIN)).respond_with(ok()).expect(2).mount(&f.s).await;
+    f.api.send_reply_to(&channel(&f.s), &who(Some("g-1")), &"字".repeat(25_000)).await.unwrap();
+    let sent: Vec<serde_json::Value> = f.s.received_requests().await.unwrap().iter().filter(|r| r.url.path() == P_CHAIN).map(|r| r.body_json().unwrap()).collect();
+    assert!(sent[0]["text"].as_str().unwrap().starts_with("<at>王小_明</at>\n\n字"));
+    assert_eq!(sent[0]["entities"], serde_json::json!([{"type":"mention","text":"<at>王小_明</at>","mentioned":{"id":"g-1","name":"王小_明"}}]));
+    assert!(sent[1].get("entities").is_none() && !sent[1]["text"].as_str().unwrap().contains("<at>"));
+}
+
+#[tokio::test]
+async fn a_rejected_mention_is_sent_once_more_with_the_name_only_and_other_errors_are_not_retried() {
+    let f = fx().await;
+    mount_token(&f.s, 1).await;
+    Mock::given(method("POST")).and(body_string_contains("<at>")).respond_with(ResponseTemplate::new(400)).expect(2).mount(&f.s).await; // replyChains 與退回路徑各一次
+    Mock::given(method("POST")).and(path(P_CHAIN)).and(body_partial_json(serde_json::json!({"text":"**王\\<小\\>\\_明**\n\n答案"}))).respond_with(ok()).expect(1).mount(&f.s).await;
+    f.api.send_reply_to(&channel(&f.s), &who(Some("g-1")), "答案").await.unwrap();
+    let g = fx().await;
+    mount_token(&g.s, 1).await;
+    Mock::given(method("POST")).and(path(P_CHAIN)).respond_with(ResponseTemplate::new(403)).expect(1).mount(&g.s).await;
+    assert!(g.api.send_reply_to(&channel(&g.s), &who(Some("g-1")), "答案").await.is_err());
+}
+
+#[tokio::test]
+async fn the_thread_is_read_root_first_sorted_and_without_bots_deleted_or_later_posts() {
+    use aiterm_intake_core::teams_source::ChannelMsg;
+    let f = fx().await;
+    mount_graph_token(&f.s, 1).await;
+    let m = |id: &str, who: &str, html: &str| serde_json::json!({"id":id,"messageType":"message","deletedDateTime":null,"from":{"application":null,"user":{"id":"AAD-X","displayName":who}},"body":{"contentType":"html","content":html}});
+    let root = "/v1.0/teams/g/channels/c/messages/100000";
+    Mock::given(method("GET")).and(path(root)).respond_with(ResponseTemplate::new(200).set_body_json(m("100000", "李四", "<p>主題 &amp; 說明</p>"))).expect(1).mount(&f.s).await;
+    let mut bot = m("102000", "x", "機器人");
+    bot["from"] = serde_json::json!({"application":{"displayName":"Bot"},"user":null});
+    let mut gone = m("103000", "x", "刪掉的");
+    gone["deletedDateTime"] = "2026-01-01T00:00:00Z".into();
+    Mock::given(method("GET")).and(path(format!("{root}/replies"))).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        "value": [m("109000", "x", "更晚"), m("105000", "x", "這題本身"), m("104000", "乙", "第二"), gone, bot, m("101000", "甲", "第一")],
+        "@odata.nextLink": "https://evil.example/steal"
+    }))).expect(1).mount(&f.s).await;
+    let api = f.api.with_graph_base(&f.s.uri());
+    let cm = ChannelMsg { group_id: "g".into(), channel_id: "c".into(), root_id: "100000".into(), reply_id: Some("105000".into()), hinted: false, seen_types: vec![] };
+    let got = api.thread_messages(&cm).await.unwrap();
+    assert_eq!(got.iter().map(|t| (t.author.as_str(), t.text.as_str(), t.root, t.at)).collect::<Vec<_>>(), vec![("李四", "主題 & 說明", true, 100), ("甲", "第一", false, 101), ("乙", "第二", false, 104)]);
+    assert_eq!(got[0].address, "teams:aad-x", "與白名單同樣小寫");
+}

@@ -1,5 +1,5 @@
 //! Teams 管道的資料：去重、回覆位址、未知寄件者。純資料層，不碰網路與 Tauri。
-use crate::teams_source::ConvRef;
+use crate::teams_source::{ConvRef, ThreadMsg};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
@@ -12,6 +12,7 @@ pub async fn init(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         "CREATE TABLE IF NOT EXISTS teams_seen (activity_id TEXT PRIMARY KEY NOT NULL, seen_at INTEGER NOT NULL)",
         "CREATE INDEX IF NOT EXISTS idx_teams_seen_at ON teams_seen(seen_at)",
         "CREATE TABLE IF NOT EXISTS teams_conv (item_id TEXT PRIMARY KEY NOT NULL, conv TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS teams_thread (message_id TEXT PRIMARY KEY NOT NULL, msgs TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS teams_unknown (bot TEXT NOT NULL DEFAULT 'default', address TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', last_text TEXT NOT NULL DEFAULT '', last_at INTEGER NOT NULL, PRIMARY KEY (bot, address))",
     ] {
         sqlx::query(q).execute(pool).await?;
@@ -58,6 +59,8 @@ pub async fn purge_seen(pool: &SqlitePool, now: i64, keep_secs: i64) -> Result<u
 pub async fn housekeeping(pool: &SqlitePool, now: i64) -> Result<(), sqlx::Error> {
     purge_seen(pool, now, SEEN_KEEP_SECS).await?;
     sqlx::query("DELETE FROM teams_conv WHERE item_id NOT IN (SELECT id FROM intake_items)").execute(pool).await?;
+    // 討論串快照含其他人的發言：題目結束或刪除後就不留。
+    sqlx::query("DELETE FROM teams_thread WHERE message_id NOT IN (SELECT message_id FROM intake_items WHERE status NOT IN ('done','rejected'))").execute(pool).await?;
     Ok(())
 }
 
@@ -65,6 +68,19 @@ pub async fn housekeeping(pool: &SqlitePool, now: i64) -> Result<(), sqlx::Error
 pub async fn delete_conv(pool: &SqlitePool, item_id: &str) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM teams_conv WHERE item_id = ?").bind(item_id).execute(pool).await?;
     Ok(())
+}
+
+/// 存這題收到當下的討論串快照；重送時保留第一次的。
+pub async fn put_thread(pool: &SqlitePool, message_id: &str, msgs: &[ThreadMsg]) -> Result<(), sqlx::Error> {
+    let json = serde_json::to_string(msgs).unwrap_or_default();
+    sqlx::query("INSERT OR IGNORE INTO teams_thread (message_id, msgs) VALUES (?, ?)").bind(message_id).bind(json).execute(pool).await?;
+    Ok(())
+}
+
+/// 讀快照；沒有或壞掉就是空的。
+pub async fn get_thread(pool: &SqlitePool, message_id: &str) -> Result<Vec<ThreadMsg>, sqlx::Error> {
+    let s: Option<String> = sqlx::query_scalar("SELECT msgs FROM teams_thread WHERE message_id = ?").bind(message_id).fetch_optional(pool).await?;
+    Ok(s.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default())
 }
 
 pub async fn put_conv(pool: &SqlitePool, item_id: &str, conv: &ConvRef) -> Result<(), sqlx::Error> {

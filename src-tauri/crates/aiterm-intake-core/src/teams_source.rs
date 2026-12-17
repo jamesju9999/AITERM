@@ -52,6 +52,9 @@ pub struct TeamsInbound {
     /// 頻道訊息附了檔案：Bot 收到的 activity 不含檔案本身（檔案存在 SharePoint），要靠這組位置用 Graph 讀訊息再下載。
     #[serde(default)]
     pub channel_msg: Option<ChannelMsg>,
+    /// 這題之前、同一討論串裡的一般發言（專案選「整個討論串」時，入站流程用 Graph 讀來的快照）。
+    #[serde(default)]
+    pub thread: Vec<ThreadMsg>,
 }
 
 /// 用 Microsoft Graph 找回一則頻道訊息所需的位置。
@@ -72,6 +75,22 @@ pub struct ChannelMsg {
     /// activity 附件的 contentType（只供診斷 log，不含內容）。
     #[serde(default)]
     pub seen_types: Vec<String>,
+}
+
+/// 討論串裡一則一般發言（不是機器人、不是系統訊息）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadMsg {
+    /// 訊息 id（毫秒時間戳，與 activity id 相同）。
+    pub id: String,
+    /// 發言時間（Unix 秒）。
+    pub at: i64,
+    pub author: String,
+    /// `teams:<Entra object id>`，與白名單的寫法相同；取不到就是空字串。
+    pub address: String,
+    pub text: String,
+    /// 根貼文。
+    #[serde(default)]
+    pub root: bool,
 }
 
 /// 附件怎麼下載：`downloadUrl` 本身已含授權（私訊上傳的檔案）；其餘的圖片要帶 Bot 的 token。
@@ -222,6 +241,7 @@ pub fn parse_activity(v: &Value, bot_app_id: &str) -> Result<TeamsInbound, Skip>
         attachments,
         bot: String::new(),
         channel_msg,
+        thread: Vec::new(),
     })
 }
 

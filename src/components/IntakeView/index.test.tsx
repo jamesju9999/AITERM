@@ -1481,6 +1481,19 @@ describe("IntakeView", () => {
       await waitFor(() => expect(ipc.intakeSetConfig).toHaveBeenCalledWith("p1", expect.objectContaining({ teams_notice: false, line_notice: false, notice_working: "處理中喔" }), expect.anything()));
     });
 
+    it("defaults to this thread's questions with a mention, warns before sharing the whole thread, and saves both", async () => {
+      await openTeamsTab();
+      const sel = screen.getByLabelText(t.intake_set_teams_thread) as HTMLSelectElement;
+      const mention = screen.getByLabelText(t.intake_set_teams_mention) as HTMLInputElement;
+      expect([sel.value, mention.checked]).toEqual(["asked", true]); // 舊後端沒有這些欄位
+      expect(screen.queryByText(t.intake_set_teams_thread_warn)).toBeNull();
+      fireEvent.change(sel, { target: { value: "all" } });
+      expect(screen.getByText(t.intake_set_teams_thread_warn)).toBeInTheDocument();
+      fireEvent.click(mention);
+      fireEvent.click(screen.getByText(t.intake_set_save));
+      await waitFor(() => expect(ipc.intakeSetConfig).toHaveBeenCalledWith("p1", expect.objectContaining({ teams_thread: "all", teams_mention: false }), expect.anything()));
+    });
+
     it("lets the project choose how replies with attachments are sent, and warns before automatic sending", async () => {
       await openTeamsTab();
       const sel = screen.getByLabelText(t.intake_set_teams_attach) as HTMLSelectElement;

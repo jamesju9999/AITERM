@@ -22,6 +22,19 @@ pub enum TeamsAttachMode {
     Auto,
 }
 
+/// Teams 頻道的題目要帶哪些前文（每專案，見 `thread_ctx`）。私訊不受影響。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamsThread {
+    /// 同一提問者先前的往來，不分討論串。
+    Asker,
+    /// 這個討論串裡問過 AI 的問題與已寄出的回覆，不分誰問的。
+    #[default]
+    Asked,
+    /// `Asked`，再加上這串裡沒有 @機器人的發言（收題時用 Graph 讀取）。
+    All,
+}
+
 /// 問題派送到哪裡處理。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -256,6 +269,10 @@ pub struct Config {
     pub teams_bot: String,
     /// 回覆有附件時先確認還是自動寄出（每專案）。
     pub teams_attach_mode: TeamsAttachMode,
+    /// 頻道題目帶哪些前文（每專案）。
+    pub teams_thread: TeamsThread,
+    /// 頻道回覆標註提問者（每專案）。
+    pub teams_mention: bool,
     /// 處理中提示（見 `notices`）：Teams 發一則提示並隨狀態更新；LINE 一對一顯示載入動畫。每專案。
     pub teams_notice: bool,
     pub line_notice: bool,
@@ -341,6 +358,8 @@ impl Default for Config {
             teams_enabled: false,
             teams_bot: String::new(),
             teams_attach_mode: TeamsAttachMode::Confirm,
+            teams_thread: TeamsThread::Asked,
+            teams_mention: true,
             teams_notice: true,
             line_notice: true,
             notice_received: String::new(),

@@ -54,6 +54,32 @@ impl std::fmt::Display for TeamsSendError {
     }
 }
 
+/// 回覆要標註的人。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Addressee {
+    /// Entra object id；沒有就只能寫姓名，不能 @。
+    pub aad: Option<String>,
+    pub name: String,
+}
+
+impl Addressee {
+    pub fn bold(&self) -> String {
+        format!("**{}**", md_escape(&self.name))
+    }
+    /// 提及用的文字：要與 `entities` 裡的 `text` 完全相同，所以姓名裡的標籤字元直接拿掉。
+    fn at(&self) -> Option<(String, Value)> {
+        let id = self.aad.as_deref()?;
+        let name: String = self.name.chars().filter(|c| !matches!(c, '<' | '>' | '&')).collect();
+        let text = format!("<at>{name}</at>");
+        Some((text.clone(), serde_json::json!([{"type": "mention", "text": text, "mentioned": {"id": id, "name": name}}])))
+    }
+}
+
+/// 讓文字在 Markdown 裡照字面顯示。
+pub fn md_escape(s: &str) -> String {
+    s.chars().flat_map(|c| if matches!(c, '[' | ']' | '\\' | '*' | '_' | '`' | '<' | '>') { vec!['\\', c] } else { vec![c] }).collect()
+}
+
 #[async_trait::async_trait]
 pub trait TeamsApi: Send + Sync {
     /// 回覆到 `conv`；超過 [`MAX_MESSAGE_BYTES`] 會切成多則依序送出。內容以 Markdown 送。
@@ -62,6 +88,15 @@ pub trait TeamsApi: Send + Sync {
     /// 預設只送出、不回 id（測試用的假實作不必處理）。
     async fn send_reply_tracked(&self, conv: &ConvRef, text: &str) -> Result<Option<String>, TeamsSendError> {
         self.send_reply(conv, text).await.map(|_| None)
+    }
+    /// 同 `send_reply`，開頭標註這則是回給誰。預設（與提及被拒時）用粗體姓名。
+    async fn send_reply_to(&self, conv: &ConvRef, who: &Addressee, text: &str) -> Result<(), TeamsSendError> {
+        self.send_reply(conv, &format!("{}\n\n{text}", who.bold())).await
+    }
+    /// 頻道討論串裡比 `m` 早的一般發言（含根貼文，由舊到新），不含機器人、系統訊息與已刪除的。
+    /// 需要 Graph 應用程式權限 `ChannelMessage.Read.All`（管理員同意）。預設不支援。
+    async fn thread_messages(&self, _m: &crate::teams_source::ChannelMsg) -> Result<Vec<crate::teams_source::ThreadMsg>, TeamsSendError> {
+        Err(TeamsSendError::NotConfigured)
     }
     /// 把先前送出的訊息（`send_reply_tracked` 回的 id）改成新內容。預設不支援。
     async fn update_message(&self, _conv: &ConvRef, _message_id: &str, _text: &str) -> Result<(), TeamsSendError> {
@@ -398,7 +433,50 @@ fn markdown_body(text: &str) -> Value {
     serde_json::json!({"type": "message", "text": text, "textFormat": "markdown"})
 }
 
+/// 讀討論串最多幾頁回覆（每頁 50 則）。
+const THREAD_PAGES: usize = 2;
+
+/// Graph 的 chatMessage → 一般發言；機器人、系統訊息、已刪除與空白的回 `None`。
+fn thread_msg_of(v: &Value) -> Option<crate::teams_source::ThreadMsg> {
+    if v.get("messageType").and_then(Value::as_str).is_some_and(|t| t != "message") || v.get("deletedDateTime").is_some_and(|d| !d.is_null()) {
+        return None;
+    }
+    let user = v.pointer("/from/user").filter(|u| !u.is_null())?;
+    let content = v.pointer("/body/content").and_then(Value::as_str).unwrap_or_default();
+    let text = if v.pointer("/body/contentType").and_then(Value::as_str) == Some("text") { content.trim().to_string() } else { aiterm_teams::html::html_to_text(content) };
+    if text.is_empty() {
+        return None;
+    }
+    let id = v.get("id").and_then(Value::as_str)?.to_string();
+    let at = id.parse::<i64>().ok()? / 1000;
+    Some(crate::teams_source::ThreadMsg {
+        id,
+        at,
+        author: user.get("displayName").and_then(Value::as_str).unwrap_or_default().to_string(),
+        address: user.get("id").and_then(Value::as_str).map(|i| format!("teams:{}", i.to_lowercase())).unwrap_or_default(),
+        text,
+        root: v.get("_root").is_some(),
+    })
+}
+
 impl HttpTeamsApi {
+    /// 讀 Graph（不重試，只在 401 時換一次 token）：只用在「讀不到也沒關係」的地方。
+    async fn graph_get(&self, url: &str) -> Result<Value, TeamsSendError> {
+        for force in [false, true] {
+            let token = self.graph_token(force).await?;
+            let res = self.client.get(url).bearer_auth(&token).timeout(Duration::from_secs(10)).send().await.map_err(|e| TeamsSendError::Network(format!("讀討論串連線失敗：{}", e.without_url())))?;
+            let status = res.status().as_u16();
+            let text = res.text().await.unwrap_or_default();
+            if (200..300).contains(&status) {
+                return serde_json::from_str(&text).map_err(|_| TeamsSendError::Http { status, detail: "討論串回應不是 JSON".into() });
+            }
+            if status != 401 || force {
+                return Err(TeamsSendError::Http { status, detail: format!("讀討論串失敗（需要 ChannelMessage.Read.All 並經管理員同意）：{}", detail_of(&text)) });
+            }
+        }
+        unreachable!()
+    }
+
     /// 呼叫 Graph 並取回 JSON。401 換一次 token；429／5xx 有限重試。
     async fn graph_json(&self, http_method: reqwest::Method, url: &str, body: Option<Vec<u8>>) -> Result<Value, TeamsSendError> {
         let mut retries = 0u32;
@@ -491,6 +569,52 @@ impl TeamsApi for HttpTeamsApi {
 
     async fn send_reply_tracked(&self, conv: &ConvRef, text: &str) -> Result<Option<String>, TeamsSendError> {
         self.send_inner(conv, text).await
+    }
+
+    async fn send_reply_to(&self, conv: &ConvRef, who: &Addressee, text: &str) -> Result<(), TeamsSendError> {
+        // 先切內文再把標註接在第一段前面：接好再切的話，會優先切在標註後面的換行，變成一則只有名字的訊息。
+        let parts = split_utf8(text, MAX_MESSAGE_BYTES - 2_000);
+        let first = |head: &str| markdown_body(&format!("{head}\n\n{}", parts[0]));
+        let plain = first(&who.bold());
+        match who.at() {
+            None => self.send_bodies(conv, &[plain]).await?,
+            Some((at, entities)) => {
+                let mut b = first(&at);
+                b["entities"] = entities;
+                match self.send_bodies(conv, &[b]).await {
+                    // 400＝這則沒有送出去（可能是提及的對象不被接受）：改用粗體姓名。
+                    Err(TeamsSendError::Http { status: 400, detail }) => {
+                        log::warn!("Teams 不接受提及（{detail}），改用姓名標註");
+                        self.send_bodies(conv, &[plain]).await?
+                    }
+                    r => r?,
+                }
+            }
+        };
+        let rest: Vec<Value> = parts[1..].iter().map(|p| markdown_body(p)).collect();
+        self.send_bodies(conv, &rest).await.map(|_| ())
+    }
+
+    async fn thread_messages(&self, m: &crate::teams_source::ChannelMsg) -> Result<Vec<crate::teams_source::ThreadMsg>, TeamsSendError> {
+        let base = format!("{}/v1.0/teams/{}/channels/{}/messages/{}", self.graph_base, enc(&m.group_id), enc(&m.channel_id), enc(&m.root_id));
+        let Some(me) = m.reply_id.as_deref().and_then(|r| r.parse::<u64>().ok()) else { return Ok(Vec::new()) };
+        let mut raw = vec![self.graph_get(&base).await?];
+        raw[0]["_root"] = Value::Bool(true);
+        let mut next = Some(format!("{base}/replies?$top=50"));
+        for _ in 0..THREAD_PAGES {
+            let Some(url) = next.take() else { break };
+            let mut page = self.graph_get(&url).await?;
+            if let Some(v) = page.get_mut("value").and_then(Value::as_array_mut) {
+                raw.append(v);
+            }
+            // 分頁連結要帶 token 去讀，只跟同一個 Graph 主機。
+            next = page.get("@odata.nextLink").and_then(Value::as_str).filter(|u| u.starts_with(&format!("{}/", self.graph_base))).map(str::to_string);
+        }
+        let mut out: Vec<_> = raw.iter().filter_map(thread_msg_of).filter(|t| t.id.parse::<u64>().is_ok_and(|id| id < me)).collect();
+        // 官方沒有寫回覆的排序；訊息 id 是毫秒時間戳，自己排。
+        out.sort_by_key(|t| t.id.parse::<u64>().unwrap_or(0));
+        out.dedup_by(|a, b| a.id == b.id);
+        Ok(out)
     }
 
     /// `PUT /v3/conversations/{對話}/activities/{訊息 id}`。頻道串裡的對話 id 帶 `;messageid=`，原樣使用。

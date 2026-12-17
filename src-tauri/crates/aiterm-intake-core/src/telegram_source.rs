@@ -117,6 +117,7 @@ where
 }
 
 /// 一個啟用 Telegram 的專案。
+#[derive(Clone)]
 pub struct Candidate {
     pub id: String,
     pub name: String,

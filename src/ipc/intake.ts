@@ -143,6 +143,10 @@ export interface IntakeConfig {
   teams_bot?: string;
   /** Teams 回覆有附件時：先確認（預設）或跟著自動寄出。 */
   teams_attach_mode?: "confirm" | "auto";
+  /** 頻道題目帶哪些前文：同一提問者／這串問過 AI 的（預設）／整個討論串。舊後端沒有。 */
+  teams_thread?: "asker" | "asked" | "all";
+  /** 頻道回覆 @提問者（預設開；舊後端沒有）。 */
+  teams_mention?: boolean;
   /** 處理中提示：Teams 發一則提示並隨狀態更新、LINE 一對一顯示載入動畫（都預設開；舊後端沒有）。 */
   teams_notice?: boolean;
   line_notice?: boolean;

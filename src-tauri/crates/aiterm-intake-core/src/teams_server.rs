@@ -192,7 +192,12 @@ pub async fn send_item_reply(pool: &SqlitePool, api: &dyn TeamsApi, item_id: &st
         parts.push(format!("附件：\n\n{}", links.join("\n")));
     }
     if !parts.is_empty() {
-        api.send_reply(&conv, &parts.join("\n\n")).await.map_err(|e| e.to_string())?;
+        let text = parts.join("\n\n");
+        match addressee(pool, item_id, &conv).await {
+            Some(who) => api.send_reply_to(&conv, &who, &text).await,
+            None => api.send_reply(&conv, &text).await,
+        }
+        .map_err(|e| e.to_string())?;
         if !images.is_empty() {
             reply_files::set_sent_text(pool, item_id, &body).await.map_err(db)?;
         }
@@ -212,10 +217,22 @@ pub async fn send_item_reply(pool: &SqlitePool, api: &dyn TeamsApi, item_id: &st
     Ok(())
 }
 
+/// 這題的回覆要標註誰：只有頻道、專案沒關掉、而且知道姓名時才有。
+async fn addressee(pool: &SqlitePool, item_id: &str, conv: &ConvRef) -> Option<crate::teams_api::Addressee> {
+    conv.channel_id.as_ref()?;
+    let item = store::get_item(pool, item_id).await.ok()??;
+    let name = item.sender_name.filter(|n| !n.trim().is_empty())?;
+    if !config::load(pool, &item.project_id).await.teams_mention {
+        return None;
+    }
+    // 地址存的是小寫；Entra object id（GUID）不分大小寫，其他格式的 id 分大小寫，不能拿來提及。
+    let aad = item.sender.strip_prefix("teams:").filter(|a| uuid::Uuid::parse_str(a).is_ok()).map(str::to_string);
+    Some(crate::teams_api::Addressee { aad, name })
+}
+
 /// Markdown 連結；檔名與網址裡會弄壞語法的字元先處理掉。
 fn link(name: &str, url: &str) -> String {
-    let name: String = name.chars().flat_map(|c| if matches!(c, '[' | ']' | '\\' | '*' | '_' | '`' | '<' | '>') { vec!['\\', c] } else { vec![c] }).collect();
-    format!("- [{name}]({})", url.replace('(', "%28").replace(')', "%29").replace(' ', "%20"))
+    format!("- [{}]({})", crate::teams_api::md_escape(name), url.replace('(', "%28").replace(')', "%29").replace(' ', "%20"))
 }
 
 /// 上傳到 SharePoint 的檔名：加上題目與檔案的短 id，不會蓋到別人的檔案；重試時固定同名，不會多出一份。
@@ -292,7 +309,10 @@ async fn send_one_image(api: &dyn TeamsApi, conv: &ConvRef, f: &ReplyFile, img: 
 /// 找不到回覆位址回 `Err`。
 pub async fn send_item_progress(pool: &SqlitePool, api: &dyn TeamsApi, item_id: &str, text: &str, replace: Option<&str>) -> Result<Option<String>, String> {
     let conv = teams_store::get_conv(pool, item_id).await.map_err(|e| e.to_string())?.ok_or("找不到這題的 Teams 對話位址")?;
-    let text = crate::filter::redact(text);
+    let mut text = crate::filter::redact(text);
+    if let Some(who) = addressee(pool, item_id, &conv).await {
+        text = format!("{}：{text}", who.bold()); // 同一串可能有好幾個人在等；只寫姓名、不 @，免得多一次通知
+    }
     match replace {
         Some(id) => api.update_message(&conv, id, &text).await.map(|_| Some(id.to_string())).map_err(|e| e.to_string()),
         None => api.send_reply_tracked(&conv, &text).await.map_err(|e| e.to_string()),
@@ -451,7 +471,8 @@ pub fn wanted(bots: &[crate::teams_bots::TeamsBot], configs: &[&Config]) -> bool
 /// 背景建立項目；有新題或未知寄件者清單有變動就通知畫面。
 async fn ingest(st: Arc<TeamsState>, m: TeamsInbound, now: i64) {
     let cands = (st.candidates)().await;
-    let (m, files) = fetch_attachments(&st, &cands, m).await;
+    let (mut m, files) = fetch_attachments(&st, &cands, m).await;
+    m.thread = fetch_thread(&st, &cands, &m).await;
     match route_with_files(&st.pool, &cands, &m, &st.attach_root, now, files).await {
         Ok(Ingested::Queued(_)) | Ok(Ingested::Dropped("not_allowed")) => (st.on_change)(),
         Ok(other) => log::debug!("Teams 訊息未開題：{other:?}"),
@@ -468,6 +489,31 @@ async fn sender_allowed(pool: &SqlitePool, cands: &[Candidate], bot: &str, key: 
         }
     }
     Ok(false)
+}
+
+/// 讀討論串最多花多久；逾時就不帶，不拖住收題。
+const THREAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// 專案選「整個討論串」時，讀這則之前的一般發言。不需要、讀不到都回空的（退回只帶問過 AI 的往來）。
+async fn fetch_thread(st: &TeamsState, cands: &[Candidate], m: &TeamsInbound) -> Vec<crate::teams_source::ThreadMsg> {
+    let Some(cm) = m.channel_msg.as_ref().filter(|c| c.reply_id.is_some()) else { return Vec::new() };
+    let want: Vec<Candidate> = cands.iter().filter(|c| c.cfg.thread_context && c.cfg.teams_thread == config::TeamsThread::All).cloned().collect();
+    if !sender_allowed(&st.pool, &want, &m.bot, &m.address()).await.unwrap_or(false) {
+        return Vec::new();
+    }
+    let bot = if m.bot.is_empty() { crate::teams_bots::DEFAULT_BOT.to_string() } else { m.bot.clone() };
+    let api = (st.api)(bot).await;
+    match tokio::time::timeout(THREAD_TIMEOUT, api.thread_messages(cm)).await {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            log::warn!("Teams 討論串讀取失敗，只帶問過 AI 的往來：{e}");
+            Vec::new()
+        }
+        Err(_) => {
+            log::warn!("Teams 討論串讀取逾時，只帶問過 AI 的往來");
+            Vec::new()
+        }
+    }
 }
 
 /// 白名單內的寄件者：下載訊息附的圖片與檔案，並把結果寫進題目文字（成功幾個、失敗幾個）。
@@ -571,6 +617,10 @@ pub async fn route_with_files(pool: &SqlitePool, cands: &[Candidate], m: &TeamsI
         [(c, level)] => {
             // activity id 只在對話內唯一（頻道裡是毫秒時間戳），項目層的去重鍵要帶上對話。
             let mid = format!("teams:{}:{}", m.conv.conversation_id, m.activity_id);
+            // 入列後可能立刻被領走，快照要先存好。
+            if !m.thread.is_empty() {
+                teams_store::put_thread(pool, &mid, &m.thread).await?;
+            }
             let r = queue::enqueue(pool, &c.cfg, &c.id, *level, "teams", &key, &subject_of(text), text, &mid, attach_root, files).await?;
             if let Ingested::Queued(id) = &r {
                 teams_store::put_conv(pool, id, &m.conv).await?;
@@ -628,6 +678,7 @@ mod tests {
             attachments: vec![],
             bot: String::new(),
             channel_msg: None,
+            thread: vec![],
         }
     }
     async fn go(p: &SqlitePool, cands: &[Candidate], m: &TeamsInbound) -> Ingested {
@@ -1264,6 +1315,7 @@ mod reply_tests {
             attachments: vec![TeamsAttachment { name: "a.png".into(), url: "https://x/a.png".into(), auth: AttachAuth::BotToken, is_image: true }],
             bot: "b2".into(),
             channel_msg: None,
+            thread: vec![],
         };
         let cands = vec![Candidate { id: "p2".into(), name: "乙".into(), cfg: Config { teams_enabled: true, teams_bot: "b2".into(), ..Config::default() } }];
         let (_m, files) = fetch_attachments(&st, &cands, m).await;
@@ -1319,6 +1371,7 @@ mod reply_tests {
                 activity_id: "m9".into(), kind: TeamsKind::Channel, sender_aad: "aad-1".into(), sender_name: "T".into(), text: "請看 Log".into(), tenant: "t".into(),
                 conv: conv(), attachments: vec![], bot: String::new(),
                 channel_msg: Some(ChannelMsg { group_id: "g".into(), channel_id: "c".into(), root_id: "m9".into(), reply_id: None, hinted, seen_types: vec![] }),
+                thread: vec![],
             };
             let cands = vec![Candidate { id: "p1".into(), name: "甲".into(), cfg: Config { teams_enabled: true, ..Config::default() } }];
             let (m2, files) = fetch_attachments(&st, &cands, m).await;
@@ -1413,6 +1466,94 @@ mod reply_tests {
     }
     async fn item_status(p: &SqlitePool) -> String {
         store::get_item(p, "i1").await.unwrap().unwrap().status
+    }
+
+    // ───────── 標註提問者、討論串快照 ─────────
+
+    const GUID: &str = "aaaa1111-2222-3333-4444-555566667777";
+
+    #[tokio::test]
+    async fn a_channel_reply_names_the_asker_but_private_chats_and_switched_off_projects_do_not() {
+        async fn sent(channel: bool, cfg: Config, name: &str) -> Vec<String> {
+            let p = if channel { channel_pool(None).await } else { pool_with_draft(true).await };
+            config::save(&p, "p1", &cfg).await.unwrap();
+            store::set_sender_name(&p, "i1", name, "").await.unwrap();
+            let api = Rec::default();
+            send_item_progress(&p, &api, "i1", "處理中", None).await.unwrap();
+            send_item_reply(&p, &api, "i1", "答案").await.unwrap();
+            api.take()
+        }
+        assert_eq!(sent(true, Config::default(), "王_小明").await, vec!["text:**王\\_小明**：處理中", "text:**王\\_小明**\n\n答案"]);
+        let plain = vec!["text:處理中", "text:答案"];
+        assert_eq!(sent(false, Config::default(), "王小明").await, plain, "私訊只有一個人，不用標");
+        assert_eq!(sent(true, Config { teams_mention: false, ..Config::default() }, "王小明").await, plain);
+        assert_eq!(sent(true, Config::default(), "").await, plain, "不知道姓名就不標");
+    }
+
+    #[tokio::test]
+    async fn only_an_entra_object_id_can_be_mentioned() {
+        let p = channel_pool(None).await;
+        store::set_sender_name(&p, "i1", "王小明", "").await.unwrap();
+        let c = teams_store::get_conv(&p, "i1").await.unwrap().unwrap();
+        assert_eq!(addressee(&p, "i1", &c).await.unwrap().aad, None, "aad-1 不是 GUID");
+        sqlx::query("UPDATE intake_items SET sender = ?").bind(format!("teams:{GUID}")).execute(&p).await.unwrap();
+        assert_eq!(addressee(&p, "i1", &c).await.unwrap().aad.as_deref(), Some(GUID));
+    }
+
+    #[tokio::test]
+    async fn the_thread_is_read_only_for_replies_by_allowed_people_in_projects_that_want_all_of_it() {
+        use crate::teams_source::{ChannelMsg, ThreadMsg};
+        struct Th(bool, Arc<parking_lot::Mutex<usize>>);
+        #[async_trait::async_trait]
+        impl TeamsApi for Th {
+            async fn send_reply(&self, _c: &ConvRef, _t: &str) -> Result<(), TeamsSendError> { Ok(()) }
+            async fn test_credentials(&self) -> Result<(), TeamsSendError> { Ok(()) }
+            async fn thread_messages(&self, _m: &ChannelMsg) -> Result<Vec<ThreadMsg>, TeamsSendError> {
+                *self.1.lock() += 1;
+                if self.0 { Ok(vec![ThreadMsg { id: "1".into(), at: 1, author: "李".into(), address: "teams:x".into(), text: "根".into(), root: true }]) } else { Err(TeamsSendError::Http { status: 403, detail: String::new() }) }
+            }
+        }
+        let all = Config { teams_enabled: true, teams_thread: config::TeamsThread::All, ..Config::default() };
+        for (cfg, reply, allowed, works, calls, got) in [
+            (all.clone(), true, true, true, 1, 1),
+            (all.clone(), true, true, false, 1, 0),
+            (all.clone(), false, true, true, 0, 0),
+            (all.clone(), true, false, true, 0, 0),
+            (Config { thread_context: false, ..all.clone() }, true, true, true, 0, 0),
+            (Config { teams_enabled: true, ..Config::default() }, true, true, true, 0, 0),
+        ] {
+            let p = pool_with_draft(false).await;
+            if allowed {
+                store::upsert_sender(&p, "p1", &crate::rules::Sender { address: "teams:aad-1".into(), level: Level::Internal, skip_auth: false }).await.unwrap();
+            }
+            let n: Arc<parking_lot::Mutex<usize>> = Arc::default();
+            let api: Arc<dyn TeamsApi> = Arc::new(Th(works, n.clone()));
+            let (seen, c2) = (Arc::new(tokio::sync::Notify::new()), cfg.clone());
+            let s2 = seen.clone();
+            let st = Arc::new(TeamsState {
+                pool: p.clone(), attach_root: std::env::temp_dir().join("aiterm-teams-test"), keys: Arc::new(crate::teams_auth::StaticKeys(vec![])),
+                stats: Arc::new(TeamsStats::default()), clock: Arc::new(|| 0),
+                candidates: Box::new(move || { let c = c2.clone(); Box::pin(async move { vec![Candidate { id: "p1".into(), name: "甲".into(), cfg: c }] }) }),
+                on_change: Box::new(move || s2.notify_one()),
+                api: Box::new(move |_| { let a = api.clone(); Box::pin(async move { a }) }),
+            });
+            let m = TeamsInbound {
+                activity_id: "9".into(), kind: crate::teams_source::TeamsKind::Channel, sender_aad: "aad-1".into(), sender_name: "T".into(), text: "那這個呢".into(), tenant: "t".into(),
+                conv: ConvRef { conversation_id: "19:c;messageid=1".into(), channel_id: Some("19:c".into()), ..conv() }, attachments: vec![], bot: String::new(),
+                channel_msg: Some(ChannelMsg { group_id: "g".into(), channel_id: "19:c".into(), root_id: "1".into(), reply_id: reply.then(|| "9".into()), hinted: false, seen_types: vec![] }),
+                thread: vec![],
+            };
+            ingest(st, m, 100).await;
+            assert_eq!(*n.lock(), calls);
+            assert_eq!(teams_store::get_thread(&p, "teams:19:c;messageid=1:9").await.unwrap().len(), got);
+            assert_eq!(store::get_by_message_id(&p, "p1", "teams:19:c;messageid=1:9").await.unwrap().is_some(), allowed, "讀不到討論串也照樣收題");
+            // 題目結束後快照就清掉。
+            teams_store::housekeeping(&p, 100).await.unwrap();
+            assert_eq!(teams_store::get_thread(&p, "teams:19:c;messageid=1:9").await.unwrap().len(), got, "還沒處理完要留著");
+            sqlx::query("UPDATE intake_items SET status = 'done'").execute(&p).await.unwrap();
+            teams_store::housekeeping(&p, 100).await.unwrap();
+            assert!(teams_store::get_thread(&p, "teams:19:c;messageid=1:9").await.unwrap().is_empty());
+        }
     }
 
     #[tokio::test]
