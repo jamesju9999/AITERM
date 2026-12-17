@@ -3,7 +3,7 @@ use aiterm_intake_core::api::Role;
 use aiterm_intake_core::config::Config;
 use aiterm_intake_core::store::IntakeItem;
 use aiterm_intake_server::channels;
-use aiterm_intake_server::testkit::TestServer;
+use aiterm_intake_server::testkit::{free_port, TestServer};
 use base64::Engine;
 use hmac::{Hmac, Mac};
 use reqwest::Method;
@@ -21,10 +21,6 @@ fn sign(body: &str) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
     mac.update(body.as_bytes());
     base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
 fn group_text(group: &str, id: &str, text: &str, mention: bool, age_secs: i64) -> String {
@@ -572,4 +568,31 @@ async fn a_picture_reply_without_a_usable_public_address_says_why_and_sends_noth
     let e = admin.request(reqwest::Method::POST, &format!("/v1/items/{id}/reply"), None).await.unwrap_err().to_string();
     assert!(e.contains("不是 AITerm 的路徑"), "{e}");
     assert_eq!(status_of(&admin, &id).await, "draft");
+}
+
+/// 存設定、存祕密都會重新載入監聽：舊的還沒放掉埠就去綁，或兩次重新載入互搶，都會讓 webhook 停掉。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reloading_repeatedly_or_at_the_same_time_always_leaves_the_webhook_and_the_form_listening() {
+    let (srv, admin, pid, port) = line_server(&[GROUP]).await;
+    let web_port = free_port();
+    let cfg = Config { line_enabled: true, line_port: port, web_mode: aiterm_intake_core::config::WebMode::Local, web_port, ..Config::default() };
+    admin.request(Method::PUT, &format!("/v1/projects/{pid}/config"), Some(json!({"config": cfg, "telegram_default": false}))).await.unwrap();
+    for round in 0..60 {
+        let at_once = if round % 2 == 0 { 1 } else { 4 };
+        let tasks: Vec<_> = (0..at_once)
+            .map(|_| {
+                let st = srv.state().clone();
+                tokio::spawn(async move { channels::reload(&st).await })
+            })
+            .collect();
+        for t in tasks {
+            t.await.unwrap();
+        }
+        let st = srv.state();
+        assert_eq!(channels::line_bind_error(st), None, "第 {round} 輪（同時 {at_once} 次）");
+        assert!(channels::line_listening(st) && channels::web_listening(st), "第 {round} 輪（同時 {at_once} 次）");
+        for p in [port, web_port] {
+            assert!(tokio::net::TcpStream::connect(("127.0.0.1", p)).await.is_ok(), "第 {round} 輪（同時 {at_once} 次）：埠 {p} 沒在聽");
+        }
+    }
 }

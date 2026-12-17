@@ -418,6 +418,51 @@ mod tests {
         server.stop();
     }
 
+    /// 存設定、存憑證都會重開監聽：舊的還沒放掉埠就去綁，或兩次重開互搶，都會讓 webhook／網頁表單停掉。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn restarting_repeatedly_or_at_the_same_time_always_leaves_the_webhook_and_the_form_listening() {
+        use super::super::{config, line_server, web};
+        let app = tauri::test::mock_app();
+        let h = app.handle().clone();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        store::init_schema(&pool).await.unwrap();
+        // 兩個一起占著再放，才不會拿到同一個。
+        let ports = {
+            let (a, b) = (std::net::TcpListener::bind("127.0.0.1:0").unwrap(), std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+            [a.local_addr().unwrap().port(), b.local_addr().unwrap().port()]
+        };
+        let mut g = config::load_global(&pool).await;
+        (g.teams_app_id, g.line_port, g.web_port) = ("app-1".into(), ports[0], ports[1]);
+        config::save_global(&pool, &g).await.unwrap();
+        config::save(&pool, "", &config::Config { teams_enabled: true, web_mode: config::WebMode::Local, ..Default::default() }).await.unwrap();
+        h.manage(super::super::IntakeDb { pool: pool.clone() });
+        h.manage(Arc::new(LineServer::default()));
+        h.manage(Arc::new(web::WebServer::default()));
+        let server = h.state::<Arc<LineServer>>().inner().clone();
+        for round in 0..60 {
+            let at_once = if round % 2 == 0 { 1 } else { 4 };
+            let tasks: Vec<_> = (0..at_once)
+                .map(|_| {
+                    let h = h.clone();
+                    tokio::spawn(async move {
+                        web::restart(&h).await;
+                        line_server::restart(&h).await;
+                    })
+                })
+                .collect();
+            for t in tasks {
+                t.await.unwrap();
+            }
+            assert_eq!(server.bind_error(), None, "第 {round} 輪（同時 {at_once} 次）");
+            assert!(server.teams_listening(), "第 {round} 輪（同時 {at_once} 次）");
+            for p in ports {
+                assert!(tokio::net::TcpStream::connect(("127.0.0.1", p)).await.is_ok(), "第 {round} 輪（同時 {at_once} 次）：埠 {p} 沒在聽");
+            }
+        }
+        server.stop();
+        h.state::<Arc<web::WebServer>>().stop();
+    }
+
     #[tokio::test]
     async fn without_a_secret_nothing_is_sent_and_the_draft_stays() {
         let ms = MockServer::start().await;

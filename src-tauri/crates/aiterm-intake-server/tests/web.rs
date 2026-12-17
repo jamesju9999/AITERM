@@ -2,14 +2,10 @@
 use aiterm_intake_core::api::Role;
 use aiterm_intake_core::config::{Config, WebMode};
 use aiterm_intake_core::store::IntakeItem;
-use aiterm_intake_server::testkit::TestServer;
+use aiterm_intake_server::testkit::{free_port, TestServer};
 use reqwest::Method;
 use serde_json::{json, Value};
 use std::time::Duration;
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
 
 async fn post(port: u16, path: &str, body: Value) -> (u16, Value) {
     let r = reqwest::Client::new().post(format!("http://127.0.0.1:{port}{path}")).json(&body).send().await.unwrap();

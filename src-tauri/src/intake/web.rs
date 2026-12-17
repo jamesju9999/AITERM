@@ -8,6 +8,8 @@ use tauri::{AppHandle, Manager, Runtime};
 
 #[derive(Default)]
 pub struct WebServer {
+    /// 一次只做一個重新啟動：同時做兩個會互搶同一個埠。
+    restarting: tokio::sync::Mutex<()>,
     handle: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
 }
 
@@ -23,12 +25,16 @@ impl WebServer {
 /// 依目前設定（重新）啟動網頁表單伺服器。
 pub async fn restart<R: Runtime>(app: &AppHandle<R>) {
     let Some(server) = app.try_state::<Arc<WebServer>>() else { return };
+    let _one_at_a_time = server.restarting.lock().await;
     if super::remote::is_remote(app) {
         server.stop();
         return;
     }
-    if let Some(h) = server.handle.lock().take() {
+    // abort 只是要求停止：等它真的結束、放掉埠，才綁得到同一個埠。
+    let old = server.handle.lock().take();
+    if let Some(h) = old {
         h.abort();
+        let _ = h.await;
     }
     let Some(db) = app.try_state::<super::IntakeDb>() else { return };
     // 任一專案啟用網頁表單就開伺服器；任一專案設為區網就綁 0.0.0.0。

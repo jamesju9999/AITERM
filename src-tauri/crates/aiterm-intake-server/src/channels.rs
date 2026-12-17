@@ -17,6 +17,8 @@ pub const TICK_EVERY: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub struct Channels {
+    /// 一次只做一個重新載入：同時做兩個會互搶同一個埠，輸的那個把監聽標成停掉。
+    reloading: tokio::sync::Mutex<()>,
     line: Mutex<Option<tokio::task::JoinHandle<()>>>,
     line_on: AtomicBool,
     /// 最近一次綁定埠失敗的說明（含占用者與建議做法）；重新載入時清掉。
@@ -77,8 +79,11 @@ async fn refresh_projects(st: &AppState) {
 
 /// 依目前設定（重新）啟動網頁表單：任一專案啟用就開；任一專案設為區網就綁 0.0.0.0，否則只收本機。
 async fn reload_web(st: &Arc<AppState>) {
-    if let Some(h) = st.channels.web.lock().take() {
+    // abort 只是要求停止：等它真的結束、放掉埠，才綁得到同一個埠。
+    let old = st.channels.web.lock().take();
+    if let Some(h) = old {
         h.abort();
+        let _ = h.await;
     }
     st.channels.web_on.store(false, Ordering::SeqCst);
     refresh_projects(st).await;
@@ -131,9 +136,13 @@ async fn reload_web(st: &Arc<AppState>) {
 /// 依目前設定（重新）啟動 LINE webhook：至少一個專案啟用 LINE，且它接的頻道存在、啟用並已設 Channel secret 才開。
 /// 同一個埠、每個頻道自己的路徑與 secret。
 pub async fn reload(st: &Arc<AppState>) {
+    let _one_at_a_time = st.channels.reloading.lock().await;
     reload_web(st).await;
-    if let Some(h) = st.channels.line.lock().take() {
+    // abort 只是要求停止：等它真的結束、放掉埠，才綁得到同一個埠。
+    let old = st.channels.line.lock().take();
+    if let Some(h) = old {
         h.abort();
+        let _ = h.await;
     }
     st.channels.line_on.store(false, Ordering::SeqCst);
     st.channels.teams_on.store(false, Ordering::SeqCst);

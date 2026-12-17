@@ -6,6 +6,22 @@ use crate::server::{self, Running};
 use crate::state::AppState;
 use std::sync::Arc;
 
+/// 給 webhook／網頁表單用的空埠。不用 `bind(":0")` 借了再放：那是系統隨機分配的範圍，放掉後到真正綁定之前，
+/// 會被同時在跑的其他測試（連線的來源埠、別台測試 server）拿走，監聽就起不來。
+/// 這裡避開三個平台的隨機範圍（Linux 32768 起、macOS／Windows 49152 起），同一個行程內也不重複發。
+pub fn free_port() -> u16 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    for _ in 0..10_000 {
+        let n = std::process::id().wrapping_mul(37).wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed));
+        let port = 20_000 + (n % 10_000) as u16;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("20000–29999 找不到空埠");
+}
+
 pub struct TestServer {
     pub running: Running,
     pub dir: tempfile::TempDir,

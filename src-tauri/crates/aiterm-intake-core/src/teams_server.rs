@@ -958,6 +958,13 @@ mod webhook_tests {
         let items = wait_items(&f.pool, 1).await;
         assert_eq!(items.len(), 1);
         assert_eq!((items[0].source.as_str(), items[0].body.as_str()), ("teams", "VPN 連不上"));
+        // 題目先寫進資料庫、之後才通知畫面：看到題目時通知可能還沒發。
+        for _ in 0..200 {
+            if f.changes.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         assert_eq!(f.changes.load(Ordering::SeqCst), 1);
         assert_eq!(f.stats.snapshot().last_inbound_at, Some(NOW));
         assert_eq!(f.stats.snapshot().reject_count, 0);

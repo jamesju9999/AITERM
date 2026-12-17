@@ -6,7 +6,7 @@ use aiterm_intake_core::store::IntakeItem;
 use aiterm_intake_core::teams_auth::testkit::{jwk, sign, KEY_A, KEY_B};
 use aiterm_intake_core::teams_auth::{StaticKeys, DEFAULT_ISSUER};
 use aiterm_intake_core::teams_server::{Credentials, TeamsStatus};
-use aiterm_intake_server::testkit::TestServer;
+use aiterm_intake_server::testkit::{free_port, TestServer};
 use reqwest::Method;
 use serde_json::json;
 use std::sync::Arc;
@@ -17,10 +17,6 @@ const APP: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
 const TENANT: &str = "tid-1";
 const AAD: &str = "aad-1";
 const BOT_SECRET: &str = "BOT-SECRET-do-not-leak";
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
 
 fn bearer(key: &str, service_url: &str) -> String {
     let now = chrono::Utc::now().timestamp();

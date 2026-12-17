@@ -9,6 +9,8 @@ use tauri::{AppHandle, Manager, Runtime};
 
 /// LINE 與 Teams 共用的本機 webhook 監聽（同一埠 `line_port`）。
 pub struct LineServer {
+    /// 一次只做一個重新啟動：同時做兩個會互搶同一個埠，輸的那個把監聽標成停掉。
+    restarting: tokio::sync::Mutex<()>,
     handle: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     listening: AtomicBool,
     /// 最近一次綁定埠失敗的說明（含占用者與建議做法）；成功綁定或停止後清掉。
@@ -27,6 +29,7 @@ impl Default for LineServer {
     fn default() -> Self {
         use aiterm_intake_core::teams_auth::{system_clock, HttpKeySource, OPENID_METADATA_URL};
         Self {
+            restarting: Default::default(),
             handle: Mutex::new(None),
             listening: AtomicBool::new(false),
             bind_error: Mutex::new(None),
@@ -78,12 +81,16 @@ pub fn normalize_channel(channel: &str) -> &str {
 pub async fn restart<R: Runtime>(app: &AppHandle<R>) {
     use aiterm_intake_core::line_channels as lc;
     let Some(server) = app.try_state::<Arc<LineServer>>() else { return };
+    let _one_at_a_time = server.restarting.lock().await;
     if super::remote::is_remote(app) {
         server.stop();
         return;
     }
-    if let Some(h) = server.handle.lock().take() {
+    // abort 只是要求停止：等它真的結束、放掉埠，才綁得到同一個埠。
+    let old = server.handle.lock().take();
+    if let Some(h) = old {
         h.abort();
+        let _ = h.await;
     }
     server.listening.store(false, Ordering::SeqCst);
     server.teams_on.store(false, Ordering::SeqCst);
