@@ -35,6 +35,10 @@ impl TestServer {
         let secrets = Arc::new(FileSecrets::open(dir.path()).unwrap());
         let state = AppState::new(pools, secrets, identity.fingerprint(), dir.path().to_path_buf());
         let running = server::start("127.0.0.1:0".parse().unwrap(), state, identity).await.unwrap();
+        // 處理中提示的迴圈會自己往聊天平台送訊息，慢的機器上會混進「只送一次」之類的檢查；要測提示的直接呼叫 `notices::tick_once`。
+        if let Some(h) = running.state.channels.notices.lock().take() {
+            h.abort();
+        }
         Self { running, dir }
     }
     pub fn addr(&self) -> String {
