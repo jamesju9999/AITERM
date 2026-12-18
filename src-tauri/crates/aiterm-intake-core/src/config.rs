@@ -35,6 +35,29 @@ pub enum TeamsThread {
     All,
 }
 
+/// Teams 核准卡片送到哪裡（每專案，見 `approvals`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamsApproval {
+    #[default]
+    Off,
+    /// 專案的審核頻道（`teams_approval_channel`）。
+    Channel,
+    /// 每位核准人的私訊。
+    Personal,
+}
+
+/// 可以在 Teams 卡片上核准的人。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TeamsApprover {
+    /// `teams:<aadObjectId>`（小寫）。
+    pub address: String,
+    pub name: String,
+    /// 可核准高風險動作（合併、資料庫寫入、危險指令；第四階段才用到）。
+    pub high_risk: bool,
+}
+
 /// 問題派送到哪裡處理。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -275,6 +298,11 @@ pub struct Config {
     pub teams_mention: bool,
     /// 處理中提示（見 `notices`）：Teams 發一則提示並隨狀態更新；LINE 一對一顯示載入動畫。每專案。
     pub teams_notice: bool,
+    /// 待核准與待寄出的草稿在 Teams 出核准卡片（每專案）。
+    pub teams_approval: TeamsApproval,
+    /// 審核頻道的 `channelData.channel.id`（見 `teams_directory`）。
+    pub teams_approval_channel: String,
+    pub teams_approvers: Vec<TeamsApprover>,
     pub line_notice: bool,
     /// Teams 提示的文字（收到／AI 處理中／等人員確認）；空白＝預設。
     pub notice_received: String,
@@ -361,6 +389,9 @@ impl Default for Config {
             teams_thread: TeamsThread::Asked,
             teams_mention: true,
             teams_notice: true,
+            teams_approval: TeamsApproval::Off,
+            teams_approval_channel: String::new(),
+            teams_approvers: Vec::new(),
             line_notice: true,
             notice_received: String::new(),
             notice_working: String::new(),
@@ -700,6 +731,10 @@ mod tests {
     #[test]
     fn config_bot_of_defaults_to_default() {
         assert_eq!(Config::default().teams_bot, "");
+        let a: Config = serde_json::from_str(r#"{"teams_enabled":true}"#).unwrap();
+        assert_eq!((a.teams_approval, a.teams_approval_channel.as_str(), a.teams_approvers.len()), (TeamsApproval::Off, "", 0), "舊設定沒有核准卡片");
+        let b: Config = serde_json::from_str(r#"{"teams_approval":"personal","teams_approvers":[{"address":"teams:x","name":"張"}]}"#).unwrap();
+        assert_eq!((b.teams_approval, b.teams_approvers[0].high_risk), (TeamsApproval::Personal, false));
         let old: Config = serde_json::from_str(r#"{"enabled":true,"teams_enabled":true}"#).unwrap();
         assert_eq!(old.teams_bot, "");
         assert_eq!(crate::teams_bots::bot_of(&old), "default");

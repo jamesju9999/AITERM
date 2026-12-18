@@ -465,7 +465,7 @@ pub async fn ambiguous_dropped(pool: &sqlx::SqlitePool) -> i64 {
 
 /// 監聽要不要為 Teams 開：有已啟用、設了 App ID 的 Bot，且有專案接 Teams 並選了這個 Bot（入站驗證只需要 App ID；回覆才需要 secret）。
 pub fn wanted(bots: &[crate::teams_bots::TeamsBot], configs: &[&Config]) -> bool {
-    bots.iter().any(|b| b.enabled && !b.app_id.trim().is_empty() && configs.iter().any(|c| c.teams_enabled && crate::teams_bots::bot_of(c) == b.id))
+    bots.iter().any(|b| b.enabled && !b.app_id.trim().is_empty() && configs.iter().any(|c| (c.teams_enabled || c.teams_approval != config::TeamsApproval::Off) && crate::teams_bots::bot_of(c) == b.id))
 }
 
 /// 背景建立項目；有新題或未知寄件者清單有變動就通知畫面。
@@ -1412,6 +1412,8 @@ mod reply_tests {
         assert!(!wanted(&[bot("default", true, "app-1"), bot("b2", false, "app-2")], &[&on_b2]), "Bot 停用");
         assert!(!wanted(&[bot("default", true, "app-1"), bot("b2", true, "")], &[&on_b2]), "Bot 沒 App ID");
         assert!(!wanted(&[bot("default", true, "app-1")], &[&on_b2]), "專案接的 Bot 不存在");
+        let approvals_only = Config { teams_bot: "b2".into(), teams_approval: config::TeamsApproval::Channel, ..Config::default() };
+        assert!(wanted(&bots, &[&approvals_only]), "只開核准卡片也要聽（按鈕送回同一個端點）");
         assert!(wanted(&bots, &[&on_default]));
     }
 
