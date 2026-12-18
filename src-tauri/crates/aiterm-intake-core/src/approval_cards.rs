@@ -18,6 +18,7 @@ pub const VERB_REJECT: &str = "reject";
 pub const VERB_SEND: &str = "send";
 pub const VERB_EDIT_SEND: &str = "edit_send";
 pub const VERB_REJECT_REPLY: &str = "reject_reply";
+pub const VERB_REWRITE: &str = "rewrite";
 /// 附件勾選框的 id 前綴：`file:<回覆附件 id>`。
 pub const FILE_INPUT: &str = "file:";
 
@@ -146,6 +147,9 @@ pub fn draft_card(project: &str, item: &IntakeItem, files: &[ReplyFile], req: &s
             {"type": "Input.Text", "id": "draft", "label": "回覆內容", "isMultiline": true, "isRequired": true, "errorMessage": "回覆內容不能是空的", "value": draft.trim(), "maxLength": DRAFT_MAX}
         ], "actions": [execute("寄出修改後的內容", VERB_EDIT_SEND, req, v, Some("positive"))]}}));
     }
+    actions.push(json!({"type": "Action.ShowCard", "title": "請 AI 重寫", "card": {"type": "AdaptiveCard", "body": [
+        {"type": "Input.Text", "id": "instruction", "label": "要怎麼改（AI 會依這段重寫完整回覆）", "isMultiline": true, "isRequired": true, "errorMessage": "請說明要怎麼改", "maxLength": REASON_MAX}
+    ], "actions": [execute("請 AI 重寫", VERB_REWRITE, req, v, None)]}}));
     actions.push(reject_action(VERB_REJECT_REPLY, req, v));
     card(body, actions)
 }
@@ -157,6 +161,32 @@ pub fn result_card(title: &str, project: &str, item: &IntakeItem, outcome: &str,
         body.push(text(format!("主旨：{}", cut(&item.subject, 200))));
     }
     body.push(json!({"type": "TextBlock", "text": outcome, "weight": "Bolder", "color": if good { "Good" } else { "Default" }, "wrap": true, "spacing": "Medium"}));
+    card(body, vec![])
+}
+
+/// 每日摘要的一列。
+pub struct DigestRow {
+    pub project: String,
+    pub kind: &'static str,
+    pub who: String,
+    pub subject: String,
+    pub waiting_mins: i64,
+}
+
+fn waited(mins: i64) -> String {
+    if mins < 60 { format!("{mins} 分鐘") } else if mins < 60 * 24 { format!("{} 小時", mins / 60) } else { format!("{} 天", mins / 60 / 24) }
+}
+
+/// 每日待辦摘要：還在等的卡片，一列一題。
+pub fn digest_card(rows: &[DigestRow]) -> Value {
+    let mut body = vec![json!({"type": "TextBlock", "text": format!("🗂️ 待處理摘要：還有 {} 張卡片在等", rows.len()), "weight": "Bolder", "size": "Medium", "wrap": true})];
+    for r in rows.iter().take(30) {
+        body.push(json!({"type": "TextBlock", "text": format!("・{}｜{}｜{}：{}（已等 {}）", r.project, r.kind, r.who, cut(&r.subject, 60), waited(r.waiting_mins)), "wrap": true, "spacing": "Small"}));
+    }
+    if rows.len() > 30 {
+        body.push(text(format!("……另有 {} 張，請到 AITerm 查看。", rows.len() - 30)));
+    }
+    body.push(json!({"type": "TextBlock", "text": "請到各張卡片或 AITerm 處理。", "isSubtle": true, "wrap": true}));
     card(body, vec![])
 }
 
@@ -221,7 +251,7 @@ mod tests {
         let mut blocked = file("f4", "secret.pdf");
         blocked.rejected = Some("不在參考資料夾".into());
         let c = draft_card("範例科技", &item("draft"), &[file("f1", "vpn.pdf"), file("f2", "step1.png"), sent, blocked], "r1", 1, None);
-        assert_eq!(actions(&c).iter().map(|a| a.1.as_str()).collect::<Vec<_>>(), vec!["send", "edit_send", "reject_reply"]);
+        assert_eq!(actions(&c).iter().map(|a| a.1.as_str()).collect::<Vec<_>>(), vec!["send", "edit_send", "rewrite", "reject_reply"]);
         let toggles: Vec<&str> = c["body"].as_array().unwrap().iter().filter(|b| b["type"] == "Input.Toggle").map(|b| b["id"].as_str().unwrap()).collect();
         assert_eq!(toggles, vec!["file:f1", "file:f2"], "已送出與被擋下的不列");
         let edit = &c["actions"][1]["card"]["body"][0];
@@ -233,7 +263,7 @@ mod tests {
         let mut it = item("draft");
         it.reply_draft = Some("答".repeat(DRAFT_MAX + 1));
         let c = draft_card("P", &it, &[], "r", 1, Some("寄出失敗：Bot 被封鎖"));
-        assert_eq!(actions(&c).iter().map(|a| a.1.as_str()).collect::<Vec<_>>(), vec!["send", "reject_reply"]);
+        assert_eq!(actions(&c).iter().map(|a| a.1.as_str()).collect::<Vec<_>>(), vec!["send", "rewrite", "reject_reply"]);
         let s = c.to_string();
         assert!(s.contains("請到 AITerm") && s.contains("⚠️ 寄出失敗：Bot 被封鎖"));
     }

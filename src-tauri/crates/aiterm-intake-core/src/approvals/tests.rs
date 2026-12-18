@@ -12,6 +12,7 @@ const BOSS: &str = "aad-boss";
 struct FakeTeams {
     posted: Mutex<Vec<(CardTarget, Value)>>,
     updated: Mutex<Vec<(CardRef, Value)>>,
+    texts: Mutex<Vec<(String, String, usize)>>,
     fail_post: Mutex<Option<String>>,
 }
 
@@ -30,6 +31,10 @@ impl TeamsApi for FakeTeams {
         let mut p = self.posted.lock();
         p.push((t.clone(), card.clone()));
         Ok(CardRef { service_url: "https://smba/".into(), conversation_id: format!("conv-{}", p.len()), message_id: format!("msg-{}", p.len()) })
+    }
+    async fn post_text(&self, at: &CardRef, text: &str, mentions: &[(String, String)]) -> Result<(), crate::teams_api::TeamsSendError> {
+        self.texts.lock().push((at.conversation_id.clone(), text.to_string(), mentions.len()));
+        Ok(())
     }
     async fn update_card(&self, at: &CardRef, card: &Value) -> Result<(), crate::teams_api::TeamsSendError> {
         self.updated.lock().push((at.clone(), card.clone()));
@@ -71,6 +76,10 @@ impl ApprovalHost for FakeHost {
             return Err(e);
         }
         store::mark_sent(&self.pool, id).await.map(|_| ()).map_err(|e| e.to_string())
+    }
+    async fn revise(&self, id: &str, _by: &Approver, instruction: &str) -> Result<(), String> {
+        self.calls.lock().push(format!("revise {id} {instruction}"));
+        store::request_revision(&self.pool, id, instruction).await.map(|_| ()).map_err(|e| e.to_string())
     }
     async fn reject_reply(&self, id: &str, _by: &Approver, reason: &str) -> Result<(), String> {
         self.calls.lock().push(format!("reject_reply {id} {reason}"));
@@ -349,4 +358,87 @@ async fn a_send_cut_off_by_a_restart_is_reopened_later() {
     let r = only_request(&f.pool).await;
     assert_eq!(r.status, "open");
     assert!(r.last_error.unwrap().contains("沒有完成"));
+}
+
+// ───────── 第二階段 ─────────
+
+#[tokio::test]
+async fn asking_ai_to_rewrite_requeues_the_draft_and_a_new_draft_gets_a_new_card() {
+    let f = fx(TeamsApproval::Channel).await;
+    item(&f.pool, "d", store::DRAFT, NOW - 10).await;
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    let r = only_request(&f.pool).await;
+    let none = handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&r, "rewrite", BOSS, json!({"instruction": " "})), NOW).await;
+    assert_eq!(none, message_response("請說明要怎麼改。"));
+    let resp = handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&r, "rewrite", BOSS, json!({"instruction": "加上重開機步驟"})), NOW).await;
+    assert!(resp["value"].to_string().contains("要求 AI 重寫：加上重開機步驟"), "{resp}");
+    let it = store::get_item(&f.pool, "d").await.unwrap().unwrap();
+    assert_eq!(it.status, store::QUEUED);
+    assert!(it.revise_note.unwrap().contains("加上重開機步驟"));
+    // AI 交出新草稿：出一張新卡片。
+    sqlx::query("UPDATE intake_items SET status = 'draft', reply_draft = '新的回覆', revise_note = NULL, updated_at = ? WHERE id = 'd'").bind(NOW + 100).execute(&f.pool).await.unwrap();
+    tick(&f.pool, f.apis.as_ref(), NOW + 110).await.unwrap();
+    let posted = f.teams.posted.lock().clone();
+    assert_eq!(posted.len(), 2);
+    assert!(posted[1].1.to_string().contains("新的回覆"));
+}
+
+#[tokio::test]
+async fn an_unhandled_card_is_reminded_at_most_three_times() {
+    let f = fx(TeamsApproval::Channel).await;
+    item(&f.pool, "a", store::PENDING, NOW).await;
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    tick(&f.pool, f.apis.as_ref(), NOW + 59 * 60).await.unwrap();
+    assert!(f.teams.texts.lock().is_empty());
+    for k in 1..=5 {
+        tick(&f.pool, f.apis.as_ref(), NOW + k * 3600 + 1).await.unwrap();
+    }
+    let texts = f.teams.texts.lock().clone();
+    assert_eq!(texts.len(), 3, "{texts:?}");
+    assert!(texts[0].1.contains("已經等了 60 分鐘") && texts[0].0 == "conv-1");
+}
+
+#[tokio::test]
+async fn escalation_sends_the_card_to_the_escalation_list_once_and_they_can_press_it() {
+    let f = fx(TeamsApproval::Channel).await;
+    let mut cfg = config::load(&f.pool, "p1").await;
+    cfg.teams_approval_escalate_mins = 30;
+    cfg.teams_approval_escalate_to = vec![TeamsApprover { address: "teams:aad-vp".into(), name: "陳協理".into(), high_risk: false }];
+    config::save(&f.pool, "p1", &cfg).await.unwrap();
+    let dm = json!({"type":"message","serviceUrl":"https://smba/","from":{"id":"29:vp","aadObjectId":"aad-vp","name":"陳協理"},"conversation":{"id":"a:vp","conversationType":"personal","tenantId":"t1"}});
+    teams_directory::record(&f.pool, "default", &dm, NOW).await.unwrap();
+    item(&f.pool, "a", store::PENDING, NOW).await;
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    tick(&f.pool, f.apis.as_ref(), NOW + 30 * 60).await.unwrap();
+    tick(&f.pool, f.apis.as_ref(), NOW + 40 * 60).await.unwrap();
+    let posted = f.teams.posted.lock().clone();
+    assert_eq!(posted.len(), 2, "頻道一張＋升級一張，只升級一次");
+    assert!(matches!(&posted[1].0, CardTarget::Person { conv: Some(c), .. } if c == "a:vp"));
+    let r = only_request(&f.pool).await;
+    let mut p = press(&r, "approve", "aad-vp", json!({}));
+    p["from"]["name"] = json!("陳協理");
+    handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &p, NOW + 41 * 60).await;
+    assert_eq!(store::get_item(&f.pool, "a").await.unwrap().unwrap().status, store::QUEUED, "升級名單的人也能按");
+}
+
+#[tokio::test]
+async fn the_daily_digest_goes_out_once_a_day_after_its_time_when_cards_are_waiting() {
+    use chrono::TimeZone;
+    let f = fx(TeamsApproval::Channel).await;
+    // 以宿主時區的今天 09:00 為準。
+    let day = chrono::Local.timestamp_opt(NOW, 0).unwrap().date_naive();
+    let nine = chrono::Local.from_local_datetime(&day.and_hms_opt(9, 0, 0).unwrap()).single().unwrap().timestamp();
+    let mut cfg = config::load(&f.pool, "p1").await;
+    cfg.teams_approval_digest = "09:00".into();
+    cfg.teams_approval_remind_mins = 0;
+    config::save(&f.pool, "p1", &cfg).await.unwrap();
+    item(&f.pool, "a", store::PENDING, nine - 3600).await;
+    tick(&f.pool, f.apis.as_ref(), nine - 3000).await.unwrap();
+    assert_eq!(f.teams.posted.lock().len(), 1, "只有核准卡片，還沒到摘要時間");
+    tick(&f.pool, f.apis.as_ref(), nine + 60).await.unwrap();
+    tick(&f.pool, f.apis.as_ref(), nine + 600).await.unwrap();
+    let posted = f.teams.posted.lock().clone();
+    assert_eq!(posted.len(), 2, "當天只送一次");
+    let s = posted[1].1.to_string();
+    assert!(s.contains("還有 1 張卡片在等") && s.contains("範例科技｜待核准｜wang@example.com：VPN"), "{s}");
 }

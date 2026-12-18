@@ -48,6 +48,12 @@ impl<R: Runtime> approvals::ApprovalHost for Host<R> {
         self.changed();
         r
     }
+    async fn revise(&self, id: &str, by: &Approver, instruction: &str) -> Result<(), String> {
+        not_now(store::request_revision(&self.pool()?, id, instruction).await, "草稿")?;
+        log::info!("intake: {} 在 Teams 要求 AI 重寫 {id}", by.label());
+        self.changed();
+        Ok(())
+    }
     async fn reject_reply(&self, id: &str, by: &Approver, reason: &str) -> Result<(), String> {
         not_now(store::reject_reply(&self.pool()?, id, &format!("已由 {} 在 Teams 退回回覆（不寄出）：{reason}", by.label())).await, "草稿")?;
         self.changed();

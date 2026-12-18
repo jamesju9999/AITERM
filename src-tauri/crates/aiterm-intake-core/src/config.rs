@@ -303,6 +303,14 @@ pub struct Config {
     /// 審核頻道的 `channelData.channel.id`（見 `teams_directory`）。
     pub teams_approval_channel: String,
     pub teams_approvers: Vec<TeamsApprover>,
+    /// 卡片等這麼多分鐘沒人處理就提醒（之後每隔同樣時間再提醒，最多 3 次）；0＝不提醒。
+    pub teams_approval_remind_mins: u32,
+    /// 等這麼多分鐘就把卡片私訊給升級名單；0＝不升級。
+    pub teams_approval_escalate_mins: u32,
+    /// 升級名單：他們也能按這張卡片。
+    pub teams_approval_escalate_to: Vec<TeamsApprover>,
+    /// 每天幾點送「還在等的卡片」摘要（`HH:MM`，宿主電腦的時區）；空＝不送。
+    pub teams_approval_digest: String,
     pub line_notice: bool,
     /// Teams 提示的文字（收到／AI 處理中／等人員確認）；空白＝預設。
     pub notice_received: String,
@@ -392,6 +400,10 @@ impl Default for Config {
             teams_approval: TeamsApproval::Off,
             teams_approval_channel: String::new(),
             teams_approvers: Vec::new(),
+            teams_approval_remind_mins: 60,
+            teams_approval_escalate_mins: 0,
+            teams_approval_escalate_to: Vec::new(),
+            teams_approval_digest: String::new(),
             line_notice: true,
             notice_received: String::new(),
             notice_working: String::new(),
@@ -735,6 +747,7 @@ mod tests {
         assert_eq!((a.teams_approval, a.teams_approval_channel.as_str(), a.teams_approvers.len()), (TeamsApproval::Off, "", 0), "舊設定沒有核准卡片");
         let b: Config = serde_json::from_str(r#"{"teams_approval":"personal","teams_approvers":[{"address":"teams:x","name":"張"}]}"#).unwrap();
         assert_eq!((b.teams_approval, b.teams_approvers[0].high_risk), (TeamsApproval::Personal, false));
+        assert_eq!((b.teams_approval_remind_mins, b.teams_approval_escalate_mins, b.teams_approval_digest.as_str()), (60, 0, ""), "提醒預設 60 分鐘，升級與摘要預設關");
         let old: Config = serde_json::from_str(r#"{"enabled":true,"teams_enabled":true}"#).unwrap();
         assert_eq!(old.teams_bot, "");
         assert_eq!(crate::teams_bots::bot_of(&old), "default");

@@ -47,6 +47,11 @@ impl approvals::ApprovalHost for Host {
             }
         }
     }
+    async fn revise(&self, id: &str, by: &Approver, instruction: &str) -> Result<(), String> {
+        not_now(store::request_revision(&self.0.pools.intake, id, instruction).await, "草稿")?;
+        self.done(by, "item.revise", id).await;
+        Ok(())
+    }
     async fn reject_reply(&self, id: &str, by: &Approver, reason: &str) -> Result<(), String> {
         not_now(store::reject_reply(&self.0.pools.intake, id, &format!("已由 {} 在 Teams 退回回覆（不寄出）：{reason}", by.label())).await, "草稿")?;
         self.done(by, "item.reject_reply", id).await;

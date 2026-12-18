@@ -155,6 +155,10 @@ pub trait TeamsApi: Send + Sync {
     async fn post_card(&self, _target: &CardTarget, _card: &Value) -> Result<CardRef, TeamsSendError> {
         Err(TeamsSendError::NotConfigured)
     }
+    /// 在卡片所在的對話送一則文字（頻道是回覆在那則貼文底下）；`mentions` 是要 @ 的人（Entra object id, 姓名）。預設不支援。
+    async fn post_text(&self, _at: &CardRef, _text: &str, _mentions: &[(String, String)]) -> Result<(), TeamsSendError> {
+        Err(TeamsSendError::NotConfigured)
+    }
     /// 把送出的卡片換成新內容。預設不支援。
     async fn update_card(&self, _at: &CardRef, _card: &Value) -> Result<(), TeamsSendError> {
         Err(TeamsSendError::NotConfigured)
@@ -703,6 +707,28 @@ impl TeamsApi for HttpTeamsApi {
                 let message_id = v.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
                 Ok(CardRef { service_url: service_url.clone(), conversation_id, message_id })
             }
+        }
+    }
+
+    async fn post_text(&self, at: &CardRef, text: &str, mentions: &[(String, String)]) -> Result<(), TeamsSendError> {
+        let url = format!("{}/v3/conversations/{}/activities", at.service_url.trim().trim_end_matches('/'), enc(&at.conversation_id));
+        let mut tags = Vec::new();
+        let mut entities = Vec::new();
+        for (aad, name) in mentions {
+            let who = Addressee { aad: Some(aad.clone()), name: name.clone() };
+            if let Some((tag, e)) = who.at() {
+                tags.push(tag);
+                entities.extend(e.as_array().cloned().unwrap_or_default());
+            }
+        }
+        let mut body = markdown_body(&if tags.is_empty() { text.to_string() } else { format!("{} {text}", tags.join(" ")) });
+        if !entities.is_empty() {
+            body["entities"] = Value::Array(entities);
+        }
+        match self.request_json(reqwest::Method::POST, &url, &body).await {
+            // 提及被拒：改成不提及再送一次。
+            Err(TeamsSendError::Http { status: 400, .. }) if !mentions.is_empty() => self.request_json(reqwest::Method::POST, &url, &markdown_body(text)).await.map(|_| ()),
+            r => r.map(|_| ()),
         }
     }
 
