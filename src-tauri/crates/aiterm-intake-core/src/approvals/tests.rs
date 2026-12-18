@@ -1,0 +1,352 @@
+//! 核准卡片：請求的建立與收尾、送卡、按鈕。用假的 Teams API 與宿主。
+use super::*;
+use crate::config::TeamsApprover;
+use crate::rules::Level;
+use crate::store::{insert_item, NewItem};
+use parking_lot::Mutex;
+
+const NOW: i64 = 1_800_000_000;
+const BOSS: &str = "aad-boss";
+
+#[derive(Default)]
+struct FakeTeams {
+    posted: Mutex<Vec<(CardTarget, Value)>>,
+    updated: Mutex<Vec<(CardRef, Value)>>,
+    fail_post: Mutex<Option<String>>,
+}
+
+#[async_trait::async_trait]
+impl TeamsApi for FakeTeams {
+    async fn send_reply(&self, _c: &crate::teams_source::ConvRef, _t: &str) -> Result<(), crate::teams_api::TeamsSendError> {
+        Ok(())
+    }
+    async fn test_credentials(&self) -> Result<(), crate::teams_api::TeamsSendError> {
+        Ok(())
+    }
+    async fn post_card(&self, t: &CardTarget, card: &Value) -> Result<CardRef, crate::teams_api::TeamsSendError> {
+        if let Some(e) = self.fail_post.lock().clone() {
+            return Err(crate::teams_api::TeamsSendError::Blocked(e));
+        }
+        let mut p = self.posted.lock();
+        p.push((t.clone(), card.clone()));
+        Ok(CardRef { service_url: "https://smba/".into(), conversation_id: format!("conv-{}", p.len()), message_id: format!("msg-{}", p.len()) })
+    }
+    async fn update_card(&self, at: &CardRef, card: &Value) -> Result<(), crate::teams_api::TeamsSendError> {
+        self.updated.lock().push((at.clone(), card.clone()));
+        Ok(())
+    }
+}
+
+struct FakeApis(Arc<FakeTeams>);
+#[async_trait::async_trait]
+impl Apis for FakeApis {
+    async fn teams(&self, _bot: &str) -> Option<Arc<dyn TeamsApi>> {
+        Some(self.0.clone())
+    }
+    async fn project_name(&self, _p: &str) -> String {
+        "範例科技".into()
+    }
+}
+
+/// 宿主：直接改狀態，並記下被呼叫的動作。
+struct FakeHost {
+    pool: SqlitePool,
+    calls: Mutex<Vec<String>>,
+    send_fails: Mutex<Option<String>>,
+}
+#[async_trait::async_trait]
+impl ApprovalHost for FakeHost {
+    async fn approve(&self, id: &str, by: &Approver) -> Result<(), String> {
+        self.calls.lock().push(format!("approve {id} {}", by.label()));
+        store::approve(&self.pool, id).await.map(|_| ()).map_err(|e| e.to_string())
+    }
+    async fn reject(&self, id: &str, by: &Approver, reason: &str) -> Result<(), String> {
+        self.calls.lock().push(format!("reject {id} {reason}"));
+        store::reject_with_note(&self.pool, id, &format!("已由 {} 退回：{reason}", by.label())).await.map(|_| ()).map_err(|e| e.to_string())
+    }
+    async fn send_reply(&self, id: &str, _by: &Approver) -> Result<(), String> {
+        let draft = store::get_item(&self.pool, id).await.unwrap().unwrap().reply_draft.unwrap_or_default();
+        self.calls.lock().push(format!("send {id} {draft}"));
+        if let Some(e) = self.send_fails.lock().clone() {
+            return Err(e);
+        }
+        store::mark_sent(&self.pool, id).await.map(|_| ()).map_err(|e| e.to_string())
+    }
+    async fn reject_reply(&self, id: &str, _by: &Approver, reason: &str) -> Result<(), String> {
+        self.calls.lock().push(format!("reject_reply {id} {reason}"));
+        store::reject_reply(&self.pool, id, reason).await.map(|_| ()).map_err(|e| e.to_string())
+    }
+}
+
+struct Fx {
+    pool: SqlitePool,
+    teams: Arc<FakeTeams>,
+    apis: Arc<FakeApis>,
+    host: Arc<FakeHost>,
+}
+
+async fn fx(mode: TeamsApproval) -> Fx {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+    store::init_schema(&pool).await.unwrap();
+    let cfg = Config {
+        teams_approval: mode,
+        teams_approval_channel: "19:rev".into(),
+        teams_approvers: vec![TeamsApprover { address: format!("teams:{BOSS}"), name: "張經理".into(), high_risk: false }, TeamsApprover { address: "teams:aad-quiet".into(), name: "李副理".into(), high_risk: false }],
+        ..Config::default()
+    };
+    config::save(&pool, "p1", &cfg).await.unwrap();
+    // 頻道與張經理都被 Bot 看過；李副理沒有。
+    let seen = json!({"type":"message","serviceUrl":"https://smba/","from":{"id":"29:boss","aadObjectId":BOSS,"name":"張經理"},
+        "conversation":{"id":"19:rev;messageid=1"},"channelData":{"tenant":{"id":"t1"},"channel":{"id":"19:rev","name":"審核"}}});
+    teams_directory::record(&pool, "default", &seen, NOW - 100).await.unwrap();
+    let teams = Arc::new(FakeTeams::default());
+    let apis = Arc::new(FakeApis(teams.clone()));
+    let host = Arc::new(FakeHost { pool: pool.clone(), calls: Mutex::default(), send_fails: Mutex::default() });
+    Fx { pool, teams, apis, host }
+}
+
+async fn item(p: &SqlitePool, id: &str, status: &str, updated_at: i64) {
+    insert_item(p, NewItem { project_id: "p1", id: Some(id), source: "email", sender: "wang@example.com", level: Level::External, subject: "VPN", body: "連不上", message_id: id, status }).await.unwrap().unwrap();
+    sqlx::query("UPDATE intake_items SET updated_at = ?, reply_draft = CASE WHEN status = 'draft' THEN '請重開 VPN' ELSE reply_draft END WHERE id = ?").bind(updated_at).bind(id).execute(p).await.unwrap();
+}
+
+fn press(req: &Request, verb: &str, who: &str, extra: Value) -> Value {
+    let mut data = json!({"req": req.id, "v": req.version});
+    if let Value::Object(m) = extra {
+        for (k, v) in m {
+            data[k] = v;
+        }
+    }
+    json!({"type":"invoke","name":"adaptiveCard/action","from":{"aadObjectId":who,"name":"張經理"},"value":{"action":{"type":"Action.Execute","verb":verb,"data":data}}})
+}
+
+async fn only_request(p: &SqlitePool) -> Request {
+    let v: Vec<Request> = sqlx::query_as("SELECT * FROM approval_requests").fetch_all(p).await.unwrap();
+    assert_eq!(v.len(), 1, "{v:?}");
+    v.into_iter().next().unwrap()
+}
+
+async fn settle() {
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_new_pending_item_gets_one_card_in_the_review_channel_and_old_ones_none() {
+    let f = fx(TeamsApproval::Channel).await;
+    item(&f.pool, "new", store::PENDING, NOW - 10).await;
+    item(&f.pool, "old", store::PENDING, NOW - RECENT_SECS - 10).await;
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    tick(&f.pool, f.apis.as_ref(), NOW + 3).await.unwrap();
+    let posted = f.teams.posted.lock().clone();
+    assert_eq!(posted.len(), 1, "只送一次、只送新的");
+    assert_eq!(posted[0].0, CardTarget::Channel { service_url: "https://smba/".into(), channel_id: "19:rev".into(), tenant: "t1".into() });
+    assert!(posted[0].1.to_string().contains("📋 待核准｜範例科技"));
+    assert_eq!(only_request(&f.pool).await.target_id, "new");
+}
+
+#[tokio::test]
+async fn a_draft_waits_a_few_seconds_before_its_card() {
+    let f = fx(TeamsApproval::Channel).await;
+    item(&f.pool, "d", store::DRAFT, NOW - 2).await;
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    assert!(f.teams.posted.lock().is_empty());
+    tick(&f.pool, f.apis.as_ref(), NOW + 5).await.unwrap();
+    assert!(f.teams.posted.lock()[0].1.to_string().contains("✉️ 回覆待寄出"));
+}
+
+#[tokio::test]
+async fn personal_mode_sends_to_each_reachable_approver_and_notes_who_is_missing() {
+    let f = fx(TeamsApproval::Personal).await;
+    item(&f.pool, "a", store::PENDING, NOW).await;
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    let posted = f.teams.posted.lock().clone();
+    assert_eq!(posted.len(), 1);
+    assert!(matches!(&posted[0].0, CardTarget::Person { user_id, conv: None, .. } if user_id == "29:boss"));
+    assert!(delivery_error(&f.pool, "p1").await.unwrap().contains("李副理"));
+}
+
+#[tokio::test]
+async fn a_failed_delivery_is_retried_after_five_minutes_not_every_tick() {
+    let f = fx(TeamsApproval::Channel).await;
+    *f.teams.fail_post.lock() = Some("not in team".into());
+    item(&f.pool, "a", store::PENDING, NOW).await;
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    assert!(delivery_error(&f.pool, "p1").await.unwrap().contains("not in team"));
+    *f.teams.fail_post.lock() = None;
+    tick(&f.pool, f.apis.as_ref(), NOW + 3).await.unwrap();
+    assert!(f.teams.posted.lock().is_empty());
+    tick(&f.pool, f.apis.as_ref(), NOW + RETRY_SECS).await.unwrap();
+    assert_eq!(f.teams.posted.lock().len(), 1);
+    assert_eq!(delivery_error(&f.pool, "p1").await, None, "成功後清掉");
+}
+
+#[tokio::test]
+async fn handling_it_in_aiterm_closes_the_request_and_updates_the_card() {
+    let f = fx(TeamsApproval::Channel).await;
+    item(&f.pool, "a", store::PENDING, NOW).await;
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    store::approve(&f.pool, "a").await.unwrap();
+    tick(&f.pool, f.apis.as_ref(), NOW + 3).await.unwrap();
+    let r = only_request(&f.pool).await;
+    assert_eq!((r.status.as_str(), r.outcome.as_deref(), r.synced_version), ("done", Some("elsewhere"), r.version));
+    let up = f.teams.updated.lock().clone();
+    assert_eq!(up.len(), 1);
+    assert!(up[0].1.to_string().contains("已在 AITerm 處理（目前：待處理）") && up[0].1.get("actions").is_none());
+}
+
+#[tokio::test]
+async fn editing_the_draft_in_aiterm_redraws_the_card() {
+    let f = fx(TeamsApproval::Channel).await;
+    item(&f.pool, "d", store::DRAFT, NOW - 10).await;
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    store::update_draft(&f.pool, "d", "改過的回覆").await.unwrap();
+    sqlx::query("UPDATE intake_items SET updated_at = ? WHERE id = 'd'").bind(NOW + 1).execute(&f.pool).await.unwrap();
+    tick(&f.pool, f.apis.as_ref(), NOW + 3).await.unwrap();
+    assert!(f.teams.updated.lock()[0].1.to_string().contains("改過的回覆"));
+    assert_eq!(only_request(&f.pool).await.status, "open");
+}
+
+#[tokio::test]
+async fn turning_the_feature_off_cancels_open_cards() {
+    let f = fx(TeamsApproval::Channel).await;
+    item(&f.pool, "a", store::PENDING, NOW).await;
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    config::save(&f.pool, "p1", &Config::default()).await.unwrap();
+    tick(&f.pool, f.apis.as_ref(), NOW + 3).await.unwrap();
+    assert_eq!(only_request(&f.pool).await.status, "cancelled");
+    assert!(f.teams.updated.lock()[0].1.to_string().contains("已關閉 Teams 核准卡片"));
+}
+
+#[tokio::test]
+async fn an_approver_approves_and_every_card_shows_who_did_it() {
+    let f = fx(TeamsApproval::Channel).await;
+    item(&f.pool, "a", store::PENDING, NOW).await;
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    let r = only_request(&f.pool).await;
+    let resp = handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&r, "approve", BOSS, json!({})), NOW + 5).await;
+    assert_eq!(resp["type"], "application/vnd.microsoft.card.adaptive");
+    assert!(resp["value"].to_string().contains("✅ 張經理 於"), "{resp}");
+    assert_eq!(store::get_item(&f.pool, "a").await.unwrap().unwrap().status, store::QUEUED);
+    assert_eq!(f.host.calls.lock().clone(), vec!["approve a Teams:張經理".to_string()]);
+    settle().await;
+    assert!(f.teams.updated.lock().last().unwrap().1.to_string().contains("✅ 張經理"));
+    // 之後的同步不會把它改回「在 AITerm 處理」。
+    tick(&f.pool, f.apis.as_ref(), NOW + 9).await.unwrap();
+    assert_eq!(only_request(&f.pool).await.outcome.as_deref(), Some("approved"));
+}
+
+#[tokio::test]
+async fn someone_not_on_the_list_changes_nothing() {
+    let f = fx(TeamsApproval::Channel).await;
+    item(&f.pool, "a", store::PENDING, NOW).await;
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    let r = only_request(&f.pool).await;
+    let resp = handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&r, "approve", "aad-stranger", json!({})), NOW).await;
+    assert_eq!(resp, message_response("你不在這個專案的核准人名單，無法處理這張卡片。"));
+    assert_eq!(store::get_item(&f.pool, "a").await.unwrap().unwrap().status, store::PENDING);
+    assert!(f.host.calls.lock().is_empty());
+}
+
+#[tokio::test]
+async fn an_old_card_or_a_second_press_does_nothing_twice() {
+    let f = fx(TeamsApproval::Channel).await;
+    item(&f.pool, "a", store::PENDING, NOW).await;
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    let r = only_request(&f.pool).await;
+    let first = press(&r, "approve", BOSS, json!({}));
+    let (a, b) = tokio::join!(
+        handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &first, NOW),
+        handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &first, NOW)
+    );
+    assert_eq!(f.host.calls.lock().len(), 1, "同時按兩次只執行一次：{a} {b}");
+    let again = handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &first, NOW + 60).await;
+    assert!(again["value"].to_string().contains("✅ 張經理"), "舊卡片按下去只看到最新狀態");
+    assert_eq!(f.host.calls.lock().len(), 1);
+}
+
+#[tokio::test]
+async fn rejecting_needs_a_reason_which_is_kept() {
+    let f = fx(TeamsApproval::Channel).await;
+    item(&f.pool, "a", store::PENDING, NOW).await;
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    let r = only_request(&f.pool).await;
+    let none = handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&r, "reject", BOSS, json!({"reason": "  "})), NOW).await;
+    assert_eq!(none, message_response("請填寫退回原因。"));
+    let resp = handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&r, "reject", BOSS, json!({"reason": "不是我們的服務"})), NOW).await;
+    assert!(resp["value"].to_string().contains("退回：不是我們的服務"));
+    let it = store::get_item(&f.pool, "a").await.unwrap().unwrap();
+    assert_eq!((it.status.as_str(), it.error.as_deref()), (store::REJECTED, Some("已由 Teams:張經理 退回：不是我們的服務")));
+}
+
+#[tokio::test]
+async fn sending_drops_unticked_files_saves_an_edit_and_reports_the_result_on_every_card() {
+    let f = fx(TeamsApproval::Channel).await;
+    item(&f.pool, "d", store::DRAFT, NOW - 10).await;
+    let dir = tempfile::tempdir().unwrap();
+    let keep = reply_files::add(&f.pool, dir.path(), "d", "staff", true, "keep.txt", b"k").await.unwrap();
+    let drop = reply_files::add(&f.pool, dir.path(), "d", "ai", true, "drop.txt", b"d").await.unwrap();
+    sqlx::query("UPDATE intake_items SET updated_at = ? WHERE id = 'd'").bind(NOW - 10).execute(&f.pool).await.unwrap();
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    let r = only_request(&f.pool).await;
+    let extra = json!({"draft": "改過：請重開 VPN", format!("file:{}", keep.id): "true", format!("file:{}", drop.id): "false"});
+    let resp = handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&r, "edit_send", BOSS, extra), NOW).await;
+    assert!(resp["value"].to_string().contains("正在處理"), "先回處理中：{resp}");
+    settle().await;
+    assert_eq!(f.host.calls.lock().clone(), vec!["send d 改過：請重開 VPN".to_string()]);
+    let left: Vec<String> = reply_files::list(&f.pool, "d").await.unwrap().into_iter().map(|x| x.display_name).collect();
+    assert_eq!(left, vec!["keep.txt"]);
+    let r = only_request(&f.pool).await;
+    assert_eq!((r.status.as_str(), r.outcome.as_deref(), r.edited), ("done", Some("sent"), true));
+    assert!(f.teams.updated.lock().last().unwrap().1.to_string().contains("寄出（修改過）"));
+}
+
+#[tokio::test]
+async fn a_failed_send_reopens_the_card_with_the_error_and_buttons() {
+    let f = fx(TeamsApproval::Channel).await;
+    item(&f.pool, "d", store::DRAFT, NOW - 10).await;
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    *f.host.send_fails.lock() = Some("Bot 被封鎖".into());
+    let r = only_request(&f.pool).await;
+    handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&r, "send", BOSS, json!({})), NOW).await;
+    settle().await;
+    let r2 = only_request(&f.pool).await;
+    assert_eq!((r2.status.as_str(), r2.last_error.as_deref()), ("open", Some("Bot 被封鎖")));
+    assert!(r2.version > r.version, "舊卡片的按鈕不再有效");
+    let last = f.teams.updated.lock().last().unwrap().1.clone();
+    assert!(last.to_string().contains("⚠️ Bot 被封鎖") && last.get("actions").is_some());
+    // 修好後用新卡片再按一次就寄出。
+    *f.host.send_fails.lock() = None;
+    handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&r2, "send", BOSS, json!({})), NOW + 10).await;
+    settle().await;
+    assert_eq!(only_request(&f.pool).await.outcome.as_deref(), Some("sent"));
+}
+
+#[tokio::test]
+async fn a_reply_can_be_rejected_without_sending() {
+    let f = fx(TeamsApproval::Channel).await;
+    item(&f.pool, "d", store::DRAFT, NOW - 10).await;
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    let r = only_request(&f.pool).await;
+    let wrong = handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&r, "approve", BOSS, json!({})), NOW).await;
+    assert_eq!(wrong, message_response("這張卡片不支援這個動作。"));
+    handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&r, "reject_reply", BOSS, json!({"reason": "答錯了"})), NOW).await;
+    assert_eq!(store::get_item(&f.pool, "d").await.unwrap().unwrap().status, store::REJECTED);
+    assert_eq!(f.host.calls.lock().clone(), vec!["reject_reply d 答錯了".to_string()]);
+}
+
+#[tokio::test]
+async fn a_send_cut_off_by_a_restart_is_reopened_later() {
+    let f = fx(TeamsApproval::Channel).await;
+    item(&f.pool, "d", store::DRAFT, NOW - 10).await;
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    sqlx::query("UPDATE approval_requests SET status = 'busy', decided_at = ?").bind(NOW).execute(&f.pool).await.unwrap();
+    tick(&f.pool, f.apis.as_ref(), NOW + 60).await.unwrap();
+    assert_eq!(only_request(&f.pool).await.status, "busy", "還在時限內");
+    tick(&f.pool, f.apis.as_ref(), NOW + BUSY_STALE_SECS + 1).await.unwrap();
+    let r = only_request(&f.pool).await;
+    assert_eq!(r.status, "open");
+    assert!(r.last_error.unwrap().contains("沒有完成"));
+}
