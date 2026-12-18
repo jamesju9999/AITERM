@@ -105,8 +105,19 @@ pub fn build_prompt(item: &IntakeItem, images: &[AttachmentRow], note: impl Into
         subject = item.subject,
         body = item.body,
         pics = pics,
-        note = format!("{}{}", limit_note(note.into()), if item.source == "line" { crate::line_text::PLAIN_NOTE } else { "" }),
+        note = format!("{}{}{}", limit_note(note.into()), if item.source == "line" { crate::line_text::PLAIN_NOTE } else { "" }, revise_note(item)),
     )
+}
+
+/// 人員要求重寫時附上的說明：指示與先前的草稿（人員寫的指示可信，原草稿是先前 AI 的輸出）。
+pub fn revise_note(item: &IntakeItem) -> String {
+    let Some(v) = item.revise_note.as_deref().and_then(|n| serde_json::from_str::<serde_json::Value>(n).ok()) else { return String::new() };
+    let ins = v.get("instruction").and_then(|x| x.as_str()).unwrap_or_default().trim();
+    let draft = v.get("draft").and_then(|x| x.as_str()).unwrap_or_default().trim();
+    if ins.is_empty() {
+        return String::new();
+    }
+    format!("\n\n負責核准的同仁看過你先前的回覆，要求修改：「{ins}」。請依這個要求重寫**完整**的回覆（不是只寫修改的部分）。先前的回覆：\n<<<PREVIOUS\n{draft}\nPREVIOUS>>>")
 }
 
 #[derive(Debug)]
@@ -275,7 +286,7 @@ mod tests {
             id: id.into(), source: "email".into(), sender: "bob@corp.com".into(), sender_level: level.into(),
             subject: "壞掉了".into(), body: "請修".into(), message_id: "m".into(), status: "running".into(),
             tab_id: None, reply_draft: None, error: None, created_at: 0, updated_at: 0,
-            kind: None, snapshot_head: None, verification: None, verified: None, sender_name: None, project_id: String::new(), to_addrs: None, cc_addrs: None, board_task_id: None, route_kind: None, claimed_by: None, claimed_at: None, claim_expires_at: None, branch: None, merge_state: None, thread_key: None, speaker_id: None, ref_message_id: None,
+            kind: None, snapshot_head: None, verification: None, verified: None, sender_name: None, project_id: String::new(), to_addrs: None, cc_addrs: None, board_task_id: None, route_kind: None, claimed_by: None, claimed_at: None, claim_expires_at: None, branch: None, merge_state: None, thread_key: None, speaker_id: None, ref_message_id: None, revise_note: None,
         }
     }
 
@@ -335,6 +346,11 @@ mod tests {
     #[test]
     fn prompt_lists_every_attached_image_path_and_omits_the_section_when_there_are_none() {
         let img = |n: &str| AttachmentRow { id: n.into(), item_id: "i".into(), filename: n.into(), path: format!("/data/i/{n}"), mime: "image/png".into(), size: 1 };
+        let mut it = item("abcdef1234567890", "external");
+        assert!(!build_prompt(&it, &[], false).contains("要求修改"));
+        it.revise_note = Some(r#"{"instruction":"加上重開機步驟","draft":"請重開 VPN"}"#.into());
+        let p = build_prompt(&it, &[], false);
+        assert!(p.contains("要求修改：「加上重開機步驟」") && p.contains("<<<PREVIOUS\n請重開 VPN\nPREVIOUS>>>"), "{p}");
         let with = build_prompt(&item("abcdef1234567890", "external"), &[img("1-a.png"), img("2-b.png")], false);
         assert!(with.contains("2 個檔案") && with.contains("- /data/i/1-a.png") && with.contains("- /data/i/2-b.png"));
         assert!(with.find("INTAKE>>>").unwrap() < with.find("/data/i/1-a.png").unwrap(), "路徑清單在不可信區塊之外，由我們產生");

@@ -66,6 +66,9 @@ pub struct IntakeItem {
     /// 對方引用／回覆的那則訊息的 `message_id`（Telegram 群組）；沒有為 `None`。
     #[serde(default)]
     pub ref_message_id: Option<String>,
+    /// 人員要求 AI 重寫時的指示與原草稿（JSON：`{"instruction","draft"}`）；AI 交出新回覆後清掉。
+    #[serde(default)]
+    pub revise_note: Option<String>,
 }
 
 pub struct NewItem<'a> {
@@ -153,7 +156,7 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     }
     // 第 2 期新增的欄位。CREATE 是 IF NOT EXISTS，舊資料庫不會自動長出來，逐欄補。
     let have: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('intake_items')").fetch_all(pool).await?;
-    for (col, ty) in [("kind", "TEXT"), ("snapshot_head", "TEXT"), ("verification", "TEXT"), ("verified", "INTEGER"), ("sender_name", "TEXT"), ("to_addrs", "TEXT"), ("cc_addrs", "TEXT"), ("board_task_id", "TEXT"), ("route_kind", "TEXT"), ("claimed_by", "TEXT"), ("claimed_at", "INTEGER"), ("claim_expires_at", "INTEGER"), ("branch", "TEXT"), ("merge_state", "TEXT"), ("thread_key", "TEXT"), ("speaker_id", "TEXT"), ("ref_message_id", "TEXT")] {
+    for (col, ty) in [("kind", "TEXT"), ("snapshot_head", "TEXT"), ("verification", "TEXT"), ("verified", "INTEGER"), ("sender_name", "TEXT"), ("to_addrs", "TEXT"), ("cc_addrs", "TEXT"), ("board_task_id", "TEXT"), ("route_kind", "TEXT"), ("claimed_by", "TEXT"), ("claimed_at", "INTEGER"), ("claim_expires_at", "INTEGER"), ("branch", "TEXT"), ("merge_state", "TEXT"), ("thread_key", "TEXT"), ("speaker_id", "TEXT"), ("ref_message_id", "TEXT"), ("revise_note", "TEXT")] {
         if !have.iter().any(|c| c == col) {
             sqlx::query(&format!("ALTER TABLE intake_items ADD COLUMN {col} {ty}")).execute(pool).await?;
         }
@@ -267,7 +270,7 @@ pub async fn return_from_board(pool: &SqlitePool, id: &str, error: &str) -> Resu
 
 /// 卡片做完：`on_board → draft` 並存回覆。
 pub async fn finish_from_board(pool: &SqlitePool, id: &str, reply: &str) -> Result<bool, sqlx::Error> {
-    let r = sqlx::query("UPDATE intake_items SET status = ?, reply_draft = ?, error = NULL, updated_at = ? WHERE id = ? AND status = ?")
+    let r = sqlx::query("UPDATE intake_items SET status = ?, reply_draft = ?, revise_note = NULL, error = NULL, updated_at = ? WHERE id = ? AND status = ?")
         .bind(DRAFT).bind(reply).bind(now()).bind(id).bind(ON_BOARD)
         .execute(pool).await?;
     Ok(r.rows_affected() > 0)
@@ -512,7 +515,7 @@ pub async fn finish_claim(pool: &SqlitePool, id: &str, who: &str, reply: &str, v
 /// 同 `finish_claim`，並在**同一個 UPDATE** 裡記下待核准合併的分支：題目一變成草稿，分支與「待合併」狀態就已經在了。
 /// 分開兩步寫的話，中間那一刻別人（畫面、其他請求）會看到「已完成卻沒有分支」。
 pub async fn finish_claim_with_branch(pool: &SqlitePool, id: &str, who: &str, reply: &str, verification: Option<(&str, bool)>, branch: Option<&str>, now: i64) -> Result<bool, sqlx::Error> {
-    let r = sqlx::query("UPDATE intake_items SET status = ?, reply_draft = ?, verification = ?, verified = ?, branch = COALESCE(?, branch), merge_state = CASE WHEN ? IS NULL THEN merge_state ELSE 'pending' END, claim_expires_at = NULL, error = NULL, updated_at = ? WHERE id = ? AND status = ? AND claimed_by = ?")
+    let r = sqlx::query("UPDATE intake_items SET status = ?, reply_draft = ?, revise_note = NULL, verification = ?, verified = ?, branch = COALESCE(?, branch), merge_state = CASE WHEN ? IS NULL THEN merge_state ELSE 'pending' END, claim_expires_at = NULL, error = NULL, updated_at = ? WHERE id = ? AND status = ? AND claimed_by = ?")
         .bind(DRAFT).bind(reply).bind(verification.map(|v| v.0)).bind(verification.map(|v| v.1)).bind(branch).bind(branch).bind(now).bind(id).bind(RUNNING).bind(who)
         .execute(pool).await?;
     Ok(r.rows_affected() == 1)
@@ -545,7 +548,7 @@ pub async fn release_claims_by(pool: &SqlitePool, who: &str, now: i64) -> Result
 /// 完成並存回覆。`auto_send` 為真→`done`（呼叫端隨後寄出）；否則→`draft`。
 pub async fn finish(pool: &SqlitePool, id: &str, reply: &str, auto_send: bool) -> Result<bool, sqlx::Error> {
     let to = if auto_send { DONE } else { DRAFT };
-    let r = sqlx::query("UPDATE intake_items SET status = ?, reply_draft = ?, error = NULL, updated_at = ? WHERE id = ? AND status = ?")
+    let r = sqlx::query("UPDATE intake_items SET status = ?, reply_draft = ?, revise_note = NULL, error = NULL, updated_at = ? WHERE id = ? AND status = ?")
         .bind(to).bind(reply).bind(now()).bind(id).bind(RUNNING)
         .execute(pool).await?;
     Ok(r.rows_affected() > 0)
@@ -569,6 +572,18 @@ pub async fn update_draft(pool: &SqlitePool, id: &str, draft: &str) -> Result<bo
 pub async fn set_error(pool: &SqlitePool, id: &str, error: &str) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE intake_items SET error = ?, updated_at = ? WHERE id = ?").bind(error).bind(now()).bind(id).execute(pool).await?;
     Ok(())
+}
+
+/// 人員要 AI 依指示重寫：`draft → queued`，記下指示與原草稿（派給 AI 時附在提示詞裡）。
+pub async fn request_revision(pool: &SqlitePool, id: &str, instruction: &str) -> Result<bool, sqlx::Error> {
+    let Some(item) = get_item(pool, id).await? else { return Ok(false) };
+    if item.status != DRAFT {
+        return Ok(false);
+    }
+    let note = serde_json::json!({"instruction": instruction.trim(), "draft": item.reply_draft.unwrap_or_default()}).to_string();
+    let r = sqlx::query("UPDATE intake_items SET status = ?, revise_note = ?, claimed_by = NULL, claimed_at = NULL, claim_expires_at = NULL, error = NULL, updated_at = ? WHERE id = ? AND status = ?")
+        .bind(QUEUED).bind(note).bind(now()).bind(id).bind(DRAFT).execute(pool).await?;
+    Ok(r.rows_affected() == 1)
 }
 
 /// 草稿寄出後：`draft → done`。
@@ -743,6 +758,23 @@ mod tests {
     }
     fn new<'a>(mid: &'a str, status: &'a str) -> NewItem<'a> {
         NewItem { project_id: "", id: None, source: "email", sender: "a@corp.com", level: Level::External, subject: "s", body: "b", message_id: mid, status }
+    }
+
+    #[tokio::test]
+    async fn asking_for_a_rewrite_requeues_a_draft_with_the_instruction_until_the_new_answer() {
+        let p = pool().await;
+        let d = insert_item(&p, new("d", DRAFT)).await.unwrap().unwrap();
+        sqlx::query("UPDATE intake_items SET reply_draft = '舊回覆' WHERE id = ?").bind(&d.id).execute(&p).await.unwrap();
+        let q = insert_item(&p, new("q", QUEUED)).await.unwrap().unwrap();
+        assert!(!request_revision(&p, &q.id, "x").await.unwrap(), "只有草稿可以");
+        assert!(request_revision(&p, &d.id, "語氣客氣一點").await.unwrap());
+        let got = get_item(&p, &d.id).await.unwrap().unwrap();
+        assert_eq!(got.status, QUEUED);
+        let note: serde_json::Value = serde_json::from_str(got.revise_note.as_deref().unwrap()).unwrap();
+        assert_eq!(note, serde_json::json!({"instruction": "語氣客氣一點", "draft": "舊回覆"}));
+        assert!(claim_item(&p, &d.id, "小明", 1).await.unwrap());
+        assert!(finish_claim(&p, &d.id, "小明", "新回覆", None, 2).await.unwrap());
+        assert_eq!(get_item(&p, &d.id).await.unwrap().unwrap().revise_note, None, "交出新回覆後清掉");
     }
 
     #[tokio::test]
