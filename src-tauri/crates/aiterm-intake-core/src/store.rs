@@ -382,6 +382,25 @@ pub async fn reject(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
     transition(pool, id, &[PENDING, QUEUED, ON_BOARD], REJECTED).await
 }
 
+/// 從 `from` 退回並在錯誤欄留下說明（例如誰、為什麼退回），畫面看得到。
+async fn reject_noted(pool: &SqlitePool, id: &str, from: &[&str], note: &str) -> Result<bool, sqlx::Error> {
+    if !transition(pool, id, from, REJECTED).await? {
+        return Ok(false);
+    }
+    set_error(pool, id, note).await?;
+    Ok(true)
+}
+
+/// 待核准的題目退回並留下說明。
+pub async fn reject_with_note(pool: &SqlitePool, id: &str, note: &str) -> Result<bool, sqlx::Error> {
+    reject_noted(pool, id, &[PENDING], note).await
+}
+
+/// 草稿不寄出、題目結束：`draft → rejected`，留下說明。
+pub async fn reject_reply(pool: &SqlitePool, id: &str, note: &str) -> Result<bool, sqlx::Error> {
+    reject_noted(pool, id, &[DRAFT], note).await
+}
+
 /// 刪除一題（含附圖紀錄）。處理中（`running`）的不能刪：Agent 正在做，刪了回覆會無處可存。
 pub async fn delete_item(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
     let r = sqlx::query("DELETE FROM intake_items WHERE id = ? AND status != ?").bind(id).bind(RUNNING).execute(pool).await?;
@@ -723,6 +742,22 @@ mod tests {
     }
     fn new<'a>(mid: &'a str, status: &'a str) -> NewItem<'a> {
         NewItem { project_id: "", id: None, source: "email", sender: "a@corp.com", level: Level::External, subject: "s", body: "b", message_id: mid, status }
+    }
+
+    #[tokio::test]
+    async fn a_draft_or_a_pending_item_can_be_rejected_with_a_note_but_nothing_else() {
+        let p = pool().await;
+        let d = insert_item(&p, new("d", DRAFT)).await.unwrap().unwrap();
+        let q = insert_item(&p, new("q", QUEUED)).await.unwrap().unwrap();
+        let pe = insert_item(&p, new("p", PENDING)).await.unwrap().unwrap();
+        assert!(!reject_reply(&p, &q.id, "x").await.unwrap(), "不是草稿");
+        assert!(!reject_with_note(&p, &d.id, "x").await.unwrap(), "草稿要用 reject_reply");
+        assert!(reject_reply(&p, &d.id, "已由張經理退回：不回").await.unwrap());
+        assert!(reject_with_note(&p, &pe.id, "已由張經理退回：範圍外").await.unwrap());
+        let got = get_item(&p, &d.id).await.unwrap().unwrap();
+        assert_eq!((got.status.as_str(), got.error.as_deref()), (REJECTED, Some("已由張經理退回：不回")));
+        assert_eq!(get_item(&p, &pe.id).await.unwrap().unwrap().error.as_deref(), Some("已由張經理退回：範圍外"));
+        assert_eq!(get_item(&p, &q.id).await.unwrap().unwrap().status, QUEUED);
     }
 
     // ---- 領取 ----
