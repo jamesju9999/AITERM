@@ -921,8 +921,15 @@ async fn an_agent_question_is_answered_from_a_teams_card() {
     aiterm_intake_server::approvals::tick_once(f.srv.state()).await;
     let (req, v): (String, i64) = sqlx::query_as("SELECT id, version FROM approval_requests WHERE kind = 'agent_question'").fetch_one(pool).await.unwrap();
     let resp = press(&f, &req, v, "answer", json!({"choice": 0})).await;
-    assert!(resp["value"].to_string().contains("回答：A 方案"), "{resp}");
-    let q = bq::get(pool, id).await.unwrap().unwrap();
+    assert!(resp["value"].to_string().contains("正在回答"), "交回答案在背景做：{resp}");
+    let mut q = bq::get(pool, id).await.unwrap().unwrap();
+    for _ in 0..200 {
+        if q.status == "answered" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        q = bq::get(pool, id).await.unwrap().unwrap();
+    }
     assert_eq!((q.status.as_str(), q.answer.as_deref(), q.answered_by.as_deref(), q.answered_via.as_deref()), ("answered", Some("A 方案"), Some("Teams:王小明"), Some("teams")));
 }
 
@@ -946,9 +953,24 @@ async fn a_database_write_is_approved_from_a_teams_card_by_a_high_risk_approver(
     aiterm_intake_server::approvals::tick_once(f.srv.state()).await;
     let (req, v): (String, i64) = sqlx::query_as("SELECT id, version FROM approval_requests WHERE kind = 'db_write'").fetch_one(pool).await.unwrap();
     let resp = press(&f, &req, v, "gate_approve", json!({})).await;
-    assert!(resp["value"].to_string().contains("✅ 王小明 於"), "{resp}");
-    let (decision, by): (String, Option<String>) = sqlx::query_as("SELECT decision, decided_by FROM board_db_queries WHERE id = ?").bind(id).fetch_one(pool).await.unwrap();
+    assert!(resp["value"].to_string().contains("正在處理"), "{resp}");
+    let mut row: (String, Option<String>) = (String::new(), None);
+    for _ in 0..200 {
+        row = sqlx::query_as("SELECT decision, decided_by FROM board_db_queries WHERE id = ?").bind(id).fetch_one(pool).await.unwrap();
+        if row.0 != "pending" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let (decision, by) = row;
     assert_eq!((decision.as_str(), by.as_deref()), ("approved", Some("Teams:王小明")));
-    let audit: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit WHERE action = 'db.query.approve'").fetch_one(&f.srv.state().pools.server).await.unwrap();
+    let mut audit = 0i64;
+    for _ in 0..200 {
+        audit = sqlx::query_scalar("SELECT COUNT(*) FROM audit WHERE action = 'db.query.approve'").fetch_one(&f.srv.state().pools.server).await.unwrap();
+        if audit > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     assert_eq!(audit, 1);
 }

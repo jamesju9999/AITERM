@@ -902,6 +902,9 @@ async fn invoke_inner(pool: &SqlitePool, host: Arc<dyn ApprovalHost>, apis: Arc<
             sync_all(pool, apis.clone(), latest.clone());
             return Ok(card_response(render(pool, apis.as_ref(), &latest).await?));
         }
+        // 先取「處理中」的樣子再開始：背景做得很快的話，晚讀會讀到結果。
+        let busy = get(pool, &r.id).await?.expect("剛剛還在");
+        let busy_card = render(pool, apis.as_ref(), &busy).await?;
         let (pool2, apis2) = (pool.clone(), apis.clone());
         let edited = verb == cards::VERB_EDIT_SEND;
         tokio::spawn(async move {
@@ -913,9 +916,8 @@ async fn invoke_inner(pool: &SqlitePool, host: Arc<dyn ApprovalHost>, apis: Arc<
                 let _ = sync_cards(&pool2, apis2.as_ref(), &latest, now).await;
             }
         });
-        let busy = get(pool, &r.id).await?.expect("剛剛還在");
-        sync_all(pool, apis.clone(), busy.clone());
-        return Ok(card_response(render(pool, apis.as_ref(), &busy).await?));
+        sync_all(pool, apis.clone(), busy);
+        return Ok(card_response(busy_card));
     }
     if matches!(verb.as_str(), cards::VERB_GATE_APPROVE | cards::VERB_GATE_REJECT | cards::VERB_ANSWER) {
         // 合併、交回答案給 Agent 可能要好幾秒，超過 Teams 等按鈕回應的時間：先回「處理中」，做完再更新卡片。
@@ -923,6 +925,8 @@ async fn invoke_inner(pool: &SqlitePool, host: Arc<dyn ApprovalHost>, apis: Arc<
         if all.is_empty() {
             all.push(by.name.clone());
         }
+        let busy = get(pool, &r.id).await?.expect("剛剛還在");
+        let busy_card = render(pool, apis.as_ref(), &busy).await?;
         let (pool2, apis2, kind) = (pool.clone(), apis.clone(), r.kind.clone());
         tokio::spawn(async move {
             let (result, outcome) = match verb.as_str() {
@@ -939,9 +943,8 @@ async fn invoke_inner(pool: &SqlitePool, host: Arc<dyn ApprovalHost>, apis: Arc<
                 let _ = sync_cards(&pool2, apis2.as_ref(), &latest, now).await;
             }
         });
-        let busy = get(pool, &r.id).await?.expect("剛剛還在");
-        sync_all(pool, apis.clone(), busy.clone());
-        return Ok(card_response(render(pool, apis.as_ref(), &busy).await?));
+        sync_all(pool, apis.clone(), busy);
+        return Ok(card_response(busy_card));
     }
     let (result, outcome) = match verb.as_str() {
         cards::VERB_APPROVE => (host.approve(&item_id, &by).await, "approved"),
