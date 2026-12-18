@@ -194,9 +194,10 @@ pub fn draft_card(project: &str, item: &IntakeItem, files: &[ReplyFile], req: &s
             {"type": "Input.Text", "id": "draft", "label": "回覆內容", "isMultiline": true, "isRequired": true, "errorMessage": "回覆內容不能是空的", "value": draft.trim(), "maxLength": DRAFT_MAX}
         ], "actions": [execute("寄出修改後的內容", VERB_EDIT_SEND, req, v, Some("positive"))]}}));
     }
-    actions.push(json!({"type": "Action.ShowCard", "title": "請 AI 重寫", "card": {"type": "AdaptiveCard", "body": [
+    // 有程式修改在等合併時不提供重寫（會換掉等人核准的改動）。
+    if item.merge_state.as_deref() != Some("pending") { actions.push(json!({"type": "Action.ShowCard", "title": "請 AI 重寫", "card": {"type": "AdaptiveCard", "body": [
         {"type": "Input.Text", "id": "instruction", "label": "要怎麼改（AI 會依這段重寫完整回覆）", "isMultiline": true, "isRequired": true, "errorMessage": "請說明要怎麼改", "maxLength": REASON_MAX}
-    ], "actions": [execute("請 AI 重寫", VERB_REWRITE, req, v, None)]}}));
+    ], "actions": [execute("請 AI 重寫", VERB_REWRITE, req, v, None)]}})); }
     actions.push(reject_action(VERB_REJECT_REPLY, req, v));
     card(body, actions)
 }

@@ -705,6 +705,9 @@ impl TeamsApi for HttpTeamsApi {
                 };
                 let v = self.request_json(reqwest::Method::POST, &format!("{base}/v3/conversations/{}/activities", enc(&conversation_id)), &activity).await?;
                 let message_id = v.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+                if message_id.is_empty() {
+                    return Err(TeamsSendError::Http { status: 200, detail: "送出卡片的回應缺少訊息 id".into() });
+                }
                 Ok(CardRef { service_url: service_url.clone(), conversation_id, message_id })
             }
         }

@@ -14,6 +14,7 @@ struct FakeTeams {
     updated: Mutex<Vec<(CardRef, Value)>>,
     texts: Mutex<Vec<(String, String, usize)>>,
     fail_post: Mutex<Option<String>>,
+    fail_update: Mutex<Option<u16>>,
 }
 
 #[async_trait::async_trait]
@@ -37,6 +38,9 @@ impl TeamsApi for FakeTeams {
         Ok(())
     }
     async fn update_card(&self, at: &CardRef, card: &Value) -> Result<(), crate::teams_api::TeamsSendError> {
+        if let Some(status) = *self.fail_update.lock() {
+            return Err(crate::teams_api::TeamsSendError::Http { status, detail: String::new() });
+        }
         self.updated.lock().push((at.clone(), card.clone()));
         Ok(())
     }
@@ -497,7 +501,9 @@ async fn an_agent_question_gets_a_card_and_an_option_button_answers_it() {
     let r = only_request(&f.pool).await;
     assert_eq!((r.kind.as_str(), r.target_id.as_str()), (KIND_QUESTION, "proj:7"));
     let resp = handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&r, "answer", BOSS, json!({"choice": 1})), NOW + 5).await;
-    assert!(resp["value"].to_string().contains("✅ 張經理 於") && resp["value"].to_string().contains("回答：B 方案"), "{resp}");
+    assert!(resp["value"].to_string().contains("正在回答"), "交回答案在背景做，先回處理中：{resp}");
+    settle().await;
+    assert!(f.teams.updated.lock().last().unwrap().1.to_string().contains("回答：B 方案"));
     assert_eq!(f.host.calls.lock().clone(), vec!["answer proj:7 B 方案".to_string()]);
     tick(&f.pool, f.apis.as_ref(), NOW + 9).await.unwrap();
     assert_eq!(only_request(&f.pool).await.outcome.as_deref(), Some("answered"), "回答後不會被改成「在 AITerm 回答」");
@@ -513,6 +519,7 @@ async fn a_free_answer_needs_text_and_answering_in_aiterm_closes_the_card() {
     let empty = handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&reqs[0], "answer", BOSS, json!({"answer_text": "  "})), NOW).await;
     assert_eq!(empty, message_response("請寫下回答。"));
     handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&reqs[0], "answer", BOSS, json!({"answer_text": "兩個都不要，先問客戶"})), NOW).await;
+    settle().await;
     assert_eq!(f.questions.lock()[0].answer.as_deref(), Some("兩個都不要，先問客戶"));
     // 第二題在 AITerm 回答了。
     {
@@ -560,7 +567,9 @@ async fn a_high_risk_gate_needs_a_high_risk_approver() {
     let no = handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press_as(&r, "gate_approve", "aad-staff", "小王", json!({})), NOW).await;
     assert_eq!(no, message_response("這是高風險動作，只有勾選「可核准高風險」的核准人能處理。"));
     let ok = handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&r, "gate_approve", BOSS, json!({})), NOW).await;
-    assert!(ok["value"].to_string().contains("✅ 張經理 於"), "{ok}");
+    assert!(ok["value"].to_string().contains("正在處理"), "{ok}");
+    settle().await;
+    assert!(f.teams.updated.lock().last().unwrap().1.to_string().contains("✅ 張經理 於"));
     assert_eq!(f.host.calls.lock().clone(), vec!["gate db_write 9 true [張經理] ".to_string()]);
 }
 
@@ -577,8 +586,9 @@ async fn two_person_approval_waits_for_a_second_different_approver_even_on_an_ol
     assert!(again["value"].to_string().contains("還需要 1 位"), "同一人按兩次不算兩票：{again}");
     assert!(f.host.calls.lock().is_empty());
     // 第二位按的是還沒更新的舊卡片（版本 1）。
-    let second = handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press_as(&r, "gate_approve", "aad-cto", "林技術長", json!({})), NOW + 2).await;
-    assert!(second["value"].to_string().contains("✅ 張經理、林技術長 於"), "{second}");
+    handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press_as(&r, "gate_approve", "aad-cto", "林技術長", json!({})), NOW + 2).await;
+    settle().await;
+    assert!(f.teams.updated.lock().last().unwrap().1.to_string().contains("✅ 張經理、林技術長 於"));
     assert_eq!(f.host.calls.lock().clone(), vec!["gate db_write 9 true [張經理,林技術長] ".to_string()]);
 }
 
@@ -594,6 +604,7 @@ async fn one_high_risk_approver_can_reject_with_a_reason_and_aiterm_handling_clo
     let reqs: Vec<Request> = sqlx::query_as("SELECT * FROM approval_requests ORDER BY target_id DESC").fetch_all(&f.pool).await.unwrap();
     assert_eq!(reqs[0].target_id, "9");
     handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&reqs[0], "gate_reject", BOSS, json!({"reason": "會鎖表"})), NOW).await;
+    settle().await;
     assert_eq!(f.host.calls.lock().clone(), vec!["gate db_write 9 false [張經理] 會鎖表".to_string()]);
     {
         let mut gs = f.gates.lock();
@@ -616,5 +627,162 @@ async fn a_high_risk_question_is_only_for_high_risk_approvers() {
     let no = handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press_as(&r, "answer", "aad-staff", "小王", json!({"choice": 0})), NOW).await;
     assert_eq!(no["type"], "application/vnd.microsoft.activity.message");
     handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&r, "answer", BOSS, json!({"choice": 0})), NOW).await;
+    settle().await;
     assert_eq!(f.host.calls.lock().len(), 1);
+}
+
+// ───────── 審查後補的回歸測試 ─────────
+
+#[tokio::test]
+async fn a_high_risk_question_also_needs_two_approvals_for_its_approve_option_but_one_for_reject() {
+    let f = fx(TeamsApproval::Channel).await;
+    high_risk(&f, true).await;
+    for k in ["db:1", "db:2"] {
+        let mut q = question(k);
+        q.options = vec!["核准執行".into(), "拒絕".into()];
+        q.high_risk = true;
+        f.questions.lock().push(q);
+    }
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    let reqs: Vec<Request> = sqlx::query_as("SELECT * FROM approval_requests ORDER BY target_id").fetch_all(&f.pool).await.unwrap();
+    let first = handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&reqs[0], "answer", BOSS, json!({"choice": 0})), NOW).await;
+    assert!(first["value"].to_string().contains("「核准執行」已有：張經理；還需要 1 位"), "{first}");
+    assert!(f.host.calls.lock().is_empty(), "一票不夠");
+    handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press_as(&reqs[0], "answer", "aad-cto", "林技術長", json!({"choice": 0})), NOW).await;
+    handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&reqs[1], "answer", BOSS, json!({"choice": 1})), NOW).await;
+    settle().await;
+    assert_eq!(f.host.calls.lock().clone(), vec!["answer db:1 核准執行".to_string(), "answer db:2 拒絕".to_string()], "拒絕一位就夠");
+}
+
+#[tokio::test]
+async fn a_file_added_in_aiterm_redraws_the_card_and_an_old_card_cannot_send_it() {
+    let f = fx(TeamsApproval::Channel).await;
+    item(&f.pool, "d", store::DRAFT, NOW - 10).await;
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    let r = only_request(&f.pool).await;
+    let dir = tempfile::tempdir().unwrap();
+    reply_files::add(&f.pool, dir.path(), "d", "staff", true, "salary.xlsx", b"x").await.unwrap();
+    // 迴圈還沒跑之前就按了舊卡片：不寄，改給最新的卡片。
+    let resp = handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&r, "send", BOSS, json!({})), NOW + 1).await;
+    assert!(resp["value"].to_string().contains("salary.xlsx"), "{resp}");
+    assert!(f.host.calls.lock().is_empty());
+    tick(&f.pool, f.apis.as_ref(), NOW + 3).await.unwrap();
+    assert!(only_request(&f.pool).await.version > r.version + 1, "迴圈也因為附件變動而重畫");
+}
+
+#[tokio::test]
+async fn a_gate_that_waits_again_later_gets_a_new_card_and_failed_votes_do_not_carry_over() {
+    let f = fx(TeamsApproval::Channel).await;
+    high_risk(&f, true).await;
+    f.gates.lock().push(gate());
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    let r = only_request(&f.pool).await;
+    *f.host.send_fails.lock() = None;
+    handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&r, "gate_approve", BOSS, json!({})), NOW).await;
+    let votes_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM approval_votes").fetch_one(&f.pool).await.unwrap();
+    assert_eq!(votes_before, 1);
+    reopen(&f.pool, &r.id, "合併衝突").await.unwrap();
+    let votes_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM approval_votes").fetch_one(&f.pool).await.unwrap();
+    assert_eq!(votes_after, 0, "沒做成就重新核准");
+    // 在 AITerm 處理完，之後同一個關卡又在等（例如重做後再待合併）。
+    f.gates.lock()[0].open = false;
+    tick(&f.pool, f.apis.as_ref(), NOW + 3).await.unwrap();
+    {
+        let mut gs = f.gates.lock();
+        gs[0].open = true;
+        gs[0].created_at = NOW + 100;
+    }
+    tick(&f.pool, f.apis.as_ref(), NOW + 103).await.unwrap();
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM approval_requests WHERE status = 'open'").fetch_one(&f.pool).await.unwrap();
+    assert_eq!(n, 1, "再等一次就再出一張");
+    assert_eq!(f.teams.posted.lock().len(), 2);
+}
+
+#[tokio::test]
+async fn card_updates_that_keep_failing_back_off_then_give_up_and_deleted_posts_are_dropped() {
+    let f = fx(TeamsApproval::Channel).await;
+    item(&f.pool, "a", store::PENDING, NOW).await;
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    *f.teams.fail_update.lock() = Some(500);
+    store::approve(&f.pool, "a").await.unwrap();
+    tick(&f.pool, f.apis.as_ref(), NOW + 3).await.unwrap();
+    assert_eq!(only_request(&f.pool).await.sync_fail, 1);
+    tick(&f.pool, f.apis.as_ref(), NOW + 6).await.unwrap();
+    assert_eq!(only_request(&f.pool).await.sync_fail, 1, "30 秒內不再試");
+    let mut t = NOW + 6;
+    for _ in 0..10 {
+        t += 400;
+        tick(&f.pool, f.apis.as_ref(), t).await.unwrap();
+    }
+    let r = only_request(&f.pool).await;
+    assert_eq!((r.synced_version, r.sync_fail), (r.version, 0), "失敗太多次就放棄");
+    // 貼文被刪掉（404）：那張卡片不再更新。
+    item(&f.pool, "b", store::PENDING, t).await;
+    tick(&f.pool, f.apis.as_ref(), t).await.unwrap();
+    *f.teams.fail_update.lock() = Some(404);
+    store::approve(&f.pool, "b").await.unwrap();
+    tick(&f.pool, f.apis.as_ref(), t + 3).await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM approval_cards c JOIN approval_requests r ON r.id = c.request_id WHERE r.target_id = 'b'").fetch_one(&f.pool).await.unwrap();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+async fn the_escalation_list_can_only_act_once_the_card_was_escalated() {
+    let f = fx(TeamsApproval::Channel).await;
+    let mut cfg = config::load(&f.pool, "p1").await;
+    cfg.teams_approval_escalate_mins = 0;
+    cfg.teams_approval_escalate_to = vec![TeamsApprover { address: "teams:aad-vp".into(), name: "陳協理".into(), high_risk: false }];
+    config::save(&f.pool, "p1", &cfg).await.unwrap();
+    item(&f.pool, "a", store::PENDING, NOW).await;
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    let r = only_request(&f.pool).await;
+    let resp = handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press_as(&r, "approve", "aad-vp", "陳協理", json!({})), NOW).await;
+    assert_eq!(resp, message_response("你不在這個專案的核准人名單，無法處理這張卡片。"));
+}
+
+#[tokio::test]
+async fn a_card_that_arrives_late_is_reminded_once_not_in_a_burst() {
+    let f = fx(TeamsApproval::Channel).await;
+    *f.teams.fail_post.lock() = Some("not yet".into());
+    item(&f.pool, "a", store::PENDING, NOW).await;
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    *f.teams.fail_post.lock() = None;
+    // 五小時後才送到。
+    tick(&f.pool, f.apis.as_ref(), NOW + 5 * 3600).await.unwrap();
+    tick(&f.pool, f.apis.as_ref(), NOW + 5 * 3600 + 3).await.unwrap();
+    assert!(f.teams.texts.lock().is_empty(), "剛送到不提醒");
+    tick(&f.pool, f.apis.as_ref(), NOW + 6 * 3600 + 5).await.unwrap();
+    tick(&f.pool, f.apis.as_ref(), NOW + 6 * 3600 + 8).await.unwrap();
+    assert_eq!(f.teams.texts.lock().len(), 1);
+}
+
+#[tokio::test]
+async fn turning_cards_off_and_on_again_sends_a_new_card_for_items_still_waiting() {
+    let f = fx(TeamsApproval::Channel).await;
+    item(&f.pool, "a", store::PENDING, NOW).await;
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    let on = config::load(&f.pool, "p1").await;
+    config::save(&f.pool, "p1", &Config::default()).await.unwrap();
+    tick(&f.pool, f.apis.as_ref(), NOW + 3).await.unwrap();
+    config::save(&f.pool, "p1", &on).await.unwrap();
+    tick(&f.pool, f.apis.as_ref(), NOW + 6).await.unwrap();
+    assert_eq!(f.teams.posted.lock().len(), 2);
+}
+
+#[tokio::test]
+async fn an_approver_who_becomes_reachable_later_still_gets_the_card() {
+    let f = fx(TeamsApproval::Personal).await;
+    item(&f.pool, "a", store::PENDING, NOW).await;
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    assert_eq!(f.teams.posted.lock().len(), 1, "只有張經理收得到");
+    let dm = json!({"type":"message","serviceUrl":"https://smba/","from":{"id":"29:quiet","aadObjectId":"aad-quiet","name":"李副理"},"conversation":{"id":"a:quiet","conversationType":"personal","tenantId":"t1"}});
+    teams_directory::record(&f.pool, "default", &dm, NOW + 10).await.unwrap();
+    tick(&f.pool, f.apis.as_ref(), NOW + 20).await.unwrap();
+    assert_eq!(f.teams.posted.lock().len(), 1, "5 分鐘內不重試");
+    tick(&f.pool, f.apis.as_ref(), NOW + RETRY_SECS + 1).await.unwrap();
+    let posted = f.teams.posted.lock().clone();
+    assert_eq!(posted.len(), 2);
+    assert!(matches!(&posted[1].0, CardTarget::Person { conv: Some(c), .. } if c == "a:quiet"));
+    tick(&f.pool, f.apis.as_ref(), NOW + 2 * RETRY_SECS + 2).await.unwrap();
+    assert_eq!(f.teams.posted.lock().len(), 2, "已經有的不重送");
 }

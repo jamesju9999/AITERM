@@ -176,7 +176,15 @@ pub struct Request {
     pub reminders: i64,
     /// 已送給升級名單。
     pub escalated: bool,
+    /// 第一張卡片送出的時間（提醒從這時算起）。
+    pub posted_at: Option<i64>,
+    /// 更新卡片連續失敗幾次、最近一次失敗的時間（退避用）。
+    pub sync_fail: i64,
+    pub sync_at: Option<i64>,
 }
+
+/// 更新卡片連續失敗幾次就放棄（例如貼文被刪掉、Bot 被移出頻道）。
+const MAX_SYNC_FAIL: i64 = 6;
 
 /// 最多提醒幾次。
 const MAX_REMINDERS: i64 = 3;
@@ -186,10 +194,10 @@ pub async fn init(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         "CREATE TABLE IF NOT EXISTS approval_requests (id TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL, target_id TEXT NOT NULL, project_id TEXT NOT NULL, bot TEXT NOT NULL,
           status TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, synced_version INTEGER NOT NULL DEFAULT 0, item_stamp INTEGER NOT NULL DEFAULT 0,
           outcome TEXT, decided_name TEXT, decided_at INTEGER, reason TEXT, edited INTEGER NOT NULL DEFAULT 0, last_error TEXT, last_try_at INTEGER, created_at INTEGER NOT NULL,
-          reminders INTEGER NOT NULL DEFAULT 0, escalated INTEGER NOT NULL DEFAULT 0)",
+          reminders INTEGER NOT NULL DEFAULT 0, escalated INTEGER NOT NULL DEFAULT 0, posted_at INTEGER, sync_fail INTEGER NOT NULL DEFAULT 0, sync_at INTEGER)",
         "CREATE INDEX IF NOT EXISTS approval_requests_target ON approval_requests (kind, target_id)",
         "CREATE TABLE IF NOT EXISTS approval_votes (request_id TEXT NOT NULL, address TEXT NOT NULL, name TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (request_id, address))",
-        "CREATE TABLE IF NOT EXISTS approval_cards (request_id TEXT NOT NULL, bot TEXT NOT NULL, service_url TEXT NOT NULL, conversation_id TEXT NOT NULL, message_id TEXT NOT NULL, PRIMARY KEY (request_id, conversation_id))",
+        "CREATE TABLE IF NOT EXISTS approval_cards (request_id TEXT NOT NULL, bot TEXT NOT NULL, service_url TEXT NOT NULL, conversation_id TEXT NOT NULL, message_id TEXT NOT NULL, target TEXT NOT NULL DEFAULT '', PRIMARY KEY (request_id, conversation_id))",
     ] {
         sqlx::query(q).execute(pool).await?;
     }
@@ -208,6 +216,19 @@ pub async fn active_for(pool: &SqlitePool, target_id: &str) -> Result<Vec<Reques
 async fn cards_of(pool: &SqlitePool, req: &str) -> Result<Vec<CardRef>, sqlx::Error> {
     let rows: Vec<(String, String, String)> = sqlx::query_as("SELECT service_url, conversation_id, message_id FROM approval_cards WHERE request_id = ?").bind(req).fetch_all(pool).await?;
     Ok(rows.into_iter().map(|(service_url, conversation_id, message_id)| CardRef { service_url, conversation_id, message_id }).collect())
+}
+
+/// 卡片內容的指紋：題目的更新時間加上回覆附件。在 AITerm 加減附件不會改題目的更新時間，所以附件要另外算。
+async fn stamp_of(pool: &SqlitePool, item: &IntakeItem) -> Result<i64, sqlx::Error> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    item.updated_at.hash(&mut h);
+    if item.status == store::DRAFT {
+        for f in reply_files::list(pool, &item.id).await? {
+            (f.id, f.rejected.is_some(), f.sent_at.is_some()).hash(&mut h);
+        }
+    }
+    Ok((h.finish() >> 1) as i64)
 }
 
 fn kind_for(item: &IntakeItem) -> Option<&'static str> {
@@ -240,7 +261,7 @@ fn when(ts: i64) -> String {
 pub async fn render(pool: &SqlitePool, apis: &dyn Apis, r: &Request) -> Result<Value, sqlx::Error> {
     let project = apis.project_name(&r.project_id).await;
     if r.kind == KIND_QUESTION {
-        return Ok(render_question(apis, r, &project).await);
+        return Ok(render_question(pool, apis, r, &project).await);
     }
     if is_gate(&r.kind) {
         return render_gate(pool, apis, r, &project).await;
@@ -302,7 +323,7 @@ async fn render_gate(pool: &SqlitePool, apis: &dyn Apis, r: &Request, project: &
     })
 }
 
-async fn render_question(apis: &dyn Apis, r: &Request, project: &str) -> Value {
+async fn render_question(pool: &SqlitePool, apis: &dyn Apis, r: &Request, project: &str) -> Value {
     let Some(q) = apis.question(&r.target_id).await else {
         return cards::gone_card(project, "這個問題已經不存在（卡片可能已刪除）。");
     };
@@ -318,13 +339,23 @@ async fn render_question(apis: &dyn Apis, r: &Request, project: &str) -> Value {
             None => cards::question_result_card(project, &v, "ℹ️ 這個問題已取消（卡片可能已結束）。", false),
         },
         (CANCELLED, _) => cards::question_result_card(project, &v, "ℹ️ 這個專案已關閉 Teams 核准卡片，請在 AITerm 回答。", false),
-        _ => cards::question_card(project, &v, &r.id, r.version, r.last_error.as_deref()),
+        _ => {
+            // 高風險問題（資料庫寫入核准）開了兩人核准：卡片上說明還差幾位。
+            let mut note = r.last_error.clone();
+            if q.high_risk && config::load(pool, &r.project_id).await.teams_approval_two_person {
+                let vs = votes(pool, &r.id).await.unwrap_or_default();
+                let first = q.options.first().cloned().unwrap_or_default();
+                let t = if vs.is_empty() { format!("按「{first}」需要 2 位不同的高風險核准人。") } else { format!("「{first}」已有：{}；還需要 1 位。", vs.join("、")) };
+                note = Some(match note { Some(e) => format!("{e}　{t}"), None => t });
+            }
+            cards::question_card(project, &v, &r.id, r.version, note.as_deref())
+        }
     }
 }
 
 /// 把請求的所有卡片改成最新內容；都成功才記下已同步的版本。
 /// 一律重讀最新狀態再畫：背景的寄出可能剛好在這時完成，晚到的舊畫面不能蓋掉新結果。
-pub async fn sync_cards(pool: &SqlitePool, apis: &dyn Apis, r: &Request) -> Result<(), sqlx::Error> {
+pub async fn sync_cards(pool: &SqlitePool, apis: &dyn Apis, r: &Request, now: i64) -> Result<(), sqlx::Error> {
     let at = cards_of(pool, &r.id).await?;
     if at.is_empty() {
         return Ok(());
@@ -333,18 +364,30 @@ pub async fn sync_cards(pool: &SqlitePool, apis: &dyn Apis, r: &Request) -> Resu
     for _ in 0..3 {
         let Some(latest) = get(pool, &r.id).await? else { return Ok(()) };
         let card = render(pool, apis, &latest).await?;
-        let mut ok = true;
+        let mut failed = None;
         for c in &at {
-            if let Err(e) = api.update_card(c, &card).await {
-                log::warn!("更新 Teams 核准卡片失敗：{e}");
-                ok = false;
+            match api.update_card(c, &card).await {
+                Ok(()) => {}
+                // 那則貼文已被刪掉：這張卡片不必再更新。
+                Err(crate::teams_api::TeamsSendError::Http { status: 404, .. }) => {
+                    sqlx::query("DELETE FROM approval_cards WHERE request_id = ? AND conversation_id = ?").bind(&r.id).bind(&c.conversation_id).execute(pool).await?;
+                }
+                Err(e) => failed = Some(e.to_string()),
             }
         }
-        if !ok {
+        if let Some(e) = failed {
+            let n = latest.sync_fail + 1;
+            log::warn!("更新 Teams 核准卡片失敗（第 {n} 次）：{e}");
+            if n >= MAX_SYNC_FAIL {
+                log::warn!("Teams 核准卡片連續更新失敗 {n} 次，不再更新這張卡片");
+                sqlx::query("UPDATE approval_requests SET synced_version = version, sync_fail = 0, sync_at = NULL WHERE id = ?").bind(&r.id).execute(pool).await?;
+            } else {
+                sqlx::query("UPDATE approval_requests SET sync_fail = ?, sync_at = ? WHERE id = ?").bind(n).bind(now).bind(&r.id).execute(pool).await?;
+            }
             return Ok(());
         }
         // 畫的期間又變了就再畫一次。
-        let done = sqlx::query("UPDATE approval_requests SET synced_version = MAX(synced_version, ?) WHERE id = ? AND version = ?").bind(latest.version).bind(&r.id).bind(latest.version).execute(pool).await?;
+        let done = sqlx::query("UPDATE approval_requests SET synced_version = MAX(synced_version, ?), sync_fail = 0, sync_at = NULL WHERE id = ? AND version = ?").bind(latest.version).bind(&r.id).bind(latest.version).execute(pool).await?;
         if done.rows_affected() == 1 {
             return Ok(());
         }
@@ -352,12 +395,27 @@ pub async fn sync_cards(pool: &SqlitePool, apis: &dyn Apis, r: &Request) -> Resu
     Ok(())
 }
 
-/// 依設定決定送到哪裡；回傳（目標, 找不到時的說明）。
-async fn targets(pool: &SqlitePool, bot: &str, cfg: &Config) -> Result<(Vec<CardTarget>, Option<String>), sqlx::Error> {
+fn person_target(p: teams_directory::Person) -> CardTarget {
+    CardTarget::Person { service_url: p.service_url, user_id: p.user_id, conv: p.personal_conv, tenant: p.tenant }
+}
+
+async fn card_targets(pool: &SqlitePool, req: &str) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT target FROM approval_cards WHERE request_id = ?").bind(req).fetch_all(pool).await
+}
+
+async fn save_card(pool: &SqlitePool, r: &Request, target: &str, at: &CardRef, now: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT OR IGNORE INTO approval_cards (request_id, bot, service_url, conversation_id, message_id, target) VALUES (?,?,?,?,?,?)")
+        .bind(&r.id).bind(&r.bot).bind(&at.service_url).bind(&at.conversation_id).bind(&at.message_id).bind(target).execute(pool).await?;
+    sqlx::query("UPDATE approval_requests SET posted_at = COALESCE(posted_at, ?) WHERE id = ?").bind(now).bind(&r.id).execute(pool).await?;
+    Ok(())
+}
+
+/// 依設定決定送到哪裡；回傳（（目標鍵, 目標）, 找不到時的說明）。目標鍵：`channel:<id>` 或 `teams:<aad>`。
+async fn targets(pool: &SqlitePool, bot: &str, cfg: &Config) -> Result<(Vec<(String, CardTarget)>, Option<String>), sqlx::Error> {
     match cfg.teams_approval {
         TeamsApproval::Off => Ok((vec![], None)),
         TeamsApproval::Channel => match teams_directory::channel(pool, bot, cfg.teams_approval_channel.trim()).await? {
-            Some(c) => Ok((vec![CardTarget::Channel { service_url: c.service_url, channel_id: c.channel_id, tenant: c.tenant }], None)),
+            Some(c) => Ok((vec![(format!("channel:{}", c.channel_id), CardTarget::Channel { service_url: c.service_url, channel_id: c.channel_id, tenant: c.tenant })], None)),
             None => Ok((vec![], Some("還沒選審核頻道，或 Bot 還沒在那個頻道收過訊息（在頻道 @Bot 說一句話後，到設定頁重新選）".into()))),
         },
         TeamsApproval::Personal => {
@@ -365,7 +423,7 @@ async fn targets(pool: &SqlitePool, bot: &str, cfg: &Config) -> Result<(Vec<Card
             let mut missing = Vec::new();
             for a in &cfg.teams_approvers {
                 match teams_directory::person(pool, bot, &a.address).await?.filter(|p| p.reachable()) {
-                    Some(p) => out.push(CardTarget::Person { service_url: p.service_url, user_id: p.user_id, conv: p.personal_conv, tenant: p.tenant }),
+                    Some(p) => out.push((p.address(), person_target(p))),
                     None => missing.push(a.name.clone()),
                 }
             }
@@ -381,26 +439,31 @@ async fn targets(pool: &SqlitePool, bot: &str, cfg: &Config) -> Result<(Vec<Card
     }
 }
 
+/// 送給還沒收到卡片的目標（第一次全部送；之後補送給後來才收得到的人）。
 async fn send_cards(pool: &SqlitePool, apis: &dyn Apis, r: &Request, cfg: &Config, now: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE approval_requests SET last_try_at = ? WHERE id = ?").bind(now).bind(&r.id).execute(pool).await?;
     let (to, note) = targets(pool, &r.bot, cfg).await?;
+    let have = card_targets(pool, &r.id).await?;
+    let missing: Vec<&(String, CardTarget)> = to.iter().filter(|(k, _)| !have.contains(k)).collect();
+    if missing.is_empty() && !have.is_empty() {
+        return Ok(());
+    }
+    sqlx::query("UPDATE approval_requests SET last_try_at = ? WHERE id = ?").bind(now).bind(&r.id).execute(pool).await?;
     let mut errors: Vec<String> = note.into_iter().collect();
     match apis.teams(&r.bot).await {
         None => errors.push("這個專案接的 Teams Bot 沒有設定憑證".into()),
         Some(api) => {
             let card = render(pool, apis, r).await?;
             let mut posted = false;
-            for t in &to {
+            for (key, t) in missing {
                 match api.post_card(t, &card).await {
                     Ok(at) => {
-                        sqlx::query("INSERT OR REPLACE INTO approval_cards (request_id, bot, service_url, conversation_id, message_id) VALUES (?,?,?,?,?)")
-                            .bind(&r.id).bind(&r.bot).bind(&at.service_url).bind(&at.conversation_id).bind(&at.message_id).execute(pool).await?;
+                        save_card(pool, r, key, &at, now).await?;
                         posted = true;
                     }
                     Err(e) => errors.push(format!("送出失敗：{e}")),
                 }
             }
-            if posted {
+            if posted && have.is_empty() {
                 sqlx::query("UPDATE approval_requests SET synced_version = ? WHERE id = ? AND synced_version < ?").bind(r.version).bind(&r.id).bind(r.version).execute(pool).await?;
             }
         }
@@ -445,11 +508,13 @@ pub async fn tick(pool: &SqlitePool, apis: &dyn Apis, now: i64) -> Result<(), sq
             continue;
         }
         let bot = crate::teams_bots::bot_of(cfg).to_string();
-        let exists: Option<(String,)> = sqlx::query_as("SELECT id FROM approval_requests WHERE kind = ? AND target_id = ? AND (status IN ('open','busy') OR created_at >= ?)")
+        // 關掉再打開（`cancelled`）的要重新出卡片；已處理過的（`done`）同一輪不重出。
+        let exists: Option<(String,)> = sqlx::query_as("SELECT id FROM approval_requests WHERE kind = ? AND target_id = ? AND (status IN ('open','busy') OR (created_at >= ? AND status != 'cancelled'))")
             .bind(kind).bind(&item.id).bind(item.updated_at).fetch_optional(pool).await?;
         if exists.is_none() {
+            let stamp = stamp_of(pool, item).await?;
             sqlx::query("INSERT INTO approval_requests (id, kind, target_id, project_id, bot, status, version, synced_version, item_stamp, created_at) VALUES (?,?,?,?,?,'open',1,0,?,?)")
-                .bind(uuid::Uuid::new_v4().to_string()).bind(kind).bind(&item.id).bind(&item.project_id).bind(bot).bind(item.updated_at).bind(now).execute(pool).await?;
+                .bind(uuid::Uuid::new_v4().to_string()).bind(kind).bind(&item.id).bind(&item.project_id).bind(bot).bind(stamp).bind(now).execute(pool).await?;
         }
     }
 
@@ -463,7 +528,7 @@ pub async fn tick(pool: &SqlitePool, apis: &dyn Apis, now: i64) -> Result<(), sq
             continue;
         }
         let bot = crate::teams_bots::bot_of(cfg).to_string();
-        let exists: Option<(String,)> = sqlx::query_as("SELECT id FROM approval_requests WHERE kind = ? AND target_id = ?").bind(KIND_QUESTION).bind(&q.key).fetch_optional(pool).await?;
+        let exists: Option<(String,)> = sqlx::query_as("SELECT id FROM approval_requests WHERE kind = ? AND target_id = ? AND status != 'cancelled'").bind(KIND_QUESTION).bind(&q.key).fetch_optional(pool).await?;
         if exists.is_none() {
             sqlx::query("INSERT INTO approval_requests (id, kind, target_id, project_id, bot, status, version, synced_version, item_stamp, created_at) VALUES (?,?,?,?,?,'open',1,0,0,?)")
                 .bind(uuid::Uuid::new_v4().to_string()).bind(KIND_QUESTION).bind(&q.key).bind(&q.project_id).bind(bot).bind(now).execute(pool).await?;
@@ -480,7 +545,9 @@ pub async fn tick(pool: &SqlitePool, apis: &dyn Apis, now: i64) -> Result<(), sq
             continue;
         }
         let bot = crate::teams_bots::bot_of(cfg).to_string();
-        let exists: Option<(String,)> = sqlx::query_as("SELECT id FROM approval_requests WHERE kind = ? AND target_id = ?").bind(&g.kind).bind(&g.key).fetch_optional(pool).await?;
+        // 同一個關卡可能結束後又再等一次（例如合併失敗後重做）：`created_at` 是這一輪開始等的時間。
+        let exists: Option<(String,)> = sqlx::query_as("SELECT id FROM approval_requests WHERE kind = ? AND target_id = ? AND (status IN ('open','busy') OR (created_at >= ? AND status != 'cancelled'))")
+            .bind(&g.kind).bind(&g.key).bind(g.created_at).fetch_optional(pool).await?;
         if exists.is_none() {
             sqlx::query("INSERT INTO approval_requests (id, kind, target_id, project_id, bot, status, version, synced_version, item_stamp, created_at) VALUES (?,?,?,?,?,'open',1,0,0,?)")
                 .bind(uuid::Uuid::new_v4().to_string()).bind(&g.kind).bind(&g.key).bind(&g.project_id).bind(bot).bind(now).execute(pool).await?;
@@ -515,28 +582,37 @@ pub async fn tick(pool: &SqlitePool, apis: &dyn Apis, now: i64) -> Result<(), sq
         if !exists || !still || off {
             let status = if off && still { CANCELLED } else { DONE };
             let outcome = if !exists { "deleted" } else { "elsewhere" };
-            sqlx::query("UPDATE approval_requests SET status = ?, outcome = COALESCE(outcome, ?), version = version + 1 WHERE id = ?").bind(status).bind(outcome).bind(&r.id).execute(pool).await?;
+            // 只改還是剛才讀到的狀態：按鈕可能正好在處理它。
+            sqlx::query("UPDATE approval_requests SET status = ?, outcome = COALESCE(outcome, ?), version = version + 1 WHERE id = ? AND status = ?").bind(status).bind(outcome).bind(&r.id).bind(&r.status).execute(pool).await?;
         } else if let Some(i) = &item {
-            if i.updated_at != r.item_stamp {
-                // 在 AITerm 改過（例如修改草稿、加減附件）：重畫卡片。
-                sqlx::query("UPDATE approval_requests SET item_stamp = ?, version = version + 1 WHERE id = ?").bind(i.updated_at).bind(&r.id).execute(pool).await?;
+            let stamp = stamp_of(pool, i).await?;
+            if stamp != r.item_stamp {
+                // 在 AITerm 改過（例如修改草稿、加減附件）：重畫卡片，舊卡片的按鈕失效。
+                sqlx::query("UPDATE approval_requests SET item_stamp = ?, version = version + 1 WHERE id = ? AND status = 'open'").bind(stamp).bind(&r.id).execute(pool).await?;
             }
         }
     }
 
     // 3. 送出還沒有卡片的請求；4. 把過期的卡片改成最新。
-    let pending: Vec<Request> = sqlx::query_as("SELECT * FROM approval_requests WHERE (status = 'open' AND synced_version = 0) OR synced_version < version").fetch_all(pool).await?;
+    let pending: Vec<Request> = sqlx::query_as("SELECT * FROM approval_requests WHERE status = 'open' OR synced_version < version").fetch_all(pool).await?;
     for r in pending {
-        let has_cards = !cards_of(pool, &r.id).await?.is_empty();
-        if !has_cards && r.status == OPEN {
-            if r.last_try_at.is_some_and(|t| now - t < RETRY_SECS) {
-                continue;
-            }
+        if r.status == OPEN && r.last_try_at.is_none_or(|t| now - t >= RETRY_SECS) {
             let cfg = cfg_of(pool, &mut cfgs, &r.project_id).await.clone();
             send_cards(pool, apis, &r, &cfg, now).await?;
-        } else if has_cards {
-            sync_cards(pool, apis, &r).await?;
-        } else {
+        }
+        // 剛送出的卡片已經是最新內容：重讀一次，不要再更新一遍。
+        let Some(r) = get(pool, &r.id).await? else { continue };
+        if r.synced_version >= r.version {
+            continue;
+        }
+        let has_cards = !cards_of(pool, &r.id).await?.is_empty();
+        if has_cards {
+            // 失敗過就退避：30 秒、60 秒……
+            if r.sync_at.is_some_and(|t| now - t < 30 * r.sync_fail) {
+                continue;
+            }
+            sync_cards(pool, apis, &r, now).await?;
+        } else if r.status != OPEN {
             // 沒送出過卡片就結束了：不必同步。
             sqlx::query("UPDATE approval_requests SET synced_version = version WHERE id = ?").bind(&r.id).execute(pool).await?;
         }
@@ -558,14 +634,16 @@ pub async fn tick(pool: &SqlitePool, apis: &dyn Apis, now: i64) -> Result<(), sq
 }
 
 async fn remind_and_escalate(pool: &SqlitePool, apis: &dyn Apis, r: &Request, cfg: &Config, now: i64) -> Result<(), sqlx::Error> {
-    let waited = now - r.created_at;
     let at = cards_of(pool, &r.id).await?;
-    if at.is_empty() {
-        return Ok(());
-    }
     let remind = i64::from(cfg.teams_approval_remind_mins) * 60;
-    if remind > 0 && r.reminders < MAX_REMINDERS && waited >= remind * (r.reminders + 1) {
-        sqlx::query("UPDATE approval_requests SET reminders = reminders + 1 WHERE id = ?").bind(&r.id).execute(pool).await?;
+    // 從卡片實際送到的時間算；卡片很晚才送到時，到期的幾次合成一次提醒，不連發。
+    let due = match r.posted_at {
+        Some(p) if remind > 0 && !at.is_empty() => ((now - p) / remind).min(MAX_REMINDERS),
+        _ => 0,
+    };
+    if due > r.reminders {
+        let waited = now - r.posted_at.unwrap_or(now);
+        sqlx::query("UPDATE approval_requests SET reminders = ? WHERE id = ?").bind(due).bind(&r.id).execute(pool).await?;
         if let Some(api) = apis.teams(&r.bot).await {
             let text = format!("⏰ 這張卡片已經等了 {} 分鐘，還沒有人處理。", waited / 60);
             let mentions: Vec<(String, String)> = if cfg.teams_approval == TeamsApproval::Channel {
@@ -580,22 +658,33 @@ async fn remind_and_escalate(pool: &SqlitePool, apis: &dyn Apis, r: &Request, cf
             }
         }
     }
+    // 升級從請求建立時算（卡片一直送不出去時，升級最需要）。
+    let waited = now - r.created_at;
     let esc = i64::from(cfg.teams_approval_escalate_mins) * 60;
     if esc > 0 && !r.escalated && waited >= esc && !cfg.teams_approval_escalate_to.is_empty() {
-        sqlx::query("UPDATE approval_requests SET escalated = 1 WHERE id = ?").bind(&r.id).execute(pool).await?;
+        sqlx::query("UPDATE approval_requests SET escalated = 1, version = version + 1 WHERE id = ?").bind(&r.id).execute(pool).await?;
         let Some(api) = apis.teams(&r.bot).await else { return Ok(()) };
-        let card = render(pool, apis, r).await?;
+        let r = get(pool, &r.id).await?.expect("剛剛還在");
+        let card = render(pool, apis, &r).await?;
+        let have = card_targets(pool, &r.id).await?;
+        let note = format!("⬆️ 這張卡片已等 {} 分鐘，轉給你處理。", waited / 60);
         for a in &cfg.teams_approval_escalate_to {
             let Some(p) = teams_directory::person(pool, &r.bot, &a.address).await?.filter(|p| p.reachable()) else {
                 log::warn!("Teams 核准卡片升級：{} 還沒跟 Bot 說過話，收不到私訊", a.name);
                 continue;
             };
-            let t = CardTarget::Person { service_url: p.service_url, user_id: p.user_id, conv: p.personal_conv, tenant: p.tenant };
-            match api.post_card(&t, &card).await {
+            let key = p.address();
+            if have.contains(&key) {
+                // 這個人已經有這張卡片（同時也是核准人）：只提醒，不再送一張。
+                if let Some(c) = sqlx::query_as::<_, (String, String, String)>("SELECT service_url, conversation_id, message_id FROM approval_cards WHERE request_id = ? AND target = ?").bind(&r.id).bind(&key).fetch_optional(pool).await? {
+                    let _ = api.post_text(&CardRef { service_url: c.0, conversation_id: c.1, message_id: c.2 }, &note, &[]).await;
+                }
+                continue;
+            }
+            match api.post_card(&person_target(p), &card).await {
                 Ok(c) => {
-                    sqlx::query("INSERT OR REPLACE INTO approval_cards (request_id, bot, service_url, conversation_id, message_id) VALUES (?,?,?,?,?)")
-                        .bind(&r.id).bind(&r.bot).bind(&c.service_url).bind(&c.conversation_id).bind(&c.message_id).execute(pool).await?;
-                    let _ = api.post_text(&c, &format!("⬆️ 這張卡片已等 {} 分鐘，轉給你處理。", waited / 60), &[]).await;
+                    save_card(pool, &r, &key, &c, now).await?;
+                    let _ = api.post_text(&c, &note, &[]).await;
                 }
                 Err(e) => log::warn!("Teams 核准卡片升級送出失敗：{e}"),
             }
@@ -620,7 +709,6 @@ async fn digest(pool: &SqlitePool, apis: &dyn Apis, project: &str, cfg: &Config,
     if store::get_setting(pool, &key).await?.as_deref() == Some(today.as_str()) {
         return Ok(());
     }
-    store::set_setting(pool, &key, &today).await?;
     let name = apis.project_name(project).await;
     let mut rows = Vec::new();
     for r in reqs {
@@ -647,15 +735,23 @@ async fn digest(pool: &SqlitePool, apis: &dyn Apis, project: &str, cfg: &Config,
     let bot = crate::teams_bots::bot_of(cfg).to_string();
     let Some(api) = apis.teams(&bot).await else { return Ok(()) };
     let card = cards::digest_card(&rows);
-    for t in targets(pool, &bot, cfg).await?.0 {
-        if let Err(e) = api.post_card(&t, &card).await {
-            log::warn!("Teams 核准卡片每日摘要送出失敗：{e}");
+    let mut sent = false;
+    for (_, t) in targets(pool, &bot, cfg).await?.0 {
+        match api.post_card(&t, &card).await {
+            Ok(_) => sent = true,
+            Err(e) => log::warn!("Teams 核准卡片每日摘要送出失敗：{e}"),
         }
+    }
+    // 送到至少一處才算今天送過；都失敗下一輪再試。
+    if sent {
+        store::set_setting(pool, &key, &today).await?;
     }
     Ok(())
 }
 
 async fn reopen(pool: &SqlitePool, id: &str, err: &str) -> Result<(), sqlx::Error> {
+    // 沒做成：之前的票不算數，要重新核准。
+    sqlx::query("DELETE FROM approval_votes WHERE request_id = ?").bind(id).execute(pool).await?;
     sqlx::query("UPDATE approval_requests SET status = 'open', last_error = ?, decided_name = NULL, decided_at = NULL, version = version + 1 WHERE id = ?").bind(err).bind(id).execute(pool).await?;
     Ok(())
 }
@@ -715,26 +811,29 @@ async fn invoke_inner(pool: &SqlitePool, host: Arc<dyn ApprovalHost>, apis: Arc<
     let Some(r) = get(pool, &req_id).await? else { return Ok(message_response("這張卡片已經失效。")) };
     let cfg = config::load(pool, &r.project_id).await;
     let by = Approver { address: crate::teams_source::address_for(s(v, "/from/aadObjectId")), name: s(v, "/from/name").to_string() };
-    let me = cfg.teams_approvers.iter().chain(cfg.teams_approval_escalate_to.iter()).filter(|a| a.address.trim().eq_ignore_ascii_case(&by.address)).fold(None, |acc: Option<bool>, a| Some(acc.unwrap_or(false) || a.high_risk));
+    // 升級名單只有在這張卡片真的升級給他們之後才能按（升級關掉或還沒到時間都不行）。
+    let escalated: &[crate::config::TeamsApprover] = if r.escalated && cfg.teams_approval_escalate_mins > 0 { &cfg.teams_approval_escalate_to } else { &[] };
+    let me = cfg.teams_approvers.iter().chain(escalated.iter()).filter(|a| a.address.trim().eq_ignore_ascii_case(&by.address)).fold(None, |acc: Option<bool>, a| Some(acc.unwrap_or(false) || a.high_risk));
     let Some(high) = me.filter(|_| !s(v, "/from/aadObjectId").is_empty()) else {
         return Ok(message_response("你不在這個專案的核准人名單，無法處理這張卡片。"));
     };
-    let risky = is_gate(&r.kind) || (r.kind == KIND_QUESTION && apis.question(&r.target_id).await.is_some_and(|q| q.high_risk));
+    let question = if r.kind == KIND_QUESTION { apis.question(&r.target_id).await } else { None };
+    let risky = is_gate(&r.kind) || question.as_ref().is_some_and(|q| q.high_risk);
     if risky && !high {
         return Ok(message_response("這是高風險動作，只有勾選「可核准高風險」的核准人能處理。"));
     }
     if r.status == BUSY {
         return Ok(message_response("這一題正在處理中，請稍候。"));
     }
-    // 高風險關卡的內容不會改，兩人核准時第二位按的常是舊版本的卡片：只要還在等就算數。
-    if r.status != OPEN || (r.version != version && !is_gate(&r.kind)) {
+    // 高風險的內容不會改，兩人核准時第二位按的常是舊版本的卡片：只要還在等就算數。
+    if r.status != OPEN || (r.version != version && !risky) {
         // 卡片過期：給按的人看最新的樣子。
         return Ok(card_response(render(pool, apis.as_ref(), &r).await?));
     }
     let reason: String = if r.kind == KIND_QUESTION {
         // 按選項按鈕帶 `choice`（序號），自己寫的帶 `answer_text`。
-        let q = apis.question(&r.target_id).await;
-        let picked = data.get("choice").and_then(|c| c.as_u64().or_else(|| c.as_str().and_then(|s| s.parse().ok()))).and_then(|i| q.as_ref().and_then(|q| q.options.get(i as usize).cloned()));
+        let q = question.as_ref();
+        let picked = data.get("choice").and_then(|c| c.as_u64().or_else(|| c.as_str().and_then(|s| s.parse().ok()))).and_then(|i| q.and_then(|q| q.options.get(i as usize).cloned()));
         picked.unwrap_or_else(|| data.get("answer_text").and_then(Value::as_str).unwrap_or_default().trim().chars().take(2000).collect())
     } else {
         let field = if verb == cards::VERB_REWRITE { "instruction" } else { "reason" };
@@ -761,11 +860,24 @@ async fn invoke_inner(pool: &SqlitePool, host: Arc<dyn ApprovalHost>, apis: Arc<
     if verb == cards::VERB_EDIT_SEND && draft.is_empty() {
         return Ok(message_response("回覆內容不能是空的。"));
     }
+    // 附件在卡片畫好之後有變動（AITerm 加了檔案）：不能用舊卡片寄出，先讓卡片重畫。
+    if matches!(verb.as_str(), cards::VERB_SEND | cards::VERB_EDIT_SEND) {
+        let files = reply_files::list(pool, &r.target_id).await?;
+        if files.iter().any(|f| f.rejected.is_none() && f.sent_at.is_none() && data.get(format!("{}{}", cards::FILE_INPUT, f.id)).is_none()) {
+            sqlx::query("UPDATE approval_requests SET version = version + 1 WHERE id = ? AND status = 'open'").bind(&r.id).execute(pool).await?;
+            let latest = get(pool, &r.id).await?.expect("剛剛還在");
+            sync_all(pool, apis.clone(), latest.clone());
+            return Ok(card_response(render(pool, apis.as_ref(), &latest).await?));
+        }
+    }
+    // 高風險的「核准」：關卡的核准鈕，或高風險問題（例如資料庫寫入核准）的第一個選項。
+    let approving = verb == cards::VERB_GATE_APPROVE || (risky && question.as_ref().is_some_and(|q| q.options.first() == Some(&reason)));
+    let need = if risky && cfg.teams_approval_two_person { 2 } else { 1 };
     // 兩人核准：先記票，票數不夠就只更新卡片。
-    if verb == cards::VERB_GATE_APPROVE && needed(&r.kind, cfg.teams_approval_two_person) > 1 {
+    if approving && need > 1 {
         sqlx::query("INSERT OR IGNORE INTO approval_votes (request_id, address, name, at) VALUES (?,?,?,?)").bind(&r.id).bind(by.address.to_lowercase()).bind(&by.name).bind(now).execute(pool).await?;
         let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM approval_votes WHERE request_id = ?").bind(&r.id).fetch_one(pool).await?;
-        if (n as usize) < needed(&r.kind, true) {
+        if (n as usize) < need {
             sqlx::query("UPDATE approval_requests SET version = version + 1 WHERE id = ? AND status = 'open'").bind(&r.id).execute(pool).await?;
             let latest = get(pool, &r.id).await?.expect("剛剛還在");
             sync_all(pool, apis.clone(), latest.clone());
@@ -773,7 +885,7 @@ async fn invoke_inner(pool: &SqlitePool, host: Arc<dyn ApprovalHost>, apis: Arc<
         }
     }
     // 搶下：同時按兩次只有一次生效。
-    let current = if is_gate(&r.kind) { r.version } else { version };
+    let current = if risky { r.version } else { version };
     let claimed = sqlx::query("UPDATE approval_requests SET status = 'busy', decided_name = ?, decided_at = ?, last_error = NULL, version = version + 1 WHERE id = ? AND status = 'open' AND version = ?")
         .bind(&by.name).bind(now).bind(&r.id).bind(current).execute(pool).await?.rows_affected() == 1;
     if !claimed {
@@ -798,7 +910,33 @@ async fn invoke_inner(pool: &SqlitePool, host: Arc<dyn ApprovalHost>, apis: Arc<
                 log::warn!("Teams 核准卡片：記錄寄出結果失敗：{e}");
             }
             if let Ok(Some(latest)) = get(&pool2, &req).await {
-                let _ = sync_cards(&pool2, apis2.as_ref(), &latest).await;
+                let _ = sync_cards(&pool2, apis2.as_ref(), &latest, now).await;
+            }
+        });
+        let busy = get(pool, &r.id).await?.expect("剛剛還在");
+        sync_all(pool, apis.clone(), busy.clone());
+        return Ok(card_response(render(pool, apis.as_ref(), &busy).await?));
+    }
+    if matches!(verb.as_str(), cards::VERB_GATE_APPROVE | cards::VERB_GATE_REJECT | cards::VERB_ANSWER) {
+        // 合併、交回答案給 Agent 可能要好幾秒，超過 Teams 等按鈕回應的時間：先回「處理中」，做完再更新卡片。
+        let mut all = votes(pool, &req).await?;
+        if all.is_empty() {
+            all.push(by.name.clone());
+        }
+        let (pool2, apis2, kind) = (pool.clone(), apis.clone(), r.kind.clone());
+        tokio::spawn(async move {
+            let (result, outcome) = match verb.as_str() {
+                cards::VERB_ANSWER => (host.answer_question(&item_id, &by, &reason).await, "answered"),
+                v => {
+                    let approve = v == cards::VERB_GATE_APPROVE;
+                    (host.decide_gate(&kind, &item_id, &by, &all, approve, &reason).await, if approve { "approved" } else { "rejected" })
+                }
+            };
+            if let Err(e) = finish(&pool2, &req, result, outcome, &reason, false, now).await {
+                log::warn!("Teams 核准卡片：記錄結果失敗：{e}");
+            }
+            if let Ok(Some(latest)) = get(&pool2, &req).await {
+                let _ = sync_cards(&pool2, apis2.as_ref(), &latest, now).await;
             }
         });
         let busy = get(pool, &r.id).await?.expect("剛剛還在");
@@ -809,15 +947,6 @@ async fn invoke_inner(pool: &SqlitePool, host: Arc<dyn ApprovalHost>, apis: Arc<
         cards::VERB_APPROVE => (host.approve(&item_id, &by).await, "approved"),
         cards::VERB_REJECT => (host.reject(&item_id, &by, &reason).await, "rejected"),
         cards::VERB_REWRITE => (host.revise(&item_id, &by, &reason).await, "revise"),
-        cards::VERB_ANSWER => (host.answer_question(&item_id, &by, &reason).await, "answered"),
-        cards::VERB_GATE_APPROVE | cards::VERB_GATE_REJECT => {
-            let approve = verb == cards::VERB_GATE_APPROVE;
-            let mut all = votes(pool, &req).await?;
-            if all.is_empty() {
-                all.push(by.name.clone());
-            }
-            (host.decide_gate(&r.kind, &item_id, &by, &all, approve, &reason).await, if approve { "approved" } else { "rejected" })
-        }
         _ => (host.reject_reply(&item_id, &by, &reason).await, "reply_rejected"),
     };
     finish(pool, &req, result, outcome, &reason, false, now).await?;
@@ -856,7 +985,7 @@ async fn finish(pool: &SqlitePool, req: &str, result: Result<(), String>, outcom
 fn sync_all(pool: &SqlitePool, apis: Arc<dyn Apis>, r: Request) {
     let pool = pool.clone();
     tokio::spawn(async move {
-        if let Err(e) = sync_cards(&pool, apis.as_ref(), &r).await {
+        if let Err(e) = sync_cards(&pool, apis.as_ref(), &r, chrono::Utc::now().timestamp()).await {
             log::warn!("Teams 核准卡片同步失敗：{e}");
         }
     });

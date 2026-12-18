@@ -577,7 +577,8 @@ pub async fn set_error(pool: &SqlitePool, id: &str, error: &str) -> Result<(), s
 /// 人員要 AI 依指示重寫：`draft → queued`，記下指示與原草稿（派給 AI 時附在提示詞裡）。
 pub async fn request_revision(pool: &SqlitePool, id: &str, instruction: &str) -> Result<bool, sqlx::Error> {
     let Some(item) = get_item(pool, id).await? else { return Ok(false) };
-    if item.status != DRAFT {
+    // 有程式修改在等合併時不能重寫：重寫會換掉正在等人核准的改動。
+    if item.status != DRAFT || item.merge_state.as_deref() == Some("pending") {
         return Ok(false);
     }
     let note = serde_json::json!({"instruction": instruction.trim(), "draft": item.reply_draft.unwrap_or_default()}).to_string();
@@ -767,6 +768,9 @@ mod tests {
         sqlx::query("UPDATE intake_items SET reply_draft = '舊回覆' WHERE id = ?").bind(&d.id).execute(&p).await.unwrap();
         let q = insert_item(&p, new("q", QUEUED)).await.unwrap().unwrap();
         assert!(!request_revision(&p, &q.id, "x").await.unwrap(), "只有草稿可以");
+        let m = insert_item(&p, new("m", DRAFT)).await.unwrap().unwrap();
+        sqlx::query("UPDATE intake_items SET merge_state = 'pending', branch = 'b' WHERE id = ?").bind(&m.id).execute(&p).await.unwrap();
+        assert!(!request_revision(&p, &m.id, "x").await.unwrap(), "有程式修改在等合併時不能重寫");
         assert!(request_revision(&p, &d.id, "語氣客氣一點").await.unwrap());
         let got = get_item(&p, &d.id).await.unwrap().unwrap();
         assert_eq!(got.status, QUEUED);

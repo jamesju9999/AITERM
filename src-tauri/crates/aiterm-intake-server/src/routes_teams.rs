@@ -110,7 +110,7 @@ async fn patch_bot(State(st): St, Admin(me): Admin, Path(id): Path<String>, Json
 }
 
 async fn remove_bot(State(st): St, Admin(me): Admin, Path(id): Path<String>) -> Response {
-    let using: Vec<String> = crate::routes_line::project_configs(&st).await.into_iter().filter(|(_, c)| c.teams_enabled && teams_bots::bot_of(c) == id).map(|(n, _)| n).collect();
+    let using: Vec<String> = crate::routes_line::project_configs(&st).await.into_iter().filter(|(_, c)| (c.teams_enabled || c.teams_approval != aiterm_intake_core::config::TeamsApproval::Off) && teams_bots::bot_of(c) == id).map(|(n, _)| n).collect();
     if let Err(e) = teams_bots::remove(&st.pools.intake, &id, &using).await {
         return bad(&e);
     }

@@ -202,7 +202,7 @@ pub async fn bot_remove<R: Runtime>(app: &AppHandle<R>, rs: &super::remote::Remo
         return remote(rs, api.teams_bot_remove(id).await);
     }
     let pool = db(app)?;
-    let using: Vec<String> = super::all_configs(app, &pool).await.into_iter().filter(|(_, _, c)| c.teams_enabled && aiterm_intake_core::teams_bots::bot_of(c) == id).map(|(_, n, _)| n).collect();
+    let using: Vec<String> = super::all_configs(app, &pool).await.into_iter().filter(|(_, _, c)| (c.teams_enabled || c.teams_approval != aiterm_intake_core::config::TeamsApproval::Off) && aiterm_intake_core::teams_bots::bot_of(c) == id).map(|(_, n, _)| n).collect();
     aiterm_intake_core::teams_bots::remove(&pool, id, &using).await?;
     // 連它的 client secret 一起刪：同名 Bot 之後再建，不會撿到舊 secret。
     let _ = secrets.delete(&aiterm_intake_core::teams_bots::secret_id(id));
