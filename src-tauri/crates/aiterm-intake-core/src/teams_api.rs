@@ -4,6 +4,7 @@
 use crate::host::Secrets;
 use crate::teams_auth::{system_clock, Clock};
 use crate::teams_source::ConvRef;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
@@ -80,6 +81,29 @@ pub fn md_escape(s: &str) -> String {
     s.chars().flat_map(|c| if matches!(c, '[' | ']' | '\\' | '*' | '_' | '`' | '<' | '>') { vec!['\\', c] } else { vec![c] }).collect()
 }
 
+/// 核准卡片要送到哪裡。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CardTarget {
+    /// 在頻道開一則新貼文。
+    Channel { service_url: String, channel_id: String, tenant: String },
+    /// 一對一私訊：有對話 id 就直接送，沒有就用 user id（`29:…`）先開對話。
+    Person { service_url: String, user_id: String, conv: Option<String>, tenant: String },
+}
+
+/// 送出的卡片在哪裡，之後用來更新它。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardRef {
+    pub service_url: String,
+    pub conversation_id: String,
+    pub message_id: String,
+}
+
+/// 一張 Adaptive Card 的訊息附件。
+pub fn card_attachment(card: &Value) -> Value {
+    serde_json::json!({"contentType": "application/vnd.microsoft.card.adaptive", "content": card})
+}
+
 #[async_trait::async_trait]
 pub trait TeamsApi: Send + Sync {
     /// 回覆到 `conv`；超過 [`MAX_MESSAGE_BYTES`] 會切成多則依序送出。內容以 Markdown 送。
@@ -125,6 +149,14 @@ pub trait TeamsApi: Send + Sync {
     /// 上傳檔案到頻道的 SharePoint 資料夾，回傳可以點開的連結。同名檔案會被覆蓋，檔名由呼叫端保證不同。
     /// 需要 Bot 的 Entra 應用程式有 Graph 應用程式權限 `Files.ReadWrite.All`（管理員同意）。預設不支援。
     async fn upload_channel_file(&self, _group_id: &str, _channel_id: &str, _name: &str, _bytes: Vec<u8>) -> Result<String, TeamsSendError> {
+        Err(TeamsSendError::NotConfigured)
+    }
+    /// 主動送一張 Adaptive Card（不是回覆某則訊息）。預設不支援。
+    async fn post_card(&self, _target: &CardTarget, _card: &Value) -> Result<CardRef, TeamsSendError> {
+        Err(TeamsSendError::NotConfigured)
+    }
+    /// 把送出的卡片換成新內容。預設不支援。
+    async fn update_card(&self, _at: &CardRef, _card: &Value) -> Result<(), TeamsSendError> {
         Err(TeamsSendError::NotConfigured)
     }
 }
@@ -386,21 +418,28 @@ impl HttpTeamsApi {
     /// POST 一則 activity：429 依 Retry-After（上限 30 秒）、412／5xx 指數退避，最多重試 3 次；401 清 token 重試一次。
     /// 連線錯誤不重試（可能已送達，避免重複）。
     async fn request(&self, http_method: reqwest::Method, url: &str, body: &Value) -> Outcome {
+        match self.request_json(http_method, url, body).await {
+            Ok(v) => Outcome::Ok(v.get("id").and_then(Value::as_str).map(str::to_string)),
+            Err(e) => Outcome::Err(e),
+        }
+    }
+
+    /// 同 `request`，回傳整個回應（沒有內容時是 `Null`）。
+    async fn request_json(&self, http_method: reqwest::Method, url: &str, body: &Value) -> Result<Value, TeamsSendError> {
         let mut retries = 0u32;
         let mut reauthed = false;
         loop {
             let token = match self.token(false).await {
                 Ok(t) => t,
-                Err(e) => return Outcome::Err(e),
+                Err(e) => return Err(e),
             };
             let res = match self.client.request(http_method.clone(), url).bearer_auth(&token).json(body).timeout(Duration::from_secs(30)).send().await {
                 Ok(r) => r,
-                Err(e) => return Outcome::Err(TeamsSendError::Network(e.without_url().to_string())),
+                Err(e) => return Err(TeamsSendError::Network(e.without_url().to_string())),
             };
             let status = res.status().as_u16();
             if (200..300).contains(&status) {
-                let id = res.json::<serde_json::Value>().await.ok().and_then(|v| v.get("id").and_then(|i| i.as_str()).map(str::to_string));
-                return Outcome::Ok(id);
+                return Ok(res.json::<Value>().await.unwrap_or(Value::Null));
             }
             let retry_after = res.headers().get("retry-after").and_then(|h| h.to_str().ok()).and_then(|s| s.trim().parse::<u64>().ok());
             let detail = detail_of(&res.text().await.unwrap_or_default());
@@ -415,15 +454,15 @@ impl HttpTeamsApi {
                     self.clear_token().await;
                     continue;
                 }
-                (401, _) => return Outcome::Err(TeamsSendError::Auth(format!("Teams 拒絕 Bot 的 token（401 {detail}）"))),
-                (403, _) => return Outcome::Err(TeamsSendError::Blocked(detail)),
-                (413, _) => return Outcome::Err(TeamsSendError::TooLarge),
+                (401, _) => return Err(TeamsSendError::Auth(format!("Teams 拒絕 Bot 的 token（401 {detail}）"))),
+                (403, _) => return Err(TeamsSendError::Blocked(detail)),
+                (413, _) => return Err(TeamsSendError::TooLarge),
                 (_, Some(w)) if retries < MAX_RETRIES => {
                     retries += 1;
                     log::warn!("Teams 回應 HTTP {status}，{} 毫秒後重試（第 {retries} 次）", w.as_millis());
                     self.sleeper.sleep(w).await;
                 }
-                _ => return Outcome::Err(TeamsSendError::Http { status, detail }),
+                _ => return Err(TeamsSendError::Http { status, detail }),
             }
         }
     }
@@ -633,6 +672,44 @@ impl TeamsApi for HttpTeamsApi {
 
     async fn test_credentials(&self) -> Result<(), TeamsSendError> {
         self.token(true).await.map(|_| ())
+    }
+
+    async fn post_card(&self, target: &CardTarget, card: &Value) -> Result<CardRef, TeamsSendError> {
+        let activity = serde_json::json!({"type": "message", "attachments": [card_attachment(card)]});
+        match target {
+            CardTarget::Channel { service_url, channel_id, tenant } => {
+                let base = service_url.trim().trim_end_matches('/');
+                let body = serde_json::json!({"isGroup": true, "channelData": {"channel": {"id": channel_id}, "tenant": {"id": tenant}}, "tenantId": tenant, "activity": activity});
+                let v = self.request_json(reqwest::Method::POST, &format!("{base}/v3/conversations"), &body).await?;
+                let conversation_id = v.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+                let message_id = v.get("activityId").and_then(Value::as_str).map(str::to_string)
+                    .or_else(|| conversation_id.split(";messageid=").nth(1).map(str::to_string)).unwrap_or_default();
+                if conversation_id.is_empty() || message_id.is_empty() {
+                    return Err(TeamsSendError::Http { status: 200, detail: "在頻道開貼文的回應缺少 id".into() });
+                }
+                Ok(CardRef { service_url: service_url.clone(), conversation_id, message_id })
+            }
+            CardTarget::Person { service_url, user_id, conv, tenant } => {
+                let base = service_url.trim().trim_end_matches('/');
+                let conversation_id = match conv.as_deref().filter(|c| !c.is_empty()) {
+                    Some(c) => c.to_string(),
+                    None => {
+                        let body = serde_json::json!({"bot": {"id": format!("28:{}", self.app_id)}, "members": [{"id": user_id}], "channelData": {"tenant": {"id": tenant}}, "tenantId": tenant});
+                        let v = self.request_json(reqwest::Method::POST, &format!("{base}/v3/conversations"), &body).await?;
+                        v.get("id").and_then(Value::as_str).filter(|c| !c.is_empty()).ok_or_else(|| TeamsSendError::Http { status: 200, detail: "開私訊對話的回應缺少 id".into() })?.to_string()
+                    }
+                };
+                let v = self.request_json(reqwest::Method::POST, &format!("{base}/v3/conversations/{}/activities", enc(&conversation_id)), &activity).await?;
+                let message_id = v.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+                Ok(CardRef { service_url: service_url.clone(), conversation_id, message_id })
+            }
+        }
+    }
+
+    async fn update_card(&self, at: &CardRef, card: &Value) -> Result<(), TeamsSendError> {
+        let url = format!("{}/v3/conversations/{}/activities/{}", at.service_url.trim().trim_end_matches('/'), enc(&at.conversation_id), enc(&at.message_id));
+        let activity = serde_json::json!({"type": "message", "id": at.message_id, "attachments": [card_attachment(card)]});
+        self.request_json(reqwest::Method::PUT, &url, &activity).await.map(|_| ())
     }
 
     async fn send_typing(&self, conv: &ConvRef) -> Result<(), TeamsSendError> {

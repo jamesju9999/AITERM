@@ -400,3 +400,72 @@ async fn the_thread_is_read_root_first_sorted_and_without_bots_deleted_or_later_
     assert_eq!(got.iter().map(|t| (t.author.as_str(), t.text.as_str(), t.root, t.at)).collect::<Vec<_>>(), vec![("李四", "標題\n主題 & 說明", true, 100), ("甲", "第一", false, 101), ("乙", "第二", false, 104)]);
     assert_eq!(got[0].address, "teams:aad-x", "與白名單同樣小寫");
 }
+
+// ───────── 核准卡片：主動送出與更新 ─────────
+
+fn card() -> serde_json::Value {
+    serde_json::json!({"type":"AdaptiveCard","version":"1.4","body":[{"type":"TextBlock","text":"待核准"}]})
+}
+
+#[tokio::test]
+async fn a_card_to_a_channel_opens_a_new_post_and_returns_where_it_is() {
+    use aiterm_intake_core::teams_api::{CardRef, CardTarget};
+    let f = fx().await;
+    mount_token(&f.s, 1).await;
+    Mock::given(method("POST"))
+        .and(path("/amer/v3/conversations"))
+        .and(body_partial_json(serde_json::json!({"isGroup": true, "channelData": {"channel": {"id": "19:rev@thread.tacv2"}, "tenant": {"id": "tid-1"}},
+            "activity": {"type": "message", "attachments": [{"contentType": "application/vnd.microsoft.card.adaptive", "content": card()}]}})))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": "19:rev@thread.tacv2;messageid=555", "activityId": "555"})))
+        .expect(1)
+        .mount(&f.s)
+        .await;
+    let t = CardTarget::Channel { service_url: format!("{}/amer/", f.s.uri()), channel_id: "19:rev@thread.tacv2".into(), tenant: "tid-1".into() };
+    let at = f.api.post_card(&t, &card()).await.unwrap();
+    assert_eq!(at, CardRef { service_url: format!("{}/amer/", f.s.uri()), conversation_id: "19:rev@thread.tacv2;messageid=555".into(), message_id: "555".into() });
+}
+
+#[tokio::test]
+async fn a_card_to_a_person_uses_their_chat_or_opens_one_with_their_user_id() {
+    use aiterm_intake_core::teams_api::CardTarget;
+    let f = fx().await;
+    mount_token(&f.s, 1).await;
+    Mock::given(method("POST"))
+        .and(path("/amer/v3/conversations"))
+        .and(body_partial_json(serde_json::json!({"bot": {"id": "28:app-1"}, "members": [{"id": "29:u-2"}], "tenantId": "tid-1"})))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": "a:new-chat"})))
+        .expect(1)
+        .mount(&f.s)
+        .await;
+    for chat in ["a:1xyz", "a:new-chat"] {
+        Mock::given(method("POST"))
+            .and(path(format!("/amer/v3/conversations/{}/activities", chat.replace(':', "%3A"))))
+            .and(body_partial_json(serde_json::json!({"attachments": [{"contentType": "application/vnd.microsoft.card.adaptive"}]})))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": format!("m-{chat}")})))
+            .expect(1)
+            .mount(&f.s)
+            .await;
+    }
+    let svc = format!("{}/amer", f.s.uri());
+    let known = f.api.post_card(&CardTarget::Person { service_url: svc.clone(), user_id: "29:u-1".into(), conv: Some("a:1xyz".into()), tenant: "tid-1".into() }, &card()).await.unwrap();
+    assert_eq!((known.conversation_id.as_str(), known.message_id.as_str()), ("a:1xyz", "m-a:1xyz"));
+    let opened = f.api.post_card(&CardTarget::Person { service_url: svc, user_id: "29:u-2".into(), conv: None, tenant: "tid-1".into() }, &card()).await.unwrap();
+    assert_eq!((opened.conversation_id.as_str(), opened.message_id.as_str()), ("a:new-chat", "m-a:new-chat"));
+}
+
+#[tokio::test]
+async fn updating_a_card_puts_the_new_card_on_the_same_message() {
+    use aiterm_intake_core::teams_api::CardRef;
+    let f = fx().await;
+    mount_token(&f.s, 1).await;
+    Mock::given(method("PUT"))
+        .and(path("/amer/v3/conversations/19%3Arev%40thread.tacv2%3Bmessageid%3D555/activities/555"))
+        .and(body_partial_json(serde_json::json!({"type": "message", "id": "555", "attachments": [{"content": card()}]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "555"})))
+        .expect(1)
+        .mount(&f.s)
+        .await;
+    let at = CardRef { service_url: format!("{}/amer", f.s.uri()), conversation_id: "19:rev@thread.tacv2;messageid=555".into(), message_id: "555".into() };
+    f.api.update_card(&at, &card()).await.unwrap();
+    let _ = (&f.sleeps, &f.now);
+}
