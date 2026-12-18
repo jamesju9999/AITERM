@@ -76,6 +76,18 @@ describe("TeamsApprovalSettings", () => {
     expect(latest().teams_approvers).toEqual([]);
   });
 
+  it("sets reminders, the daily summary and an escalation list", async () => {
+    const latest = show({ teams_approval: "channel" });
+    await screen.findByRole("option", { name: "資訊部 / 審核" });
+    expect(screen.getByLabelText(t.intake_approval_remind)).toHaveValue(60);
+    fireEvent.change(screen.getByLabelText(t.intake_approval_remind), { target: { value: "30" } });
+    fireEvent.change(screen.getByLabelText(t.intake_approval_digest), { target: { value: "09:00" } });
+    expect(screen.queryByLabelText(t.intake_approval_escalate_add)).toBeNull();
+    fireEvent.change(screen.getByLabelText(t.intake_approval_escalate), { target: { value: "120" } });
+    fireEvent.change(screen.getByLabelText(t.intake_approval_escalate_add), { target: { value: "boss" } });
+    expect(latest()).toMatchObject({ teams_approval_remind_mins: 30, teams_approval_digest: "09:00", teams_approval_escalate_mins: 120, teams_approval_escalate_to: [{ address: "teams:boss", name: "張經理", high_risk: false }] });
+  });
+
   it("shows the last delivery problem", async () => {
     vi.mocked(ipc.intakeTeamsDirectory).mockResolvedValue({ ...dir, delivery_error: "送出失敗：Bot 不在這個團隊" });
     show({ teams_approval: "channel" });

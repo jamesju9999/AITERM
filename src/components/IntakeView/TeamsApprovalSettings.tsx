@@ -41,6 +41,12 @@ export function TeamsApprovalSettings({ projectId, cfg, set }: { projectId: stri
     set("teams_approvers", next);
     setPick("");
   };
+  const escalate = cfg.teams_approval_escalate_to ?? [];
+  const addEscalate = (aad: string) => {
+    const p = dir?.people.find((x) => x.aad === aad);
+    if (!p || escalate.some((a) => a.address === `teams:${p.aad}`)) return;
+    set("teams_approval_escalate_to", [...escalate, { address: `teams:${p.aad}`, name: p.name || p.aad, high_risk: false }]);
+  };
   const remove = (address: string) => set("teams_approvers", approvers.filter((a) => a.address !== address));
   const candidates = (dir?.people ?? []).filter((p) => !approvers.some((a) => a.address === `teams:${p.aad}`));
   const channelKnown = !cfg.teams_approval_channel || dir?.channels.some((c) => c.channel_id === cfg.teams_approval_channel);
@@ -113,6 +119,43 @@ export function TeamsApprovalSettings({ projectId, cfg, set }: { projectId: stri
             </span>
             <p className="intake__meta intake__hint">{t.intake_approval_people_hint}</p>
           </div>
+          <label className="intake__field">
+            {t.intake_approval_remind}
+            <input type="number" min={0} max={1440} aria-label={t.intake_approval_remind} value={cfg.teams_approval_remind_mins ?? 60} onChange={(e) => set("teams_approval_remind_mins", Math.max(0, Number(e.target.value) || 0))} />
+          </label>
+          <label className="intake__field">
+            {t.intake_approval_digest}
+            <input type="time" aria-label={t.intake_approval_digest} value={cfg.teams_approval_digest ?? ""} onChange={(e) => set("teams_approval_digest", e.target.value)} />
+          </label>
+          <label className="intake__field">
+            {t.intake_approval_escalate}
+            <input type="number" min={0} max={10080} aria-label={t.intake_approval_escalate} value={cfg.teams_approval_escalate_mins ?? 0} onChange={(e) => set("teams_approval_escalate_mins", Math.max(0, Number(e.target.value) || 0))} />
+          </label>
+          {(cfg.teams_approval_escalate_mins ?? 0) > 0 && (
+            <div className="intake__field">
+              <span>{t.intake_approval_escalate_to}</span>
+              <ul className="intake__list">
+                {escalate.map((a) => (
+                  <li key={a.address}>
+                    {a.name}
+                    {!reachable(a.address) && <span className="intake__meta intake__warn"> {t.intake_approval_unreachable}</span>}
+                    <button type="button" aria-label={`${t.intake_approval_remove} ${a.name}`} onClick={() => set("teams_approval_escalate_to", escalate.filter((x) => x.address !== a.address))}>
+                      {t.intake_approval_remove}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+              <select aria-label={t.intake_approval_escalate_add} value="" onChange={(e) => addEscalate(e.target.value)}>
+                <option value="">{t.intake_approval_add_pick}</option>
+                {(dir?.people ?? []).filter((p) => !escalate.some((a) => a.address === `teams:${p.aad}`)).map((p) => (
+                  <option key={p.aad} value={p.aad}>
+                    {p.name || p.aad}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+          <p className="intake__meta intake__hint">{t.intake_approval_followup_hint}</p>
           {dir?.delivery_error && <p className="intake__meta intake__warn">{t.intake_approval_delivery_error}{dir.delivery_error}</p>}
         </>
       )}

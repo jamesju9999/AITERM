@@ -154,6 +154,13 @@ export interface IntakeConfig {
   /** 審核頻道的 Teams 頻道 id（從 intakeTeamsDirectory 的 channels 選）。 */
   teams_approval_channel?: string;
   teams_approvers?: IntakeTeamsApprover[];
+  /** 卡片等幾分鐘沒人處理就提醒（最多 3 次）；0＝不提醒。預設 60。 */
+  teams_approval_remind_mins?: number;
+  /** 等幾分鐘就私訊給升級名單；0＝不升級。 */
+  teams_approval_escalate_mins?: number;
+  teams_approval_escalate_to?: IntakeTeamsApprover[];
+  /** 每天幾點送待處理摘要（HH:MM）；空＝不送。 */
+  teams_approval_digest?: string;
   line_notice?: boolean;
   /** Teams 提示的文字；空白＝預設。 */
   notice_received?: string;
