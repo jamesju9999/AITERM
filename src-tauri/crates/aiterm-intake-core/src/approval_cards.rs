@@ -1,0 +1,248 @@
+//! 核准卡片的內容（Adaptive Card 1.4）。純函式：題目 → 卡片 JSON，不碰資料庫與網路。
+//! 按鈕用 `Action.Execute`，`data` 只帶請求 id 與版本（`{req, v}`），不帶任何題目內容。
+use crate::reply_files::ReplyFile;
+use crate::store::IntakeItem;
+use serde_json::{json, Value};
+
+/// 待核准卡片顯示的提問內文上限（字）。
+pub const BODY_MAX: usize = 600;
+/// 草稿卡片顯示的提問上限（字）。
+pub const QUESTION_MAX: usize = 300;
+/// 草稿顯示與「卡片內修改」的上限（字）；超過就請人到 AITerm 修改（Teams 卡片總大小約 28 KB）。
+pub const DRAFT_MAX: usize = 3000;
+/// 退回原因上限（字）。
+pub const REASON_MAX: usize = 500;
+
+pub const VERB_APPROVE: &str = "approve";
+pub const VERB_REJECT: &str = "reject";
+pub const VERB_SEND: &str = "send";
+pub const VERB_EDIT_SEND: &str = "edit_send";
+pub const VERB_REJECT_REPLY: &str = "reject_reply";
+/// 附件勾選框的 id 前綴：`file:<回覆附件 id>`。
+pub const FILE_INPUT: &str = "file:";
+
+fn cut(s: &str, max: usize) -> String {
+    let t = s.trim();
+    if t.chars().count() <= max {
+        t.to_string()
+    } else {
+        format!("{}……", t.chars().take(max).collect::<String>())
+    }
+}
+
+pub fn source_label(source: &str) -> &'static str {
+    match source {
+        "email" => "Email",
+        "line" => "LINE",
+        "telegram" => "Telegram",
+        "web" => "網頁表單",
+        "teams" => "Teams",
+        _ => "其他",
+    }
+}
+
+fn level_label(level: &str) -> &'static str {
+    if level == "internal" { "內部" } else { "外部" }
+}
+
+/// 在使用者自己的時區顯示（Teams 依各人的設定格式化）。
+fn when(ts: i64) -> String {
+    let iso = chrono::DateTime::from_timestamp(ts, 0).unwrap_or_default().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    format!("{{{{DATE({iso}, SHORT)}}}} {{{{TIME({iso})}}}}")
+}
+
+fn who(item: &IntakeItem) -> String {
+    match item.sender_name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        Some(n) => format!("{n}（{}）", item.sender),
+        None => item.sender.clone(),
+    }
+}
+
+fn text(t: impl Into<String>) -> Value {
+    json!({"type": "TextBlock", "text": t.into(), "wrap": true})
+}
+
+fn header(title: &str, project: &str, item: &IntakeItem) -> Vec<Value> {
+    vec![
+        json!({"type": "TextBlock", "text": format!("{title}｜{project}"), "weight": "Bolder", "size": "Medium", "wrap": true}),
+        json!({"type": "FactSet", "facts": [
+            {"title": "來源", "value": format!("{}・{}", source_label(&item.source), level_label(&item.sender_level))},
+            {"title": "提問者", "value": who(item)},
+            {"title": "時間", "value": when(item.created_at)},
+        ]}),
+    ]
+}
+
+fn data(req: &str, v: i64) -> Value {
+    json!({"req": req, "v": v})
+}
+
+fn execute(title: &str, verb: &str, req: &str, v: i64, style: Option<&str>) -> Value {
+    let mut a = json!({"type": "Action.Execute", "title": title, "verb": verb, "data": data(req, v), "associatedInputs": "auto"});
+    if let Some(s) = style {
+        a["style"] = json!(s);
+    }
+    a
+}
+
+/// 「退回 ▾」：展開必填原因與確認按鈕。
+fn reject_action(verb: &str, req: &str, v: i64) -> Value {
+    json!({"type": "Action.ShowCard", "title": "退回", "card": {"type": "AdaptiveCard", "body": [
+        {"type": "Input.Text", "id": "reason", "label": "退回原因（必填，會留在紀錄）", "isRequired": true, "errorMessage": "請填寫退回原因", "isMultiline": true, "maxLength": REASON_MAX}
+    ], "actions": [execute("確認退回", verb, req, v, Some("destructive"))]}})
+}
+
+fn card(body: Vec<Value>, actions: Vec<Value>) -> Value {
+    let mut c = json!({"type": "AdaptiveCard", "$schema": "http://adaptivecards.io/schemas/adaptive-card.json", "version": "1.4", "body": body, "msteams": {"width": "Full"}});
+    if !actions.is_empty() {
+        c["actions"] = json!(actions);
+    }
+    c
+}
+
+fn notice(body: &mut Vec<Value>, msg: Option<&str>) {
+    if let Some(m) = msg.filter(|m| !m.trim().is_empty()) {
+        body.push(json!({"type": "TextBlock", "text": format!("⚠️ {}", m.trim()), "color": "Attention", "wrap": true}));
+    }
+}
+
+/// 待核准：要不要交給 AI 處理。
+pub fn pending_card(project: &str, item: &IntakeItem, attachments: usize, req: &str, v: i64, error: Option<&str>) -> Value {
+    let mut body = header("📋 待核准", project, item);
+    if !item.subject.trim().is_empty() {
+        body.push(json!({"type": "TextBlock", "text": format!("主旨：{}", cut(&item.subject, 200)), "weight": "Bolder", "wrap": true}));
+    }
+    body.push(text(cut(&item.body, BODY_MAX)));
+    if attachments > 0 {
+        body.push(json!({"type": "TextBlock", "text": format!("附件：{attachments} 個（在 AITerm 查看）"), "isSubtle": true, "wrap": true}));
+    }
+    notice(&mut body, error);
+    card(body, vec![execute("核准處理", VERB_APPROVE, req, v, Some("positive")), reject_action(VERB_REJECT, req, v)])
+}
+
+/// 回覆草稿：寄出、修改後寄出、退回；附件可取消勾選。
+pub fn draft_card(project: &str, item: &IntakeItem, files: &[ReplyFile], req: &str, v: i64, error: Option<&str>) -> Value {
+    let mut body = header("✉️ 回覆待寄出", project, item);
+    body.push(json!({"type": "TextBlock", "text": "提問", "weight": "Bolder", "spacing": "Medium"}));
+    body.push(json!({"type": "TextBlock", "text": cut(&item.body, QUESTION_MAX), "isSubtle": true, "wrap": true}));
+    body.push(json!({"type": "TextBlock", "text": "AI 回覆草稿", "weight": "Bolder", "spacing": "Medium"}));
+    let draft = item.reply_draft.clone().unwrap_or_default();
+    let long = draft.trim().chars().count() > DRAFT_MAX;
+    body.push(json!({"type": "Container", "style": "emphasis", "items": [text(cut(&draft, DRAFT_MAX))]}));
+    let sendable: Vec<&ReplyFile> = files.iter().filter(|f| f.rejected.is_none() && f.sent_at.is_none()).collect();
+    if !sendable.is_empty() {
+        body.push(json!({"type": "TextBlock", "text": "附件（取消勾選就不附）", "weight": "Bolder", "spacing": "Medium"}));
+        for f in sendable {
+            body.push(json!({"type": "Input.Toggle", "id": format!("{FILE_INPUT}{}", f.id), "title": f.display_name, "value": "true", "valueOn": "true", "valueOff": "false"}));
+        }
+    }
+    if long {
+        body.push(json!({"type": "TextBlock", "text": "草稿太長，卡片只顯示前面一段；要修改請到 AITerm。", "isSubtle": true, "wrap": true}));
+    }
+    notice(&mut body, error);
+    let mut actions = vec![execute("寄出", VERB_SEND, req, v, Some("positive"))];
+    if !long {
+        actions.push(json!({"type": "Action.ShowCard", "title": "修改後寄出", "card": {"type": "AdaptiveCard", "body": [
+            {"type": "Input.Text", "id": "draft", "label": "回覆內容", "isMultiline": true, "isRequired": true, "errorMessage": "回覆內容不能是空的", "value": draft.trim(), "maxLength": DRAFT_MAX}
+        ], "actions": [execute("寄出修改後的內容", VERB_EDIT_SEND, req, v, Some("positive"))]}}));
+    }
+    actions.push(reject_action(VERB_REJECT_REPLY, req, v));
+    card(body, actions)
+}
+
+/// 已處理：沒有按鈕，只說明結果。`good`＝綠色，否則一般顏色。
+pub fn result_card(title: &str, project: &str, item: &IntakeItem, outcome: &str, good: bool) -> Value {
+    let mut body = header(title, project, item);
+    if !item.subject.trim().is_empty() {
+        body.push(text(format!("主旨：{}", cut(&item.subject, 200))));
+    }
+    body.push(json!({"type": "TextBlock", "text": outcome, "weight": "Bolder", "color": if good { "Good" } else { "Default" }, "wrap": true, "spacing": "Medium"}));
+    card(body, vec![])
+}
+
+/// 題目已經不在（被刪除）時的卡片。
+pub fn gone_card(project: &str, outcome: &str) -> Value {
+    card(vec![json!({"type": "TextBlock", "text": format!("📋 {project}"), "weight": "Bolder", "wrap": true}), text(outcome)], vec![])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(crate) fn item(status: &str) -> IntakeItem {
+        let v = json!({"id": "i1", "source": "email", "sender": "wang@example.com", "sender_level": "external", "subject": "VPN 連不上", "body": "錯誤代碼 809", "message_id": "m",
+            "status": status, "tab_id": null, "reply_draft": "請重開 VPN", "error": null, "created_at": 1_800_000_000, "updated_at": 1_800_000_000, "sender_name": "王小明", "project_id": "p1"});
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn file(id: &str, name: &str) -> ReplyFile {
+        ReplyFile { id: id.into(), item_id: "i1".into(), origin: "ai".into(), trusted: true, display_name: name.into(), path: String::new(), mime: "application/pdf".into(), size: 1, rejected: None, sent_at: None, web_url: None }
+    }
+
+    fn actions(c: &Value) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for a in c["actions"].as_array().cloned().unwrap_or_default() {
+            match a["type"].as_str().unwrap() {
+                "Action.Execute" => out.push((a["title"].as_str().unwrap().to_string(), a["verb"].as_str().unwrap().to_string())),
+                _ => {
+                    for inner in a["card"]["actions"].as_array().unwrap() {
+                        out.push((format!("{}/{}", a["title"].as_str().unwrap(), inner["title"].as_str().unwrap()), inner["verb"].as_str().unwrap().to_string()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_pending_card_shows_the_question_and_offers_approve_or_reject_with_a_required_reason() {
+        let c = pending_card("範例科技", &item("pending"), 2, "r1", 3, None);
+        let s = c.to_string();
+        assert!(s.contains("📋 待核准｜範例科技") && s.contains("Email・外部") && s.contains("王小明（wang@example.com）") && s.contains("主旨：VPN 連不上") && s.contains("附件：2 個"), "{s}");
+        assert_eq!(actions(&c), vec![("核准處理".to_string(), "approve".to_string()), ("退回/確認退回".to_string(), "reject".to_string())]);
+        assert_eq!(c["actions"][0]["data"], json!({"req": "r1", "v": 3}), "按鈕只帶請求與版本");
+        let reason = &c["actions"][1]["card"]["body"][0];
+        assert_eq!((reason["id"].as_str(), reason["isRequired"].as_bool()), (Some("reason"), Some(true)));
+    }
+
+    #[test]
+    fn a_long_question_is_cut() {
+        let mut it = item("pending");
+        it.body = "字".repeat(BODY_MAX + 50);
+        let s = pending_card("P", &it, 0, "r", 1, None).to_string();
+        assert!(s.contains(&format!("{}……", "字".repeat(BODY_MAX))) && !s.contains(&"字".repeat(BODY_MAX + 1)));
+        assert!(!s.contains("附件："), "沒有附件就不提");
+    }
+
+    #[test]
+    fn a_draft_card_offers_send_edit_and_reject_and_a_toggle_for_each_unsent_file() {
+        let mut sent = file("f3", "old.pdf");
+        sent.sent_at = Some(1);
+        let mut blocked = file("f4", "secret.pdf");
+        blocked.rejected = Some("不在參考資料夾".into());
+        let c = draft_card("範例科技", &item("draft"), &[file("f1", "vpn.pdf"), file("f2", "step1.png"), sent, blocked], "r1", 1, None);
+        assert_eq!(actions(&c).iter().map(|a| a.1.as_str()).collect::<Vec<_>>(), vec!["send", "edit_send", "reject_reply"]);
+        let toggles: Vec<&str> = c["body"].as_array().unwrap().iter().filter(|b| b["type"] == "Input.Toggle").map(|b| b["id"].as_str().unwrap()).collect();
+        assert_eq!(toggles, vec!["file:f1", "file:f2"], "已送出與被擋下的不列");
+        let edit = &c["actions"][1]["card"]["body"][0];
+        assert_eq!((edit["id"].as_str(), edit["value"].as_str()), (Some("draft"), Some("請重開 VPN")), "修改框預填草稿");
+    }
+
+    #[test]
+    fn a_very_long_draft_cannot_be_edited_in_the_card() {
+        let mut it = item("draft");
+        it.reply_draft = Some("答".repeat(DRAFT_MAX + 1));
+        let c = draft_card("P", &it, &[], "r", 1, Some("寄出失敗：Bot 被封鎖"));
+        assert_eq!(actions(&c).iter().map(|a| a.1.as_str()).collect::<Vec<_>>(), vec!["send", "reject_reply"]);
+        let s = c.to_string();
+        assert!(s.contains("請到 AITerm") && s.contains("⚠️ 寄出失敗：Bot 被封鎖"));
+    }
+
+    #[test]
+    fn a_result_card_has_no_buttons() {
+        let c = result_card("📋 已處理", "P", &item("queued"), "✅ 張經理 已核准處理", true);
+        assert!(c.get("actions").is_none());
+        assert!(c.to_string().contains("✅ 張經理 已核准處理"));
+        assert!(gone_card("P", "題目已刪除").get("actions").is_none());
+    }
+}
