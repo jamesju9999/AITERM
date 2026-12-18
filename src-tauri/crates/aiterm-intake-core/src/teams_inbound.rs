@@ -148,6 +148,11 @@ pub async fn handle_inbound_multi(
         return Err(reject(Rejection::TenantNotAllowed(tenant.to_string())));
     }
 
+    // 驗證通過才記（核准卡片要知道送到哪個頻道、私訊誰）；記不到不影響收訊。
+    let bot_key = if bot.bot.trim().is_empty() { DEFAULT_BOT } else { bot.bot.trim() };
+    if let Err(e) = crate::teams_directory::record(pool, bot_key, &v, now).await {
+        log::warn!("Teams 頻道／人員紀錄失敗：{e}");
+    }
     if let Some(id) = v.get("id").and_then(Value::as_str).map(str::trim).filter(|i| !i.is_empty()) {
         // activity id 只在對話內唯一（頻道裡是毫秒時間戳），去重鍵帶上對話 id；非 default 的 Bot 再加 Bot id 前綴。
         let conv = v.pointer("/conversation/id").and_then(Value::as_str).unwrap_or_default().trim();
