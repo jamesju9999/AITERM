@@ -51,6 +51,14 @@ async fn status(State(st): St) -> Response {
     Json(s).into_response()
 }
 
+/// 核准卡片設定要的清單：這個專案的 Bot 見過的頻道與人、最近一次送卡的問題。
+async fn directory(State(st): St, Path(pid): Path<String>) -> Response {
+    match aiterm_intake_core::approvals::directory_view(&st.pools.intake, &pid).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => internal(e),
+    }
+}
+
 async fn bots(State(st): St) -> Response {
     let g = config::load_global(&st.pools.intake).await;
     let configs = crate::routes_line::project_configs(&st).await;
@@ -251,6 +259,7 @@ pub fn routes() -> Router<Arc<AppState>> {
     let body_limit = || axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024);
     Router::new()
         .route("/v1/teams/status", get(status))
+        .route("/v1/projects/{pid}/teams-directory", get(directory))
         .route("/v1/teams/credentials", axum::routing::put(set_credentials).delete(clear_credentials))
         .route("/v1/teams/test", post(test))
         .route("/v1/teams/unknown", get(unknown))

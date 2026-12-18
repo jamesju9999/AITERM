@@ -39,6 +39,9 @@ impl TestServer {
         if let Some(h) = running.state.channels.notices.lock().take() {
             h.abort();
         }
+        if let Some(h) = running.state.channels.approvals.lock().take() {
+            h.abort();
+        }
         Self { running, dir }
     }
     pub fn addr(&self) -> String {

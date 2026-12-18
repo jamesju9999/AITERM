@@ -819,3 +819,82 @@ async fn the_processing_notice_is_one_message_that_is_edited_until_the_answer_is
         }
     }
 }
+
+// ───────── 核准卡片 ─────────
+
+/// 簽章過的卡片按鈕；回傳 invoke 的回應本體。
+async fn press(f: &Fx, req: &str, version: i64, verb: &str, extra: serde_json::Value) -> serde_json::Value {
+    let svc = f.ms.uri();
+    let mut data = json!({"req": req, "v": version});
+    for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+        data[k] = v;
+    }
+    let body = json!({"type": "invoke", "name": "adaptiveCard/action", "id": format!("inv-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()), "serviceUrl": svc, "channelId": "msteams",
+        "from": {"id": "29:x", "name": "王小明", "aadObjectId": AAD}, "conversation": {"conversationType": "personal", "id": "a:1xyz", "tenantId": TENANT},
+        "recipient": {"id": format!("28:{APP}")}, "channelData": {"tenant": {"id": TENANT}}, "replyToId": "card-1",
+        "value": {"action": {"type": "Action.Execute", "verb": verb, "data": data}}});
+    let r = reqwest::Client::new().post(format!("http://127.0.0.1:{}/teams/messages", f.port)).header("authorization", bearer(KEY_A, &svc)).json(&body).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    r.json().await.unwrap()
+}
+
+async fn request_row(f: &Fx) -> (String, i64, String) {
+    sqlx::query_as("SELECT id, version, status FROM approval_requests").fetch_one(&f.srv.state().pools.intake).await.unwrap()
+}
+
+#[tokio::test]
+async fn an_approver_approves_an_external_question_from_a_teams_card() {
+    let f = teams_server("external").await;
+    mock_token(&f.ms).await;
+    Mock::given(method("POST")).and(path("/v3/conversations/a%3A1xyz/activities"))
+        .and(body_partial_json(json!({"attachments": [{"contentType": "application/vnd.microsoft.card.adaptive"}]})))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": "card-1"}))).expect(1).mount(&f.ms).await;
+    Mock::given(method("PUT")).and(path("/v3/conversations/a%3A1xyz/activities/card-1")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "card-1"}))).mount(&f.ms).await;
+    let mut cfg: Config = serde_json::from_value(f.admin.request(Method::GET, &format!("/v1/projects/{}/config", f.pid), None).await.unwrap()["config"].clone()).unwrap();
+    cfg.teams_approval = aiterm_intake_core::config::TeamsApproval::Personal;
+    cfg.teams_approvers = vec![aiterm_intake_core::config::TeamsApprover { address: format!("teams:{AAD}"), name: "王小明".into(), high_risk: false }];
+    f.admin.request(Method::PUT, &format!("/v1/projects/{}/config", f.pid), Some(json!({"config": cfg, "telegram_default": false}))).await.unwrap();
+
+    // 外部提問進來（同一個人跟 Bot 私訊過，所以收得到私訊卡片）。
+    let svc = f.ms.uri();
+    assert_eq!(post_teams(f.port, Some(&bearer(KEY_A, &svc)), &activity("m1", AAD, &svc)).await, 200);
+    let it = wait_items(&f.admin, &f.pid, 1).await.remove(0);
+    assert_eq!(it.status, "pending");
+    let dir: serde_json::Value = f.admin.get(&format!("/v1/projects/{}/teams-directory", f.pid)).await.unwrap();
+    assert_eq!(dir["people"][0]["aad"], AAD, "{dir}");
+    assert_eq!(dir["people"][0]["personal_conv"], "a:1xyz");
+
+    aiterm_intake_server::approvals::tick_once(f.srv.state()).await;
+    let (req, v, status) = request_row(&f).await;
+    assert_eq!(status, "open");
+
+    let resp = press(&f, &req, v, "approve", json!({})).await;
+    assert_eq!(resp["type"], "application/vnd.microsoft.card.adaptive", "{resp}");
+    assert!(resp["value"].to_string().contains("核准處理"));
+    let got: IntakeItem = f.admin.get(&format!("/v1/items/{}", it.id)).await.unwrap();
+    assert_eq!(got.status, "queued");
+    let audit: Vec<(String, String)> = sqlx::query_as("SELECT member, action FROM audit WHERE action = 'item.approve'").fetch_all(&f.srv.state().pools.server).await.unwrap();
+    assert_eq!(audit, vec![("Teams:王小明".to_string(), "item.approve".to_string())]);
+    // 舊版本的按鈕不再生效。
+    let again = press(&f, &req, v, "approve", json!({})).await;
+    assert_eq!(again["type"], "application/vnd.microsoft.card.adaptive");
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM audit WHERE action = 'item.approve'").fetch_one(&f.srv.state().pools.server).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn a_card_button_from_someone_not_on_the_list_is_refused() {
+    let f = teams_server("external").await;
+    let svc = f.ms.uri();
+    assert_eq!(post_teams(f.port, Some(&bearer(KEY_A, &svc)), &activity("m1", AAD, &svc)).await, 200);
+    let it = wait_items(&f.admin, &f.pid, 1).await.remove(0);
+    let mut cfg: Config = serde_json::from_value(f.admin.request(Method::GET, &format!("/v1/projects/{}/config", f.pid), None).await.unwrap()["config"].clone()).unwrap();
+    cfg.teams_approval = aiterm_intake_core::config::TeamsApproval::Personal;
+    cfg.teams_approvers = vec![aiterm_intake_core::config::TeamsApprover { address: "teams:someone-else".into(), name: "張".into(), high_risk: false }];
+    f.admin.request(Method::PUT, &format!("/v1/projects/{}/config", f.pid), Some(json!({"config": cfg, "telegram_default": false}))).await.unwrap();
+    aiterm_intake_server::approvals::tick_once(f.srv.state()).await;
+    let (req, v, _) = request_row(&f).await;
+    let resp = press(&f, &req, v, "approve", json!({})).await;
+    assert_eq!(resp["type"], "application/vnd.microsoft.activity.message");
+    let got: IntakeItem = f.admin.get(&format!("/v1/items/{}", it.id)).await.unwrap();
+    assert_eq!(got.status, "pending");
+}

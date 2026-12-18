@@ -3,6 +3,7 @@ pub mod ai;
 pub mod audit;
 pub mod channels;
 pub mod notices;
+pub mod approvals;
 pub mod cli;
 pub mod db;
 pub mod deny;

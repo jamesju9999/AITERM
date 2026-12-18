@@ -39,6 +39,7 @@ pub async fn start(bind: SocketAddr, state: Arc<AppState>, identity: Identity) -
     crate::channels::start_email(&state);
     crate::channels::start_telegram(&state);
     crate::notices::start(&state);
+    crate::approvals::start(&state);
     // 行程重啟後，上一個行程領的卡片／題目已經沒人在做：立刻放回，不必等租約逾期。
     // 驗收被強制結束時留下的伺服器（佔著驗收用的埠）也收掉。
     crate::verifier::cleanup_stale(&state).await;

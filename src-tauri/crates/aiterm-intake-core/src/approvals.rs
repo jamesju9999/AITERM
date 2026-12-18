@@ -352,6 +352,20 @@ async fn reopen(pool: &SqlitePool, id: &str, err: &str) -> Result<(), sqlx::Erro
     Ok(())
 }
 
+/// 設定頁要的資料：這個專案的 Bot 見過的頻道與人，以及最近一次送卡的問題。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DirectoryView {
+    pub channels: Vec<teams_directory::SeenChannel>,
+    pub people: Vec<teams_directory::Person>,
+    pub delivery_error: Option<String>,
+}
+
+pub async fn directory_view(pool: &SqlitePool, project_id: &str) -> Result<DirectoryView, sqlx::Error> {
+    let cfg = config::load(pool, project_id).await;
+    let bot = crate::teams_bots::bot_of(&cfg).to_string();
+    Ok(DirectoryView { channels: teams_directory::channels(pool, &bot).await?, people: teams_directory::people(pool, &bot).await?, delivery_error: delivery_error(pool, project_id).await })
+}
+
 // ───────── 按鈕 ─────────
 
 /// invoke 回應：換成新卡片。
