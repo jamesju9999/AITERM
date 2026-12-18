@@ -807,6 +807,13 @@ pub async fn intake_teams_test(app: AppHandle, bot: Option<String>, rs: State<'_
 }
 
 /// 最近傳訊、但還沒加入白名單的 Teams 使用者（每筆帶 `bot`；加入白名單走既有的白名單命令，位址 `teams:<id>`）。
+/// 核准卡片設定要的清單：這個專案的 Bot 見過的頻道與人、最近一次送卡的問題。連 server 時讀 server 的。
+#[tauri::command]
+pub async fn intake_teams_directory(db: State<'_, IntakeDb>, project_id: String, rs: State<'_, Arc<RemoteState>>) -> Result<aiterm_intake_core::approvals::DirectoryView, String> {
+    remote_or!(rs, api => api.teams_directory(&project_id));
+    aiterm_intake_core::approvals::directory_view(&db.pool, &project_id).await.map_err(e)
+}
+
 #[tauri::command]
 pub async fn intake_teams_unknown(db: State<'_, IntakeDb>, rs: State<'_, Arc<RemoteState>>) -> Result<Vec<aiterm_intake_core::teams_store::TeamsUnknown>, String> {
     remote_or!(rs, api => api.teams_unknown());

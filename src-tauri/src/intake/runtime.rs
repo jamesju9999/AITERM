@@ -71,6 +71,7 @@ pub fn install<R: Runtime>(app: &AppHandle<R>, activity: &Arc<ClaudeActivity>) {
     super::teams_sync::install(app);
     // 處理中提示（Teams 訊息、LINE 載入動畫）。
     super::notices::start(app);
+    super::approvals::start(app);
     // 先還原上次連到 server 的狀態，再決定本機的收訊要不要開（連到 server 時本機不收）。
     let h = app.clone();
     tauri::async_runtime::spawn(async move {

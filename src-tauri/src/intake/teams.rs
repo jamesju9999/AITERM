@@ -52,7 +52,7 @@ pub fn state<R: Runtime>(app: &AppHandle<R>, pool: &sqlx::SqlitePool, server: &L
         keys: server.teams_keys.lock().clone(),
         stats: server.teams_stats.clone(),
         clock: aiterm_intake_core::teams_auth::system_clock(),
-        approvals: None,
+        approvals: Some(super::approvals::wiring(app)),
         candidates: Box::new(move || {
             let app = a_cands.clone();
             Box::pin(async move {
@@ -73,7 +73,7 @@ pub fn state<R: Runtime>(app: &AppHandle<R>, pool: &sqlx::SqlitePool, server: &L
 }
 
 /// 某個 Bot 的 API（Bot 不存在或沒設憑證 → 永遠回「尚未設定」的實作）。
-async fn api_for_bot_id<R: Runtime>(app: &AppHandle<R>, pool: &sqlx::SqlitePool, bot: &str) -> Arc<dyn aiterm_intake_core::teams_api::TeamsApi> {
+pub(super) async fn api_for_bot_id<R: Runtime>(app: &AppHandle<R>, pool: &sqlx::SqlitePool, bot: &str) -> Arc<dyn aiterm_intake_core::teams_api::TeamsApi> {
     let bot = if bot.is_empty() { aiterm_intake_core::teams_bots::DEFAULT_BOT } else { bot };
     let Some(b) = aiterm_intake_core::teams_bots::get(pool, bot).await else { return Arc::new(aiterm_intake_core::teams_api::NoCredentialsApi) };
     let secret = keyring(app).ok().and_then(|k| aiterm_intake_core::teams_bots::secret_of(&k, &b.id));

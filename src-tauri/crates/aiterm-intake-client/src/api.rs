@@ -156,6 +156,11 @@ impl Api {
         self.typed(reqwest::Method::POST, "/v1/teams/test", None).await
     }
 
+    /// 核准卡片設定要的清單（這個專案的 Bot 見過的頻道與人）。
+    pub async fn teams_directory(&self, project_id: &str) -> Result<aiterm_intake_core::approvals::DirectoryView, ClientError> {
+        self.get(&format!("/v1/projects/{project_id}/teams-directory")).await.map_err(too_old)
+    }
+
     pub async fn teams_unknown(&self) -> Result<Vec<aiterm_intake_core::teams_store::TeamsUnknown>, ClientError> {
         self.get("/v1/teams/unknown").await.map_err(too_old)
     }

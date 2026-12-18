@@ -663,6 +663,7 @@ pub fn run() {
             intake::commands::intake_teams_clear_credentials,
             intake::commands::intake_teams_test,
             intake::commands::intake_teams_unknown,
+            intake::commands::intake_teams_directory,
             intake::commands::intake_teams_forget_unknown,
             intake::commands::intake_held_clear,
             intake::commands::intake_held_counts,
