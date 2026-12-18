@@ -925,3 +925,30 @@ async fn an_agent_question_is_answered_from_a_teams_card() {
     let q = bq::get(pool, id).await.unwrap().unwrap();
     assert_eq!((q.status.as_str(), q.answer.as_deref(), q.answered_by.as_deref(), q.answered_via.as_deref()), ("answered", Some("A 方案"), Some("Teams:王小明"), Some("teams")));
 }
+
+#[tokio::test]
+async fn a_database_write_is_approved_from_a_teams_card_by_a_high_risk_approver() {
+    use aiterm_intake_core::board_store as bs;
+    let f = teams_server("internal").await;
+    mock_token(&f.ms).await;
+    Mock::given(method("POST")).and(path("/v3/conversations/a%3A1xyz/activities")).respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": "card-1"}))).mount(&f.ms).await;
+    Mock::given(method("PUT")).and(path("/v3/conversations/a%3A1xyz/activities/card-1")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "card-1"}))).mount(&f.ms).await;
+    let mut cfg: Config = serde_json::from_value(f.admin.request(Method::GET, &format!("/v1/projects/{}/config", f.pid), None).await.unwrap()["config"].clone()).unwrap();
+    cfg.teams_approval = aiterm_intake_core::config::TeamsApproval::Personal;
+    cfg.teams_approvers = vec![aiterm_intake_core::config::TeamsApprover { address: format!("teams:{AAD}"), name: "王小明".into(), high_risk: true }];
+    f.admin.request(Method::PUT, &format!("/v1/projects/{}/config", f.pid), Some(json!({"config": cfg, "telegram_default": false}))).await.unwrap();
+    let svc = f.ms.uri();
+    assert_eq!(post_teams(f.port, Some(&bearer(KEY_A, &svc)), &activity("m1", AAD, &svc)).await, 200);
+    wait_items(&f.admin, &f.pid, 1).await;
+    let pool = &f.srv.state().pools.intake;
+    sqlx::query("UPDATE intake_items SET status = 'done'").execute(pool).await.unwrap();
+    let id = bs::start_db_query(pool, &bs::NewDbQuery { project_id: &f.pid, card_id: "c1", agent_id: None, connection_id: "erp", connection_name: "ERP", sql: "UPDATE orders SET x = 1", decision: "pending" }).await.unwrap();
+    aiterm_intake_server::approvals::tick_once(f.srv.state()).await;
+    let (req, v): (String, i64) = sqlx::query_as("SELECT id, version FROM approval_requests WHERE kind = 'db_write'").fetch_one(pool).await.unwrap();
+    let resp = press(&f, &req, v, "gate_approve", json!({})).await;
+    assert!(resp["value"].to_string().contains("✅ 王小明 於"), "{resp}");
+    let (decision, by): (String, Option<String>) = sqlx::query_as("SELECT decision, decided_by FROM board_db_queries WHERE id = ?").bind(id).fetch_one(pool).await.unwrap();
+    assert_eq!((decision.as_str(), by.as_deref()), ("approved", Some("Teams:王小明")));
+    let audit: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit WHERE action = 'db.query.approve'").fetch_one(&f.srv.state().pools.server).await.unwrap();
+    assert_eq!(audit, 1);
+}

@@ -212,3 +212,15 @@ pub trait ApprovalHost: Send + Sync {
   - 桌面：各看板專案的 `tasks.db`；回答走 `commands::questions::deliver_answer`（和 App 收件匣、Telegram 相同：送回提問的 Agent 分頁或掛著等的請求）。這段只有正式 App 才有，於 `setup` 掛上；Agent 沒在等時，卡片顯示錯誤並保留按鈕。
 - 在 AITerm 或 Telegram 回答後，卡片改成「已在 AITerm 回答：…」；問題被取消（卡片結束）則顯示已取消。
 - 提醒、升級、每日摘要同樣適用（摘要列為「Agent 提問」）。
+
+---
+
+# 第四階段：高風險動作與兩人核准
+
+- 核准人多一個「可核准高風險」勾選；專案多一個 `teams_approval_two_person`（預設關）。
+- 高風險關卡（宿主以 `Apis::open_gates`／`gate` 提供，`ApprovalHost::decide_gate` 執行）：
+  - server：題目的程式修改待合併（`merge_state = pending`，退回＝丟棄分支，與管理畫面共用 `routes_data::decide_merge`）、看板合併卡（全部模組通過後；只能核准，退回請在 AITerm）、資料庫寫入（`board_db_queries.decision = pending`；Agent 那邊原本就在輪詢這個欄位）。
+  - 桌面：資料庫寫入核准本來就是一個選項為「核准執行／拒絕」的 Agent 問題，沿用第三階段的卡片，標成高風險。
+- 只有勾了「可核准高風險」的人能按高風險卡片。開了兩人核准時，第一位按「核准」只記一票、卡片顯示「已核准：張經理；還需要 1 位」；第二位不同的人按了才執行（舊卡片也算數，因為內容不會變）。同一人按兩次不算兩票；任一位退回就退回。
+- 稽核記錄的身分是所有核准人（例如 `Teams:張經理+林技術長`）。
+- **不在範圍：危險指令。** 目前兩邊都沒有「掛著等人核准」的危險指令關卡（桌面是在畫面上即時確認、執行模式決定），所以沒有東西可以搬到 Teams；之後若要做，需要先把確認改成可以等待的關卡。

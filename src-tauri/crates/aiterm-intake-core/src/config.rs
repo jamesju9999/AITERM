@@ -311,6 +311,8 @@ pub struct Config {
     pub teams_approval_escalate_to: Vec<TeamsApprover>,
     /// 每天幾點送「還在等的卡片」摘要（`HH:MM`，宿主電腦的時區）；空＝不送。
     pub teams_approval_digest: String,
+    /// 高風險動作（合併、資料庫寫入）要兩位不同的高風險核准人都按了才生效。
+    pub teams_approval_two_person: bool,
     pub line_notice: bool,
     /// Teams 提示的文字（收到／AI 處理中／等人員確認）；空白＝預設。
     pub notice_received: String,
@@ -404,6 +406,7 @@ impl Default for Config {
             teams_approval_escalate_mins: 0,
             teams_approval_escalate_to: Vec::new(),
             teams_approval_digest: String::new(),
+            teams_approval_two_person: false,
             line_notice: true,
             notice_received: String::new(),
             notice_working: String::new(),

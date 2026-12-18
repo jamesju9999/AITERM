@@ -767,37 +767,62 @@ pub struct MergeBody {
 
 /// 管理員核准或駁回 server 自動處理的改動：核准＝合併進專案目前的分支（衝突就還原並回報），駁回＝丟掉分支。
 async fn merge_item(State(st): St, Admin(me): Admin, Path(id): Path<String>, Json(b): Json<MergeBody>) -> Response {
-    let Some(item) = item_of(&st, &id).await else { return not_found() };
-    let (Some(branch), Some("pending")) = (item.branch.clone(), item.merge_state.as_deref()) else { return conflict("這題沒有等待核准的改動") };
+    if item_of(&st, &id).await.is_none() {
+        return not_found();
+    }
+    match decide_merge(&st, &id, b.approve, &me.name).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(MergeError::Bad(m)) => bad(&m),
+        Err(MergeError::Conflict(m)) => conflict(&m),
+    }
+}
+
+pub(crate) enum MergeError {
+    Bad(String),
+    Conflict(String),
+}
+
+impl MergeError {
+    pub(crate) fn text(self) -> String {
+        match self {
+            MergeError::Bad(m) | MergeError::Conflict(m) => m,
+        }
+    }
+}
+
+/// 核准（合併）或退回（丟棄）一題待合併的改動。管理畫面與 Teams 卡片共用。
+pub(crate) async fn decide_merge(st: &Arc<AppState>, id: &str, approve: bool, who: &str) -> Result<(), MergeError> {
+    let Some(item) = item_of(st, id).await else { return Err(MergeError::Conflict("找不到這題".into())) };
+    let (Some(branch), Some("pending")) = (item.branch.clone(), item.merge_state.as_deref()) else { return Err(MergeError::Conflict("這題沒有等待核准的改動".into())) };
     let work_dir: String = sqlx::query_scalar("SELECT work_dir FROM projects WHERE id = ?").bind(&item.project_id).fetch_optional(&st.pools.server).await.ok().flatten().unwrap_or_default();
     let work_dir = std::path::PathBuf::from(work_dir.trim());
     if !work_dir.is_dir() {
-        return bad("專案的工作資料夾不存在");
+        return Err(MergeError::Bad("專案的工作資料夾不存在".into()));
     }
-    if b.approve {
-        if !matches!(store::begin_merge_step(&st.pools.intake, &id, "merging").await, Ok(true)) {
-            return conflict("這題已經有人在處理合併");
+    if approve {
+        if !matches!(store::begin_merge_step(&st.pools.intake, id, "merging").await, Ok(true)) {
+            return Err(MergeError::Conflict("這題已經有人在處理合併".into()));
         }
-        match crate::runner::merge(&st, &work_dir, &id, &branch, &item.subject).await {
+        match crate::runner::merge(st, &work_dir, id, &branch, &item.subject).await {
             Ok(()) => {
-                store::finish_merge(&st.pools.intake, &id, true, None).await.ok();
-                crate::audit::record(&st.pools.server, &me.name, "item.merge", &id).await;
+                store::finish_merge(&st.pools.intake, id, true, None).await.ok();
+                crate::audit::record(&st.pools.server, who, "item.merge", id).await;
             }
             Err(e) => {
-                store::finish_merge(&st.pools.intake, &id, false, Some(&e)).await.ok();
+                store::finish_merge(&st.pools.intake, id, false, Some(&e)).await.ok();
                 st.events.changed();
-                return conflict(&e);
+                return Err(MergeError::Conflict(e));
             }
         }
     } else {
-        if !matches!(store::begin_merge_step(&st.pools.intake, &id, "rejected").await, Ok(true)) {
-            return conflict("這題已經有人在處理合併");
+        if !matches!(store::begin_merge_step(&st.pools.intake, id, "rejected").await, Ok(true)) {
+            return Err(MergeError::Conflict("這題已經有人在處理合併".into()));
         }
-        crate::runner::discard(&st, &work_dir, &id, &branch).await;
-        crate::audit::record(&st.pools.server, &me.name, "item.merge_reject", &id).await;
+        crate::runner::discard(st, &work_dir, id, &branch).await;
+        crate::audit::record(&st.pools.server, who, "item.merge_reject", id).await;
     }
     st.events.changed();
-    StatusCode::NO_CONTENT.into_response()
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

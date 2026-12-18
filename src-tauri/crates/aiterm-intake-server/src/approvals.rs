@@ -1,6 +1,7 @@
 //! Teams 核准卡片的 server 接線：卡片按鈕的效果與管理畫面上按同一個按鈕相同（稽核、推播變動、派送）。
 use crate::state::AppState;
-use aiterm_intake_core::approvals::{self, AgentQuestion, Approver};
+use aiterm_intake_core::approvals::{self, AgentQuestion, Approver, Gate, KIND_CARD_MERGE, KIND_DB_WRITE, KIND_ITEM_MERGE};
+use aiterm_intake_core::board_store as bs;
 use aiterm_intake_core::board_questions as bq;
 use aiterm_intake_core::host::Notifier;
 use aiterm_intake_core::{store, teams_api, teams_bots, teams_server};
@@ -53,6 +54,29 @@ impl approvals::ApprovalHost for Host {
         self.done(by, "item.revise", id).await;
         Ok(())
     }
+    async fn decide_gate(&self, kind: &str, key: &str, by: &Approver, all: &[String], approve: bool, reason: &str) -> Result<(), String> {
+        let who = format!("Teams:{}", all.join("+"));
+        match kind {
+            KIND_ITEM_MERGE => crate::routes_data::decide_merge(&self.0, key, approve, &who).await.map_err(|e| e.text()),
+            KIND_CARD_MERGE if approve => {
+                let card = bs::get_card(&self.0.pools.intake, key).await.map_err(|e| e.to_string())?.ok_or("找不到這張合併卡")?;
+                crate::orchestrator::merge_approved(&self.0, &card).await?;
+                self.done(&Approver { name: all.join("+"), ..by.clone() }, "board.merge", key).await;
+                Ok(())
+            }
+            KIND_DB_WRITE => {
+                let id: i64 = key.parse().map_err(|_| "查詢編號不對".to_string())?;
+                if !bs::decide_db_query(&self.0.pools.intake, id, approve, &who).await.map_err(|e| e.to_string())? {
+                    return Err("這句寫入已經有人決定了".into());
+                }
+                let action = if approve { "db.query.approve" } else { "db.query.deny" };
+                crate::audit::record(&self.0.pools.server, &who, action, &format!("{id} {reason}")).await;
+                self.0.events.changed();
+                Ok(())
+            }
+            _ => Err("這張卡片不支援這個動作".into()),
+        }
+    }
     async fn answer_question(&self, key: &str, by: &Approver, text: &str) -> Result<(), String> {
         let id: i64 = key.parse().map_err(|_| "問題編號不對".to_string())?;
         let q = bq::get(&self.0.pools.intake, id).await.map_err(|e| e.to_string())?.ok_or("找不到這個問題")?;
@@ -96,6 +120,67 @@ impl approvals::Apis for Apis {
         let q = bq::get(&self.0.pools.intake, key.parse().ok()?).await.ok()??;
         Some(self.view(q).await)
     }
+    async fn open_gates(&self) -> Vec<Gate> {
+        let pool = &self.0.pools.intake;
+        let mut out = Vec::new();
+        let items: Vec<store::IntakeItem> = sqlx::query_as("SELECT * FROM intake_items WHERE merge_state = 'pending' AND branch IS NOT NULL").fetch_all(pool).await.unwrap_or_default();
+        out.extend(items.into_iter().map(item_gate));
+        for p in crate::routes_data::project_list(&self.0).await {
+            let cards = bs::project_cards(pool, &p.id).await.unwrap_or_default();
+            let agents = bs::list_agents(pool, &p.id).await.unwrap_or_default();
+            let ready = aiterm_intake_core::orchestration::merge_status(&cards, &agents) != aiterm_intake_core::orchestration::MergeStatus::NotReady;
+            out.extend(cards.into_iter().filter(|c| ready && c.card_kind == "merge" && c.status != bs::DONE).map(card_gate));
+        }
+        let qs: Vec<bs::BoardDbQuery> = sqlx::query_as("SELECT * FROM board_db_queries WHERE decision = 'pending'").fetch_all(pool).await.unwrap_or_default();
+        out.extend(qs.into_iter().map(db_gate));
+        out
+    }
+    async fn gate(&self, kind: &str, key: &str) -> Option<Gate> {
+        let pool = &self.0.pools.intake;
+        match kind {
+            KIND_ITEM_MERGE => store::get_item(pool, key).await.ok()?.map(item_gate),
+            KIND_CARD_MERGE => bs::get_card(pool, key).await.ok()?.map(card_gate),
+            KIND_DB_WRITE => sqlx::query_as::<_, bs::BoardDbQuery>("SELECT * FROM board_db_queries WHERE id = ?").bind(key.parse::<i64>().ok()?).fetch_optional(pool).await.ok()?.map(db_gate),
+            _ => None,
+        }
+    }
+}
+
+fn item_gate(i: store::IntakeItem) -> Gate {
+    let open = i.merge_state.as_deref() == Some("pending");
+    let closed_note = match i.merge_state.as_deref() {
+        Some("merged") => Some("已在 AITerm 核准並合併".into()),
+        Some("rejected") => Some("已在 AITerm 退回，改動已丟棄".into()),
+        Some("merging") => Some("合併中".into()),
+        _ => None,
+    };
+    let verified = match i.verified { Some(true) => "通過", Some(false) => "沒有通過", None => "沒有驗證" };
+    Gate {
+        kind: KIND_ITEM_MERGE.into(), key: i.id.clone(), project_id: i.project_id.clone(), title: format!("程式修改待合併：{}", i.subject),
+        facts: vec![("分支".into(), i.branch.clone().unwrap_or_default()), ("驗證".into(), verified.into())],
+        detail: i.verification.clone().or(i.reply_draft.clone()).unwrap_or_default(), can_reject: true, open, closed_note, created_at: i.updated_at,
+    }
+}
+
+fn card_gate(c: bs::BoardCard) -> Gate {
+    let open = c.card_kind == "merge" && c.status != bs::DONE;
+    Gate {
+        kind: KIND_CARD_MERGE.into(), key: c.id.clone(), project_id: c.project_id.clone(), title: format!("看板合併：{}", c.title), facts: vec![("卡片".into(), c.title.clone())],
+        detail: c.body.chars().take(1500).collect(), can_reject: false, open, closed_note: (!open).then(|| "已在 AITerm 合併".to_string()), created_at: c.updated_at,
+    }
+}
+
+fn db_gate(q: bs::BoardDbQuery) -> Gate {
+    let open = q.decision == "pending";
+    let closed_note = match q.decision.as_str() {
+        "approved" => Some(format!("已核准執行（{}）", q.decided_by.clone().unwrap_or_default())),
+        "denied" => Some(format!("已拒絕（{}）", q.decided_by.clone().unwrap_or_default())),
+        _ => None,
+    };
+    Gate {
+        kind: KIND_DB_WRITE.into(), key: q.id.to_string(), project_id: q.project_id.clone(), title: format!("資料庫寫入：{}", q.connection_name),
+        facts: vec![("連線".into(), q.connection_name.clone())], detail: q.sql.clone(), can_reject: true, open, closed_note, created_at: q.started_at,
+    }
 }
 
 impl Apis {
@@ -108,7 +193,7 @@ impl Apis {
         };
         AgentQuestion {
             key: q.id.to_string(), project_id: q.project_id.clone(), label: q.label(), card_title, agent, options: q.option_list(), question: q.question, recommended: q.recommended, context: q.context,
-            open: q.status == bq::OPEN, answer: q.answer, answered_by: q.answered_by, created_at: q.created_at,
+            open: q.status == bq::OPEN, answer: q.answer, answered_by: q.answered_by, created_at: q.created_at, high_risk: false,
         }
     }
 }

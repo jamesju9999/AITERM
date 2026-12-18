@@ -47,6 +47,41 @@ pub struct AgentQuestion {
     pub answer: Option<String>,
     pub answered_by: Option<String>,
     pub created_at: i64,
+    /// 例如桌面版的資料庫寫入核准：只有可核准高風險的人能回答。
+    pub high_risk: bool,
+}
+
+/// 高風險關卡的種類（核准人必須勾「可核准高風險」）。
+pub const KIND_ITEM_MERGE: &str = "item_merge";
+pub const KIND_CARD_MERGE: &str = "card_merge";
+pub const KIND_DB_WRITE: &str = "db_write";
+
+pub fn is_gate(kind: &str) -> bool {
+    matches!(kind, KIND_ITEM_MERGE | KIND_CARD_MERGE | KIND_DB_WRITE)
+}
+
+/// 高風險關卡（由宿主轉成這個樣子）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Gate {
+    pub kind: String,
+    pub key: String,
+    pub project_id: String,
+    pub title: String,
+    pub facts: Vec<(String, String)>,
+    /// 要給核准人看的內容（SQL、驗證報告等）。
+    pub detail: String,
+    /// 有「退回」可按（有些關卡只能核准或在 AITerm 處理）。
+    pub can_reject: bool,
+    pub open: bool,
+    /// 結束時的說明（例如「已合併」「已被拒絕」）。
+    pub closed_note: Option<String>,
+    pub created_at: i64,
+}
+
+impl Gate {
+    fn view(&self) -> cards::GateView<'_> {
+        cards::GateView { title: &self.title, facts: &self.facts, detail: &self.detail, can_reject: self.can_reject, created_at: self.created_at }
+    }
 }
 
 impl AgentQuestion {
@@ -88,6 +123,10 @@ pub trait ApprovalHost: Send + Sync {
     async fn answer_question(&self, _key: &str, _by: &Approver, _text: &str) -> Result<(), String> {
         Err("這個宿主不支援在 Teams 回答 Agent 的問題".into())
     }
+    /// 核准或退回高風險關卡。`by` 是最後按下的人，`all` 是所有核准的人（兩人核准時有兩位）。預設不支援。
+    async fn decide_gate(&self, _kind: &str, _key: &str, _by: &Approver, _all: &[String], _approve: bool, _reason: &str) -> Result<(), String> {
+        Err("這個宿主不支援在 Teams 核准這類動作".into())
+    }
 }
 
 /// 宿主提供的連線與名稱。
@@ -102,6 +141,13 @@ pub trait Apis: Send + Sync {
     }
     /// 一個問題目前的樣子（含已回答的）；不存在回 `None`。
     async fn question(&self, _key: &str) -> Option<AgentQuestion> {
+        None
+    }
+    /// 還在等的高風險關卡。預設沒有。
+    async fn open_gates(&self) -> Vec<Gate> {
+        Vec::new()
+    }
+    async fn gate(&self, _kind: &str, _key: &str) -> Option<Gate> {
         None
     }
 }
@@ -142,6 +188,7 @@ pub async fn init(pool: &SqlitePool) -> Result<(), sqlx::Error> {
           outcome TEXT, decided_name TEXT, decided_at INTEGER, reason TEXT, edited INTEGER NOT NULL DEFAULT 0, last_error TEXT, last_try_at INTEGER, created_at INTEGER NOT NULL,
           reminders INTEGER NOT NULL DEFAULT 0, escalated INTEGER NOT NULL DEFAULT 0)",
         "CREATE INDEX IF NOT EXISTS approval_requests_target ON approval_requests (kind, target_id)",
+        "CREATE TABLE IF NOT EXISTS approval_votes (request_id TEXT NOT NULL, address TEXT NOT NULL, name TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (request_id, address))",
         "CREATE TABLE IF NOT EXISTS approval_cards (request_id TEXT NOT NULL, bot TEXT NOT NULL, service_url TEXT NOT NULL, conversation_id TEXT NOT NULL, message_id TEXT NOT NULL, PRIMARY KEY (request_id, conversation_id))",
     ] {
         sqlx::query(q).execute(pool).await?;
@@ -195,6 +242,9 @@ pub async fn render(pool: &SqlitePool, apis: &dyn Apis, r: &Request) -> Result<V
     if r.kind == KIND_QUESTION {
         return Ok(render_question(apis, r, &project).await);
     }
+    if is_gate(&r.kind) {
+        return render_gate(pool, apis, r, &project).await;
+    }
     let Some(item) = store::get_item(pool, &r.target_id).await? else {
         return Ok(cards::gone_card(&project, "這一題已經刪除。"));
     };
@@ -221,6 +271,35 @@ pub async fn render(pool: &SqlitePool, apis: &dyn Apis, r: &Request) -> Result<V
             Ok(cards::draft_card(&project, &item, &files, &r.id, r.version, r.last_error.as_deref()))
         }
     }
+}
+
+async fn votes(pool: &SqlitePool, req: &str) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT name FROM approval_votes WHERE request_id = ? ORDER BY at, name").bind(req).fetch_all(pool).await
+}
+
+fn needed(kind: &str, cfg_two: bool) -> usize {
+    if is_gate(kind) && cfg_two { 2 } else { 1 }
+}
+
+async fn render_gate(pool: &SqlitePool, apis: &dyn Apis, r: &Request, project: &str) -> Result<Value, sqlx::Error> {
+    let Some(g) = apis.gate(&r.kind, &r.target_id).await else {
+        return Ok(cards::gone_card(project, "這個項目已經不存在。"));
+    };
+    let v = g.view();
+    let at = r.decided_at.map(when).unwrap_or_default();
+    let reason = r.reason.clone().unwrap_or_default();
+    let who = { let vs = votes(pool, &r.id).await?; if vs.is_empty() { r.decided_name.clone().unwrap_or_default() } else { vs.join("、") } };
+    Ok(match (r.status.as_str(), r.outcome.as_deref()) {
+        (BUSY, _) => cards::gate_result_card(project, &v, &format!("⏳ {} 正在處理……", r.decided_name.clone().unwrap_or_default()), false),
+        (DONE, Some("approved")) => cards::gate_result_card(project, &v, &format!("✅ {who} 於 {at} 核准"), true),
+        (DONE, Some("rejected")) => cards::gate_result_card(project, &v, &format!("↩️ {} 於 {at} 退回：{reason}", r.decided_name.clone().unwrap_or_default()), false),
+        (DONE, _) => cards::gate_result_card(project, &v, &format!("ℹ️ {}", g.closed_note.clone().unwrap_or_else(|| "已在 AITerm 處理".into())), true),
+        (CANCELLED, _) => cards::gate_result_card(project, &v, "ℹ️ 這個專案已關閉 Teams 核准卡片，請在 AITerm 處理。", false),
+        _ => {
+            let two = config::load(pool, &r.project_id).await.teams_approval_two_person;
+            cards::gate_card(project, &v, &votes(pool, &r.id).await?, needed(&r.kind, two), &r.id, r.version, r.last_error.as_deref())
+        }
+    })
 }
 
 async fn render_question(apis: &dyn Apis, r: &Request, project: &str) -> Value {
@@ -391,12 +470,32 @@ pub async fn tick(pool: &SqlitePool, apis: &dyn Apis, now: i64) -> Result<(), sq
         }
     }
 
+    // 1c. 新的高風險關卡。
+    for g in apis.open_gates().await {
+        if now - g.created_at > RECENT_SECS {
+            continue;
+        }
+        let cfg = cfg_of(pool, &mut cfgs, &g.project_id).await;
+        if cfg.teams_approval == TeamsApproval::Off {
+            continue;
+        }
+        let bot = crate::teams_bots::bot_of(cfg).to_string();
+        let exists: Option<(String,)> = sqlx::query_as("SELECT id FROM approval_requests WHERE kind = ? AND target_id = ?").bind(&g.kind).bind(&g.key).fetch_optional(pool).await?;
+        if exists.is_none() {
+            sqlx::query("INSERT INTO approval_requests (id, kind, target_id, project_id, bot, status, version, synced_version, item_stamp, created_at) VALUES (?,?,?,?,?,'open',1,0,0,?)")
+                .bind(uuid::Uuid::new_v4().to_string()).bind(&g.kind).bind(&g.key).bind(&g.project_id).bind(bot).bind(now).execute(pool).await?;
+        }
+    }
+
     // 2. 進行中的請求：題目是否還在等？
     let active: Vec<Request> = sqlx::query_as("SELECT * FROM approval_requests WHERE status IN ('open','busy')").fetch_all(pool).await?;
     for r in active {
         let (item, exists, still) = if r.kind == KIND_QUESTION {
             let q = apis.question(&r.target_id).await;
             (None, q.is_some(), q.is_some_and(|q| q.open))
+        } else if is_gate(&r.kind) {
+            let g = apis.gate(&r.kind, &r.target_id).await;
+            (None, g.is_some(), g.is_some_and(|g| g.open))
         } else {
             let item = store::get_item(pool, &r.target_id).await?;
             let still = item.as_ref().is_some_and(|i| kind_for(i) == Some(r.kind.as_str()));
@@ -531,6 +630,12 @@ async fn digest(pool: &SqlitePool, apis: &dyn Apis, project: &str, cfg: &Config,
             }
             continue;
         }
+        if is_gate(&r.kind) {
+            if let Some(g) = apis.gate(&r.kind, &r.target_id).await {
+                rows.push(cards::DigestRow { project: name.clone(), kind: "高風險", who: "AITerm".into(), subject: g.title.clone(), waiting_mins: (now - r.created_at) / 60 });
+            }
+            continue;
+        }
         let Some(i) = store::get_item(pool, &r.target_id).await? else { continue };
         let who = i.sender_name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| i.sender.clone());
         let kind = if r.kind == KIND_DISPATCH { "待核准" } else { "回覆待寄出" };
@@ -610,14 +715,19 @@ async fn invoke_inner(pool: &SqlitePool, host: Arc<dyn ApprovalHost>, apis: Arc<
     let Some(r) = get(pool, &req_id).await? else { return Ok(message_response("這張卡片已經失效。")) };
     let cfg = config::load(pool, &r.project_id).await;
     let by = Approver { address: crate::teams_source::address_for(s(v, "/from/aadObjectId")), name: s(v, "/from/name").to_string() };
-    let allowed = cfg.teams_approvers.iter().chain(cfg.teams_approval_escalate_to.iter()).any(|a| a.address.trim().eq_ignore_ascii_case(&by.address));
-    if s(v, "/from/aadObjectId").is_empty() || !allowed {
+    let me = cfg.teams_approvers.iter().chain(cfg.teams_approval_escalate_to.iter()).filter(|a| a.address.trim().eq_ignore_ascii_case(&by.address)).fold(None, |acc: Option<bool>, a| Some(acc.unwrap_or(false) || a.high_risk));
+    let Some(high) = me.filter(|_| !s(v, "/from/aadObjectId").is_empty()) else {
         return Ok(message_response("你不在這個專案的核准人名單，無法處理這張卡片。"));
+    };
+    let risky = is_gate(&r.kind) || (r.kind == KIND_QUESTION && apis.question(&r.target_id).await.is_some_and(|q| q.high_risk));
+    if risky && !high {
+        return Ok(message_response("這是高風險動作，只有勾選「可核准高風險」的核准人能處理。"));
     }
     if r.status == BUSY {
         return Ok(message_response("這一題正在處理中，請稍候。"));
     }
-    if r.status != OPEN || r.version != version {
+    // 高風險關卡的內容不會改，兩人核准時第二位按的常是舊版本的卡片：只要還在等就算數。
+    if r.status != OPEN || (r.version != version && !is_gate(&r.kind)) {
         // 卡片過期：給按的人看最新的樣子。
         return Ok(card_response(render(pool, apis.as_ref(), &r).await?));
     }
@@ -633,12 +743,13 @@ async fn invoke_inner(pool: &SqlitePool, host: Arc<dyn ApprovalHost>, apis: Arc<
     let draft = data.get("draft").and_then(Value::as_str).unwrap_or_default().trim().to_string();
     let wants = match (r.kind.as_str(), verb.as_str()) {
         (KIND_DISPATCH, cards::VERB_APPROVE | cards::VERB_REJECT) | (KIND_REPLY, cards::VERB_SEND | cards::VERB_EDIT_SEND | cards::VERB_REJECT_REPLY | cards::VERB_REWRITE) | (KIND_QUESTION, cards::VERB_ANSWER) => true,
+        (k, cards::VERB_GATE_APPROVE | cards::VERB_GATE_REJECT) if is_gate(k) => true,
         _ => false,
     };
     if !wants {
         return Ok(message_response("這張卡片不支援這個動作。"));
     }
-    if matches!(verb.as_str(), cards::VERB_REJECT | cards::VERB_REJECT_REPLY) && reason.is_empty() {
+    if matches!(verb.as_str(), cards::VERB_REJECT | cards::VERB_REJECT_REPLY | cards::VERB_GATE_REJECT) && reason.is_empty() {
         return Ok(message_response("請填寫退回原因。"));
     }
     if verb == cards::VERB_REWRITE && reason.is_empty() {
@@ -650,9 +761,21 @@ async fn invoke_inner(pool: &SqlitePool, host: Arc<dyn ApprovalHost>, apis: Arc<
     if verb == cards::VERB_EDIT_SEND && draft.is_empty() {
         return Ok(message_response("回覆內容不能是空的。"));
     }
+    // 兩人核准：先記票，票數不夠就只更新卡片。
+    if verb == cards::VERB_GATE_APPROVE && needed(&r.kind, cfg.teams_approval_two_person) > 1 {
+        sqlx::query("INSERT OR IGNORE INTO approval_votes (request_id, address, name, at) VALUES (?,?,?,?)").bind(&r.id).bind(by.address.to_lowercase()).bind(&by.name).bind(now).execute(pool).await?;
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM approval_votes WHERE request_id = ?").bind(&r.id).fetch_one(pool).await?;
+        if (n as usize) < needed(&r.kind, true) {
+            sqlx::query("UPDATE approval_requests SET version = version + 1 WHERE id = ? AND status = 'open'").bind(&r.id).execute(pool).await?;
+            let latest = get(pool, &r.id).await?.expect("剛剛還在");
+            sync_all(pool, apis.clone(), latest.clone());
+            return Ok(card_response(render(pool, apis.as_ref(), &latest).await?));
+        }
+    }
     // 搶下：同時按兩次只有一次生效。
+    let current = if is_gate(&r.kind) { r.version } else { version };
     let claimed = sqlx::query("UPDATE approval_requests SET status = 'busy', decided_name = ?, decided_at = ?, last_error = NULL, version = version + 1 WHERE id = ? AND status = 'open' AND version = ?")
-        .bind(&by.name).bind(now).bind(&r.id).bind(version).execute(pool).await?.rows_affected() == 1;
+        .bind(&by.name).bind(now).bind(&r.id).bind(current).execute(pool).await?.rows_affected() == 1;
     if !claimed {
         let latest = get(pool, &r.id).await?.unwrap_or(r);
         return Ok(card_response(render(pool, apis.as_ref(), &latest).await?));
@@ -687,6 +810,14 @@ async fn invoke_inner(pool: &SqlitePool, host: Arc<dyn ApprovalHost>, apis: Arc<
         cards::VERB_REJECT => (host.reject(&item_id, &by, &reason).await, "rejected"),
         cards::VERB_REWRITE => (host.revise(&item_id, &by, &reason).await, "revise"),
         cards::VERB_ANSWER => (host.answer_question(&item_id, &by, &reason).await, "answered"),
+        cards::VERB_GATE_APPROVE | cards::VERB_GATE_REJECT => {
+            let approve = verb == cards::VERB_GATE_APPROVE;
+            let mut all = votes(pool, &req).await?;
+            if all.is_empty() {
+                all.push(by.name.clone());
+            }
+            (host.decide_gate(&r.kind, &item_id, &by, &all, approve, &reason).await, if approve { "approved" } else { "rejected" })
+        }
         _ => (host.reject_reply(&item_id, &by, &reason).await, "reply_rejected"),
     };
     finish(pool, &req, result, outcome, &reason, false, now).await?;

@@ -93,6 +93,10 @@ export function TeamsApprovalSettings({ projectId, cfg, set }: { projectId: stri
                 <li key={a.address}>
                   {a.name}
                   {mode === "personal" && !reachable(a.address) && <span className="intake__meta intake__warn"> {t.intake_approval_unreachable}</span>}
+                  <label>
+                    <input type="checkbox" aria-label={`${t.intake_approval_high_risk} ${a.name}`} checked={!!a.high_risk} onChange={(e) => set("teams_approvers", approvers.map((x) => (x.address === a.address ? { ...x, high_risk: e.target.checked } : x)))} />
+                    {t.intake_approval_high_risk}
+                  </label>
                   <button type="button" aria-label={`${t.intake_approval_remove} ${a.name}`} onClick={() => remove(a.address)}>
                     {t.intake_approval_remove}
                   </button>
@@ -119,6 +123,11 @@ export function TeamsApprovalSettings({ projectId, cfg, set }: { projectId: stri
             </span>
             <p className="intake__meta intake__hint">{t.intake_approval_people_hint}</p>
           </div>
+          <label className="intake__field">
+            <input type="checkbox" aria-label={t.intake_approval_two_person} checked={!!cfg.teams_approval_two_person} onChange={(e) => set("teams_approval_two_person", e.target.checked)} />
+            {t.intake_approval_two_person}
+          </label>
+          <p className="intake__meta intake__hint">{t.intake_approval_high_risk_hint}</p>
           <label className="intake__field">
             {t.intake_approval_remind}
             <input type="number" min={0} max={1440} aria-label={t.intake_approval_remind} value={cfg.teams_approval_remind_mins ?? 60} onChange={(e) => set("teams_approval_remind_mins", Math.max(0, Number(e.target.value) || 0))} />

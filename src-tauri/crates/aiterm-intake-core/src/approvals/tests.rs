@@ -43,8 +43,9 @@ impl TeamsApi for FakeTeams {
 }
 
 type Questions = Arc<Mutex<Vec<AgentQuestion>>>;
+type Gates = Arc<Mutex<Vec<Gate>>>;
 
-struct FakeApis(Arc<FakeTeams>, Questions);
+struct FakeApis(Arc<FakeTeams>, Questions, Gates);
 #[async_trait::async_trait]
 impl Apis for FakeApis {
     async fn open_questions(&self) -> Vec<AgentQuestion> {
@@ -52,6 +53,12 @@ impl Apis for FakeApis {
     }
     async fn question(&self, key: &str) -> Option<AgentQuestion> {
         self.1.lock().iter().find(|q| q.key == key).cloned()
+    }
+    async fn open_gates(&self) -> Vec<Gate> {
+        self.2.lock().iter().filter(|g| g.open).cloned().collect()
+    }
+    async fn gate(&self, kind: &str, key: &str) -> Option<Gate> {
+        self.2.lock().iter().find(|g| g.kind == kind && g.key == key).cloned()
     }
     async fn teams(&self, _bot: &str) -> Option<Arc<dyn TeamsApi>> {
         Some(self.0.clone())
@@ -67,6 +74,7 @@ struct FakeHost {
     calls: Mutex<Vec<String>>,
     send_fails: Mutex<Option<String>>,
     questions: Questions,
+    gates: Gates,
 }
 #[async_trait::async_trait]
 impl ApprovalHost for FakeHost {
@@ -85,6 +93,13 @@ impl ApprovalHost for FakeHost {
             return Err(e);
         }
         store::mark_sent(&self.pool, id).await.map(|_| ()).map_err(|e| e.to_string())
+    }
+    async fn decide_gate(&self, kind: &str, key: &str, _by: &Approver, all: &[String], approve: bool, reason: &str) -> Result<(), String> {
+        self.calls.lock().push(format!("gate {kind} {key} {approve} [{}] {reason}", all.join(",")));
+        let mut gs = self.gates.lock();
+        let g = gs.iter_mut().find(|g| g.key == key).ok_or("沒有")?;
+        g.open = false;
+        Ok(())
     }
     async fn answer_question(&self, key: &str, by: &Approver, text: &str) -> Result<(), String> {
         self.calls.lock().push(format!("answer {key} {text}"));
@@ -111,6 +126,7 @@ struct Fx {
     apis: Arc<FakeApis>,
     host: Arc<FakeHost>,
     questions: Questions,
+    gates: Gates,
 }
 
 async fn fx(mode: TeamsApproval) -> Fx {
@@ -129,9 +145,10 @@ async fn fx(mode: TeamsApproval) -> Fx {
     teams_directory::record(&pool, "default", &seen, NOW - 100).await.unwrap();
     let teams = Arc::new(FakeTeams::default());
     let questions: Questions = Arc::default();
-    let apis = Arc::new(FakeApis(teams.clone(), questions.clone()));
-    let host = Arc::new(FakeHost { pool: pool.clone(), calls: Mutex::default(), send_fails: Mutex::default(), questions: questions.clone() });
-    Fx { pool, teams, apis, host, questions }
+    let gates: Gates = Arc::default();
+    let apis = Arc::new(FakeApis(teams.clone(), questions.clone(), gates.clone()));
+    let host = Arc::new(FakeHost { pool: pool.clone(), calls: Mutex::default(), send_fails: Mutex::default(), questions: questions.clone(), gates: gates.clone() });
+    Fx { pool, teams, apis, host, questions, gates }
 }
 
 async fn item(p: &SqlitePool, id: &str, status: &str, updated_at: i64) {
@@ -467,7 +484,7 @@ async fn the_daily_digest_goes_out_once_a_day_after_its_time_when_cards_are_wait
 
 fn question(key: &str) -> AgentQuestion {
     AgentQuestion { key: key.into(), project_id: "p1".into(), label: "Q-7".into(), card_title: "登入頁改版".into(), agent: Some("工程師".into()), question: "要用哪個方案？".into(),
-        options: vec!["A 方案".into(), "B 方案".into()], recommended: Some("A 方案".into()), context: None, open: true, answer: None, answered_by: None, created_at: NOW }
+        options: vec!["A 方案".into(), "B 方案".into()], recommended: Some("A 方案".into()), context: None, open: true, answer: None, answered_by: None, created_at: NOW, high_risk: false }
 }
 
 #[tokio::test]
@@ -507,4 +524,97 @@ async fn a_free_answer_needs_text_and_answering_in_aiterm_closes_the_card() {
     tick(&f.pool, f.apis.as_ref(), NOW + 3).await.unwrap();
     let last = f.teams.updated.lock().iter().rev().find(|(c, _)| c.conversation_id == "conv-2").unwrap().1.to_string();
     assert!(last.contains("已在 AITerm 回答：A 方案（小華）"), "{last}");
+}
+
+// ───────── 第四階段：高風險 ─────────
+
+fn gate() -> Gate {
+    Gate { kind: KIND_DB_WRITE.into(), key: "9".into(), project_id: "p1".into(), title: "資料庫寫入：ERP".into(), facts: vec![("連線".into(), "ERP".into())], detail: "UPDATE orders SET x = 1".into(), can_reject: true, open: true, closed_note: None, created_at: NOW }
+}
+
+async fn high_risk(f: &Fx, two: bool) {
+    let mut cfg = config::load(&f.pool, "p1").await;
+    cfg.teams_approvers = vec![
+        TeamsApprover { address: format!("teams:{BOSS}"), name: "張經理".into(), high_risk: true },
+        TeamsApprover { address: "teams:aad-cto".into(), name: "林技術長".into(), high_risk: true },
+        TeamsApprover { address: "teams:aad-staff".into(), name: "小王".into(), high_risk: false },
+    ];
+    cfg.teams_approval_two_person = two;
+    config::save(&f.pool, "p1", &cfg).await.unwrap();
+}
+
+fn press_as(r: &Request, verb: &str, who: &str, name: &str, extra: Value) -> Value {
+    let mut p = press(r, verb, who, extra);
+    p["from"]["name"] = json!(name);
+    p
+}
+
+#[tokio::test]
+async fn a_high_risk_gate_needs_a_high_risk_approver() {
+    let f = fx(TeamsApproval::Channel).await;
+    high_risk(&f, false).await;
+    f.gates.lock().push(gate());
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    assert!(f.teams.posted.lock()[0].1.to_string().contains("🛡️ 高風險｜範例科技"));
+    let r = only_request(&f.pool).await;
+    let no = handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press_as(&r, "gate_approve", "aad-staff", "小王", json!({})), NOW).await;
+    assert_eq!(no, message_response("這是高風險動作，只有勾選「可核准高風險」的核准人能處理。"));
+    let ok = handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&r, "gate_approve", BOSS, json!({})), NOW).await;
+    assert!(ok["value"].to_string().contains("✅ 張經理 於"), "{ok}");
+    assert_eq!(f.host.calls.lock().clone(), vec!["gate db_write 9 true [張經理] ".to_string()]);
+}
+
+#[tokio::test]
+async fn two_person_approval_waits_for_a_second_different_approver_even_on_an_older_card() {
+    let f = fx(TeamsApproval::Channel).await;
+    high_risk(&f, true).await;
+    f.gates.lock().push(gate());
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    let r = only_request(&f.pool).await;
+    let first = handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&r, "gate_approve", BOSS, json!({})), NOW).await;
+    assert!(first["value"].to_string().contains("已核准：張經理；還需要 1 位"), "{first}");
+    let again = handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&r, "gate_approve", BOSS, json!({})), NOW + 1).await;
+    assert!(again["value"].to_string().contains("還需要 1 位"), "同一人按兩次不算兩票：{again}");
+    assert!(f.host.calls.lock().is_empty());
+    // 第二位按的是還沒更新的舊卡片（版本 1）。
+    let second = handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press_as(&r, "gate_approve", "aad-cto", "林技術長", json!({})), NOW + 2).await;
+    assert!(second["value"].to_string().contains("✅ 張經理、林技術長 於"), "{second}");
+    assert_eq!(f.host.calls.lock().clone(), vec!["gate db_write 9 true [張經理,林技術長] ".to_string()]);
+}
+
+#[tokio::test]
+async fn one_high_risk_approver_can_reject_with_a_reason_and_aiterm_handling_closes_the_card() {
+    let f = fx(TeamsApproval::Channel).await;
+    high_risk(&f, true).await;
+    f.gates.lock().push(gate());
+    let mut g2 = gate();
+    g2.key = "10".into();
+    f.gates.lock().push(g2);
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    let reqs: Vec<Request> = sqlx::query_as("SELECT * FROM approval_requests ORDER BY target_id DESC").fetch_all(&f.pool).await.unwrap();
+    assert_eq!(reqs[0].target_id, "9");
+    handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&reqs[0], "gate_reject", BOSS, json!({"reason": "會鎖表"})), NOW).await;
+    assert_eq!(f.host.calls.lock().clone(), vec!["gate db_write 9 false [張經理] 會鎖表".to_string()]);
+    {
+        let mut gs = f.gates.lock();
+        gs[1].open = false;
+        gs[1].closed_note = Some("已在 AITerm 核准並執行".into());
+    }
+    tick(&f.pool, f.apis.as_ref(), NOW + 3).await.unwrap();
+    assert!(f.teams.updated.lock().iter().any(|(c, card)| c.conversation_id == "conv-2" && card.to_string().contains("已在 AITerm 核准並執行")));
+}
+
+#[tokio::test]
+async fn a_high_risk_question_is_only_for_high_risk_approvers() {
+    let f = fx(TeamsApproval::Channel).await;
+    high_risk(&f, false).await;
+    let mut q = question("proj:3");
+    q.high_risk = true;
+    f.questions.lock().push(q);
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    let r = only_request(&f.pool).await;
+    let no = handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press_as(&r, "answer", "aad-staff", "小王", json!({"choice": 0})), NOW).await;
+    assert_eq!(no["type"], "application/vnd.microsoft.activity.message");
+    handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&r, "answer", BOSS, json!({"choice": 0})), NOW).await;
+    assert_eq!(f.host.calls.lock().len(), 1);
 }

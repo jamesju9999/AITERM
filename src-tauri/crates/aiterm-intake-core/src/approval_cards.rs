@@ -20,6 +20,52 @@ pub const VERB_EDIT_SEND: &str = "edit_send";
 pub const VERB_REJECT_REPLY: &str = "reject_reply";
 pub const VERB_REWRITE: &str = "rewrite";
 pub const VERB_ANSWER: &str = "answer";
+pub const VERB_GATE_APPROVE: &str = "gate_approve";
+pub const VERB_GATE_REJECT: &str = "gate_reject";
+
+/// 高風險關卡（合併、資料庫寫入）的卡片內容。
+pub struct GateView<'a> {
+    pub title: &'a str,
+    pub facts: &'a [(String, String)],
+    pub detail: &'a str,
+    pub can_reject: bool,
+    pub created_at: i64,
+}
+
+fn gate_header(project: &str, g: &GateView) -> Vec<Value> {
+    let mut facts: Vec<Value> = g.facts.iter().map(|(k, v)| json!({"title": k, "value": cut(v, 200)})).collect();
+    facts.push(json!({"title": "時間", "value": when(g.created_at)}));
+    let mut body = vec![
+        json!({"type": "TextBlock", "text": format!("🛡️ 高風險｜{project}"), "weight": "Bolder", "size": "Medium", "color": "Attention", "wrap": true}),
+        json!({"type": "TextBlock", "text": g.title, "weight": "Bolder", "wrap": true}),
+        json!({"type": "FactSet", "facts": facts}),
+    ];
+    if !g.detail.trim().is_empty() {
+        body.push(json!({"type": "Container", "style": "emphasis", "items": [{"type": "TextBlock", "text": cut(g.detail, 1500), "fontType": "Monospace", "wrap": true}]}));
+    }
+    body
+}
+
+/// `votes`：已核准的人（兩人核准時顯示）；`need`：總共需要幾位。
+pub fn gate_card(project: &str, g: &GateView, votes: &[String], need: usize, req: &str, v: i64, error: Option<&str>) -> Value {
+    let mut body = gate_header(project, g);
+    if need > 1 {
+        let text = if votes.is_empty() { format!("需要 {need} 位不同的高風險核准人都按「核准」才會執行。") } else { format!("已核准：{}；還需要 {} 位。", votes.join("、"), need.saturating_sub(votes.len())) };
+        body.push(json!({"type": "TextBlock", "text": text, "weight": "Bolder", "wrap": true}));
+    }
+    notice(&mut body, error);
+    let mut actions = vec![execute("核准", VERB_GATE_APPROVE, req, v, Some("positive"))];
+    if g.can_reject {
+        actions.push(reject_action(VERB_GATE_REJECT, req, v));
+    }
+    card(body, actions)
+}
+
+pub fn gate_result_card(project: &str, g: &GateView, outcome: &str, good: bool) -> Value {
+    let mut body = gate_header(project, g);
+    body.push(json!({"type": "TextBlock", "text": outcome, "weight": "Bolder", "color": if good { "Good" } else { "Default" }, "wrap": true, "spacing": "Medium"}));
+    card(body, vec![])
+}
 /// 附件勾選框的 id 前綴：`file:<回覆附件 id>`。
 pub const FILE_INPUT: &str = "file:";
 

@@ -23,8 +23,11 @@ async fn view(p: &crate::projects::ProjectHandle, q: crate::tasks::questions::Qu
         Some(a) => crate::tasks::agents::get_agent(&p.pool, a).await.ok().flatten().map(|a| a.name),
         None => None,
     };
+    // 資料庫寫入的核准也是用問題問人：選項正好是「核准執行／拒絕」就當成高風險。
+    let high_risk = q.option_list() == [crate::tasks::quota::APPROVE, crate::tasks::quota::REJECT];
     AgentQuestion {
         key: format!("{}:{}", p.id, q.id), project_id: p.id.clone(), label: q.label(), card_title, agent, options: q.option_list(), question: q.question, recommended: q.recommended, context: q.context,
+        high_risk,
         open: q.status == crate::tasks::questions::OPEN, answer: q.answer, answered_by: q.answered_via.map(|v| if v == "app" { "AITerm".to_string() } else { v }), created_at: q.created_at,
     }
 }

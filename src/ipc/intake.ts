@@ -161,6 +161,8 @@ export interface IntakeConfig {
   teams_approval_escalate_to?: IntakeTeamsApprover[];
   /** 每天幾點送待處理摘要（HH:MM）；空＝不送。 */
   teams_approval_digest?: string;
+  /** 高風險動作（合併、資料庫寫入）要兩位不同的高風險核准人都核准。 */
+  teams_approval_two_person?: boolean;
   line_notice?: boolean;
   /** Teams 提示的文字；空白＝預設。 */
   notice_received?: string;

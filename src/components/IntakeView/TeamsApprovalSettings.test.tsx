@@ -88,6 +88,14 @@ describe("TeamsApprovalSettings", () => {
     expect(latest()).toMatchObject({ teams_approval_remind_mins: 30, teams_approval_digest: "09:00", teams_approval_escalate_mins: 120, teams_approval_escalate_to: [{ address: "teams:boss", name: "張經理", high_risk: false }] });
   });
 
+  it("marks who may approve high-risk actions and turns on two-person approval", async () => {
+    const latest = show({ teams_approval: "channel", teams_approvers: [{ address: "teams:boss", name: "張經理", high_risk: false }] });
+    await screen.findByRole("option", { name: "資訊部 / 審核" });
+    fireEvent.click(screen.getByLabelText(`${t.intake_approval_high_risk} 張經理`));
+    fireEvent.click(screen.getByLabelText(t.intake_approval_two_person));
+    expect(latest()).toMatchObject({ teams_approvers: [{ address: "teams:boss", name: "張經理", high_risk: true }], teams_approval_two_person: true });
+  });
+
   it("shows the last delivery problem", async () => {
     vi.mocked(ipc.intakeTeamsDirectory).mockResolvedValue({ ...dir, delivery_error: "送出失敗：Bot 不在這個團隊" });
     show({ teams_approval: "channel" });
