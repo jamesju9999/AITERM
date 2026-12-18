@@ -52,6 +52,7 @@ pub fn state<R: Runtime>(app: &AppHandle<R>, pool: &sqlx::SqlitePool, server: &L
         keys: server.teams_keys.lock().clone(),
         stats: server.teams_stats.clone(),
         clock: aiterm_intake_core::teams_auth::system_clock(),
+        approvals: None,
         candidates: Box::new(move || {
             let app = a_cands.clone();
             Box::pin(async move {

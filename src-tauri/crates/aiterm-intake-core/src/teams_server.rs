@@ -71,13 +71,23 @@ pub struct TeamsState {
     pub on_change: Box<dyn Fn() + Send + Sync>,
     /// 下載附件用的 API，參數是收到訊息的 Bot id（每次重新組，改了憑證不必重啟）。
     pub api: Box<dyn Fn(String) -> ApiFuture + Send + Sync>,
+    /// 核准卡片的按鈕；`None`＝這個宿主不處理（按了只回一句說明）。
+    pub approvals: Option<ApprovalWiring>,
+}
+
+/// 核准卡片按鈕要用的宿主介面。
+#[derive(Clone)]
+pub struct ApprovalWiring {
+    pub host: Arc<dyn crate::approvals::ApprovalHost>,
+    pub apis: Arc<dyn crate::approvals::Apis>,
 }
 
 pub type ApiFuture = Pin<Box<dyn Future<Output = Arc<dyn TeamsApi>> + Send>>;
 
 /// `POST /teams/messages`：驗證、去重後**立即**回 200，建立項目在背景做（Teams 要求 25 秒內回應）。
 /// 被拒時回 `Rejection::http_status()`，原因寫日誌（`handle_inbound_multi` 已寫）並記進統計。
-async fn webhook(State(st): State<Arc<TeamsState>>, headers: HeaderMap, body: Bytes) -> StatusCode {
+async fn webhook(State(st): State<Arc<TeamsState>>, headers: HeaderMap, body: Bytes) -> axum::response::Response {
+    use axum::response::IntoResponse;
     let now = (st.clock)();
     // 每次請求重新載入：增刪 Bot、存憑證、改租戶／issuer 都不必重啟。
     let g = config::load_global(&st.pool).await;
@@ -86,14 +96,24 @@ async fn webhook(State(st): State<Arc<TeamsState>>, headers: HeaderMap, body: By
     match teams_inbound::handle_inbound_multi(&st.pool, auth, &body, &bots, &g.teams_allowed_tenants, &g.teams_issuers, st.keys.as_ref(), now).await {
         Ok(outcome) => {
             st.stats.inbound(now);
+            // 卡片按鈕（已驗章）：要同步回應新的卡片。
+            if let Some(v) = serde_json::from_slice::<serde_json::Value>(&body).ok().filter(crate::approvals::is_card_action) {
+                let reply = match (&outcome, &st.approvals) {
+                    (InboundOutcome::Duplicate(_), _) => crate::approvals::message_response("這個按鈕已經處理過了。"),
+                    (_, Some(w)) => crate::approvals::handle_invoke(&st.pool, w.host.clone(), w.apis.clone(), &v, now).await,
+                    (_, None) => crate::approvals::message_response("AITerm 目前沒有處理核准卡片。"),
+                };
+                (st.on_change)();
+                return axum::Json(reply).into_response();
+            }
             if let InboundOutcome::Accepted(m) = outcome {
                 tokio::spawn(ingest(st.clone(), m, now));
             }
-            StatusCode::OK
+            StatusCode::OK.into_response()
         }
         Err(r) => {
             st.stats.reject(r.reason(), now);
-            StatusCode::from_u16(r.http_status()).unwrap_or(StatusCode::UNAUTHORIZED)
+            StatusCode::from_u16(r.http_status()).unwrap_or(StatusCode::UNAUTHORIZED).into_response()
         }
     }
 }
@@ -900,6 +920,7 @@ mod webhook_tests {
             keys: Arc::new(StaticKeys(vec![jwk(KEY_A, "k")])),
             stats: stats.clone(),
             clock: Arc::new(|| NOW),
+            approvals: None,
             candidates: Box::new(move || {
                 let g = g.clone();
                 Box::pin(async move {
@@ -1012,6 +1033,25 @@ mod webhook_tests {
         assert_eq!(post(&f.r, Some(&bearer(KEY_A)), &activity("m1", AAD, "tid-1")).await, StatusCode::SERVICE_UNAVAILABLE);
         let f = fx(APP).await;
         assert_eq!(post(&f.r, Some(&bearer(KEY_A)), "not json").await, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_card_button_gets_an_answer_in_the_response_and_opens_nothing() {
+        let f = fx(APP).await;
+        f.gate.add_permits(10);
+        let mut v: serde_json::Value = serde_json::from_str(&activity("m1", AAD, "tid-1")).unwrap();
+        v["type"] = serde_json::json!("invoke");
+        v["name"] = serde_json::json!("adaptiveCard/action");
+        v["value"] = serde_json::json!({"action": {"type": "Action.Execute", "verb": "approve", "data": {"req": "x", "v": 1}}});
+        let mut req = Request::post(WEBHOOK_PATH).header("content-type", "application/json").header("authorization", bearer(KEY_A));
+        req = req.header("x-test", "1");
+        let res = f.r.clone().oneshot(req.body(Body::from(v.to_string())).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        let got: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(got, crate::approvals::message_response("AITerm 目前沒有處理核准卡片。"));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(store::list_items(&f.pool, "p1", None).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1304,6 +1344,7 @@ mod reply_tests {
             keys: Arc::new(StaticKeys(vec![])),
             stats: Arc::new(TeamsStats::default()),
             clock: Arc::new(|| 0),
+            approvals: None,
             candidates: Box::new(|| Box::pin(async { Vec::new() })),
             on_change: Box::new(|| {}),
             api: Box::new(move |bot| {
@@ -1367,6 +1408,7 @@ mod reply_tests {
                 keys: Arc::new(StaticKeys(vec![])),
                 stats: Arc::new(TeamsStats::default()),
                 clock: Arc::new(|| 0),
+                approvals: None,
                 candidates: Box::new(|| Box::pin(async { Vec::new() })),
                 on_change: Box::new(|| {}),
                 api: Box::new(move |_bot| {
@@ -1541,7 +1583,7 @@ mod reply_tests {
             let s2 = seen.clone();
             let st = Arc::new(TeamsState {
                 pool: p.clone(), attach_root: std::env::temp_dir().join("aiterm-teams-test"), keys: Arc::new(crate::teams_auth::StaticKeys(vec![])),
-                stats: Arc::new(TeamsStats::default()), clock: Arc::new(|| 0),
+                stats: Arc::new(TeamsStats::default()), clock: Arc::new(|| 0), approvals: None,
                 candidates: Box::new(move || { let c = c2.clone(); Box::pin(async move { vec![Candidate { id: "p1".into(), name: "甲".into(), cfg: c }] }) }),
                 on_change: Box::new(move || s2.notify_one()),
                 api: Box::new(move |_| { let a = api.clone(); Box::pin(async move { a }) }),

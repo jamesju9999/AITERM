@@ -201,6 +201,7 @@ pub async fn reload(st: &Arc<AppState>) {
             keys: st.teams_keys.lock().clone(),
             stats: st.teams_stats.clone(),
             clock: aiterm_intake_core::teams_auth::system_clock(),
+            approvals: None,
             candidates: Box::new(move || {
                 let st = for_cands.clone();
                 Box::pin(async move { candidates(&st).await })
