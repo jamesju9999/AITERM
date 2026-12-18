@@ -1,6 +1,7 @@
 //! Teams 核准卡片的 server 接線：卡片按鈕的效果與管理畫面上按同一個按鈕相同（稽核、推播變動、派送）。
 use crate::state::AppState;
-use aiterm_intake_core::approvals::{self, Approver};
+use aiterm_intake_core::approvals::{self, AgentQuestion, Approver};
+use aiterm_intake_core::board_questions as bq;
 use aiterm_intake_core::host::Notifier;
 use aiterm_intake_core::{store, teams_api, teams_bots, teams_server};
 use std::sync::Arc;
@@ -52,6 +53,18 @@ impl approvals::ApprovalHost for Host {
         self.done(by, "item.revise", id).await;
         Ok(())
     }
+    async fn answer_question(&self, key: &str, by: &Approver, text: &str) -> Result<(), String> {
+        let id: i64 = key.parse().map_err(|_| "問題編號不對".to_string())?;
+        let q = bq::get(&self.0.pools.intake, id).await.map_err(|e| e.to_string())?.ok_or("找不到這個問題")?;
+        if !bq::answer(&self.0.pools.intake, id, text, &by.label(), "teams").await.map_err(|e| e.to_string())? {
+            return Err("這個問題已經有人回答了，或已被取消".into());
+        }
+        self.done(by, "board.question.answer", &q.label()).await;
+        if let Ok(Some(row)) = bq::get(&self.0.pools.intake, id).await {
+            crate::asknotify::closed_one(&self.0, &row).await;
+        }
+        Ok(())
+    }
     async fn reject_reply(&self, id: &str, by: &Approver, reason: &str) -> Result<(), String> {
         not_now(store::reject_reply(&self.0.pools.intake, id, &format!("已由 {} 在 Teams 退回回覆（不寄出）：{reason}", by.label())).await, "草稿")?;
         self.done(by, "item.reject_reply", id).await;
@@ -71,6 +84,32 @@ impl approvals::Apis for Apis {
     }
     async fn project_name(&self, project_id: &str) -> String {
         crate::routes_data::project_list(&self.0).await.into_iter().find(|p| p.id == project_id).map(|p| p.name).unwrap_or_else(|| project_id.to_string())
+    }
+    async fn open_questions(&self) -> Vec<AgentQuestion> {
+        let mut out = Vec::new();
+        for q in bq::all_open(&self.0.pools.intake).await.unwrap_or_default() {
+            out.push(self.view(q).await);
+        }
+        out
+    }
+    async fn question(&self, key: &str) -> Option<AgentQuestion> {
+        let q = bq::get(&self.0.pools.intake, key.parse().ok()?).await.ok()??;
+        Some(self.view(q).await)
+    }
+}
+
+impl Apis {
+    async fn view(&self, q: bq::BoardQuestion) -> AgentQuestion {
+        let pool = &self.0.pools.intake;
+        let card_title = aiterm_intake_core::board_store::get_card(pool, &q.card_id).await.ok().flatten().map(|c| c.title).unwrap_or_default();
+        let agent = match q.agent_id.as_deref() {
+            Some(a) => aiterm_intake_core::board_store::get_agent(pool, a).await.ok().flatten().map(|a| a.name),
+            None => None,
+        };
+        AgentQuestion {
+            key: q.id.to_string(), project_id: q.project_id.clone(), label: q.label(), card_title, agent, options: q.option_list(), question: q.question, recommended: q.recommended, context: q.context,
+            open: q.status == bq::OPEN, answer: q.answer, answered_by: q.answered_by, created_at: q.created_at,
+        }
     }
 }
 

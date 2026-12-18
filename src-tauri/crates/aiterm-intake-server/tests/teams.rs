@@ -898,3 +898,30 @@ async fn a_card_button_from_someone_not_on_the_list_is_refused() {
     let got: IntakeItem = f.admin.get(&format!("/v1/items/{}", it.id)).await.unwrap();
     assert_eq!(got.status, "pending");
 }
+
+#[tokio::test]
+async fn an_agent_question_is_answered_from_a_teams_card() {
+    use aiterm_intake_core::board_questions as bq;
+    let f = teams_server("internal").await;
+    mock_token(&f.ms).await;
+    Mock::given(method("POST")).and(path("/v3/conversations/a%3A1xyz/activities")).respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": "card-1"}))).mount(&f.ms).await;
+    Mock::given(method("PUT")).and(path("/v3/conversations/a%3A1xyz/activities/card-1")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "card-1"}))).mount(&f.ms).await;
+    let mut cfg: Config = serde_json::from_value(f.admin.request(Method::GET, &format!("/v1/projects/{}/config", f.pid), None).await.unwrap()["config"].clone()).unwrap();
+    cfg.teams_approval = aiterm_intake_core::config::TeamsApproval::Personal;
+    cfg.teams_approvers = vec![aiterm_intake_core::config::TeamsApprover { address: format!("teams:{AAD}"), name: "王小明".into(), high_risk: false }];
+    f.admin.request(Method::PUT, &format!("/v1/projects/{}/config", f.pid), Some(json!({"config": cfg, "telegram_default": false}))).await.unwrap();
+    // 讓 Bot 認得這個人（私訊過）。
+    let svc = f.ms.uri();
+    assert_eq!(post_teams(f.port, Some(&bearer(KEY_A, &svc)), &activity("m1", AAD, &svc)).await, 200);
+    wait_items(&f.admin, &f.pid, 1).await;
+    let pool = &f.srv.state().pools.intake;
+    sqlx::query("UPDATE intake_items SET status = 'done'").execute(pool).await.unwrap();
+    let opts = vec!["A 方案".to_string(), "B 方案".to_string()];
+    let id = bq::ask(pool, &bq::NewQuestion { project_id: &f.pid, card_id: "c1", agent_id: None, question: "要用哪個方案？", options: &opts, recommended: None, context: None }).await.unwrap().unwrap();
+    aiterm_intake_server::approvals::tick_once(f.srv.state()).await;
+    let (req, v): (String, i64) = sqlx::query_as("SELECT id, version FROM approval_requests WHERE kind = 'agent_question'").fetch_one(pool).await.unwrap();
+    let resp = press(&f, &req, v, "answer", json!({"choice": 0})).await;
+    assert!(resp["value"].to_string().contains("回答：A 方案"), "{resp}");
+    let q = bq::get(pool, id).await.unwrap().unwrap();
+    assert_eq!((q.status.as_str(), q.answer.as_deref(), q.answered_by.as_deref(), q.answered_via.as_deref()), ("answered", Some("A 方案"), Some("Teams:王小明"), Some("teams")));
+}

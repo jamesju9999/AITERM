@@ -201,3 +201,14 @@ pub trait ApprovalHost: Send + Sync {
 - 按下後題目從 `draft` 回到 `queued`，題目記下修改指示與原草稿（`revise_note`）；派給 AI 時提示詞附上「人員要求修改：…」與原草稿，請它重寫完整回覆。三種處理方式（桌面分頁、server 自動處理、桌面領 server 的題目）都用同一個 `dispatcher::build_prompt`，所以都會帶到。
 - 卡片改成「🔁 張經理 要求 AI 重寫：…」；新草稿出來後會出一張新卡片。
 - 題目處理完成時清掉 `revise_note`。
+
+---
+
+# 第三階段：Agent 中途問人
+
+- Agent 用 `ask_human` 提問時，開了核准卡片的專案會在 Teams 出一張「❓ Agent 需要你決定」卡片：問題、背景、Agent 的建議，每個選項一個按鈕（最多 5 個），另有「自己回答」可寫任意文字。
+- 問題來源由宿主提供（`approvals::Apis::open_questions`／`question`），回答也交給宿主（`ApprovalHost::answer_question`）：
+  - server：共用資料庫的 `board_questions`；回答等同在管理畫面回答（`answered_by = Teams:姓名`、`answered_via = teams`、稽核 `board.question.answer`），Telegram 上的同一題也會改成已回答。
+  - 桌面：各看板專案的 `tasks.db`；回答走 `commands::questions::deliver_answer`（和 App 收件匣、Telegram 相同：送回提問的 Agent 分頁或掛著等的請求）。這段只有正式 App 才有，於 `setup` 掛上；Agent 沒在等時，卡片顯示錯誤並保留按鈕。
+- 在 AITerm 或 Telegram 回答後，卡片改成「已在 AITerm 回答：…」；問題被取消（卡片結束）則顯示已取消。
+- 提醒、升級、每日摘要同樣適用（摘要列為「Agent 提問」）。

@@ -42,9 +42,17 @@ impl TeamsApi for FakeTeams {
     }
 }
 
-struct FakeApis(Arc<FakeTeams>);
+type Questions = Arc<Mutex<Vec<AgentQuestion>>>;
+
+struct FakeApis(Arc<FakeTeams>, Questions);
 #[async_trait::async_trait]
 impl Apis for FakeApis {
+    async fn open_questions(&self) -> Vec<AgentQuestion> {
+        self.1.lock().iter().filter(|q| q.open).cloned().collect()
+    }
+    async fn question(&self, key: &str) -> Option<AgentQuestion> {
+        self.1.lock().iter().find(|q| q.key == key).cloned()
+    }
     async fn teams(&self, _bot: &str) -> Option<Arc<dyn TeamsApi>> {
         Some(self.0.clone())
     }
@@ -58,6 +66,7 @@ struct FakeHost {
     pool: SqlitePool,
     calls: Mutex<Vec<String>>,
     send_fails: Mutex<Option<String>>,
+    questions: Questions,
 }
 #[async_trait::async_trait]
 impl ApprovalHost for FakeHost {
@@ -77,6 +86,15 @@ impl ApprovalHost for FakeHost {
         }
         store::mark_sent(&self.pool, id).await.map(|_| ()).map_err(|e| e.to_string())
     }
+    async fn answer_question(&self, key: &str, by: &Approver, text: &str) -> Result<(), String> {
+        self.calls.lock().push(format!("answer {key} {text}"));
+        let mut qs = self.questions.lock();
+        let q = qs.iter_mut().find(|q| q.key == key && q.open).ok_or("已回答")?;
+        q.open = false;
+        q.answer = Some(text.into());
+        q.answered_by = Some(by.label());
+        Ok(())
+    }
     async fn revise(&self, id: &str, _by: &Approver, instruction: &str) -> Result<(), String> {
         self.calls.lock().push(format!("revise {id} {instruction}"));
         store::request_revision(&self.pool, id, instruction).await.map(|_| ()).map_err(|e| e.to_string())
@@ -92,6 +110,7 @@ struct Fx {
     teams: Arc<FakeTeams>,
     apis: Arc<FakeApis>,
     host: Arc<FakeHost>,
+    questions: Questions,
 }
 
 async fn fx(mode: TeamsApproval) -> Fx {
@@ -109,9 +128,10 @@ async fn fx(mode: TeamsApproval) -> Fx {
         "conversation":{"id":"19:rev;messageid=1"},"channelData":{"tenant":{"id":"t1"},"channel":{"id":"19:rev","name":"審核"}}});
     teams_directory::record(&pool, "default", &seen, NOW - 100).await.unwrap();
     let teams = Arc::new(FakeTeams::default());
-    let apis = Arc::new(FakeApis(teams.clone()));
-    let host = Arc::new(FakeHost { pool: pool.clone(), calls: Mutex::default(), send_fails: Mutex::default() });
-    Fx { pool, teams, apis, host }
+    let questions: Questions = Arc::default();
+    let apis = Arc::new(FakeApis(teams.clone(), questions.clone()));
+    let host = Arc::new(FakeHost { pool: pool.clone(), calls: Mutex::default(), send_fails: Mutex::default(), questions: questions.clone() });
+    Fx { pool, teams, apis, host, questions }
 }
 
 async fn item(p: &SqlitePool, id: &str, status: &str, updated_at: i64) {
@@ -441,4 +461,50 @@ async fn the_daily_digest_goes_out_once_a_day_after_its_time_when_cards_are_wait
     assert_eq!(posted.len(), 2, "當天只送一次");
     let s = posted[1].1.to_string();
     assert!(s.contains("還有 1 張卡片在等") && s.contains("範例科技｜待核准｜wang@example.com：VPN"), "{s}");
+}
+
+// ───────── 第三階段：Agent 中途問人 ─────────
+
+fn question(key: &str) -> AgentQuestion {
+    AgentQuestion { key: key.into(), project_id: "p1".into(), label: "Q-7".into(), card_title: "登入頁改版".into(), agent: Some("工程師".into()), question: "要用哪個方案？".into(),
+        options: vec!["A 方案".into(), "B 方案".into()], recommended: Some("A 方案".into()), context: None, open: true, answer: None, answered_by: None, created_at: NOW }
+}
+
+#[tokio::test]
+async fn an_agent_question_gets_a_card_and_an_option_button_answers_it() {
+    let f = fx(TeamsApproval::Channel).await;
+    f.questions.lock().push(question("proj:7"));
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    let card = f.teams.posted.lock()[0].1.clone();
+    assert!(card.to_string().contains("❓ Agent 需要你決定｜範例科技"));
+    let r = only_request(&f.pool).await;
+    assert_eq!((r.kind.as_str(), r.target_id.as_str()), (KIND_QUESTION, "proj:7"));
+    let resp = handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&r, "answer", BOSS, json!({"choice": 1})), NOW + 5).await;
+    assert!(resp["value"].to_string().contains("✅ 張經理 於") && resp["value"].to_string().contains("回答：B 方案"), "{resp}");
+    assert_eq!(f.host.calls.lock().clone(), vec!["answer proj:7 B 方案".to_string()]);
+    tick(&f.pool, f.apis.as_ref(), NOW + 9).await.unwrap();
+    assert_eq!(only_request(&f.pool).await.outcome.as_deref(), Some("answered"), "回答後不會被改成「在 AITerm 回答」");
+}
+
+#[tokio::test]
+async fn a_free_answer_needs_text_and_answering_in_aiterm_closes_the_card() {
+    let f = fx(TeamsApproval::Channel).await;
+    f.questions.lock().push(question("proj:7"));
+    f.questions.lock().push(question("proj:8"));
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    let reqs: Vec<Request> = sqlx::query_as("SELECT * FROM approval_requests ORDER BY target_id").fetch_all(&f.pool).await.unwrap();
+    let empty = handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&reqs[0], "answer", BOSS, json!({"answer_text": "  "})), NOW).await;
+    assert_eq!(empty, message_response("請寫下回答。"));
+    handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&reqs[0], "answer", BOSS, json!({"answer_text": "兩個都不要，先問客戶"})), NOW).await;
+    assert_eq!(f.questions.lock()[0].answer.as_deref(), Some("兩個都不要，先問客戶"));
+    // 第二題在 AITerm 回答了。
+    {
+        let mut qs = f.questions.lock();
+        qs[1].open = false;
+        qs[1].answer = Some("A 方案".into());
+        qs[1].answered_by = Some("小華".into());
+    }
+    tick(&f.pool, f.apis.as_ref(), NOW + 3).await.unwrap();
+    let last = f.teams.updated.lock().iter().rev().find(|(c, _)| c.conversation_id == "conv-2").unwrap().1.to_string();
+    assert!(last.contains("已在 AITerm 回答：A 方案（小華）"), "{last}");
 }

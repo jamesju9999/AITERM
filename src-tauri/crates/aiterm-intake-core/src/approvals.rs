@@ -26,6 +26,34 @@ const BUSY_STALE_SECS: i64 = 600;
 
 pub const KIND_DISPATCH: &str = "item_dispatch";
 pub const KIND_REPLY: &str = "item_reply";
+pub const KIND_QUESTION: &str = "agent_question";
+
+/// Agent 中途問人的問題（桌面在各專案的 tasks.db、server 在共用資料庫，由宿主轉成這個樣子）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentQuestion {
+    /// 宿主自己認得的鍵（例如 `專案 id:問題 id`）。
+    pub key: String,
+    /// 決定用哪個專案的核准卡片設定。
+    pub project_id: String,
+    /// `Q-12`
+    pub label: String,
+    pub card_title: String,
+    pub agent: Option<String>,
+    pub question: String,
+    pub options: Vec<String>,
+    pub recommended: Option<String>,
+    pub context: Option<String>,
+    pub open: bool,
+    pub answer: Option<String>,
+    pub answered_by: Option<String>,
+    pub created_at: i64,
+}
+
+impl AgentQuestion {
+    fn view(&self) -> cards::QuestionView<'_> {
+        cards::QuestionView { label: &self.label, card_title: &self.card_title, agent: self.agent.as_deref(), question: &self.question, options: &self.options, recommended: self.recommended.as_deref(), context: self.context.as_deref(), created_at: self.created_at }
+    }
+}
 
 const OPEN: &str = "open";
 const BUSY: &str = "busy";
@@ -56,6 +84,10 @@ pub trait ApprovalHost: Send + Sync {
     async fn reject_reply(&self, item_id: &str, by: &Approver, reason: &str) -> Result<(), String>;
     /// 草稿退回給 AI 依指示重寫（`store::request_revision`）。
     async fn revise(&self, item_id: &str, by: &Approver, instruction: &str) -> Result<(), String>;
+    /// 回答 Agent 的問題並交回給它。預設不支援。
+    async fn answer_question(&self, _key: &str, _by: &Approver, _text: &str) -> Result<(), String> {
+        Err("這個宿主不支援在 Teams 回答 Agent 的問題".into())
+    }
 }
 
 /// 宿主提供的連線與名稱。
@@ -64,6 +96,14 @@ pub trait Apis: Send + Sync {
     /// 這個 Bot 的 API；沒設憑證回 `None`。
     async fn teams(&self, bot: &str) -> Option<Arc<dyn TeamsApi>>;
     async fn project_name(&self, project_id: &str) -> String;
+    /// 還沒回答的 Agent 問題。預設沒有。
+    async fn open_questions(&self) -> Vec<AgentQuestion> {
+        Vec::new()
+    }
+    /// 一個問題目前的樣子（含已回答的）；不存在回 `None`。
+    async fn question(&self, _key: &str) -> Option<AgentQuestion> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
@@ -152,6 +192,9 @@ fn when(ts: i64) -> String {
 /// 這個請求現在該長什麼樣子。題目不在了回 `gone_card`。
 pub async fn render(pool: &SqlitePool, apis: &dyn Apis, r: &Request) -> Result<Value, sqlx::Error> {
     let project = apis.project_name(&r.project_id).await;
+    if r.kind == KIND_QUESTION {
+        return Ok(render_question(apis, r, &project).await);
+    }
     let Some(item) = store::get_item(pool, &r.target_id).await? else {
         return Ok(cards::gone_card(&project, "這一題已經刪除。"));
     };
@@ -177,6 +220,26 @@ pub async fn render(pool: &SqlitePool, apis: &dyn Apis, r: &Request) -> Result<V
             let files = reply_files::list(pool, &item.id).await?;
             Ok(cards::draft_card(&project, &item, &files, &r.id, r.version, r.last_error.as_deref()))
         }
+    }
+}
+
+async fn render_question(apis: &dyn Apis, r: &Request, project: &str) -> Value {
+    let Some(q) = apis.question(&r.target_id).await else {
+        return cards::gone_card(project, "這個問題已經不存在（卡片可能已刪除）。");
+    };
+    let who = r.decided_name.clone().unwrap_or_default();
+    let at = r.decided_at.map(when).unwrap_or_default();
+    let reason = r.reason.clone().unwrap_or_default();
+    let v = q.view();
+    match (r.status.as_str(), r.outcome.as_deref()) {
+        (BUSY, _) => cards::question_result_card(project, &v, &format!("⏳ {who} 正在回答……"), false),
+        (DONE, Some("answered")) => cards::question_result_card(project, &v, &format!("✅ {who} 於 {at} 回答：{reason}"), true),
+        (DONE, _) => match q.answer.as_deref() {
+            Some(a) => cards::question_result_card(project, &v, &format!("ℹ️ 已在 AITerm 回答：{a}{}", q.answered_by.as_deref().map(|b| format!("（{b}）")).unwrap_or_default()), true),
+            None => cards::question_result_card(project, &v, "ℹ️ 這個問題已取消（卡片可能已結束）。", false),
+        },
+        (CANCELLED, _) => cards::question_result_card(project, &v, "ℹ️ 這個專案已關閉 Teams 核准卡片，請在 AITerm 回答。", false),
+        _ => cards::question_card(project, &v, &r.id, r.version, r.last_error.as_deref()),
     }
 }
 
@@ -311,11 +374,35 @@ pub async fn tick(pool: &SqlitePool, apis: &dyn Apis, now: i64) -> Result<(), sq
         }
     }
 
+    // 1b. 新的 Agent 問題。
+    for q in apis.open_questions().await {
+        if now - q.created_at > RECENT_SECS {
+            continue;
+        }
+        let cfg = cfg_of(pool, &mut cfgs, &q.project_id).await;
+        if cfg.teams_approval == TeamsApproval::Off {
+            continue;
+        }
+        let bot = crate::teams_bots::bot_of(cfg).to_string();
+        let exists: Option<(String,)> = sqlx::query_as("SELECT id FROM approval_requests WHERE kind = ? AND target_id = ?").bind(KIND_QUESTION).bind(&q.key).fetch_optional(pool).await?;
+        if exists.is_none() {
+            sqlx::query("INSERT INTO approval_requests (id, kind, target_id, project_id, bot, status, version, synced_version, item_stamp, created_at) VALUES (?,?,?,?,?,'open',1,0,0,?)")
+                .bind(uuid::Uuid::new_v4().to_string()).bind(KIND_QUESTION).bind(&q.key).bind(&q.project_id).bind(bot).bind(now).execute(pool).await?;
+        }
+    }
+
     // 2. 進行中的請求：題目是否還在等？
     let active: Vec<Request> = sqlx::query_as("SELECT * FROM approval_requests WHERE status IN ('open','busy')").fetch_all(pool).await?;
     for r in active {
-        let item = store::get_item(pool, &r.target_id).await?;
-        let still = item.as_ref().is_some_and(|i| kind_for(i) == Some(r.kind.as_str()));
+        let (item, exists, still) = if r.kind == KIND_QUESTION {
+            let q = apis.question(&r.target_id).await;
+            (None, q.is_some(), q.is_some_and(|q| q.open))
+        } else {
+            let item = store::get_item(pool, &r.target_id).await?;
+            let still = item.as_ref().is_some_and(|i| kind_for(i) == Some(r.kind.as_str()));
+            let exists = item.is_some();
+            (item, exists, still)
+        };
         if r.status == BUSY {
             if now - r.decided_at.unwrap_or(now) < BUSY_STALE_SECS {
                 continue;
@@ -326,9 +413,9 @@ pub async fn tick(pool: &SqlitePool, apis: &dyn Apis, now: i64) -> Result<(), sq
             }
         }
         let off = cfg_of(pool, &mut cfgs, &r.project_id).await.teams_approval == TeamsApproval::Off;
-        if item.is_none() || !still || off {
+        if !exists || !still || off {
             let status = if off && still { CANCELLED } else { DONE };
-            let outcome = if item.is_none() { "deleted" } else { "elsewhere" };
+            let outcome = if !exists { "deleted" } else { "elsewhere" };
             sqlx::query("UPDATE approval_requests SET status = ?, outcome = COALESCE(outcome, ?), version = version + 1 WHERE id = ?").bind(status).bind(outcome).bind(&r.id).execute(pool).await?;
         } else if let Some(i) = &item {
             if i.updated_at != r.item_stamp {
@@ -438,6 +525,12 @@ async fn digest(pool: &SqlitePool, apis: &dyn Apis, project: &str, cfg: &Config,
     let name = apis.project_name(project).await;
     let mut rows = Vec::new();
     for r in reqs {
+        if r.kind == KIND_QUESTION {
+            if let Some(q) = apis.question(&r.target_id).await {
+                rows.push(cards::DigestRow { project: name.clone(), kind: "Agent 提問", who: q.agent.clone().unwrap_or_else(|| "Agent".into()), subject: q.question.clone(), waiting_mins: (now - r.created_at) / 60 });
+            }
+            continue;
+        }
         let Some(i) = store::get_item(pool, &r.target_id).await? else { continue };
         let who = i.sender_name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| i.sender.clone());
         let kind = if r.kind == KIND_DISPATCH { "待核准" } else { "回覆待寄出" };
@@ -528,11 +621,18 @@ async fn invoke_inner(pool: &SqlitePool, host: Arc<dyn ApprovalHost>, apis: Arc<
         // 卡片過期：給按的人看最新的樣子。
         return Ok(card_response(render(pool, apis.as_ref(), &r).await?));
     }
-    let field = if verb == cards::VERB_REWRITE { "instruction" } else { "reason" };
-    let reason: String = data.get(field).and_then(Value::as_str).unwrap_or_default().trim().chars().take(cards::REASON_MAX).collect();
+    let reason: String = if r.kind == KIND_QUESTION {
+        // 按選項按鈕帶 `choice`（序號），自己寫的帶 `answer_text`。
+        let q = apis.question(&r.target_id).await;
+        let picked = data.get("choice").and_then(|c| c.as_u64().or_else(|| c.as_str().and_then(|s| s.parse().ok()))).and_then(|i| q.as_ref().and_then(|q| q.options.get(i as usize).cloned()));
+        picked.unwrap_or_else(|| data.get("answer_text").and_then(Value::as_str).unwrap_or_default().trim().chars().take(2000).collect())
+    } else {
+        let field = if verb == cards::VERB_REWRITE { "instruction" } else { "reason" };
+        data.get(field).and_then(Value::as_str).unwrap_or_default().trim().chars().take(cards::REASON_MAX).collect()
+    };
     let draft = data.get("draft").and_then(Value::as_str).unwrap_or_default().trim().to_string();
     let wants = match (r.kind.as_str(), verb.as_str()) {
-        (KIND_DISPATCH, cards::VERB_APPROVE | cards::VERB_REJECT) | (KIND_REPLY, cards::VERB_SEND | cards::VERB_EDIT_SEND | cards::VERB_REJECT_REPLY | cards::VERB_REWRITE) => true,
+        (KIND_DISPATCH, cards::VERB_APPROVE | cards::VERB_REJECT) | (KIND_REPLY, cards::VERB_SEND | cards::VERB_EDIT_SEND | cards::VERB_REJECT_REPLY | cards::VERB_REWRITE) | (KIND_QUESTION, cards::VERB_ANSWER) => true,
         _ => false,
     };
     if !wants {
@@ -543,6 +643,9 @@ async fn invoke_inner(pool: &SqlitePool, host: Arc<dyn ApprovalHost>, apis: Arc<
     }
     if verb == cards::VERB_REWRITE && reason.is_empty() {
         return Ok(message_response("請說明要怎麼改。"));
+    }
+    if verb == cards::VERB_ANSWER && reason.is_empty() {
+        return Ok(message_response("請寫下回答。"));
     }
     if verb == cards::VERB_EDIT_SEND && draft.is_empty() {
         return Ok(message_response("回覆內容不能是空的。"));
@@ -583,6 +686,7 @@ async fn invoke_inner(pool: &SqlitePool, host: Arc<dyn ApprovalHost>, apis: Arc<
         cards::VERB_APPROVE => (host.approve(&item_id, &by).await, "approved"),
         cards::VERB_REJECT => (host.reject(&item_id, &by, &reason).await, "rejected"),
         cards::VERB_REWRITE => (host.revise(&item_id, &by, &reason).await, "revise"),
+        cards::VERB_ANSWER => (host.answer_question(&item_id, &by, &reason).await, "answered"),
         _ => (host.reject_reply(&item_id, &by, &reason).await, "reply_rejected"),
     };
     finish(pool, &req, result, outcome, &reason, false, now).await?;

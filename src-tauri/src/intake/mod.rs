@@ -18,7 +18,7 @@ pub use aiterm_intake_core::dispatcher;
 pub use aiterm_intake_core::filter;
 pub mod line_server;
 mod notices;
-mod approvals;
+pub mod approvals;
 pub use aiterm_intake_core::line_store;
 pub use aiterm_intake_core::line_source;
 pub use aiterm_intake_core::line_text;

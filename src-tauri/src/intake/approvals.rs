@@ -1,10 +1,74 @@
 //! Teams 核准卡片的桌面接線：卡片按鈕的效果與服務台畫面上按同一個按鈕相同。
 //! 連到 server 時本機不送卡片（由 server 負責）。
 use super::{IntakeDb, CHANGED_EVENT};
-use aiterm_intake_core::approvals::{self, Approver};
+use aiterm_intake_core::approvals::{self, AgentQuestion, Approver};
 use aiterm_intake_core::{store, teams_api, teams_server};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
+
+type Fut<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
+
+/// 看板 Agent 的問題（各專案 tasks.db）：回答要走 `commands::questions::deliver_answer`，那只有正式的 App 才有，
+/// 所以在 `setup` 裝進 App 狀態；測試的 mock App 沒有，就當沒有問題。
+pub struct QuestionBridge {
+    pub open: Box<dyn Fn() -> Fut<Vec<AgentQuestion>> + Send + Sync>,
+    pub get: Box<dyn Fn(String) -> Fut<Option<AgentQuestion>> + Send + Sync>,
+    /// （鍵, 回答者, 回答）
+    pub answer: Box<dyn Fn(String, String, String) -> Fut<Result<(), String>> + Send + Sync>,
+}
+
+async fn view(p: &crate::projects::ProjectHandle, q: crate::tasks::questions::QuestionRow) -> AgentQuestion {
+    let card_title = crate::tasks::store::get_task(&p.pool, &q.task_id).await.ok().flatten().map(|t| t.title).unwrap_or_default();
+    let agent = match q.agent_id.as_deref() {
+        Some(a) => crate::tasks::agents::get_agent(&p.pool, a).await.ok().flatten().map(|a| a.name),
+        None => None,
+    };
+    AgentQuestion {
+        key: format!("{}:{}", p.id, q.id), project_id: p.id.clone(), label: q.label(), card_title, agent, options: q.option_list(), question: q.question, recommended: q.recommended, context: q.context,
+        open: q.status == crate::tasks::questions::OPEN, answer: q.answer, answered_by: q.answered_via.map(|v| if v == "app" { "AITerm".to_string() } else { v }), created_at: q.created_at,
+    }
+}
+
+fn split_key(key: &str) -> Option<(String, i64)> {
+    let (p, id) = key.rsplit_once(':')?;
+    Some((p.to_string(), id.parse().ok()?))
+}
+
+/// 正式 App 用的問題來源。
+pub fn question_bridge(app: AppHandle) -> Arc<QuestionBridge> {
+    let (a1, a2, a3) = (app.clone(), app.clone(), app);
+    Arc::new(QuestionBridge {
+        open: Box::new(move || {
+            let app = a1.clone();
+            Box::pin(async move {
+                let mut out = Vec::new();
+                for p in app.state::<crate::projects::ProjectRegistry>().all() {
+                    for q in crate::tasks::questions::list_open(&p.pool).await.unwrap_or_default() {
+                        out.push(view(&p, q).await);
+                    }
+                }
+                out
+            })
+        }),
+        get: Box::new(move |key| {
+            let app = a2.clone();
+            Box::pin(async move {
+                let (pid, id) = split_key(&key)?;
+                let p = app.state::<crate::projects::ProjectRegistry>().all().into_iter().find(|p| p.id == pid)?;
+                let q = crate::tasks::questions::get(&p.pool, id).await.ok()??;
+                Some(view(&p, q).await)
+            })
+        }),
+        answer: Box::new(move |key, by, text| {
+            let app = a3.clone();
+            Box::pin(async move {
+                let (pid, id) = split_key(&key).ok_or("問題編號不對")?;
+                log::info!("intake: {by} 在 Teams 回答 Q-{id}");
+                crate::commands::questions::deliver_answer(&app, &pid, id, &text, "teams").await.map(|_| ())
+            })
+        }),
+    })
+}
 
 pub struct Host<R: Runtime>(pub AppHandle<R>);
 
@@ -54,6 +118,10 @@ impl<R: Runtime> approvals::ApprovalHost for Host<R> {
         self.changed();
         Ok(())
     }
+    async fn answer_question(&self, key: &str, by: &Approver, text: &str) -> Result<(), String> {
+        let b = self.0.try_state::<Arc<QuestionBridge>>().ok_or("這個環境不能回答 Agent 的問題")?.inner().clone();
+        (b.answer)(key.to_string(), by.label(), text.to_string()).await
+    }
     async fn reject_reply(&self, id: &str, by: &Approver, reason: &str) -> Result<(), String> {
         not_now(store::reject_reply(&self.pool()?, id, &format!("已由 {} 在 Teams 退回回覆（不寄出）：{reason}", by.label())).await, "草稿")?;
         self.changed();
@@ -71,6 +139,16 @@ impl<R: Runtime> approvals::Apis for Apis<R> {
     }
     async fn project_name(&self, project_id: &str) -> String {
         super::open_projects(&self.0).into_iter().find(|(id, _)| id == project_id).map(|(_, n)| n).unwrap_or_else(|| project_id.to_string())
+    }
+    async fn open_questions(&self) -> Vec<AgentQuestion> {
+        match self.0.try_state::<Arc<QuestionBridge>>() {
+            Some(b) => (b.open)().await,
+            None => Vec::new(),
+        }
+    }
+    async fn question(&self, key: &str) -> Option<AgentQuestion> {
+        let b = self.0.try_state::<Arc<QuestionBridge>>()?.inner().clone();
+        (b.get)(key.to_string()).await
     }
 }
 
@@ -101,6 +179,13 @@ mod tests {
     use aiterm_intake_core::rules::Level;
     use aiterm_intake_core::store::{insert_item, NewItem};
     use serde_json::json;
+
+    #[test]
+    fn question_keys_keep_the_project_id_even_with_colons() {
+        assert_eq!(split_key("proj-1:12"), Some(("proj-1".to_string(), 12)));
+        assert_eq!(split_key("a:b:7"), Some(("a:b".to_string(), 7)));
+        assert_eq!(split_key("nope"), None);
+    }
 
     /// 桌面本機：卡片上核准後題目進入待處理，退回草稿會留下原因（沒設 Bot 憑證時送卡失敗也不影響按鈕）。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

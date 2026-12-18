@@ -19,6 +19,7 @@ pub const VERB_SEND: &str = "send";
 pub const VERB_EDIT_SEND: &str = "edit_send";
 pub const VERB_REJECT_REPLY: &str = "reject_reply";
 pub const VERB_REWRITE: &str = "rewrite";
+pub const VERB_ANSWER: &str = "answer";
 /// 附件勾選框的 id 前綴：`file:<回覆附件 id>`。
 pub const FILE_INPUT: &str = "file:";
 
@@ -164,6 +165,57 @@ pub fn result_card(title: &str, project: &str, item: &IntakeItem, outcome: &str,
     card(body, vec![])
 }
 
+/// Agent 中途問人：選項一個一個按鈕，也可以自己寫答案。
+pub struct QuestionView<'a> {
+    pub label: &'a str,
+    pub card_title: &'a str,
+    pub agent: Option<&'a str>,
+    pub question: &'a str,
+    pub options: &'a [String],
+    pub recommended: Option<&'a str>,
+    pub context: Option<&'a str>,
+    pub created_at: i64,
+}
+
+pub fn question_card(project: &str, q: &QuestionView, req: &str, v: i64, error: Option<&str>) -> Value {
+    let mut body = question_header(project, q);
+    if let Some(c) = q.context.map(str::trim).filter(|c| !c.is_empty()) {
+        body.push(json!({"type": "TextBlock", "text": format!("背景：{}", cut(c, BODY_MAX)), "isSubtle": true, "wrap": true}));
+    }
+    if let Some(r) = q.recommended.map(str::trim).filter(|r| !r.is_empty()) {
+        body.push(json!({"type": "TextBlock", "text": format!("Agent 建議：{}", cut(r, 200)), "wrap": true}));
+    }
+    notice(&mut body, error);
+    let mut actions: Vec<Value> = q.options.iter().enumerate().take(5).map(|(i, o)| {
+        let mut a = execute(&cut(o, 40), VERB_ANSWER, req, v, None);
+        a["data"]["choice"] = json!(i);
+        a
+    }).collect();
+    actions.push(json!({"type": "Action.ShowCard", "title": if q.options.is_empty() { "回答" } else { "自己回答" }, "card": {"type": "AdaptiveCard", "body": [
+        {"type": "Input.Text", "id": "answer_text", "label": "你的回答（會原樣交給 Agent）", "isMultiline": true, "isRequired": true, "errorMessage": "請寫下回答", "maxLength": 2000}
+    ], "actions": [execute("送出回答", VERB_ANSWER, req, v, Some("positive"))]}}));
+    card(body, actions)
+}
+
+fn question_header(project: &str, q: &QuestionView) -> Vec<Value> {
+    let mut facts = vec![json!({"title": "卡片", "value": q.card_title}), json!({"title": "編號", "value": q.label}), json!({"title": "時間", "value": when(q.created_at)})];
+    if let Some(a) = q.agent.filter(|a| !a.trim().is_empty()) {
+        facts.insert(1, json!({"title": "Agent", "value": a}));
+    }
+    vec![
+        json!({"type": "TextBlock", "text": format!("❓ Agent 需要你決定｜{project}"), "weight": "Bolder", "size": "Medium", "wrap": true}),
+        json!({"type": "FactSet", "facts": facts}),
+        json!({"type": "TextBlock", "text": cut(q.question, 2000), "wrap": true, "weight": "Bolder"}),
+    ]
+}
+
+/// 問題已處理：沒有按鈕。
+pub fn question_result_card(project: &str, q: &QuestionView, outcome: &str, good: bool) -> Value {
+    let mut body = question_header(project, q);
+    body.push(json!({"type": "TextBlock", "text": outcome, "weight": "Bolder", "color": if good { "Good" } else { "Default" }, "wrap": true, "spacing": "Medium"}));
+    card(body, vec![])
+}
+
 /// 每日摘要的一列。
 pub struct DigestRow {
     pub project: String,
@@ -266,6 +318,20 @@ mod tests {
         assert_eq!(actions(&c).iter().map(|a| a.1.as_str()).collect::<Vec<_>>(), vec!["send", "rewrite", "reject_reply"]);
         let s = c.to_string();
         assert!(s.contains("請到 AITerm") && s.contains("⚠️ 寄出失敗：Bot 被封鎖"));
+    }
+
+    #[test]
+    fn a_question_card_has_a_button_per_option_and_a_free_answer() {
+        let opts = vec!["用 A 方案".to_string(), "用 B 方案".to_string()];
+        let q = QuestionView { label: "Q-7", card_title: "登入頁改版", agent: Some("工程師"), question: "要用哪個方案？", options: &opts, recommended: Some("A"), context: Some("A 比較快"), created_at: 1 };
+        let c = question_card("P", &q, "r", 2, None);
+        let acts = c["actions"].as_array().unwrap();
+        assert_eq!((acts[0]["title"].as_str(), acts[0]["data"]["choice"].as_i64()), (Some("用 A 方案"), Some(0)));
+        assert_eq!(acts[1]["data"]["choice"].as_i64(), Some(1));
+        assert_eq!(acts[2]["card"]["body"][0]["id"].as_str(), Some("answer_text"));
+        let s = c.to_string();
+        assert!(s.contains("❓ Agent 需要你決定｜P") && s.contains("要用哪個方案？") && s.contains("Agent 建議：A") && s.contains("背景：A 比較快"));
+        assert!(question_result_card("P", &q, "✅ 已回答", true).get("actions").is_none());
     }
 
     #[test]
