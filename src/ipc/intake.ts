@@ -149,6 +149,11 @@ export interface IntakeConfig {
   teams_mention?: boolean;
   /** 處理中提示：Teams 發一則提示並隨狀態更新、LINE 一對一顯示載入動畫（都預設開；舊後端沒有）。 */
   teams_notice?: boolean;
+  /** Teams 核准卡片：關閉（預設）／審核頻道／核准人私訊。舊後端沒有。 */
+  teams_approval?: "off" | "channel" | "personal";
+  /** 審核頻道的 Teams 頻道 id（從 intakeTeamsDirectory 的 channels 選）。 */
+  teams_approval_channel?: string;
+  teams_approvers?: IntakeTeamsApprover[];
   line_notice?: boolean;
   /** Teams 提示的文字；空白＝預設。 */
   notice_received?: string;
@@ -400,6 +405,37 @@ export const intakeTeamsBotPackage = (name: string, description: string, bot?: s
 /** 只取 token 測試憑證，不送訊息。 */
 export const intakeTeamsTest = (bot?: string) =>
   bot ? invoke<{ ok: boolean; message: string }>("intake_teams_test", { bot }) : invoke<{ ok: boolean; message: string }>("intake_teams_test");
+export interface IntakeTeamsApprover {
+  /** `teams:<aadObjectId>` */
+  address: string;
+  name: string;
+  high_risk?: boolean;
+}
+
+export interface IntakeTeamsSeenChannel {
+  channel_id: string;
+  team_name: string;
+  channel_name: string;
+  last_at: number;
+}
+
+export interface IntakeTeamsPerson {
+  aad: string;
+  user_id: string;
+  name: string;
+  personal_conv: string | null;
+  last_at: number;
+}
+
+/** 核准卡片設定要的清單：這個專案的 Bot 見過的頻道與人，以及最近一次送卡的問題。 */
+export interface IntakeTeamsDirectory {
+  channels: IntakeTeamsSeenChannel[];
+  people: IntakeTeamsPerson[];
+  delivery_error: string | null;
+}
+
+export const intakeTeamsDirectory = (projectId: string) => invoke<IntakeTeamsDirectory>("intake_teams_directory", { projectId });
+
 export const intakeTeamsUnknown = () => invoke<IntakeTeamsUnknown[]>("intake_teams_unknown");
 export const intakeTeamsForgetUnknown = (address: string, bot?: string) => invoke<boolean>("intake_teams_forget_unknown", { address, ...botArg(bot) });
 /** Teams 應用程式安裝包（zip）。`icon`：自訂圖示（PNG 位元組），沒給用預設純色圖。 */

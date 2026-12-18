@@ -97,6 +97,7 @@ import { useLocale } from "../../contexts/LocaleContext";
 import { ServerProjectsCard } from "./ServerProjectsCard";
 import { ServerMembersCard } from "./ServerMembersCard";
 import { TelegramDetect } from "./TelegramDetect";
+import { TeamsApprovalSettings } from "./TeamsApprovalSettings";
 import { ReplyFiles } from "./ReplyFiles";
 import { TeamsBotCard } from "./TeamsBotCard";
 import { TeamsSyncCard } from "./TeamsSyncCard";
@@ -2283,6 +2284,7 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
         {t.intake_set_teams_mention}
       </label>
       {hint(t.intake_set_teams_mention_hint)}
+      <TeamsApprovalSettings projectId={projectId} cfg={cfg} set={set} />
       <label className="intake__field">
         {t.intake_set_teams_thread}
         <select aria-label={t.intake_set_teams_thread} value={cfg.teams_thread ?? "asked"} disabled={!(cfg.thread_context ?? true)} onChange={(e) => set("teams_thread", e.target.value as "asker" | "asked" | "all")}>
