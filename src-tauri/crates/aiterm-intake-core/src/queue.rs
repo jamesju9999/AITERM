@@ -57,13 +57,36 @@ pub async fn enqueue(
     } else {
         body
     };
+    // 附件先記好再建題目：題目一出現就可能被派給 AI（或被畫面讀到），那時附件必須已經在。
+    for a in &saved {
+        store::add_attachment(pool, &id, a).await?;
+    }
     let item = store::insert_item(pool, NewItem { project_id, id: Some(&id), source, sender, level, subject, body, message_id, status }).await?;
     let Some(i) = item else {
+        sqlx::query("DELETE FROM intake_attachments WHERE item_id = ?").bind(&id).execute(pool).await?;
         attach::remove_dir(attach_root, &id);
         return Ok(Ingested::Duplicate);
     };
-    for a in &saved {
-        store::add_attachment(pool, &i.id, a).await?;
-    }
     Ok(Ingested::Queued(i.id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    #[tokio::test]
+    async fn attachments_are_recorded_with_the_item_and_a_duplicate_leaves_none_behind() {
+        let p = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        store::init_schema(&p).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+        let cfg = Config::default();
+        let go = || enqueue(&p, &cfg, "p", Level::Internal, "teams", "teams:a", "s", "b", "m1", dir.path(), vec![Raw { name: "a.png".into(), bytes: png.clone() }]);
+        let Ingested::Queued(id) = go().await.unwrap() else { panic!("要開題") };
+        assert_eq!(store::list_attachments(&p, &id).await.unwrap().len(), 1);
+        assert!(matches!(go().await.unwrap(), Ingested::Duplicate));
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM intake_attachments").fetch_one(&p).await.unwrap();
+        assert_eq!(rows, 1, "重複的那次不留附件紀錄");
+    }
 }
