@@ -120,8 +120,10 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             archive: zip
+            # Windows 建置慢：0.21.0 在 40 分鐘時被中斷（zip 已上傳、存快取時超時），檢查碼因此沒產生。
+            timeout: 60
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: ${{ matrix.timeout || 40 }}
     steps:
       - uses: actions/checkout@v4
 
