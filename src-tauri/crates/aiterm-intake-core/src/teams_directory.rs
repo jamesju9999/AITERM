@@ -130,29 +130,42 @@ fn snippet(v: &Value) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(40).collect()
 }
 
-/// 向 Teams 讀各團隊的頻道清單，補上（或更新改過的）頻道名稱。
-/// Teams 的一般訊息只帶團隊名稱、不帶頻道名稱，所以要另外問。讀不到（Bot 已不在團隊、網路問題）就沿用原本的。
-pub async fn refresh_names(pool: &SqlitePool, bot: &str, api: &dyn crate::teams_api::TeamsApi) -> Result<(), sqlx::Error> {
-    let teams: Vec<(String, String)> = sqlx::query_as(
-        "SELECT team_id, MAX(service_url) FROM teams_seen_channels WHERE bot = ? AND team_id <> '' GROUP BY team_id ORDER BY MAX(last_at) DESC LIMIT 20",
+/// 向 Teams 讀 Bot 見過的各團隊的頻道清單與成員：補上（或更新改過的）頻道名稱，並把成員加進人員清單。
+/// Teams 的一般訊息只帶團隊名稱、不帶頻道名稱；成員不必先跟 Bot 互動就能選為核准人。
+/// 讀不到（Bot 已不在團隊、權限不足、網路問題）就沿用原本的。
+pub async fn refresh(pool: &SqlitePool, bot: &str, api: &dyn crate::teams_api::TeamsApi) -> Result<(), sqlx::Error> {
+    let teams: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT team_id, MAX(service_url), MAX(tenant) FROM teams_seen_channels WHERE bot = ? AND team_id <> '' GROUP BY team_id ORDER BY MAX(last_at) DESC LIMIT 20",
     )
     .bind(bot)
     .fetch_all(pool)
     .await?;
-    for (team_id, service_url) in teams {
-        let list = match tokio::time::timeout(std::time::Duration::from_secs(5), api.team_channels(&service_url, &team_id)).await {
-            Ok(Ok(l)) => l,
-            Ok(Err(e)) => {
-                log::info!("讀不到 Teams 團隊的頻道清單：{e}");
-                continue;
+    let wait = std::time::Duration::from_secs(5);
+    for (team_id, service_url, tenant) in teams {
+        match tokio::time::timeout(wait, api.team_channels(&service_url, &team_id)).await {
+            Ok(Ok(list)) => {
+                for (channel_id, name) in list.into_iter().filter(|(_, n)| !n.is_empty()) {
+                    sqlx::query("UPDATE teams_seen_channels SET channel_name = ? WHERE bot = ? AND channel_id = ?").bind(name).bind(bot).bind(channel_id).execute(pool).await?;
+                }
             }
-            Err(_) => {
-                log::info!("讀 Teams 團隊的頻道清單逾時");
-                continue;
+            Ok(Err(e)) => log::info!("讀不到 Teams 團隊的頻道清單：{e}"),
+            Err(_) => log::info!("讀 Teams 團隊的頻道清單逾時"),
+        }
+        match tokio::time::timeout(wait * 2, api.team_members(&service_url, &team_id)).await {
+            Ok(Ok(members)) => {
+                for m in members {
+                    // 新成員 last_at = 0：排在互動過的人後面；已知的人只補空白欄位，不動私訊對話與時間。
+                    sqlx::query(
+                        "INSERT INTO teams_people (bot, aad, user_id, name, service_url, tenant, personal_conv, last_at) VALUES (?,?,?,?,?,?,NULL,0)
+                         ON CONFLICT(bot, aad) DO UPDATE SET user_id = CASE WHEN user_id = '' THEN excluded.user_id ELSE user_id END,
+                           name = CASE WHEN name = '' THEN excluded.name ELSE name END",
+                    )
+                    .bind(bot).bind(&m.aad).bind(&m.user_id).bind(&m.name).bind(&service_url).bind(&tenant)
+                    .execute(pool).await?;
+                }
             }
-        };
-        for (channel_id, name) in list.into_iter().filter(|(_, n)| !n.is_empty()) {
-            sqlx::query("UPDATE teams_seen_channels SET channel_name = ? WHERE bot = ? AND channel_id = ?").bind(name).bind(bot).bind(channel_id).execute(pool).await?;
+            Ok(Err(e)) => log::info!("讀不到 Teams 團隊的成員：{e}"),
+            Err(_) => log::info!("讀 Teams 團隊的成員逾時"),
         }
     }
     Ok(())
@@ -247,6 +260,13 @@ mod tests {
                 _ => Err(crate::teams_api::TeamsSendError::Http { status: 403, detail: "not in team".into() }),
             }
         }
+        async fn team_members(&self, service_url: &str, team_id: &str) -> Result<Vec<crate::teams_api::TeamMember>, crate::teams_api::TeamsSendError> {
+            let m = |u: &str, a: &str, n: &str| crate::teams_api::TeamMember { user_id: u.into(), aad: a.into(), name: n.into() };
+            match (service_url, team_id) {
+                ("https://smba/apac/", "19:team") => Ok(vec![m("29:u-new", "aad-new", "王小明"), m("29:u-other", "aad-1", "改過的名字")]),
+                _ => Err(crate::teams_api::TeamsSendError::Http { status: 403, detail: "not in team".into() }),
+            }
+        }
     }
 
     #[tokio::test]
@@ -265,12 +285,34 @@ mod tests {
         record(&p, "default", &other, 12).await.unwrap();
         assert_eq!(channel(&p, "default", "19:c@thread.tacv2").await.unwrap().unwrap().channel_name, "");
 
-        refresh_names(&p, "default", &Lister).await.unwrap();
+        refresh(&p, "default", &Lister).await.unwrap();
         assert_eq!(channel(&p, "default", "19:c@thread.tacv2").await.unwrap().unwrap().channel_name, "審核頻道");
         assert_eq!(channel(&p, "default", "19:team").await.unwrap().unwrap().channel_name, "", "預設頻道 Teams 不給名稱，留空由畫面顯示「一般」");
         assert_eq!(channel(&p, "default", "19:x@thread.tacv2").await.unwrap().unwrap().channel_name, "", "讀不到的團隊照舊、不擋其他團隊");
         // 之後的訊息不帶名稱也不會把補上的名稱洗掉。
         record(&p, "default", &m, 20).await.unwrap();
         assert_eq!(channel(&p, "default", "19:c@thread.tacv2").await.unwrap().unwrap().channel_name, "審核頻道");
+    }
+
+    #[tokio::test]
+    async fn refreshing_adds_team_members_who_never_talked_to_the_bot() {
+        let p = pool().await;
+        let dm = json!({"type":"message","serviceUrl":"https://smba/apac/","from":{"id":"29:u-1","aadObjectId":"aad-1","name":"張經理"},
+            "conversation":{"id":"a:1xyz","conversationType":"personal","tenantId":"t1"}});
+        record(&p, "default", &dm, 10).await.unwrap();
+        let mut m = channel_msg("aad-1", "張經理");
+        m["channelData"]["channel"] = json!({"id":"19:c@thread.tacv2"});
+        record(&p, "default", &m, 10).await.unwrap();
+
+        refresh(&p, "default", &Lister).await.unwrap();
+        let all = people(&p, "default").await.unwrap();
+        assert_eq!(all.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["張經理", "王小明"], "互動過的人排前面");
+        let new = person(&p, "default", "teams:aad-new").await.unwrap().unwrap();
+        assert_eq!((new.user_id.as_str(), new.service_url.as_str(), new.tenant.as_str(), new.personal_conv.as_deref(), new.last_at, new.reachable()), ("29:u-new", "https://smba/apac/", "t1", None, 0, true));
+        let known = person(&p, "default", "teams:aad-1").await.unwrap().unwrap();
+        assert_eq!((known.name.as_str(), known.user_id.as_str(), known.personal_conv.as_deref(), known.last_at), ("張經理", "29:u-1", Some("a:1xyz"), 10), "已知的人不被成員清單覆蓋");
+        // 再整理一次不會重複。
+        refresh(&p, "default", &Lister).await.unwrap();
+        assert_eq!(people(&p, "default").await.unwrap().len(), 2);
     }
 }

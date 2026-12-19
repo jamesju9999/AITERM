@@ -168,6 +168,23 @@ pub trait TeamsApi: Send + Sync {
     async fn team_channels(&self, _service_url: &str, _team_id: &str) -> Result<Vec<(String, String)>, TeamsSendError> {
         Err(TeamsSendError::NotConfigured)
     }
+    /// 團隊的成員（最多 [`MAX_TEAM_MEMBERS`] 人）。只要 Bot 裝在那個團隊就讀得到。預設不支援。
+    async fn team_members(&self, _service_url: &str, _team_id: &str) -> Result<Vec<TeamMember>, TeamsSendError> {
+        Err(TeamsSendError::NotConfigured)
+    }
+}
+
+/// 團隊成員讀取的上限（避免超大團隊拖慢設定畫面）。
+pub const MAX_TEAM_MEMBERS: usize = 2000;
+
+/// 團隊的一位成員。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamMember {
+    /// `29:…`，主動開一對一對話要用。
+    pub user_id: String,
+    /// Entra object id（小寫）。
+    pub aad: String,
+    pub name: String,
 }
 
 /// 頻道訊息檔案的下載結果。
@@ -760,6 +777,33 @@ impl TeamsApi for HttpTeamsApi {
                 Some((id.to_string(), c.get("name").and_then(Value::as_str).unwrap_or_default().trim().to_string()))
             })
             .collect())
+    }
+
+    async fn team_members(&self, service_url: &str, team_id: &str) -> Result<Vec<TeamMember>, TeamsSendError> {
+        let base = format!("{}/v3/conversations/{}/pagedmembers?pageSize=500", service_url.trim().trim_end_matches('/'), enc(team_id));
+        let mut out = Vec::new();
+        let mut token: Option<String> = None;
+        loop {
+            let url = match &token {
+                Some(t) => format!("{base}&continuationToken={}", enc(t)),
+                None => base.clone(),
+            };
+            let v = self.request_json(reqwest::Method::GET, &url, &Value::Null).await?;
+            for m in v.get("members").and_then(Value::as_array).into_iter().flatten() {
+                let s = |k: &str| m.get(k).and_then(Value::as_str).map(str::trim).unwrap_or_default().to_string();
+                let (user_id, aad) = (s("id"), s("aadObjectId").to_lowercase());
+                if user_id.is_empty() || aad.is_empty() {
+                    continue;
+                }
+                out.push(TeamMember { user_id, aad, name: s("name") });
+            }
+            token = v.get("continuationToken").and_then(Value::as_str).filter(|t| !t.is_empty()).map(str::to_string);
+            if token.is_none() || out.len() >= MAX_TEAM_MEMBERS {
+                break;
+            }
+        }
+        out.truncate(MAX_TEAM_MEMBERS);
+        Ok(out)
     }
 
     async fn send_typing(&self, conv: &ConvRef) -> Result<(), TeamsSendError> {

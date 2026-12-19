@@ -492,3 +492,36 @@ async fn team_channels_reads_the_team_channel_list_without_a_body() {
     assert!(get.body.is_empty(), "GET 不帶內容");
     let _ = (&f.sleeps, &f.now);
 }
+
+#[tokio::test]
+async fn team_members_follows_the_continuation_token_and_skips_members_without_ids() {
+    use aiterm_intake_core::teams_api::TeamMember;
+    use wiremock::matchers::query_param;
+    let f = fx().await;
+    mount_token(&f.s, 1).await;
+    Mock::given(method("GET"))
+        .and(path("/amer/v3/conversations/19%3Ateam%40thread.tacv2/pagedmembers"))
+        .and(query_param("continuationToken", "next/1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"members": [
+            {"id": "29:u-2", "aadObjectId": "AAD-2", "name": "李副理"}
+        ]})))
+        .expect(1)
+        .mount(&f.s)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/amer/v3/conversations/19%3Ateam%40thread.tacv2/pagedmembers"))
+        .and(query_param("pageSize", "500"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"continuationToken": "next/1", "members": [
+            {"id": "29:u-1", "aadObjectId": "aad-1", "name": "張經理"},
+            {"id": "29:guest", "name": "沒有 Entra id"}
+        ]})))
+        .up_to_n_times(1)
+        .mount(&f.s)
+        .await;
+    let list = f.api.team_members(&format!("{}/amer/", f.s.uri()), "19:team@thread.tacv2").await.unwrap();
+    assert_eq!(list, vec![
+        TeamMember { user_id: "29:u-1".into(), aad: "aad-1".into(), name: "張經理".into() },
+        TeamMember { user_id: "29:u-2".into(), aad: "aad-2".into(), name: "李副理".into() },
+    ]);
+    let _ = (&f.sleeps, &f.now);
+}
