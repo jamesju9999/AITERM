@@ -14,6 +14,9 @@ pub struct SeenChannel {
     pub service_url: String,
     pub tenant: String,
     pub last_at: i64,
+    /// Bot 最近在這個頻道收到的一句話（Teams 多半不送頻道名稱，靠這句讓人認出是哪個頻道）。
+    #[serde(default)]
+    pub last_text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
@@ -43,7 +46,7 @@ impl Person {
 
 pub async fn init(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     for q in [
-        "CREATE TABLE IF NOT EXISTS teams_seen_channels (bot TEXT NOT NULL, channel_id TEXT NOT NULL, team_id TEXT NOT NULL DEFAULT '', team_name TEXT NOT NULL DEFAULT '', channel_name TEXT NOT NULL DEFAULT '', service_url TEXT NOT NULL, tenant TEXT NOT NULL DEFAULT '', last_at INTEGER NOT NULL, PRIMARY KEY (bot, channel_id))",
+        "CREATE TABLE IF NOT EXISTS teams_seen_channels (bot TEXT NOT NULL, channel_id TEXT NOT NULL, team_id TEXT NOT NULL DEFAULT '', team_name TEXT NOT NULL DEFAULT '', channel_name TEXT NOT NULL DEFAULT '', service_url TEXT NOT NULL, tenant TEXT NOT NULL DEFAULT '', last_at INTEGER NOT NULL, last_text TEXT NOT NULL DEFAULT '', PRIMARY KEY (bot, channel_id))",
         "CREATE TABLE IF NOT EXISTS teams_people (bot TEXT NOT NULL, aad TEXT NOT NULL, user_id TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '', service_url TEXT NOT NULL, tenant TEXT NOT NULL DEFAULT '', personal_conv TEXT, last_at INTEGER NOT NULL, PRIMARY KEY (bot, aad))",
     ] {
         sqlx::query(q).execute(pool).await?;
@@ -65,14 +68,15 @@ pub async fn record(pool: &SqlitePool, bot: &str, v: &Value, now: i64) -> Result
     let channel_id = text(v, "/channelData/channel/id");
     if !channel_id.is_empty() {
         sqlx::query(
-            "INSERT INTO teams_seen_channels (bot, channel_id, team_id, team_name, channel_name, service_url, tenant, last_at) VALUES (?,?,?,?,?,?,?,?)
+            "INSERT INTO teams_seen_channels (bot, channel_id, team_id, team_name, channel_name, service_url, tenant, last_at, last_text) VALUES (?,?,?,?,?,?,?,?,?)
              ON CONFLICT(bot, channel_id) DO UPDATE SET team_id = CASE WHEN excluded.team_id = '' THEN team_id ELSE excluded.team_id END,
                team_name = CASE WHEN excluded.team_name = '' THEN team_name ELSE excluded.team_name END,
                channel_name = CASE WHEN excluded.channel_name = '' THEN channel_name ELSE excluded.channel_name END,
-               service_url = excluded.service_url, tenant = excluded.tenant, last_at = excluded.last_at",
+               service_url = excluded.service_url, tenant = excluded.tenant, last_at = excluded.last_at,
+               last_text = CASE WHEN excluded.last_text = '' THEN last_text ELSE excluded.last_text END",
         )
         .bind(bot).bind(&channel_id).bind(text(v, "/channelData/team/id")).bind(text(v, "/channelData/team/name")).bind(text(v, "/channelData/channel/name"))
-        .bind(&service_url).bind(&tenant).bind(now)
+        .bind(&service_url).bind(&tenant).bind(now).bind(snippet(v))
         .execute(pool).await?;
     }
     let aad = text(v, "/from/aadObjectId").to_lowercase();
@@ -91,6 +95,39 @@ pub async fn record(pool: &SqlitePool, bot: &str, v: &Value, now: i64) -> Result
     .bind(bot).bind(&aad).bind(text(v, "/from/id")).bind(text(v, "/from/name")).bind(&service_url).bind(&tenant).bind(conv).bind(now)
     .execute(pool).await?;
     Ok(())
+}
+
+/// 訊息的前幾個字（去掉 HTML 與 @提及標籤），按鈕等沒有文字的 activity 是空字串。
+fn snippet(v: &Value) -> String {
+    if v.get("type").and_then(Value::as_str) != Some("message") {
+        return String::new();
+    }
+    let raw = v.get("text").and_then(Value::as_str).unwrap_or_default();
+    let mut out = String::new();
+    let mut in_tag = false;
+    let mut in_at = false;
+    let lower = raw.to_lowercase();
+    let mut i = 0;
+    for (pos, c) in raw.char_indices() {
+        if pos < i {
+            continue;
+        }
+        if lower[pos..].starts_with("<at>") {
+            in_at = true;
+        }
+        if lower[pos..].starts_with("</at>") {
+            in_at = false;
+            i = pos + 5;
+            continue;
+        }
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag && !in_at => out.push(c),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(40).collect()
 }
 
 pub async fn channels(pool: &SqlitePool, bot: &str) -> Result<Vec<SeenChannel>, sqlx::Error> {
@@ -124,7 +161,7 @@ mod tests {
     }
 
     fn channel_msg(from: &str, name: &str) -> Value {
-        json!({"type":"message","serviceUrl":"https://smba/apac/","from":{"id":"29:u-1","aadObjectId":from,"name":name},
+        json!({"type":"message","text":"<p><at>aiterm-test-bot</at> VPN 連不上</p>","serviceUrl":"https://smba/apac/","from":{"id":"29:u-1","aadObjectId":from,"name":name},
             "conversation":{"id":"19:c@thread.tacv2;messageid=1","conversationType":"channel"},
             "channelData":{"tenant":{"id":"t1"},"team":{"id":"19:team","name":"資訊部"},"channel":{"id":"19:c@thread.tacv2","name":"審核"}}})
     }
@@ -135,6 +172,7 @@ mod tests {
         record(&p, "default", &channel_msg("AAD-1", "張經理"), 10).await.unwrap();
         let ch = channels(&p, "default").await.unwrap();
         assert_eq!((ch[0].channel_id.as_str(), ch[0].team_name.as_str(), ch[0].channel_name.as_str(), ch[0].service_url.as_str(), ch[0].tenant.as_str()), ("19:c@thread.tacv2", "資訊部", "審核", "https://smba/apac/", "t1"));
+        assert_eq!(ch[0].last_text, "VPN 連不上", "去掉 @提及與 HTML");
         let who = person(&p, "default", "teams:aad-1").await.unwrap().unwrap();
         assert_eq!((who.name.as_str(), who.user_id.as_str(), who.personal_conv.as_deref(), who.reachable()), ("張經理", "29:u-1", None, true));
         assert!(channels(&p, "b2").await.unwrap().is_empty(), "依 Bot 分開");

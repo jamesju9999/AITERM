@@ -1,6 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
 import { useLocale } from "../../contexts/LocaleContext";
-import { intakeTeamsDirectory, type IntakeConfig, type IntakeTeamsApprover, type IntakeTeamsDirectory } from "../../ipc/intake";
+import { intakeTeamsDirectory, type IntakeConfig, type IntakeTeamsApprover, type IntakeTeamsDirectory, type IntakeTeamsSeenChannel } from "../../ipc/intake";
+
+/** 頻道的顯示名稱：有名稱用名稱，否則用 Bot 最近在那裡收到的話與時間讓人認出來。 */
+function channelLabel(c: IntakeTeamsSeenChannel, said: string): string {
+  const named = [c.team_name, c.channel_name].filter(Boolean).join(" / ");
+  if (named) return named;
+  const when = new Date(c.last_at * 1000).toLocaleString(undefined, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  return c.last_text ? `${said}「${c.last_text}」（${when}）` : `${c.channel_id.slice(0, 18)}…（${when}）`;
+}
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -74,7 +82,7 @@ export function TeamsApprovalSettings({ projectId, cfg, set }: { projectId: stri
                   {!channelKnown && <option value={cfg.teams_approval_channel}>{cfg.teams_approval_channel}</option>}
                   {(dir?.channels ?? []).map((c) => (
                     <option key={c.channel_id} value={c.channel_id}>
-                      {[c.team_name, c.channel_name].filter(Boolean).join(" / ") || c.channel_id}
+                      {channelLabel(c, t.intake_approval_channel_said)}
                     </option>
                   ))}
                 </select>

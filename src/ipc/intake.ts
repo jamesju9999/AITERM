@@ -426,6 +426,8 @@ export interface IntakeTeamsSeenChannel {
   team_name: string;
   channel_name: string;
   last_at: number;
+  /** Bot 最近在這個頻道收到的一句話（Teams 多半不送頻道名稱）。 */
+  last_text?: string;
 }
 
 export interface IntakeTeamsPerson {

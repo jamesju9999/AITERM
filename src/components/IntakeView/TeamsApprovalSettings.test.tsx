@@ -10,7 +10,10 @@ import { TeamsApprovalSettings } from "./TeamsApprovalSettings";
 
 const t = translations["zh-TW"];
 const dir: ipc.IntakeTeamsDirectory = {
-  channels: [{ channel_id: "19:rev", team_name: "資訊部", channel_name: "審核", last_at: 2 }],
+  channels: [
+    { channel_id: "19:rev", team_name: "資訊部", channel_name: "審核", last_at: 2 },
+    { channel_id: "19:unnamed@thread.skype", team_name: "", channel_name: "", last_at: 1, last_text: "VPN 連不上" },
+  ],
   people: [
     { aad: "boss", user_id: "29:b", name: "張經理", personal_conv: null, last_at: 2 },
     { aad: "quiet", user_id: "", name: "李副理", personal_conv: null, last_at: 1 },
@@ -58,6 +61,7 @@ describe("TeamsApprovalSettings", () => {
     const latest = show({});
     fireEvent.change(screen.getByLabelText(t.intake_approval_mode), { target: { value: "channel" } });
     expect(await screen.findByRole("option", { name: "資訊部 / 審核" })).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: new RegExp(`^${t.intake_approval_channel_said}「VPN 連不上」`) })).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText(t.intake_approval_channel_pick), { target: { value: "19:rev" } });
     expect(latest()).toMatchObject({ teams_approval: "channel", teams_approval_channel: "19:rev" });
     expect(ipc.intakeTeamsDirectory).toHaveBeenCalledWith("p1");
