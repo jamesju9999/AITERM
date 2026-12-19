@@ -514,3 +514,13 @@
 .intake__guide-step--done { color: var(--text-secondary, #888); }
 .intake__guide-step--todo { cursor: pointer; color: var(--text-primary, #e0e0e0); background: rgba(251, 191, 36, 0.15); border-color: rgba(251, 191, 36, 0.4); }
 .intake__guide-step--todo:hover { background: rgba(251, 191, 36, 0.28); }
+
+/* Teams 核准卡片設定：控制項與按鈕同一列；名單在右欄由上往下排；數字欄位窄一點。 */
+.intake__ctl { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.intake__stack { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.intake__field--top { align-items: start; }
+.intake__field--top > span:first-child { padding-top: 6px; }
+.intake__settings input.intake__num { width: 120px; }
+.intake__settings .intake__approvers { max-width: 520px; }
+.intake__settings .intake__approvers li .intake__check { margin-left: auto; font-size: 12px; }
+.intake__settings .intake__approvers li .intake__check + button { margin-left: 0; }

@@ -100,6 +100,12 @@ describe("TeamsApprovalSettings", () => {
     expect(latest()).toMatchObject({ teams_approvers: [{ address: "teams:boss", name: "張經理", high_risk: true }], teams_approval_two_person: true });
   });
 
+  it("explains plainly when the connected server is too old to list channels and people", async () => {
+    vi.mocked(ipc.intakeTeamsDirectory).mockRejectedValue("server 回傳錯誤：server 版本太舊，還不支援這個功能，請先升級 server");
+    show({ teams_approval: "channel" });
+    expect(await screen.findByText(t.intake_approval_old_server)).toBeInTheDocument();
+  });
+
   it("shows the last delivery problem", async () => {
     vi.mocked(ipc.intakeTeamsDirectory).mockResolvedValue({ ...dir, delivery_error: "送出失敗：Bot 不在這個團隊" });
     show({ teams_approval: "channel" });
