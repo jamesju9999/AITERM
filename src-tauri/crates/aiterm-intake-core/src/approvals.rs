@@ -764,9 +764,16 @@ pub struct DirectoryView {
     pub delivery_error: Option<String>,
 }
 
-pub async fn directory_view(pool: &SqlitePool, project_id: &str) -> Result<DirectoryView, sqlx::Error> {
+/// `apis` 有給就先向 Teams 補頻道名稱（設定畫面打開或按重新整理時）。
+pub async fn directory_view(pool: &SqlitePool, project_id: &str, apis: Option<&dyn Apis>) -> Result<DirectoryView, sqlx::Error> {
     let cfg = config::load(pool, project_id).await;
     let bot = crate::teams_bots::bot_of(&cfg).to_string();
+    if let Some(api) = match apis {
+        Some(a) => a.teams(&bot).await,
+        None => None,
+    } {
+        teams_directory::refresh_names(pool, &bot, api.as_ref()).await?;
+    }
     Ok(DirectoryView { channels: teams_directory::channels(pool, &bot).await?, people: teams_directory::people(pool, &bot).await?, delivery_error: delivery_error(pool, project_id).await })
 }
 

@@ -163,6 +163,11 @@ pub trait TeamsApi: Send + Sync {
     async fn update_card(&self, _at: &CardRef, _card: &Value) -> Result<(), TeamsSendError> {
         Err(TeamsSendError::NotConfigured)
     }
+    /// 團隊的頻道清單（頻道 id, 名稱）；預設頻道（「一般」）Teams 不給名稱，是空字串。
+    /// 只要 Bot 裝在那個團隊就讀得到，不需要 Graph 權限。預設不支援。
+    async fn team_channels(&self, _service_url: &str, _team_id: &str) -> Result<Vec<(String, String)>, TeamsSendError> {
+        Err(TeamsSendError::NotConfigured)
+    }
 }
 
 /// 頻道訊息檔案的下載結果。
@@ -437,7 +442,10 @@ impl HttpTeamsApi {
                 Ok(t) => t,
                 Err(e) => return Err(e),
             };
-            let res = match self.client.request(http_method.clone(), url).bearer_auth(&token).json(body).timeout(Duration::from_secs(30)).send().await {
+            let req = self.client.request(http_method.clone(), url).bearer_auth(&token).timeout(Duration::from_secs(30));
+            // GET 不帶內容。
+            let req = if body.is_null() { req } else { req.json(body) };
+            let res = match req.send().await {
                 Ok(r) => r,
                 Err(e) => return Err(TeamsSendError::Network(e.without_url().to_string())),
             };
@@ -739,6 +747,19 @@ impl TeamsApi for HttpTeamsApi {
         let url = format!("{}/v3/conversations/{}/activities/{}", at.service_url.trim().trim_end_matches('/'), enc(&at.conversation_id), enc(&at.message_id));
         let activity = serde_json::json!({"type": "message", "id": at.message_id, "attachments": [card_attachment(card)]});
         self.request_json(reqwest::Method::PUT, &url, &activity).await.map(|_| ())
+    }
+
+    async fn team_channels(&self, service_url: &str, team_id: &str) -> Result<Vec<(String, String)>, TeamsSendError> {
+        let url = format!("{}/v3/teams/{}/conversations", service_url.trim().trim_end_matches('/'), enc(team_id));
+        let v = self.request_json(reqwest::Method::GET, &url, &Value::Null).await?;
+        let list = v.get("conversations").and_then(Value::as_array).cloned().unwrap_or_default();
+        Ok(list
+            .iter()
+            .filter_map(|c| {
+                let id = c.get("id").and_then(Value::as_str).filter(|i| !i.is_empty())?;
+                Some((id.to_string(), c.get("name").and_then(Value::as_str).unwrap_or_default().trim().to_string()))
+            })
+            .collect())
     }
 
     async fn send_typing(&self, conv: &ConvRef) -> Result<(), TeamsSendError> {

@@ -130,6 +130,34 @@ fn snippet(v: &Value) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(40).collect()
 }
 
+/// 向 Teams 讀各團隊的頻道清單，補上（或更新改過的）頻道名稱。
+/// Teams 的一般訊息只帶團隊名稱、不帶頻道名稱，所以要另外問。讀不到（Bot 已不在團隊、網路問題）就沿用原本的。
+pub async fn refresh_names(pool: &SqlitePool, bot: &str, api: &dyn crate::teams_api::TeamsApi) -> Result<(), sqlx::Error> {
+    let teams: Vec<(String, String)> = sqlx::query_as(
+        "SELECT team_id, MAX(service_url) FROM teams_seen_channels WHERE bot = ? AND team_id <> '' GROUP BY team_id ORDER BY MAX(last_at) DESC LIMIT 20",
+    )
+    .bind(bot)
+    .fetch_all(pool)
+    .await?;
+    for (team_id, service_url) in teams {
+        let list = match tokio::time::timeout(std::time::Duration::from_secs(5), api.team_channels(&service_url, &team_id)).await {
+            Ok(Ok(l)) => l,
+            Ok(Err(e)) => {
+                log::info!("讀不到 Teams 團隊的頻道清單：{e}");
+                continue;
+            }
+            Err(_) => {
+                log::info!("讀 Teams 團隊的頻道清單逾時");
+                continue;
+            }
+        };
+        for (channel_id, name) in list.into_iter().filter(|(_, n)| !n.is_empty()) {
+            sqlx::query("UPDATE teams_seen_channels SET channel_name = ? WHERE bot = ? AND channel_id = ?").bind(name).bind(bot).bind(channel_id).execute(pool).await?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn channels(pool: &SqlitePool, bot: &str) -> Result<Vec<SeenChannel>, sqlx::Error> {
     sqlx::query_as("SELECT * FROM teams_seen_channels WHERE bot = ? ORDER BY last_at DESC LIMIT 200").bind(bot).fetch_all(pool).await
 }
@@ -202,5 +230,47 @@ mod tests {
         record(&p, "default", &no_from, 1).await.unwrap();
         assert_eq!(channels(&p, "default").await.unwrap().len(), 1, "頻道還是記");
         assert!(people(&p, "default").await.unwrap().is_empty());
+    }
+
+    struct Lister;
+    #[async_trait::async_trait]
+    impl crate::teams_api::TeamsApi for Lister {
+        async fn send_reply(&self, _c: &crate::teams_source::ConvRef, _t: &str) -> Result<(), crate::teams_api::TeamsSendError> {
+            Ok(())
+        }
+        async fn test_credentials(&self) -> Result<(), crate::teams_api::TeamsSendError> {
+            Ok(())
+        }
+        async fn team_channels(&self, service_url: &str, team_id: &str) -> Result<Vec<(String, String)>, crate::teams_api::TeamsSendError> {
+            match (service_url, team_id) {
+                ("https://smba/apac/", "19:team") => Ok(vec![("19:team".into(), "".into()), ("19:c@thread.tacv2".into(), "審核頻道".into())]),
+                _ => Err(crate::teams_api::TeamsSendError::Http { status: 403, detail: "not in team".into() }),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn refreshing_fills_in_channel_names_teams_leaves_out_of_messages() {
+        let p = pool().await;
+        // 真實的頻道訊息：有團隊名稱、沒有頻道名稱。
+        let mut m = channel_msg("aad-1", "張經理");
+        m["channelData"]["channel"] = json!({"id":"19:c@thread.tacv2"});
+        record(&p, "default", &m, 10).await.unwrap();
+        let mut general = m.clone();
+        general["channelData"]["channel"] = json!({"id":"19:team"});
+        record(&p, "default", &general, 11).await.unwrap();
+        let mut other = m.clone();
+        other["channelData"]["team"] = json!({"id":"19:gone","name":"已移除"});
+        other["channelData"]["channel"] = json!({"id":"19:x@thread.tacv2"});
+        record(&p, "default", &other, 12).await.unwrap();
+        assert_eq!(channel(&p, "default", "19:c@thread.tacv2").await.unwrap().unwrap().channel_name, "");
+
+        refresh_names(&p, "default", &Lister).await.unwrap();
+        assert_eq!(channel(&p, "default", "19:c@thread.tacv2").await.unwrap().unwrap().channel_name, "審核頻道");
+        assert_eq!(channel(&p, "default", "19:team").await.unwrap().unwrap().channel_name, "", "預設頻道 Teams 不給名稱，留空由畫面顯示「一般」");
+        assert_eq!(channel(&p, "default", "19:x@thread.tacv2").await.unwrap().unwrap().channel_name, "", "讀不到的團隊照舊、不擋其他團隊");
+        // 之後的訊息不帶名稱也不會把補上的名稱洗掉。
+        record(&p, "default", &m, 20).await.unwrap();
+        assert_eq!(channel(&p, "default", "19:c@thread.tacv2").await.unwrap().unwrap().channel_name, "審核頻道");
     }
 }

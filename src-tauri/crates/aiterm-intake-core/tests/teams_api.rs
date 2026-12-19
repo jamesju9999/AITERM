@@ -469,3 +469,26 @@ async fn updating_a_card_puts_the_new_card_on_the_same_message() {
     f.api.update_card(&at, &card()).await.unwrap();
     let _ = (&f.sleeps, &f.now);
 }
+
+#[tokio::test]
+async fn team_channels_reads_the_team_channel_list_without_a_body() {
+    let f = fx().await;
+    mount_token(&f.s, 1).await;
+    Mock::given(method("GET"))
+        .and(path("/amer/v3/teams/19%3Ateam%40thread.tacv2/conversations"))
+        .and(header("authorization", format!("Bearer {TOKEN}").as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"conversations": [
+            {"id": "19:team@thread.tacv2"},
+            {"id": "19:rev@thread.tacv2", "name": "審核頻道"},
+            {"name": "沒有 id"}
+        ]})))
+        .expect(1)
+        .mount(&f.s)
+        .await;
+    let list = f.api.team_channels(&format!("{}/amer/", f.s.uri()), "19:team@thread.tacv2").await.unwrap();
+    assert_eq!(list, vec![("19:team@thread.tacv2".to_string(), String::new()), ("19:rev@thread.tacv2".to_string(), "審核頻道".to_string())]);
+    let reqs = f.s.received_requests().await.unwrap();
+    let get = reqs.iter().find(|r| r.method.as_str() == "GET").unwrap();
+    assert!(get.body.is_empty(), "GET 不帶內容");
+    let _ = (&f.sleeps, &f.now);
+}

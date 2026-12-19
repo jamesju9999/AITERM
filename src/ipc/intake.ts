@@ -423,10 +423,12 @@ export interface IntakeTeamsApprover {
 
 export interface IntakeTeamsSeenChannel {
   channel_id: string;
+  /** 團隊的 id；預設頻道（「一般」）的 id 跟它一樣。 */
+  team_id?: string;
   team_name: string;
   channel_name: string;
   last_at: number;
-  /** Bot 最近在這個頻道收到的一句話（Teams 多半不送頻道名稱）。 */
+  /** Bot 最近在這個頻道收到的一句話（讀不到頻道名稱時拿來認頻道）。 */
   last_text?: string;
 }
 

@@ -53,7 +53,7 @@ async fn status(State(st): St) -> Response {
 
 /// 核准卡片設定要的清單：這個專案的 Bot 見過的頻道與人、最近一次送卡的問題。
 async fn directory(State(st): St, Path(pid): Path<String>) -> Response {
-    match aiterm_intake_core::approvals::directory_view(&st.pools.intake, &pid).await {
+    match aiterm_intake_core::approvals::directory_view(&st.pools.intake, &pid, Some(&crate::approvals::Apis(st.clone()))).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => internal(e),
     }

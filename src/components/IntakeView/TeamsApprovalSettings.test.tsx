@@ -13,6 +13,9 @@ const dir: ipc.IntakeTeamsDirectory = {
   channels: [
     { channel_id: "19:rev", team_name: "資訊部", channel_name: "審核", last_at: 2 },
     { channel_id: "19:unnamed@thread.skype", team_name: "", channel_name: "", last_at: 1, last_text: "VPN 連不上" },
+    // Teams 一般訊息的實際樣子：有團隊名稱、沒有頻道名稱。
+    { channel_id: "19:t1@thread.tacv2", team_id: "19:t1@thread.tacv2", team_name: "T1 Group", channel_name: "", last_at: 1 },
+    { channel_id: "19:other@thread.tacv2", team_id: "19:t1@thread.tacv2", team_name: "T1 Group", channel_name: "", last_at: 1, last_text: "測試" },
   ],
   people: [
     { aad: "boss", user_id: "29:b", name: "張經理", personal_conv: null, last_at: 2 },
@@ -62,6 +65,9 @@ describe("TeamsApprovalSettings", () => {
     fireEvent.change(screen.getByLabelText(t.intake_approval_mode), { target: { value: "channel" } });
     expect(await screen.findByRole("option", { name: "資訊部 / 審核" })).toBeInTheDocument();
     expect(screen.getByRole("option", { name: new RegExp(`^${t.intake_approval_channel_said}「VPN 連不上」`) })).toBeInTheDocument();
+    // 同一個團隊的頻道要分得出來，不能都只顯示團隊名稱。
+    expect(screen.getByRole("option", { name: `T1 Group / ${t.intake_approval_channel_general}` })).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: new RegExp(`^T1 Group / ${t.intake_approval_channel_said}「測試」`) })).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText(t.intake_approval_channel_pick), { target: { value: "19:rev" } });
     expect(latest()).toMatchObject({ teams_approval: "channel", teams_approval_channel: "19:rev" });
     expect(ipc.intakeTeamsDirectory).toHaveBeenCalledWith("p1");
