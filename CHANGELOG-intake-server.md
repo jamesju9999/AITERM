@@ -3,7 +3,7 @@
 `aiterm-intake-server` 的更新項目，發版時由 `.github/workflows/release-intake-server.yml`
 放進 GitHub Release。寫給使用者看，只寫實際驗證過的行為。
 
-## 未發佈
+## v0.21.0
 
 **Teams 核准卡片**
 
