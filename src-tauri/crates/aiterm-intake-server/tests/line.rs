@@ -338,7 +338,9 @@ async fn a_quiet_chitchat_message_in_a_group_never_becomes_an_auto_opened_item_u
     aiterm_intake_core::config::save_global(&srv.state().pools.intake, &g).await.unwrap();
     let body = group_text(GROUP, "m2", "好的", false, 600);
     assert_eq!(post_hook(port, &body, Some(&sign(&body))).await, 200);
-    assert!(channels::tick_once(srv.state()).await);
+    // server 一啟動就有背景的定時掃描；慢的機器上它可能晚一點才跑，剛好先把這則開成題目，
+    // 這裡的 tick 就會回「沒有新題」。要驗的是題目有開出來，不是誰開的。
+    channels::tick_once(srv.state()).await;
     assert_eq!(items(&admin, &pid).await.len(), 1);
 }
 
