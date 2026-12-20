@@ -79,7 +79,10 @@ async fn members_see_only_names_admins_manage_and_the_password_never_leaks() {
     // 密碼只在加密金鑰檔：資料庫檔與 API 都找不到明文。
     let secret = r.srv.state().secrets.get(&format!("dbconn:{id}")).unwrap();
     assert_eq!(secret, "超級機密密碼");
-    let on_disk = std::fs::read(r.srv.dir.path().join("intake.db")).unwrap();
+    // WAL：最近的寫入可能還在 intake.db-wal，兩個檔都要查。
+    let mut on_disk = std::fs::read(r.srv.dir.path().join("intake.db")).unwrap();
+    on_disk.extend(std::fs::read(r.srv.dir.path().join("intake.db-wal")).unwrap_or_default());
+    assert!(String::from_utf8_lossy(&on_disk).contains("正式機"), "讀到的檔案要包含剛存的連線，否則下一行查不到東西也會過");
     assert!(!String::from_utf8_lossy(&on_disk).contains("超級機密密碼"));
     let sealed = std::fs::read_to_string(r.srv.dir.path().join("secrets.json")).unwrap();
     assert!(!sealed.contains("超級機密密碼"), "金鑰檔裡是密文");

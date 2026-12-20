@@ -112,7 +112,12 @@ pub async fn add(pool: &SqlitePool, root: &Path, item_id: &str, origin: &str, tr
     };
     let d = dir(root, item_id);
     let path = d.join(format!("{id}.{}", attach::safe_ext(&name).unwrap_or_else(|| "bin".into())));
-    std::fs::create_dir_all(&d).and_then(|_| std::fs::write(&path, bytes)).map_err(|e| format!("無法儲存檔案：{e}"))?;
+    // 在專跑阻塞工作的執行緒寫檔（最大 20 MB），不卡住同時在處理其他請求的執行緒。
+    let (d2, p2, data) = (d.clone(), path.clone(), bytes.to_vec());
+    tokio::task::spawn_blocking(move || std::fs::create_dir_all(&d2).and_then(|_| std::fs::write(&p2, data)))
+        .await
+        .map_err(|e| format!("無法儲存檔案：{e}"))?
+        .map_err(|e| format!("無法儲存檔案：{e}"))?;
     let f = ReplyFile { id, item_id: item_id.into(), origin: origin.into(), trusted, display_name: name, path: path.to_string_lossy().into_owned(), mime: mime.into(), size: bytes.len() as i64, rejected: None, sent_at: None, web_url: None };
     if let Err(e) = insert(pool, &f).await {
         let _ = std::fs::remove_file(&path);

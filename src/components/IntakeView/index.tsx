@@ -45,6 +45,8 @@ import {
   intakeServerMailApply,
   intakeServerMailStatus,
   intakeList,
+  intakeCount,
+  intakeItem,
   intakeProjects,
   intakeRefresh,
   intakeRemoteClaim,
@@ -108,6 +110,8 @@ import { flowSteps } from "../../lib/intakeFlow";
 import "./index.css";
 
 const PROJECT_KEY = "aiterm.intake.project";
+/** 清單一頁幾筆：題目再多，打開清單也只讀這麼多。 */
+const LIST_PAGE = 200;
 
 function savedProject(): string | null {
   try {
@@ -143,6 +147,10 @@ export function IntakeView() {
   const [loaded, setLoaded] = useState(false);
   const [choice, setChoice] = useState<string | null>(savedProject);
   const [items, setItems] = useState<IntakeItem[]>([]);
+  // 清單一次只載入最新的幾筆；按「載入更多」再加一頁。total 是全部有幾題（舊版 server 不知道時是 null）。
+  // 換專案或篩選就回到第一頁：記住頁數是給哪個清單的，對不上就用第一頁。
+  const [page, setPage] = useState({ key: "", limit: LIST_PAGE });
+  const [total, setTotal] = useState<number | null>(null);
   const [outbox, setOutbox] = useState<IntakeLineOutboxEntry[]>([]);
   const [filter, setFilter] = useState<IntakeStatus | "all">("all");
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -199,9 +207,16 @@ export function IntakeView() {
     }
   }, [loaded, projectId]);
 
+  const pageKey = `${projectId}\n${filter}`;
+  const limit = page.key === pageKey ? page.limit : LIST_PAGE;
+
   const reload = useCallback(() => {
     loadProjects();
-    intakeList(projectId, filter === "all" ? undefined : filter)
+    const status = filter === "all" ? undefined : filter;
+    intakeCount(projectId, status)
+      .then((n) => setTotal(n ?? null))
+      .catch(() => setTotal(null));
+    intakeList(projectId, status, limit)
       .then((v) => {
         setItems(v);
         loadOk();
@@ -213,12 +228,26 @@ export function IntakeView() {
         }
       })
       .catch(loadFailed);
-  }, [filter, projectId, loadProjects, loadFailed, loadOk]);
+  }, [filter, projectId, limit, loadProjects, loadFailed, loadOk]);
 
   useEffect(reload, [reload]);
   useIntakeChanged(reload);
 
   const selected = items.find((i) => i.id === selectedId) ?? null;
+  // 清單只帶摘要（長內文、草稿被截短）：點開的那題另外讀完整內容，讀到才顯示，
+  // 免得草稿編輯框拿截短的內容當初始值、存回去就少了一截。清單每次重新載入也跟著重讀。
+  const [full, setFull] = useState<IntakeItem | null>(null);
+  useEffect(() => {
+    if (!selected) return;
+    let live = true;
+    intakeItem(selected.id)
+      .then((v) => live && setFull(v))
+      .catch(() => live && setFull(null));
+    return () => {
+      live = false;
+    };
+  }, [selected]);
+  const detail = selected && full?.id === selected.id ? full : null;
   const current = projects.find((p) => p.id === projectId) ?? null;
   const inUnassigned = projectId === "" && unassigned > 0;
 
@@ -304,7 +333,11 @@ export function IntakeView() {
           <div className="intake__body">
             <div className="intake__listpane">
             <div className="intake__listhead">
-              <span className="intake__listtitle">{t.intake_list_title.replace("{n}", String(items.length))}</span>
+              <span className="intake__listtitle">
+                {total !== null && total > items.length
+                  ? t.intake_list_title_partial.replace("{shown}", String(items.length)).replace("{n}", String(total))
+                  : t.intake_list_title.replace("{n}", String(total ?? items.length))}
+              </span>
               {refreshMsg && !refreshing && <span className="intake__refresh-msg" role="status">{refreshMsg}</span>}
               <button
                 type="button"
@@ -353,10 +386,23 @@ export function IntakeView() {
                   <DeleteButton item={i} run={run} variant="row" />
                 </li>
               ))}
+              {(total !== null ? items.length < total : items.length >= limit) && (
+                <li className="intake__li intake__more">
+                  <button type="button" className="intake__more-btn" onClick={() => setPage({ key: pageKey, limit: limit + LIST_PAGE })}>
+                    {t.intake_load_more}
+                  </button>
+                </li>
+              )}
             </ul>
             </div>
             <div className="intake__detail">
-              {selected ? <Detail key={selected.id} item={selected} run={run} projects={projects} remote={remote} outbox={outbox.find((o) => o.item_id === selected.id)} /> : <p className="intake__empty">{t.intake_pick}</p>}
+              {detail ? (
+                <Detail key={detail.id} item={detail} run={run} projects={projects} remote={remote} outbox={outbox.find((o) => o.item_id === detail.id)} />
+              ) : selected ? (
+                <p className="intake__empty">{t.intake_loading_item}</p>
+              ) : (
+                <p className="intake__empty">{t.intake_pick}</p>
+              )}
             </div>
           </div>
         </>

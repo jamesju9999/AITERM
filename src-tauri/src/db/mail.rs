@@ -1,6 +1,5 @@
 // src-tauri/src/db/mail.rs
 use sqlx::{SqlitePool, FromRow};
-use sqlx::sqlite::SqliteConnectOptions;
 use serde::{Serialize, Deserialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -47,9 +46,7 @@ impl MailDb {
             .join("AITERM");
         fs::create_dir_all(&app_data_dir).ok();
         let db_path = app_data_dir.join("mail.db");
-        let options = SqliteConnectOptions::new()
-            .filename(&db_path)
-            .create_if_missing(true);
+        let options = aiterm_intake_core::store::file_options(&db_path);
         let pool = SqlitePool::connect_with(options).await.unwrap_or_else(|_| {
             SqlitePool::connect_lazy("sqlite::memory:").unwrap()
         });

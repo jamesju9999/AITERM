@@ -5,7 +5,6 @@
 
 use crate::ai::TokenUsage;
 use serde::Serialize;
-use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{FromRow, SqlitePool};
 use std::path::{Path, PathBuf};
 
@@ -57,7 +56,7 @@ impl UsageStore {
 
     /// 指定路徑（測試用）。
     pub async fn new_at(path: impl AsRef<Path>) -> Self {
-        let options = SqliteConnectOptions::new().filename(path.as_ref()).create_if_missing(true);
+        let options = aiterm_intake_core::store::file_options(path.as_ref());
         let pool = SqlitePool::connect_with(options)
             .await
             .unwrap_or_else(|_| SqlitePool::connect_lazy("sqlite::memory:").unwrap());

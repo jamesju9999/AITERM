@@ -60,7 +60,10 @@ pub async fn store_upload(st: &AppState, folder_name: &str, files: Vec<(String, 
     let skills_root = root(&st.data_dir);
     std::fs::create_dir_all(&skills_root).map_err(|e| format!("無法建立技能資料夾：{e}"))?;
     let tmp = skills_root.join(format!(".tmp-{}", uuid::Uuid::new_v4()));
-    if let Err(e) = write_tree(&tmp, &kept) {
+    // 技能可能有很多檔案：在專門跑阻塞工作的執行緒寫，不卡住處理其他請求的執行緒。
+    let tmp2 = tmp.clone();
+    let wrote = tokio::task::spawn_blocking(move || write_tree(&tmp2, &kept)).await.unwrap_or_else(|e| Err(std::io::Error::other(e)));
+    if let Err(e) = wrote {
         let _ = std::fs::remove_dir_all(&tmp);
         return Err(format!("寫入技能檔案失敗：{e}"));
     }

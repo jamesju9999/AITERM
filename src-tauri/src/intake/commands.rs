@@ -154,9 +154,26 @@ pub async fn intake_assign(app: AppHandle, db: State<'_, IntakeDb>, id: String, 
 }
 
 #[tauri::command]
-pub async fn intake_list(db: State<'_, IntakeDb>, project_id: String, status: Option<String>, rs: State<'_, Arc<RemoteState>>) -> Result<Vec<IntakeItem>, String> {
-    remote_or!(rs, api => super::remote::list(&api, &project_id, status.as_deref()));
-    store::list_items(&db.pool, &project_id, status.as_deref()).await.map_err(e)
+pub async fn intake_list(db: State<'_, IntakeDb>, project_id: String, status: Option<String>, limit: Option<i64>, rs: State<'_, Arc<RemoteState>>) -> Result<Vec<IntakeItem>, String> {
+    remote_or!(rs, api => super::remote::list(&api, &project_id, status.as_deref(), limit));
+    match limit {
+        Some(n) => store::list_recent_items(&db.pool, &project_id, status.as_deref(), n.clamp(1, 5000)).await.map(|v| v.into_iter().map(store::summarize).collect()).map_err(e),
+        None => store::list_items(&db.pool, &project_id, status.as_deref()).await.map_err(e),
+    }
+}
+
+/// 一題的完整內容（清單只帶摘要，點開時讀這個）。不存在回 None。
+#[tauri::command]
+pub async fn intake_item(db: State<'_, IntakeDb>, id: String, rs: State<'_, Arc<RemoteState>>) -> Result<Option<IntakeItem>, String> {
+    remote_or!(rs, api => super::remote::item(&api, &id));
+    store::get_item(&db.pool, &id).await.map_err(e)
+}
+
+/// 題目總數（清單只載入最新幾筆時，標題要顯示全部有幾筆）。連到舊版 server 時可能是 None。
+#[tauri::command]
+pub async fn intake_count(db: State<'_, IntakeDb>, project_id: String, status: Option<String>, rs: State<'_, Arc<RemoteState>>) -> Result<Option<i64>, String> {
+    remote_or!(rs, api => super::remote::count(&api, &project_id, status.as_deref()));
+    store::count_items(&db.pool, &project_id, status.as_deref()).await.map(Some).map_err(e)
 }
 
 #[tauri::command]
@@ -215,7 +232,7 @@ pub async fn intake_refresh(app: AppHandle, db: State<'_, IntakeDb>, project_id:
         return Ok(super::remote::refresh_result());
     }
     let cfg = config::load(&db.pool, &project_id).await;
-    let before = store::list_items(&db.pool, &project_id, None).await.map_err(e)?.len() as i64;
+    let before = store::count_items(&db.pool, &project_id, None).await.map_err(e)?;
     let mut out = RefreshResult { polled: false, ok: true, new_items: 0, error: None };
     if cfg.enabled && !cfg.account_id.is_empty() {
         use tauri::Manager;
@@ -244,7 +261,7 @@ pub async fn intake_refresh(app: AppHandle, db: State<'_, IntakeDb>, project_id:
             }
         }
     }
-    out.new_items = store::list_items(&db.pool, &project_id, None).await.map_err(e)?.len() as i64 - before;
+    out.new_items = store::count_items(&db.pool, &project_id, None).await.map_err(e)? - before;
     changed(&app);
     Ok(out)
 }

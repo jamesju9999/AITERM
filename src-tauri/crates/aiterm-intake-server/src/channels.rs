@@ -286,6 +286,7 @@ pub async fn tick_once(st: &Arc<AppState>) -> bool {
     if let Err(e) = aiterm_intake_core::held::housekeeping(&st.pools.intake, crate::db::now()).await {
         log::warn!("暫存訊息清理失敗：{e}");
     }
+    crate::audit::maybe_housekeeping(&st.pools, crate::db::now()).await;
     refresh_projects(st).await;
     let cands = candidates(st).await;
     let opened = pipeline::line_triage(&st.pools.intake, &cands, st.ai.as_ref(), &st.data_dir.join("attachments")).await;

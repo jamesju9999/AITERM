@@ -693,6 +693,8 @@ pub fn run() {
             intake::commands::intake_qa_export_run,
             intake::commands::intake_qa_export_attach,
             intake::commands::intake_list,
+            intake::commands::intake_count,
+            intake::commands::intake_item,
             intake::commands::intake_senders,
             intake::commands::intake_upsert_sender,
             intake::commands::intake_set_sender_label,

@@ -91,7 +91,11 @@ async fn report(State(st): St, Path(id): Path<String>) -> Response {
         Err(e) => return internal(e),
     };
     let evidence_dir = crate::verifier::card_dir(&st, &id).join("evidence");
-    let mut evidence: Vec<String> = std::fs::read_dir(&evidence_dir).map(|d| d.flatten().filter(|e| e.path().is_file()).map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
+    let mut evidence: Vec<String> = tokio::task::spawn_blocking(move || {
+        std::fs::read_dir(&evidence_dir).map(|d| d.flatten().filter(|e| e.path().is_file()).map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
     evidence.sort();
     let view = match meta {
         Some(m) => ReportView {
@@ -142,10 +146,7 @@ async fn evidence_file(State(st): St, Path((id, name)): Path<(String, String)>) 
     if !path.starts_with(&root) || !path.is_file() {
         return not_found();
     }
-    match std::fs::read(&path) {
-        Ok(bytes) => ([(axum::http::header::CONTENT_TYPE, content_type(&name)), (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")], bytes).into_response(),
-        Err(_) => not_found(),
-    }
+    crate::routes_data::file_response(&path, content_type(&name), true).await
 }
 
 // ---- 放行與重新驗收 ----

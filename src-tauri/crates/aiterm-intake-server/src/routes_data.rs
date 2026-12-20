@@ -24,6 +24,22 @@ pub(crate) fn bad(msg: &str) -> Response {
     api_error(StatusCode::BAD_REQUEST, msg)
 }
 
+/// 把磁碟上的檔案邊讀邊送（不整個讀進記憶體，也不卡住處理其他請求的執行緒）。打不開就回 404。
+pub(crate) async fn file_response(path: &std::path::Path, content_type: &'static str, nosniff: bool) -> Response {
+    let Ok(file) = tokio::fs::File::open(path).await else { return not_found() };
+    let len = file.metadata().await.map(|m| m.len()).ok();
+    let mut resp = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(file)).into_response();
+    let h = resp.headers_mut();
+    h.insert(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static(content_type));
+    if let Some(n) = len {
+        h.insert(axum::http::header::CONTENT_LENGTH, n.into());
+    }
+    if nosniff {
+        h.insert(axum::http::header::X_CONTENT_TYPE_OPTIONS, axum::http::HeaderValue::from_static("nosniff"));
+    }
+    resp
+}
+
 pub(crate) fn not_found() -> Response {
     api_error(StatusCode::NOT_FOUND, "not found")
 }
@@ -343,11 +359,25 @@ async fn forget_unknown(State(st): St, Admin(_): Admin, Path(id): Path<String>) 
 #[derive(Deserialize)]
 pub struct ListQuery {
     pub status: Option<String>,
+    /// 只要最新的幾筆；沒帶就是全部（舊版 Client 不帶）。
+    pub limit: Option<i64>,
 }
 
 async fn list_items(State(st): St, Path(pid): Path<String>, Query(q): Query<ListQuery>) -> Response {
-    match store::list_items(&st.pools.intake, &pid, q.status.as_deref()).await {
+    // 帶 limit 的是新版 Client：給摘要（點開時再讀 /v1/items/{id}）。舊版不帶，照舊給完整內容。
+    let r = match q.limit {
+        Some(n) => store::list_recent_items(&st.pools.intake, &pid, q.status.as_deref(), n.clamp(1, 5000)).await.map(|v| v.into_iter().map(store::summarize).collect()),
+        None => store::list_items(&st.pools.intake, &pid, q.status.as_deref()).await,
+    };
+    match r {
         Ok(v) => Json(v).into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+async fn count_items(State(st): St, Path(pid): Path<String>, Query(q): Query<ListQuery>) -> Response {
+    match store::count_items(&st.pools.intake, &pid, q.status.as_deref()).await {
+        Ok(n) => Json(serde_json::json!({ "total": n })).into_response(),
         Err(e) => internal(e),
     }
 }
@@ -536,10 +566,7 @@ async fn attachment_file(State(st): St, Path(att): Path<String>) -> Response {
     if !path.starts_with(&root) {
         return bad("附件路徑不在允許的目錄內");
     }
-    match std::fs::read(&path) {
-        Ok(bytes) => ([(axum::http::header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response(),
-        Err(_) => not_found(),
-    }
+    file_response(&path, "application/octet-stream", false).await
 }
 
 // ---- 對話串記憶 ----
@@ -973,6 +1000,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/v1/projects/{pid}/dropped", get(dropped))
         .route("/v1/projects/{pid}/check-folders", post(check_folders))
         .route("/v1/projects/{pid}/items", get(list_items))
+        .route("/v1/projects/{pid}/items/count", get(count_items))
         .route("/v1/items/{id}", get(get_item).delete(delete_item))
         .route("/v1/items/{id}/approve", post(approve))
         .route("/v1/items/{id}/reject", post(reject))
@@ -1003,4 +1031,24 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/v1/telegram/chats", get(telegram_chats))
         .route("/v1/status", get(status))
         .route("/v1/audit", get(audit_log))
+}
+
+#[cfg(test)]
+mod file_response_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_large_file_is_streamed_whole_with_its_length_and_a_missing_one_is_404() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.bin");
+        let data: Vec<u8> = (0..3 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let resp = file_response(&path, "application/octet-stream", true).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let h = resp.headers();
+        assert_eq!((h["content-length"].to_str().unwrap(), h["content-type"].to_str().unwrap(), h["x-content-type-options"].to_str().unwrap()), ("3145728", "application/octet-stream", "nosniff"));
+        let got = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert!(got.as_ref() == data.as_slice(), "內容要完全一樣");
+        assert_eq!(file_response(&dir.path().join("nope"), "text/plain", false).await.status(), StatusCode::NOT_FOUND);
+    }
 }

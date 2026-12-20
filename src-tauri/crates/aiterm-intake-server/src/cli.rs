@@ -1,4 +1,4 @@
-//! 命令列：`init`、`run`、`pair`、`members`、`project`、`ai`、`status`。
+//! 命令列：`init`、`run`、`pair`、`members`、`project`、`ai`、`status`、`retention`、`stats`。
 use crate::members::{self, Role};
 use crate::secrets::FileSecrets;
 use crate::state::AppState;
@@ -94,6 +94,17 @@ pub enum Cmd {
     },
     /// 顯示目前狀態。
     Status,
+    /// 查看或修改紀錄保留天數（0＝永久保留）。不帶參數只顯示目前設定；改了下一次定期清理（一小時內）就生效，不必重啟。
+    Retention {
+        /// 成員操作紀錄（誰核准、誰回覆…）保留幾天；預設 365。
+        #[arg(long)]
+        audit_days: Option<u32>,
+        /// 系統連線的操作記錄保留幾天；預設 30。
+        #[arg(long)]
+        system_days: Option<u32>,
+    },
+    /// 顯示資料量：資料庫檔案大小、附件大小、各主要資料表筆數。用來判斷哪裡需要優化。
+    Stats,
     /// 開啟網頁管理精靈（只接受本機連線）：初始化、建專案、發邀請碼、啟動服務、取得常駐設定。
     Setup {
         /// 精靈的埠；預設 8450。
@@ -138,8 +149,94 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Mail { smtp_host, smtp_port, imap_host, imap_port, username, from } => mail_set(&dir, smtp_host, smtp_port, imap_host, imap_port, username, from).await,
         Cmd::Telegram { owner_chat_id } => telegram_set(&dir, owner_chat_id).await,
         Cmd::Status => status(&dir).await,
+        Cmd::Retention { audit_days, system_days } => retention(&dir, audit_days, system_days).await,
+        Cmd::Stats => stats(&dir).await,
         Cmd::Setup { port, no_open } => crate::setup::run_cli(dir, port, !no_open).await,
     }
+}
+
+async fn retention(dir: &std::path::Path, audit_days: Option<u32>, system_days: Option<u32>) -> anyhow::Result<()> {
+    let (audit_days, system_days) = (audit_days.map(i64::from), system_days.map(i64::from));
+    let pools = crate::db::open(dir).await?;
+    crate::audit::set_keep_days(&pools.server, audit_days, system_days).await.map_err(|e| anyhow::anyhow!(e))?;
+    if audit_days.is_some() || system_days.is_some() {
+        crate::audit::record(&pools.server, "cli", "settings.retention", &format!("{audit_days:?}/{system_days:?}")).await;
+    }
+    let (a, s) = crate::audit::keep_days(&pools.server).await;
+    let show = |d: i64| if d == 0 { "永久保留".to_string() } else { format!("{d} 天") };
+    println!("成員操作紀錄：{}", show(a));
+    println!("系統連線操作記錄：{}", show(s));
+    Ok(())
+}
+
+/// 檔案（含 WAL 的 -wal）大小；不存在算 0。
+fn file_bytes(path: &std::path::Path) -> u64 {
+    let wal = path.with_file_name(format!("{}-wal", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+    [path, wal.as_path()].iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum()
+}
+
+/// 資料夾裡所有檔案的（個數, 總大小）。
+fn dir_usage(dir: &std::path::Path) -> (u64, u64) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return (0, 0) };
+    rd.flatten().fold((0, 0), |(n, b), e| match e.file_type() {
+        Ok(t) if t.is_dir() => {
+            let (n2, b2) = dir_usage(&e.path());
+            (n + n2, b + b2)
+        }
+        Ok(t) if t.is_file() => (n + 1, b + e.metadata().map(|m| m.len()).unwrap_or(0)),
+        _ => (n, b),
+    })
+}
+
+fn human(bytes: u64) -> String {
+    match bytes {
+        b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
+        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
+        b if b >= 1 << 10 => format!("{:.1} KB", b as f64 / 1024.0),
+        b => format!("{b} B"),
+    }
+}
+
+async fn stats(dir: &std::path::Path) -> anyhow::Result<()> {
+    let pools = crate::db::open(dir).await?;
+    println!("資料夾：{}", dir.display());
+    println!("intake.db：{}", human(file_bytes(&dir.join("intake.db"))));
+    println!("server.db：{}", human(file_bytes(&dir.join("server.db"))));
+    // 各子資料夾（附件、技能、驗收證據、工作副本…）各佔多少。
+    let mut subs: Vec<(String, u64, u64)> = std::fs::read_dir(dir)
+        .map(|rd| rd.flatten().filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false)).map(|e| {
+            let (n, b) = dir_usage(&e.path());
+            (e.file_name().to_string_lossy().into_owned(), n, b)
+        }).collect())
+        .unwrap_or_default();
+    subs.sort_by(|a, b| b.2.cmp(&a.2));
+    for (name, n, b) in subs.into_iter().filter(|s| s.1 > 0) {
+        println!("{name}/：{n} 個檔案，{}", human(b));
+    }
+    let count = |pool: &sqlx::SqlitePool, sql: &'static str| {
+        let pool = pool.clone();
+        async move { sqlx::query_scalar::<_, i64>(sql).fetch_one(&pool).await.map(|n| n.to_string()).unwrap_or_else(|_| "—".into()) }
+    };
+    println!("— 筆數 —");
+    println!("題目：{}", count(&pools.intake, "SELECT COUNT(*) FROM intake_items").await);
+    let by_status: Vec<(String, i64)> = sqlx::query_as("SELECT status, COUNT(*) FROM intake_items GROUP BY status ORDER BY 2 DESC").fetch_all(&pools.intake).await.unwrap_or_default();
+    if !by_status.is_empty() {
+        println!("  {}", by_status.iter().map(|(s, n)| format!("{s} {n}")).collect::<Vec<_>>().join("、"));
+    }
+    for (label, pool, sql) in [
+        ("題目附件", &pools.intake, "SELECT COUNT(*) FROM intake_attachments"),
+        ("看板卡片（看板上）", &pools.intake, "SELECT COUNT(*) FROM board_cards WHERE archived_at IS NULL"),
+        ("看板卡片（已封存）", &pools.intake, "SELECT COUNT(*) FROM board_cards WHERE archived_at IS NOT NULL"),
+        ("LINE 訊息", &pools.intake, "SELECT COUNT(*) FROM line_messages"),
+        ("Teams 去重紀錄", &pools.intake, "SELECT COUNT(*) FROM teams_seen"),
+        ("暫存訊息（白名單外）", &pools.intake, "SELECT COUNT(*) FROM intake_held"),
+        ("系統連線操作記錄", &pools.intake, "SELECT COUNT(*) FROM system_audit"),
+        ("成員操作紀錄", &pools.server, "SELECT COUNT(*) FROM audit"),
+        ("成員", &pools.server, "SELECT COUNT(*) FROM members WHERE revoked_at IS NULL"),
+    ] {
+        println!("{label}：{}", count(pool, sql).await);
+    }
+    Ok(())
 }
 
 async fn init(dir: &std::path::Path, sans: Vec<String>) -> anyhow::Result<()> {

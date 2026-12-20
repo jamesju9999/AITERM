@@ -120,7 +120,13 @@ pub async fn open_at(path: &std::path::Path) -> Result<SqlitePool, sqlx::Error> 
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).ok();
     }
-    let options = SqliteConnectOptions::new().filename(path).create_if_missing(true).busy_timeout(Duration::from_secs(5));
+    // WAL：寫操作記錄時，畫面讀清單不必等（與 intake 的資料庫同一套設定）。
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .busy_timeout(Duration::from_secs(5))
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .synchronous(sqlx::sqlite::SqliteSynchronous::Normal);
     let pool = SqlitePool::connect_with(options).await?;
     init(&pool).await?;
     Ok(pool)

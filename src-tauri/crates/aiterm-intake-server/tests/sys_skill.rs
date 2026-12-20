@@ -106,7 +106,11 @@ async fn a_shared_session_keeps_only_whitelisted_cookies_is_encrypted_and_never_
     assert_eq!(stored.iter().map(|c| c["name"].as_str().unwrap()).collect::<Vec<_>>(), vec!["sid", "sso"]);
     assert!(stored[0].get("size").is_none(), "只保留載入需要的欄位");
     // cookie 內容只在加密的金鑰檔：資料庫檔、API 回應、金鑰檔明文都找不到。
-    assert!(!String::from_utf8_lossy(&std::fs::read(r.srv.dir.path().join("intake.db")).unwrap()).contains("超級機密的SESSION值"));
+    // WAL：最近的寫入可能還在 intake.db-wal，兩個檔都要查。
+    let mut on_disk = std::fs::read(r.srv.dir.path().join("intake.db")).unwrap();
+    on_disk.extend(std::fs::read(r.srv.dir.path().join("intake.db-wal")).unwrap_or_default());
+    assert!(String::from_utf8_lossy(&on_disk).contains("erp.example.com"), "讀到的檔案要包含剛存的系統，否則下一行查不到東西也會過");
+    assert!(!String::from_utf8_lossy(&on_disk).contains("超級機密的SESSION值"));
     assert!(!std::fs::read_to_string(r.srv.dir.path().join("secrets.json")).unwrap().contains("超級機密的SESSION值"));
     let list = r.member.request(Method::GET, "/v1/systems", None).await.unwrap();
     assert!(!list.to_string().contains("超級機密的SESSION值") && list[0]["session"]["cookie_count"] == json!(2) && list[0]["session"]["exported_by"] == json!("小華"), "{list}");

@@ -624,8 +624,14 @@ export const intakeTeamsSyncAttach = (id: string, projectId: string, internal: b
   invoke<{ path: string; added: boolean }>("intake_teams_sync_attach", { id, projectId, internal });
 export const intakeSetConfig = (projectId: string, config: IntakeConfig, telegramDefault: boolean) =>
   invoke<void>("intake_set_config", { projectId, config, telegramDefault });
-export const intakeList = (projectId: string, status?: IntakeStatus) =>
-  invoke<IntakeItem[]>("intake_list", { projectId, status: status ?? null });
+/** `limit`：只取最新幾筆（不帶就是全部）。 */
+export const intakeList = (projectId: string, status?: IntakeStatus, limit?: number) =>
+  invoke<IntakeItem[]>("intake_list", { projectId, status: status ?? null, limit: limit ?? null });
+/** 一題的完整內容（清單只帶摘要）；已被刪掉時是 null。 */
+export const intakeItem = (id: string) => invoke<IntakeItem | null>("intake_item", { id });
+/** 題目總數；連到不支援的舊版 server 時是 null。 */
+export const intakeCount = (projectId: string, status?: IntakeStatus) =>
+  invoke<number | null>("intake_count", { projectId, status: status ?? null });
 export const intakeSenders = (projectId: string) => invoke<IntakeSender[]>("intake_senders", { projectId });
 /** 設定（或傳空字串清除）白名單項目的備註名稱。 */
 export const intakeSetSenderLabel = (projectId: string, address: string, label: string) =>

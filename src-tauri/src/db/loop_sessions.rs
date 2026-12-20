@@ -1,5 +1,4 @@
 use sqlx::{SqlitePool, FromRow};
-use sqlx::sqlite::SqliteConnectOptions;
 use serde::{Serialize, Deserialize};
 use std::path::PathBuf;
 use std::fs;
@@ -43,9 +42,8 @@ impl LoopSessionDb {
         // defaults create_if_missing to false) — it fails to open, and the
         // fallback below then silently swaps in an in-memory DB with no error
         // surfaced anywhere. Explicitly opt in to file creation so data persists.
-        let options = SqliteConnectOptions::new()
-            .filename(&db_path)
-            .create_if_missing(true);
+        // WAL＋等待鎖：見 `aiterm_intake_core::store::file_options`。
+        let options = aiterm_intake_core::store::file_options(&db_path);
         let pool = SqlitePool::connect_with(options).await.unwrap_or_else(|_| {
             SqlitePool::connect_lazy("sqlite::memory:").unwrap()
         });

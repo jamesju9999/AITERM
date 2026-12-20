@@ -92,6 +92,23 @@ async fn items_are_listed_actioned_and_scoped_to_their_project() {
     assert_eq!(list.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec![item.id.as_str()], "只看得到自己專案的題目");
     let list_b: Vec<IntakeItem> = member.get(&format!("/v1/projects/{b}/items")).await.unwrap();
     assert_eq!(list_b.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec![other.id.as_str()]);
+    // 分頁：只取最新幾筆，總數另外問。
+    let newer = add_item(&srv, &a, "line", "line:u0123456789abcdef0123456789abcdef", "印表機也壞了", store::DONE).await;
+    let page: Vec<IntakeItem> = member.get(&format!("/v1/projects/{a}/items?limit=1")).await.unwrap();
+    assert_eq!(page.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec![newer.id.as_str()], "最新的一筆");
+    let total: serde_json::Value = member.get(&format!("/v1/projects/{a}/items/count")).await.unwrap();
+    assert_eq!(total, json!({"total": 2}));
+    let pending: serde_json::Value = member.get(&format!("/v1/projects/{a}/items/count?status=pending")).await.unwrap();
+    assert_eq!(pending, json!({"total": 1}));
+    // 分頁的清單只帶摘要；點開讀單題才有完整內容。不帶 limit（舊版 Client）照舊給完整的。
+    let long = "很長的內文".repeat(200);
+    sqlx::query("UPDATE intake_items SET body = ? WHERE id = ?").bind(&long).bind(&newer.id).execute(&srv.state().pools.intake).await.unwrap();
+    let page: Vec<IntakeItem> = member.get(&format!("/v1/projects/{a}/items?limit=1")).await.unwrap();
+    assert!(page[0].body.ends_with('…') && page[0].body.chars().count() == store::SUMMARY_CHARS + 1, "清單是摘要");
+    let full: IntakeItem = member.get(&format!("/v1/items/{}", newer.id)).await.unwrap();
+    assert_eq!(full.body, long);
+    let old_client: Vec<IntakeItem> = member.get(&format!("/v1/projects/{a}/items")).await.unwrap();
+    assert_eq!(old_client.iter().find(|i| i.id == newer.id).unwrap().body, long, "舊版 Client 拿到完整內容");
     // 不存在的題目一律 404。
     let wrong = member.request(Method::POST, "/v1/items/no-such-item/approve", None).await;
     assert_eq!(wrong.unwrap_err(), ClientError::Server("not found".into()));
@@ -149,6 +166,21 @@ async fn a_websocket_client_hears_about_changes_and_is_cut_off_when_revoked() {
     let closed = tokio::time::timeout(Duration::from_secs(6), async { while ws.next().await.is_some() {} }).await;
     assert!(closed.is_ok(), "撤銷後 WebSocket 應該被關閉");
     assert_eq!(member.request(Method::GET, "/v1/me", None).await.unwrap_err(), ClientError::Revoked);
+}
+
+#[tokio::test]
+async fn every_connection_hears_about_a_revocation_from_one_shared_watch() {
+    let srv = TestServer::start().await;
+    let _member = srv.paired("小明", Role::Member).await;
+    let mut a = aiterm_intake_server::members::revocations(&srv.state());
+    let mut b = aiterm_intake_server::members::revocations(&srv.state());
+    // 沒人被撤銷就不通知，連線不必去查資料庫。
+    assert!(tokio::time::timeout(Duration::from_millis(2500), a.changed()).await.is_err(), "沒有撤銷不該通知");
+    // 撤銷可能來自另一個行程（命令列），所以直接改資料庫。
+    aiterm_intake_server::members::revoke(&srv.state().pools.server, "小明", aiterm_intake_server::db::now()).await.unwrap();
+    for rx in [&mut a, &mut b] {
+        assert!(tokio::time::timeout(Duration::from_secs(4), rx.changed()).await.is_ok(), "撤銷後每條連線都要收到通知");
+    }
 }
 
 #[tokio::test]
@@ -222,6 +254,7 @@ async fn no_data_endpoint_answers_without_a_token() {
         ("PUT", format!("/v1/projects/{pid}/config")),
         ("GET", format!("/v1/projects/{pid}/senders")),
         ("GET", format!("/v1/projects/{pid}/items")),
+        ("GET", format!("/v1/projects/{pid}/items/count")),
         ("GET", "/v1/items/x".to_string()),
         ("POST", "/v1/items/x/approve".to_string()),
         ("POST", "/v1/items/x/reply".to_string()),

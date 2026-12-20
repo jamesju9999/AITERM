@@ -15,6 +15,19 @@ pub const REJECTED: &str = "rejected";
 /// 已建成看板卡片，等看板處理；不佔用任何分頁。
 pub const ON_BOARD: &str = "on_board";
 
+/// 開磁碟上的 SQLite 檔（桌面版 intake.db、server 的 intake.db／server.db 共用）。
+/// WAL：寫入不會被正在讀的連線卡住、讀取也不等寫入；busy_timeout 讓偶發的寫寫相撞排隊而非直接報錯。
+pub fn file_options(path: &std::path::Path) -> sqlx::sqlite::SqliteConnectOptions {
+    use sqlx::sqlite::{SqliteJournalMode, SqliteSynchronous};
+    sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        // WAL 下 NORMAL 不會損毀資料庫，只可能在斷電時遺失最後一筆尚未 checkpoint 的提交。
+        .synchronous(SqliteSynchronous::Normal)
+        .busy_timeout(std::time::Duration::from_secs(5))
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
 pub struct IntakeItem {
     pub id: String,
@@ -174,6 +187,10 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         sqlx::query("ALTER TABLE intake_items ADD COLUMN project_id TEXT NOT NULL DEFAULT ''").execute(pool).await?;
     }
     sqlx::query("CREATE INDEX IF NOT EXISTS idx_intake_project_status ON intake_items(project_id, status, created_at)").execute(pool).await?;
+    // 「全部」清單依時間取最新幾筆：沒有這個索引就得把整個專案的題目排序一遍。
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_intake_project_created ON intake_items(project_id, created_at)").execute(pool).await?;
+    // 核准流程每幾秒找一次「等合併」的題目：部分索引只收這些列，題目再多也不必掃整張表。
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_intake_merge_pending ON intake_items(merge_state) WHERE merge_state = 'pending'").execute(pool).await?;
     // 舊的單一白名單／丟棄計數搬進「未歸屬」（project_id = ''），只做一次，之後使用者刪掉的不會再長回來。
     if get_setting(pool, "project_split_migrated").await?.is_none() {
         sqlx::query("INSERT OR IGNORE INTO intake_project_senders (project_id, address, level, skip_auth) SELECT '', address, level, skip_auth FROM intake_senders").execute(pool).await?;
@@ -307,18 +324,25 @@ pub async fn list_thread_history(pool: &SqlitePool, project_id: &str, thread_key
 /// 同一個 Teams 討論串裡，比 `item` 早、已交給 AI 的題目（不含待核准與已退回的），新的在前。`prefix` 是討論串的 `message_id` 開頭。
 pub async fn list_teams_thread(pool: &SqlitePool, item: &IntakeItem, prefix: &str, since: i64, internal_only: bool, limit: i64) -> Result<Vec<IntakeItem>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT * FROM intake_items WHERE project_id = ? AND source = 'teams' AND substr(message_id, 1, length(?)) = ? AND status IN (?,?,?,?,?)
+        // project_id、status 前的 `+` 讓 SQLite 改用 message_id 的範圍找（只讀這一串），不去掃整個專案的已完成題目。
+        "SELECT * FROM intake_items WHERE +project_id = ? AND source = 'teams' AND message_id >= ? AND message_id < ? AND +status IN (?,?,?,?,?)
            AND rowid < (SELECT rowid FROM intake_items WHERE id = ?) AND created_at >= ? AND (NOT ? OR sender_level = 'internal')
          ORDER BY rowid DESC LIMIT ?",
     )
-    .bind(&item.project_id).bind(prefix).bind(prefix).bind(DONE).bind(DRAFT).bind(QUEUED).bind(RUNNING).bind(ON_BOARD)
+    .bind(&item.project_id).bind(prefix).bind(prefix_end(prefix)).bind(DONE).bind(DRAFT).bind(QUEUED).bind(RUNNING).bind(ON_BOARD)
     .bind(&item.id).bind(since).bind(internal_only).bind(limit)
     .fetch_all(pool).await
 }
 
 /// 這個討論串裡所有題目的 `message_id`（不分專案與狀態）。
 pub async fn teams_thread_ids(pool: &SqlitePool, prefix: &str) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT message_id FROM intake_items WHERE source = 'teams' AND substr(message_id, 1, length(?)) = ?").bind(prefix).bind(prefix).fetch_all(pool).await
+    sqlx::query_scalar("SELECT message_id FROM intake_items WHERE source = 'teams' AND message_id >= ? AND message_id < ?").bind(prefix).bind(prefix_end(prefix)).fetch_all(pool).await
+}
+
+/// 以 `prefix` 開頭的字串都落在 [`prefix`, `prefix_end(prefix)`) 之間：用範圍比對才能走 message_id 的索引
+/// （`substr(...) = ?` 每次都得掃整張題目表）。
+fn prefix_end(prefix: &str) -> String {
+    format!("{prefix}\u{10FFFF}")
 }
 
 /// 以 `message_id` 去重：已存在回 `None`。
@@ -358,6 +382,42 @@ pub async fn has_open_for_sender(pool: &SqlitePool, project_id: &str, sender: &s
         .fetch_one(pool)
         .await?;
     Ok(n > 0)
+}
+
+/// 清單畫面用：只取最新的 `limit` 筆（排序與 `list_items` 相同），歷史再多也不必一次全讀。
+pub async fn list_recent_items(pool: &SqlitePool, project_id: &str, status: Option<&str>, limit: i64) -> Result<Vec<IntakeItem>, sqlx::Error> {
+    match status {
+        Some(s) => sqlx::query_as("SELECT * FROM intake_items WHERE project_id = ? AND status = ? ORDER BY created_at DESC, rowid DESC LIMIT ?").bind(project_id).bind(s).bind(limit).fetch_all(pool).await,
+        None => sqlx::query_as("SELECT * FROM intake_items WHERE project_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?").bind(project_id).bind(limit).fetch_all(pool).await,
+    }
+}
+
+/// 清單一列需要的長度：內文、草稿、驗證結果只留開頭，點開時再讀完整的一題（`get_item`）。
+pub const SUMMARY_CHARS: usize = 300;
+
+/// 把題目縮成清單用的摘要（長欄位截短並加上「…」）。
+pub fn summarize(mut item: IntakeItem) -> IntakeItem {
+    fn cut(s: &mut String) {
+        if let Some((i, _)) = s.char_indices().nth(SUMMARY_CHARS) {
+            s.truncate(i);
+            s.push('…');
+        }
+    }
+    cut(&mut item.body);
+    for f in [&mut item.reply_draft, &mut item.verification, &mut item.error] {
+        if let Some(s) = f.as_mut() {
+            cut(s);
+        }
+    }
+    item
+}
+
+/// 這個專案（或其中某個狀態）一共有幾題。
+pub async fn count_items(pool: &SqlitePool, project_id: &str, status: Option<&str>) -> Result<i64, sqlx::Error> {
+    match status {
+        Some(s) => sqlx::query_scalar("SELECT COUNT(*) FROM intake_items WHERE project_id = ? AND status = ?").bind(project_id).bind(s).fetch_one(pool).await,
+        None => sqlx::query_scalar("SELECT COUNT(*) FROM intake_items WHERE project_id = ?").bind(project_id).fetch_one(pool).await,
+    }
 }
 
 pub async fn list_items(pool: &SqlitePool, project_id: &str, status: Option<&str>) -> Result<Vec<IntakeItem>, sqlx::Error> {
@@ -930,6 +990,35 @@ mod tests {
         let b = insert_item(&p, new("m2", QUEUED)).await.unwrap().unwrap();
         mark_on_board(&p, &b.id, "c", "board").await.unwrap();
         assert!(reject(&p, &b.id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_page_holds_only_the_newest_items_and_the_count_covers_all_of_them() {
+        let p = pool().await;
+        for (m, st) in [("m0", DONE), ("m1", PENDING), ("m2", DONE), ("m3", PENDING), ("m4", DONE)] {
+            insert_item(&p, new(m, st)).await.unwrap();
+        }
+        let ids = |v: Vec<IntakeItem>| v.into_iter().map(|i| i.message_id).collect::<Vec<_>>();
+        assert_eq!(ids(list_recent_items(&p, "", None, 3).await.unwrap()), ["m4", "m3", "m2"]);
+        assert_eq!(ids(list_recent_items(&p, "", Some(DONE), 2).await.unwrap()), ["m4", "m2"]);
+        assert_eq!(ids(list_recent_items(&p, "", None, 3).await.unwrap()), ids(list_items(&p, "", None).await.unwrap())[..3], "跟完整清單同樣的排序");
+        assert_eq!(count_items(&p, "", None).await.unwrap(), 5);
+        assert_eq!(count_items(&p, "", Some(PENDING)).await.unwrap(), 2);
+        assert_eq!(count_items(&p, "別的專案", None).await.unwrap(), 0);
+    }
+
+    #[test]
+    fn a_summary_cuts_long_text_fields_and_leaves_short_ones_alone() {
+        let long = "長".repeat(SUMMARY_CHARS + 50);
+        let item = IntakeItem { body: long.clone(), reply_draft: Some(long.clone()), verification: Some("短".into()), error: None, subject: long.clone(), ..Default::default() };
+        let s = summarize(item);
+        assert_eq!(s.body.chars().count(), SUMMARY_CHARS + 1);
+        assert!(s.body.ends_with('…') && s.body.starts_with("長長"));
+        assert_eq!(s.reply_draft.as_deref().map(|d| d.chars().count()), Some(SUMMARY_CHARS + 1));
+        assert_eq!((s.verification.as_deref(), s.error.as_deref()), (Some("短"), None));
+        assert_eq!(s.subject, long, "標題不截");
+        let exact = summarize(IntakeItem { body: "剛".repeat(SUMMARY_CHARS), ..Default::default() });
+        assert_eq!(exact.body, "剛".repeat(SUMMARY_CHARS), "剛好這麼長就不加…");
     }
 
     #[tokio::test]

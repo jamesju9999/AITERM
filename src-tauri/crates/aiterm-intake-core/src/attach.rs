@@ -104,6 +104,13 @@ pub fn save_all(root: &Path, item_id: &str, raws: Vec<Raw>) -> (Vec<Saved>, usiz
     (saved, skipped)
 }
 
+/// 與 `save_all` 相同，但在專跑阻塞工作的執行緒寫檔：從非同步流程（收訊、API）呼叫時用，
+/// 寫 20 MB 的附件也不會卡住同時在處理其他請求的執行緒。
+pub async fn save_all_async(root: &Path, item_id: &str, raws: Vec<Raw>) -> (Vec<Saved>, usize) {
+    let (root, item_id, n) = (root.to_path_buf(), item_id.to_string(), raws.len());
+    tokio::task::spawn_blocking(move || save_all(&root, &item_id, raws)).await.unwrap_or((Vec::new(), n))
+}
+
 pub fn remove_dir(root: &Path, item_id: &str) {
     let _ = std::fs::remove_dir_all(root.join(item_id));
 }
@@ -115,6 +122,14 @@ mod tests {
     const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
     fn raw(name: &str, bytes: &[u8]) -> Raw {
         Raw { name: name.into(), bytes: bytes.to_vec() }
+    }
+
+    #[tokio::test]
+    async fn the_async_save_writes_the_same_files_as_the_blocking_one() {
+        let d = tempfile::tempdir().unwrap();
+        let (saved, skipped) = save_all_async(d.path(), "a", vec![raw("log.txt", b"hello"), raw("empty.txt", b"")]).await;
+        assert_eq!((saved.len(), skipped), (1, 1));
+        assert_eq!(std::fs::read(&saved[0].path).unwrap(), b"hello");
     }
 
     #[test]

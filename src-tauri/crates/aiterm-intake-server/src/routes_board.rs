@@ -178,9 +178,9 @@ async fn remove(State(st): St, Extension(me): Extension<Me>, Path(id): Path<Stri
     match bs::delete_card(&st.pools.intake, &id).await {
         Ok(Some(paths)) => {
             for p in paths {
-                let _ = std::fs::remove_file(p);
+                let _ = tokio::fs::remove_file(p).await;
             }
-            let _ = std::fs::remove_dir(attach_root(&st).join(&id));
+            let _ = tokio::fs::remove_dir(attach_root(&st).join(&id)).await;
             crate::audit::record(&st.pools.server, &me.name, "board.delete", &id).await;
             st.events.changed();
             StatusCode::NO_CONTENT.into_response()
@@ -207,7 +207,7 @@ async fn upload(State(st): St, Extension(me): Extension<Me>, Path(id): Path<Stri
     if existing + bytes.len() > attach::MAX_TOTAL_BYTES {
         return bad("這張卡片的附件總量太大");
     }
-    let (saved, skipped) = attach::save_all(&attach_root(&st), &id, vec![Raw { name: b.name, bytes }]);
+    let (saved, skipped) = attach::save_all_async(&attach_root(&st), &id, vec![Raw { name: b.name, bytes }]).await;
     let Some(s) = saved.first() else { return bad(if skipped > 0 { "檔案太大、是空的，或附件數量已達上限" } else { "無法儲存附件" }) };
     match bs::add_attachment(&st.pools.intake, &id, s).await {
         Ok(a) => {
@@ -226,16 +226,13 @@ async fn attachment_file(State(st): St, Path(aid): Path<String>) -> Response {
     if !path.starts_with(&root) {
         return bad("附件路徑不在允許的目錄內");
     }
-    match std::fs::read(&path) {
-        Ok(bytes) => ([(axum::http::header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response(),
-        Err(_) => not_found(),
-    }
+    crate::routes_data::file_response(&path, "application/octet-stream", false).await
 }
 
 async fn remove_attachment(State(st): St, Extension(me): Extension<Me>, Path(aid): Path<String>) -> Response {
     match bs::remove_attachment(&st.pools.intake, &aid).await {
         Ok(Some((_, path))) => {
-            let _ = std::fs::remove_file(path);
+            let _ = tokio::fs::remove_file(path).await;
             crate::audit::record(&st.pools.server, &me.name, "board.detach", &aid).await;
             st.events.changed();
             StatusCode::NO_CONTENT.into_response()

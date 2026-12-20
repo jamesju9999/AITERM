@@ -123,6 +123,42 @@ pub async fn verify_token(pool: &SqlitePool, token: &str) -> Option<Me> {
     Some(Me { id, name, role: Role::parse(&role)? })
 }
 
+/// 多久看一次有沒有人被撤銷；撤銷後最慢這麼久，連著的畫面就會斷線。
+pub const REVOCATION_CHECK: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// 撤銷通知：整個 server 只有一條背景工作定期看資料庫（命令列撤銷是另一個行程，只能從資料庫得知），
+/// 有人被撤銷才通知；每條連線收到後才查自己還有沒有效，不必各自每 2 秒查一次。
+pub fn revocations(st: &crate::state::AppState) -> tokio::sync::watch::Receiver<u64> {
+    st.revocations
+        .get_or_init(|| {
+            let (tx, rx) = tokio::sync::watch::channel(0u64);
+            let pool = st.pools.server.clone();
+            tokio::spawn(async move {
+                let mut last = revocation_mark(&pool).await;
+                let mut tick = tokio::time::interval(REVOCATION_CHECK);
+                loop {
+                    tick.tick().await;
+                    // AppState 已釋放（測試結束、server 關閉）：沒人在聽了。
+                    if tx.is_closed() {
+                        return;
+                    }
+                    let now = revocation_mark(&pool).await;
+                    if now != last {
+                        last = now;
+                        tx.send_modify(|g| *g += 1);
+                    }
+                }
+            });
+            rx
+        })
+        .clone()
+}
+
+/// 撤銷狀態的指紋：有人被撤銷，這組數字就會變。
+async fn revocation_mark(pool: &SqlitePool) -> (i64, i64) {
+    sqlx::query_as("SELECT COUNT(*), COALESCE(SUM(revoked_at), 0) FROM members WHERE revoked_at IS NOT NULL").fetch_one(pool).await.unwrap_or((0, 0))
+}
+
 /// 這位成員現在還有效（沒被撤銷）嗎？已建立的連線靠它在撤銷後立即斷線。
 pub async fn is_active(pool: &SqlitePool, id: &str) -> bool {
     sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM members WHERE id = ? AND revoked_at IS NULL").bind(id).fetch_one(pool).await.unwrap_or(0) > 0

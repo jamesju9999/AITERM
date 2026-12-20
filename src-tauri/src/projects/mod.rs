@@ -239,6 +239,8 @@ impl ProjectRegistry {
 /// `sqlite::memory:`」的回退——那會靜默吃掉使用者的卡片。
 /// 這裡失敗就是失敗，交給呼叫端顯示錯誤。
 async fn open_pool(folder: &Path) -> Result<SqlitePool, ProjectError> {
+    // 刻意不開 WAL：專案資料夾可能在網路磁碟或虛擬機共享資料夾上，
+    // WAL 的共享記憶體檔在那裡不可靠，可能讓兩邊看到不一致的資料。
     let options = SqliteConnectOptions::new()
         .filename(folder.join("tasks.db"))
         .create_if_missing(true);

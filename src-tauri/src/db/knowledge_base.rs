@@ -1,10 +1,8 @@
 // src-tauri/src/db/knowledge_base.rs
 use sqlx::{SqlitePool, FromRow};
-use sqlx::sqlite::SqliteConnectOptions;
 use serde::{Serialize, Deserialize};
 use std::path::PathBuf;
 use std::fs;
-use std::time::Duration;
 
 pub struct KnowledgeBaseDb {
     pub pool: SqlitePool,
@@ -51,10 +49,8 @@ impl KnowledgeBaseDb {
         // KnowledgeBaseDb，跟這裡（app 本身管理的那份）寫同一個檔案。沒有
         // busy_timeout 的話，兩邊剛好同時寫入會直接回 SQLITE_BUSY，而不是等一下
         // 重試——對 MCP client 來說會是一個沒必要、偶發的查詢失敗。
-        let options = SqliteConnectOptions::new()
-            .filename(&db_path)
-            .create_if_missing(true)
-            .busy_timeout(Duration::from_secs(5));
+        // WAL 讓 App 與 MCP 程序一邊寫、另一邊照樣讀，不互相卡住（見 `aiterm_intake_core::store::file_options`）。
+        let options = aiterm_intake_core::store::file_options(&db_path);
         let pool = SqlitePool::connect_with(options).await.unwrap_or_else(|_| {
             SqlitePool::connect_lazy("sqlite::memory:").unwrap()
         });

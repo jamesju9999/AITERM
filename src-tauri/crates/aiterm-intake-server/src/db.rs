@@ -1,5 +1,5 @@
 //! Server 的資料庫：問題收集本身用 core 的 `intake.db`；成員、邀請、稽核、專案放 `server.db`。
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::sqlite::SqlitePoolOptions;
 use sqlx::SqlitePool;
 use std::path::Path;
 
@@ -10,8 +10,7 @@ pub struct Pools {
 }
 
 async fn open_file(path: &Path) -> Result<SqlitePool, sqlx::Error> {
-    let opts = SqliteConnectOptions::new().filename(path).create_if_missing(true);
-    SqlitePoolOptions::new().max_connections(5).connect_with(opts).await
+    SqlitePoolOptions::new().max_connections(5).connect_with(aiterm_intake_core::store::file_options(path)).await
 }
 
 pub async fn open(dir: &Path) -> Result<Pools, sqlx::Error> {
@@ -46,6 +45,10 @@ pub async fn init_server_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         "CREATE TABLE IF NOT EXISTS audit (
             id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, member TEXT NOT NULL,
             action TEXT NOT NULL, target TEXT NOT NULL DEFAULT '')",
+        // 定期清理依時間刪除，要有索引才不必每次掃整張表。
+        "CREATE INDEX IF NOT EXISTS audit_ts ON audit(ts)",
+        // server 自己的設定（例如紀錄保留天數）；鍵值對。
+        "CREATE TABLE IF NOT EXISTS server_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS projects (
             id TEXT PRIMARY KEY, name TEXT NOT NULL, work_dir TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL)",
     ] {

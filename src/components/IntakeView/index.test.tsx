@@ -38,6 +38,8 @@ vi.mock("../../ipc/mail", () => ({ mailListAccounts: vi.fn(() => Promise.resolve
 vi.mock("../../ipc/intake", async (orig) => ({
   ...(await orig<typeof import("../../ipc/intake")>()),
   intakeList: vi.fn(),
+  intakeCount: vi.fn(() => Promise.resolve(null)),
+  intakeItem: vi.fn(),
   intakeLineStatus: vi.fn(() => Promise.resolve({ has_secret: false, has_token: false, port: 8321, listening: false })),
   intakeLineSetCredentials: vi.fn(() => Promise.resolve()),
   intakeLineClearCredentials: vi.fn(() => Promise.resolve()),
@@ -157,6 +159,20 @@ beforeEach(() => {
   vi.mocked(ipc.intakeProjects).mockResolvedValue({ projects: [P1, P2], unassigned: 0, legacy_settings: false });
   // clearAllMocks 不會清掉 mockResolvedValue 設過的實作，上一個測試的附圖會漏進來。
   vi.mocked(ipc.intakeAttachments).mockResolvedValue([]);
+  // 點開一題時讀完整內容：預設回最近一次清單裡的那一筆（清單在測試裡本來就是完整的）。
+  vi.mocked(ipc.intakeItem).mockImplementation(async (id) => {
+    const results = vi.mocked(ipc.intakeList).mock.results;
+    for (let k = results.length - 1; k >= 0; k--) {
+      try {
+        const list = (await results[k].value) as IntakeItem[];
+        const hit = list.find((i) => i.id === id);
+        if (hit) return hit;
+      } catch {
+        /* 那次載入失敗，看更早的 */
+      }
+    }
+    return null;
+  });
   vi.mocked(ipc.intakeMcpServers).mockResolvedValue([]);
   // 同理：上一個測試設成「已連線」的狀態不能漏進來。
   vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue({ connected: false, online: false, addr: "", name: "", role: null, error: null });
@@ -188,6 +204,37 @@ describe("IntakeView", () => {
     fireEvent.click(screen.getByRole("button", { name: t.intake_settings }));
     fireEvent.click(screen.getByRole("button", { name: t.intake_reload_projects }));
     expect(await screen.findByRole("option", { name: /專案三/ })).toBeInTheDocument();
+  });
+
+  it("loads only the newest page, shows the full count, and loads more on request", async () => {
+    const many = (n: number) => Array.from({ length: n }, (_, k) => item({ id: `i${k}`, subject: `題目${k}` }));
+    vi.mocked(ipc.intakeList).mockImplementation((_pid, _status, limit) => Promise.resolve(many(Math.min(limit ?? 9999, 250))));
+    vi.mocked(ipc.intakeCount).mockResolvedValue(250);
+    wrap();
+    await waitFor(() => expect(ipc.intakeList).toHaveBeenCalledWith("p1", undefined, 200));
+    expect(await screen.findByText(t.intake_list_title_partial.replace("{shown}", "200").replace("{n}", "250"))).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: t.intake_load_more }));
+    await waitFor(() => expect(ipc.intakeList).toHaveBeenCalledWith("p1", undefined, 400));
+    expect(await screen.findByText(t.intake_list_title.replace("{n}", "250"))).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: t.intake_load_more })).toBeNull();
+  });
+
+  it("against an older server without a count it still offers more when a full page came back", async () => {
+    vi.mocked(ipc.intakeList).mockImplementation((_pid, _status, limit) => Promise.resolve(Array.from({ length: limit ?? 1 }, (_, k) => item({ id: `i${k}` }))));
+    vi.mocked(ipc.intakeCount).mockResolvedValue(null);
+    wrap();
+    expect(await screen.findByRole("button", { name: t.intake_load_more })).toBeInTheDocument();
+  });
+
+  it("the detail shows the full question and draft even though the list only carried a summary", async () => {
+    vi.mocked(ipc.intakeList).mockResolvedValue([item({ status: "draft", body: "開頭…", reply_draft: "草稿開頭…" })]);
+    vi.mocked(ipc.intakeItem).mockResolvedValue(item({ status: "draft", body: "完整的問題內文", reply_draft: "完整的草稿" }));
+    wrap();
+    fireEvent.click(await screen.findByText("壞掉了"));
+    expect(await screen.findByText("完整的問題內文")).toBeInTheDocument();
+    expect(ipc.intakeItem).toHaveBeenCalledWith("1");
+    expect(screen.queryByText("開頭…")).toBeNull();
+    expect((document.querySelector(".intake__draft") as HTMLTextAreaElement).value).toBe("完整的草稿");
   });
 
   it("lists items with their status and lets a pending one be dispatched", async () => {
@@ -710,7 +757,7 @@ describe("IntakeView", () => {
     wrap();
     await screen.findByText("壞掉了");
     // 專案清單還沒載入時會先用空 id 讀一次（畫面也會先出現同一筆），專案載入後才用 p1：要等，不能同步斷言。
-    await waitFor(() => expect(ipc.intakeList).toHaveBeenCalledWith("p1", undefined));
+    await waitFor(() => expect(ipc.intakeList).toHaveBeenCalledWith("p1", undefined, 200));
     fireEvent.change(screen.getByLabelText(t.intake_project_label), { target: { value: "p2" } });
     expect(await screen.findByText("二號專案的題目")).toBeInTheDocument();
     expect(screen.queryByText("壞掉了")).toBeNull();
@@ -728,7 +775,7 @@ describe("IntakeView", () => {
     localStorage.setItem("aiterm.intake.project", "gone");
     vi.mocked(ipc.intakeList).mockResolvedValue([]);
     wrap();
-    await waitFor(() => expect(ipc.intakeList).toHaveBeenCalledWith("p1", undefined));
+    await waitFor(() => expect(ipc.intakeList).toHaveBeenCalledWith("p1", undefined, 200));
     expect((screen.getByLabelText(t.intake_project_label) as HTMLSelectElement).value).toBe("p1");
   });
 
@@ -753,7 +800,9 @@ describe("IntakeView", () => {
     await waitFor(() => expect(ipc.intakeAdoptLegacy).toHaveBeenCalledWith("p2"));
     // 單題指派
     fireEvent.click(await screen.findByText("壞掉了"));
-    const perItem = await screen.findAllByLabelText(t.intake_assign_pick);
+    // 詳細內容要讀完整的一題才出現：等它的指派選單長出來。
+    await waitFor(() => expect(screen.getAllByLabelText(t.intake_assign_pick).length).toBeGreaterThan(adoptSelects.length));
+    const perItem = screen.getAllByLabelText(t.intake_assign_pick);
     fireEvent.change(perItem[perItem.length - 1], { target: { value: "p1" } });
     fireEvent.click(screen.getByText(t.intake_assign));
     await waitFor(() => expect(ipc.intakeAssign).toHaveBeenCalledWith("1", "p1"));

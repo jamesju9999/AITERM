@@ -42,7 +42,6 @@ pub mod qa_export;
 pub use aiterm_intake_core::verify;
 pub mod web;
 
-use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::SqlitePool;
 use std::path::PathBuf;
 
@@ -56,7 +55,7 @@ impl IntakeDb {
     pub async fn new() -> Self {
         let dir = dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("AITERM");
         std::fs::create_dir_all(&dir).ok();
-        let opts = SqliteConnectOptions::new().filename(dir.join("intake.db")).create_if_missing(true);
+        let opts = store::file_options(&dir.join("intake.db"));
         let pool = SqlitePool::connect_with(opts)
             .await
             .unwrap_or_else(|_| SqlitePool::connect_lazy("sqlite::memory:").unwrap());

@@ -144,15 +144,19 @@ pub async fn refresh(pool: &SqlitePool, bot: &str, api: &dyn crate::teams_api::T
     for (team_id, service_url, tenant) in teams {
         match tokio::time::timeout(wait, api.team_channels(&service_url, &team_id)).await {
             Ok(Ok(list)) => {
+                // 一個團隊的更新包成一次交易：只提交一次，也不會讓別人讀到改一半的清單。
+                let mut tx = pool.begin().await?;
                 for (channel_id, name) in list.into_iter().filter(|(_, n)| !n.is_empty()) {
-                    sqlx::query("UPDATE teams_seen_channels SET channel_name = ? WHERE bot = ? AND channel_id = ?").bind(name).bind(bot).bind(channel_id).execute(pool).await?;
+                    sqlx::query("UPDATE teams_seen_channels SET channel_name = ? WHERE bot = ? AND channel_id = ?").bind(name).bind(bot).bind(channel_id).execute(&mut *tx).await?;
                 }
+                tx.commit().await?;
             }
             Ok(Err(e)) => log::info!("讀不到 Teams 團隊的頻道清單：{e}"),
             Err(_) => log::info!("讀 Teams 團隊的頻道清單逾時"),
         }
         match tokio::time::timeout(wait * 2, api.team_members(&service_url, &team_id)).await {
             Ok(Ok(members)) => {
+                let mut tx = pool.begin().await?;
                 for m in members {
                     // 新成員 last_at = 0：排在互動過的人後面；已知的人只補空白欄位，不動私訊對話與時間。
                     sqlx::query(
@@ -161,8 +165,9 @@ pub async fn refresh(pool: &SqlitePool, bot: &str, api: &dyn crate::teams_api::T
                            name = CASE WHEN name = '' THEN excluded.name ELSE name END",
                     )
                     .bind(bot).bind(&m.aad).bind(&m.user_id).bind(&m.name).bind(&service_url).bind(&tenant)
-                    .execute(pool).await?;
+                    .execute(&mut *tx).await?;
                 }
+                tx.commit().await?;
             }
             Ok(Err(e)) => log::info!("讀不到 Teams 團隊的成員：{e}"),
             Err(_) => log::info!("讀 Teams 團隊的成員逾時"),

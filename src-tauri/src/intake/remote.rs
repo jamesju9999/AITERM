@@ -518,9 +518,31 @@ pub async fn projects(api: &Api) -> Result<ProjectsView, ClientError> {
     })
 }
 
-pub async fn list(api: &Api, pid: &str, status: Option<&str>) -> Result<Vec<IntakeItem>, ClientError> {
-    let q = status.map(|s| format!("?status={}", enc(s))).unwrap_or_default();
-    api.get(&format!("/v1/projects/{}/items{q}", enc(pid))).await
+pub async fn list(api: &Api, pid: &str, status: Option<&str>, limit: Option<i64>) -> Result<Vec<IntakeItem>, ClientError> {
+    api.get(&format!("/v1/projects/{}/items{}", enc(pid), list_query(status, limit))).await
+}
+
+fn list_query(status: Option<&str>, limit: Option<i64>) -> String {
+    let parts: Vec<String> = status.map(|s| format!("status={}", enc(s))).into_iter().chain(limit.map(|n| format!("limit={n}"))).collect();
+    if parts.is_empty() { String::new() } else { format!("?{}", parts.join("&")) }
+}
+
+/// 一題的完整內容；已被刪掉（404）回 None。
+pub async fn item(api: &Api, id: &str) -> Result<Option<IntakeItem>, ClientError> {
+    match api.get(&format!("/v1/items/{}", enc(id))).await {
+        Ok(v) => Ok(Some(v)),
+        Err(ClientError::Server(m)) if m.starts_with("HTTP 404") || m == "not found" => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// 題目總數。舊版 server 沒有這個 API（404）就回 None，畫面改用已載入的筆數。
+pub async fn count(api: &Api, pid: &str, status: Option<&str>) -> Result<Option<i64>, ClientError> {
+    match api.get::<serde_json::Value>(&format!("/v1/projects/{}/items/count{}", enc(pid), list_query(status, None))).await {
+        Ok(v) => Ok(v["total"].as_i64()),
+        Err(ClientError::Server(m)) if m.starts_with("HTTP 404") => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 pub async fn senders(api: &Api, pid: &str) -> Result<Vec<SenderDto>, ClientError> {
@@ -978,6 +1000,25 @@ pub const LOCAL_ONLY: &str = "連線到 server 時不能使用這個功能；請
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 手動驗收：對「真的」舊版 server（還沒有分頁、總數 API）跑一次，確認新版 Client 不會壞。
+    /// `AITERM_OLD_SERVER=127.0.0.1:埠 AITERM_OLD_CODE=邀請碼 AITERM_OLD_PROJECT=專案id cargo test -p app --lib old_server -- --ignored`
+    #[tokio::test]
+    #[ignore]
+    async fn against_a_real_old_server_paging_falls_back_to_the_full_list() {
+        let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("要設 {k}"));
+        let (addr, pid) = (env("AITERM_OLD_SERVER"), env("AITERM_OLD_PROJECT"));
+        let paired = pair::pair(&addr, &env("AITERM_OLD_CODE")).await.expect("配對舊版 server");
+        let api = Api::new(&addr, &paired.token, Some(paired.response.fingerprint.clone())).unwrap();
+        let all = list(&api, &pid, None, None).await.unwrap();
+        assert!(all.len() >= 2, "舊版 server 上要先有兩題以上");
+        let page = list(&api, &pid, None, Some(1)).await.unwrap();
+        assert_eq!(page.len(), all.len(), "舊版不認得 limit：照樣回全部（畫面不會少題）");
+        assert_eq!(count(&api, &pid, None).await.unwrap(), None, "舊版沒有總數 API：回 None，不是錯誤");
+        let first = &all[0];
+        assert_eq!(item(&api, &first.id).await.unwrap().map(|i| i.body), Some(first.body.clone()), "單題 API 舊版本來就有");
+        assert!(item(&api, "no-such-item").await.unwrap().is_none());
+    }
     use aiterm_intake_core::rules::Level;
     use aiterm_intake_core::store::NewItem;
     use aiterm_intake_server::testkit::TestServer;
@@ -1161,9 +1202,11 @@ mod tests {
         assert!(delete_sender(&api, &pid, &s.address).await.unwrap());
 
         let item = server_item(&srv, &pid, "電腦壞了").await;
-        let listed = list(&api, &pid, None).await.unwrap();
+        let listed = list(&api, &pid, None, None).await.unwrap();
         assert_eq!(listed.len(), 1);
-        assert_eq!(list(&api, &pid, Some("done")).await.unwrap().len(), 0, "狀態篩選有帶到 server");
+        assert_eq!(list(&api, &pid, Some("done"), None).await.unwrap().len(), 0, "狀態篩選有帶到 server");
+        assert_eq!(list(&api, &pid, Some("pending"), Some(1)).await.unwrap().len(), 1, "狀態與筆數一起帶");
+        assert_eq!(count(&api, &pid, Some("done")).await.unwrap(), Some(0));
         assert!(item_action(&api, &item.id, "approve").await.unwrap());
         assert!(attachments(&api, &item.id).await.unwrap().is_empty());
         assert!(!update_draft(&api, &item.id, "草稿").await.unwrap(), "還不是草稿的題目不能改草稿，這個判斷在 server");
@@ -1171,7 +1214,7 @@ mod tests {
         assert!(update_draft(&api, &drafting.id, "新草稿").await.unwrap());
         assert!(item_action(&api, &item.id, "delete").await.unwrap());
         assert!(item_action(&api, &drafting.id, "delete").await.unwrap());
-        assert!(list(&api, &pid, None).await.unwrap().is_empty());
+        assert!(list(&api, &pid, None, None).await.unwrap().is_empty());
 
         assert_eq!(check_folders(&api, &pid, &["/definitely/not/here".into()]).await.unwrap()[0].exists, false);
         assert!(line_unknown(&api).await.unwrap().is_empty());
@@ -1225,8 +1268,15 @@ mod tests {
         store::insert_item(&local, NewItem { project_id: &pid, id: None, source: "email", sender: "a@b.co", level: Level::External, subject: "本機的題目", body: "b", message_id: "m", status: store::PENDING }).await.unwrap();
 
         assert!(is_remote(app.handle()));
-        let items = super::super::commands::intake_list(app.state(), pid.clone(), None, app.state()).await.unwrap();
+        let items = super::super::commands::intake_list(app.state(), pid.clone(), None, None, app.state()).await.unwrap();
         assert_eq!(items.iter().map(|i| i.subject.as_str()).collect::<Vec<_>>(), vec!["server 上的題目"]);
+        server_item(&srv, &pid, "server 上較新的題目").await;
+        let page = super::super::commands::intake_list(app.state(), pid.clone(), None, Some(1), app.state()).await.unwrap();
+        assert_eq!(page.iter().map(|i| i.subject.as_str()).collect::<Vec<_>>(), vec!["server 上較新的題目"], "分頁也走 server");
+        assert_eq!(super::super::commands::intake_count(app.state(), pid.clone(), None, app.state()).await.unwrap(), Some(2), "總數是 server 的，不含本機那一題");
+        let full = super::super::commands::intake_item(app.state(), page[0].id.clone(), app.state()).await.unwrap().unwrap();
+        assert_eq!(full.subject, "server 上較新的題目", "單題也從 server 讀");
+        assert!(super::super::commands::intake_item(app.state(), "沒有這題".into(), app.state()).await.unwrap().is_none(), "不存在的題目是 None，不是錯誤");
         let senders = super::super::commands::intake_senders(app.state(), pid.clone(), app.state()).await.unwrap();
         assert!(senders.is_empty(), "白名單也是 server 的");
         assert_eq!(rs.status().role, Some(Role::Admin));
@@ -1345,7 +1395,7 @@ mod tests {
         let (app, _local, rs) = connected(&srv, Role::Member).await;
         aiterm_intake_server::members::revoke(&srv.state().pools.server, "小華", aiterm_intake_server::db::now()).await.unwrap();
         // 下一個請求就是 401：指令回覆明確的原因，狀態記下來讓畫面顯示。
-        let err = super::super::commands::intake_list(app.state(), "p".into(), None, app.state()).await.unwrap_err();
+        let err = super::super::commands::intake_list(app.state(), "p".into(), None, None, app.state()).await.unwrap_err();
         assert!(err.contains("已被移除"), "{err}");
         assert!(rs.status().error.is_some_and(|e| e.contains("已被移除")));
     }

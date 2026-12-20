@@ -9,8 +9,8 @@ use axum::Extension;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// 多久檢查一次連線的成員是不是還有效；撤銷後最慢這麼久就斷線。
-pub const REVOCATION_CHECK: Duration = Duration::from_secs(2);
+/// 撤銷後最慢這麼久就斷線（見 `members::revocations`）。
+pub const REVOCATION_CHECK: Duration = members::REVOCATION_CHECK;
 
 pub async fn events(State(st): State<Arc<AppState>>, Extension(me): Extension<Me>, ws: WebSocketUpgrade) -> Response {
     ws.on_upgrade(move |socket| run(st, me, socket))
@@ -23,11 +23,16 @@ async fn send(socket: &mut WebSocket, seq: u64) -> bool {
 
 async fn run(st: Arc<AppState>, me: Me, mut socket: WebSocket) {
     let mut rx = st.events.subscribe();
+    let mut revoked = members::revocations(&st);
+    // 先訂閱再確認一次：通過驗證到訂閱之間被撤銷的，不會漏掉。
+    if !members::is_active(&st.pools.server, &me.id).await {
+        let _ = socket.send(Message::Close(None)).await;
+        return;
+    }
     // 連上先送目前的 seq：Client 斷線期間錯過的變動，靠這一則觸發重抓。
     if !send(&mut socket, st.events.seq()).await {
         return;
     }
-    let mut tick = tokio::time::interval(REVOCATION_CHECK);
     loop {
         tokio::select! {
             got = rx.recv() => match got {
@@ -35,7 +40,7 @@ async fn run(st: Arc<AppState>, me: Me, mut socket: WebSocket) {
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => if !send(&mut socket, st.events.seq()).await { return },
                 Err(_) => return,
             },
-            _ = tick.tick() => {
+            Ok(()) = revoked.changed() => {
                 if !members::is_active(&st.pools.server, &me.id).await {
                     let _ = socket.send(Message::Close(None)).await;
                     return;

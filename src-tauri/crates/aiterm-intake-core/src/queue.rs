@@ -49,7 +49,7 @@ pub async fn enqueue(
     let status = if mode == DispatchMode::Auto { store::QUEUED } else { store::PENDING };
     // 附圖要在項目入庫（可能立刻被領取）之前就存好，Agent 才一定看得到。
     let id = uuid::Uuid::new_v4().to_string();
-    let (saved, skipped) = if files.is_empty() { (vec![], 0) } else { attach::save_all(attach_root, &id, files) };
+    let (saved, skipped) = if files.is_empty() { (vec![], 0) } else { attach::save_all_async(attach_root, &id, files).await };
     let body_owned;
     let body = if skipped > 0 {
         body_owned = format!("{body}\n\n（另有 {skipped} 個附件被略過：空檔、單檔超過 {} MB，或超過 {} 個／總量上限）", attach::MAX_BYTES / 1024 / 1024, attach::MAX_FILES);

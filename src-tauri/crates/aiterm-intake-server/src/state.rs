@@ -50,6 +50,8 @@ pub struct AppState {
     /// 收訊管道（LINE webhook）綁定的位址；預設只收本機（前面通常有反向代理或 Tunnel）。
     pub channel_bind: std::net::IpAddr,
     pub events: Arc<Broadcast>,
+    /// 成員被撤銷的通知（見 `members::revocations`），第一次用到才啟動。
+    pub revocations: std::sync::OnceLock<tokio::sync::watch::Receiver<u64>>,
     pub fingerprint: String,
     pub data_dir: PathBuf,
     pub backoff: AuthBackoff,
@@ -107,6 +109,6 @@ impl AppState {
 
     pub fn new(pools: Pools, secrets: Arc<FileSecrets>, fingerprint: String, data_dir: PathBuf) -> Arc<Self> {
         let ai = Arc::new(crate::ai::ServerAi::new(pools.intake.clone(), secrets.clone()));
-        Arc::new(Self { pools, secrets, ai, channels: Default::default(), channel_bind: std::net::Ipv4Addr::LOCALHOST.into(), events: Broadcast::new(), fingerprint, data_dir: data_dir.clone(), backoff: AuthBackoff::new(), version: env!("CARGO_PKG_VERSION").to_string(), line_api_base: parking_lot::Mutex::new(aiterm_intake_core::line_server::API_BASE.to_string()), telegram_api_base: parking_lot::Mutex::new(crate::telegram::API_BASE.to_string()), teams_stats: Default::default(), teams_keys: parking_lot::Mutex::new(Arc::new(aiterm_intake_core::teams_auth::HttpKeySource::new(aiterm_intake_core::teams_auth::OPENID_METADATA_URL, aiterm_intake_core::teams_auth::system_clock()))), teams_login_base: parking_lot::Mutex::new(aiterm_intake_core::teams_api::LOGIN_BASE.to_string()), mail_tap: parking_lot::Mutex::new(None), runner: Default::default(), orchestrator_task: parking_lot::Mutex::new(None), scheduler_task: parking_lot::Mutex::new(None), mcp: Default::default(), progress: Default::default(), sys: Default::default(), db_pools: Default::default(), db2: Arc::new(aiterm_db::db2_sidecar::Db2SidecarState::new(db2_sidecar_dir(&data_dir))), teams_sync: Default::default(), teams_sync_task: parking_lot::Mutex::new(None) })
+        Arc::new(Self { pools, secrets, ai, channels: Default::default(), channel_bind: std::net::Ipv4Addr::LOCALHOST.into(), events: Broadcast::new(), revocations: Default::default(), fingerprint, data_dir: data_dir.clone(), backoff: AuthBackoff::new(), version: env!("CARGO_PKG_VERSION").to_string(), line_api_base: parking_lot::Mutex::new(aiterm_intake_core::line_server::API_BASE.to_string()), telegram_api_base: parking_lot::Mutex::new(crate::telegram::API_BASE.to_string()), teams_stats: Default::default(), teams_keys: parking_lot::Mutex::new(Arc::new(aiterm_intake_core::teams_auth::HttpKeySource::new(aiterm_intake_core::teams_auth::OPENID_METADATA_URL, aiterm_intake_core::teams_auth::system_clock()))), teams_login_base: parking_lot::Mutex::new(aiterm_intake_core::teams_api::LOGIN_BASE.to_string()), mail_tap: parking_lot::Mutex::new(None), runner: Default::default(), orchestrator_task: parking_lot::Mutex::new(None), scheduler_task: parking_lot::Mutex::new(None), mcp: Default::default(), progress: Default::default(), sys: Default::default(), db_pools: Default::default(), db2: Arc::new(aiterm_db::db2_sidecar::Db2SidecarState::new(db2_sidecar_dir(&data_dir))), teams_sync: Default::default(), teams_sync_task: parking_lot::Mutex::new(None) })
     }
 }

@@ -35,6 +35,26 @@ fn init_creates_everything_and_is_safe_to_repeat() {
 }
 
 #[test]
+fn retention_can_be_shown_and_changed_and_stats_reports_the_data() {
+    let dir = tempfile::tempdir().unwrap();
+    run(dir.path(), &["init"]);
+    let (ok, out) = run(dir.path(), &["retention"]);
+    assert!(ok && out.contains("成員操作紀錄：365 天") && out.contains("系統連線操作記錄：30 天"), "{out}");
+    let (ok, out) = run(dir.path(), &["retention", "--audit-days", "90", "--system-days", "0"]);
+    assert!(ok && out.contains("成員操作紀錄：90 天") && out.contains("系統連線操作記錄：永久保留"), "{out}");
+    let (ok, out) = run(dir.path(), &["retention", "--audit-days=-1"]);
+    assert!(!ok, "負數不接受：{out}");
+    let (_, out) = run(dir.path(), &["retention"]);
+    assert!(out.contains("成員操作紀錄：90 天"), "被拒絕的設定不會改到：{out}");
+    run(dir.path(), &["project", "add", "範例科技"]);
+    std::fs::create_dir_all(dir.path().join("attachments/x")).unwrap();
+    std::fs::write(dir.path().join("attachments/x/a.bin"), vec![0u8; 2048]).unwrap();
+    let (ok, out) = run(dir.path(), &["stats"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("intake.db：") && out.contains("題目：0") && out.contains("attachments/：1 個檔案，2.0 KB") && out.contains("成員操作紀錄：1"), "{out}");
+}
+
+#[test]
 fn pair_rejects_an_unknown_role_and_ai_refuses_an_unknown_provider() {
     let dir = tempfile::tempdir().unwrap();
     run(dir.path(), &["init"]);

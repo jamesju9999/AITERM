@@ -17,8 +17,6 @@ use crate::state::AppState;
 
 /// 每個來源最多幾位觀看者。
 pub const MAX_VIEWERS: usize = 3;
-/// 多久檢查一次成員是不是還有效（撤銷後最慢這麼久斷線）。
-const REVOCATION_CHECK: Duration = Duration::from_secs(2);
 /// 多久同步一次網址與接手狀態。
 const STATE_POLL: Duration = Duration::from_millis(500);
 
@@ -216,7 +214,7 @@ pub async fn serve(st: Arc<AppState>, me: Me, mut socket: WebSocket, src: Arc<Li
     }
     // 這條連線是不是自己把 Agent 接手了（斷線時要交還）。
     let mut took_over = false;
-    let mut tick = tokio::time::interval(REVOCATION_CHECK);
+    let mut revoked = members::revocations(&st);
     let handback = |took: bool, st: Arc<AppState>, who: String, detail: String, src: Arc<LiveSource>| async move {
         if took {
             if let Some(m) = &src.manual {
@@ -236,7 +234,7 @@ pub async fn serve(st: Arc<AppState>, me: Me, mut socket: WebSocket, src: Arc<Li
                 Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(_) => break,
             },
-            _ = tick.tick() => {
+            Ok(()) = revoked.changed() => {
                 if !members::is_active(&st.pools.server, &me.id).await {
                     let _ = send(&mut socket, &ServerMsg::Closed { why: "你的連線已被撤銷".into() }).await;
                     break;

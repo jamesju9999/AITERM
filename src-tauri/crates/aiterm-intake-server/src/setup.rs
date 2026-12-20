@@ -269,8 +269,18 @@ async fn port_open(port: u16) -> bool {
     tokio::time::timeout(std::time::Duration::from_millis(500), tokio::net::TcpStream::connect(("127.0.0.1", port))).await.map(|r| r.is_ok()).unwrap_or(false)
 }
 
+/// 記錄檔最後 5 行。常駐服務的記錄檔會一直長，只讀檔尾 64 KB。
 fn log_tail(dir: &Path) -> String {
-    let text = std::fs::read_to_string(dir.join("server.log")).unwrap_or_default();
+    use std::io::{Read, Seek, SeekFrom};
+    const TAIL: u64 = 64 * 1024;
+    let mut buf = Vec::new();
+    if let Ok(mut f) = std::fs::File::open(dir.join("server.log")) {
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if f.seek(SeekFrom::Start(len.saturating_sub(TAIL))).is_ok() {
+            let _ = f.read_to_end(&mut buf);
+        }
+    }
+    let text = String::from_utf8_lossy(&buf);
     let lines: Vec<&str> = text.lines().rev().take(5).collect();
     lines.into_iter().rev().collect::<Vec<_>>().join("\n")
 }
@@ -450,5 +460,18 @@ fn open_url(url: &str) {
     };
     if r.is_err() {
         println!("（無法自動開啟瀏覽器，請手動貼上網址）");
+    }
+}
+
+#[cfg(test)]
+mod log_tail_tests {
+    #[test]
+    fn only_the_last_lines_of_a_long_log_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut text: String = (0..20_000).map(|i| format!("舊的第 {i} 行\n")).collect();
+        text.push_str("a\nb\nc\nd\n最後一行：埠被占用\n");
+        std::fs::write(dir.path().join("server.log"), text).unwrap();
+        assert_eq!(super::log_tail(dir.path()), "a\nb\nc\nd\n最後一行：埠被占用");
+        assert_eq!(super::log_tail(&dir.path().join("沒有這個資料夾")), "");
     }
 }
