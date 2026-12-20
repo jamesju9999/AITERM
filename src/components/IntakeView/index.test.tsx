@@ -104,6 +104,8 @@ vi.mock("../../ipc/intake", async (orig) => ({
   intakeServerAiModels: vi.fn(() => Promise.resolve([])),
   intakeServerAiTest: vi.fn(() => Promise.resolve({ ok: true, ms: 120, message: "OK" })),
   intakeServerTelegramStatus: vi.fn(() => Promise.resolve({ settings: { owner_chat_id: "" }, has_token: false, listening: false, error: null })),
+  intakeServerRetentionStatus: vi.fn(() => Promise.resolve({ audit_days: 365, system_days: 30 })),
+  intakeServerRetentionApply: vi.fn((auditDays: number, systemDays: number) => Promise.resolve({ audit_days: auditDays, system_days: systemDays })),
   intakeServerTelegramApply: vi.fn(() => Promise.resolve()),
   intakeRemoteDisconnect: vi.fn(() => Promise.resolve()),
   intakeMcpServers: vi.fn(() => Promise.resolve([])),
@@ -180,6 +182,7 @@ beforeEach(() => {
   // 設定頁的「開始使用」也會讀處理器狀態，個別測試改過的值不能漏進下一個測試。
   vi.mocked(ipc.intakeServerRunnerStatus).mockResolvedValue({ settings: { claude_path: "claude", max_concurrent: 1, timeout_secs: 600, max_turns: 20 }, availability: { checked: true, available: true, version: "2.1.330 (Claude Code)", error: null }, running: 0 });
   vi.mocked(ipc.intakeServerTelegramStatus).mockResolvedValue({ settings: { owner_chat_id: "" }, has_token: false, listening: false, error: null });
+  vi.mocked(ipc.intakeServerRetentionStatus).mockResolvedValue({ audit_days: 365, system_days: 30 });
   vi.mocked(ipc.intakeServerMailStatus).mockResolvedValue({ settings: { smtp_host: "", smtp_port: 587, imap_host: "", imap_port: 993, username: "", from: "" }, configured: false });
 });
 
@@ -1797,7 +1800,7 @@ describe("IntakeView", () => {
         expect(nav().getByText(t.intake_nav_project)).toBeTruthy();
         expect(nav().getByText(t.intake_nav_server)).toBeTruthy();
         for (const l of [t.intake_sec_channels, t.intake_sec_flow, t.intake_sec_verify, t.intake_refs, t.intake_senders]) expect(item(l)).not.toBeNull();
-        for (const l of [t.intake_nav_s_projects, t.intake_nav_s_members, t.intake_nav_s_mcp, t.intake_nav_s_ai, t.intake_nav_s_runner, t.intake_nav_s_refs]) expect(item(l)).not.toBeNull();
+        for (const l of [t.intake_nav_s_projects, t.intake_nav_s_members, t.intake_nav_s_mcp, t.intake_nav_s_ai, t.intake_nav_s_runner, t.intake_nav_s_refs, t.intake_nav_s_retention]) expect(item(l)).not.toBeNull();
         // 資料庫與 MCP 工具只在由 server 自動處理時才有意義。
         expect(item(t.intake_nav_db)).toBeNull();
         expect(item(t.intake_nav_mcp)).toBeNull();
@@ -1811,7 +1814,7 @@ describe("IntakeView", () => {
         vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("member"));
         await openSettings();
         for (const l of [t.intake_nav_s_projects, t.intake_nav_s_members, t.intake_nav_s_mcp]) expect(item(l)).toBeNull();
-        for (const l of [t.intake_nav_s_ai, t.intake_nav_s_runner, t.intake_nav_s_refs]) expect(item(l)).not.toBeNull();
+        for (const l of [t.intake_nav_s_ai, t.intake_nav_s_runner, t.intake_nav_s_refs, t.intake_nav_s_retention]) expect(item(l)).not.toBeNull();
       });
 
       it("shows one section at a time, marks the current one, and keeps the save button in every project section", async () => {
@@ -2239,6 +2242,36 @@ describe("IntakeView", () => {
       await waitFor(() => expect(ipc.intakeServerRunnerApply).toHaveBeenCalledWith("/usr/local/bin/claude", 2, 600, 20));
       expect(await screen.findByText(t.intake_runner_ok)).toBeTruthy();
       expect(screen.getByText(/2\.1\.330/)).toBeTruthy();
+    });
+
+    it("an admin sets how long the server keeps its records, with 0 meaning forever", async () => {
+      vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
+      await openSettings();
+      await goSec(t.intake_nav_s_retention);
+      const audit = (await screen.findByLabelText(t.intake_retention_audit)) as HTMLInputElement;
+      expect(audit.value).toBe("365");
+      expect((screen.getByLabelText(t.intake_retention_system) as HTMLInputElement).value).toBe("30");
+      fireEvent.change(audit, { target: { value: "90" } });
+      fireEvent.change(screen.getByLabelText(t.intake_retention_system), { target: { value: "0" } });
+      expect(screen.getByText(t.intake_retention_forever)).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: t.intake_retention_save }));
+      await waitFor(() => expect(ipc.intakeServerRetentionApply).toHaveBeenCalledWith(90, 0));
+      expect(await screen.findByText(t.intake_retention_saved)).toBeTruthy();
+    });
+
+    it("a member sees the retention but cannot change it, and an old server says to update", async () => {
+      vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("member"));
+      await openSettings();
+      await goSec(t.intake_nav_s_retention);
+      await screen.findByDisplayValue("365");
+      expect(screen.getByRole("button", { name: t.intake_retention_save }).matches(":disabled")).toBe(true);
+      cleanup();
+      vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(remoteStatus("admin"));
+      vi.mocked(ipc.intakeServerRetentionStatus).mockResolvedValue(null);
+      await openSettings();
+      await goSec(t.intake_nav_s_retention);
+      expect(await screen.findByText(t.intake_retention_old_server)).toBeTruthy();
+      expect(screen.queryByRole("button", { name: t.intake_retention_save })).toBeNull();
     });
 
     it("lets a member see the runner but not change it", async () => {

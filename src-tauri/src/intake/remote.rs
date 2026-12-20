@@ -799,6 +799,19 @@ pub struct ServerRunnerAvailability {
     pub error: Option<String>,
 }
 
+/// 紀錄保留天數。舊版 server 沒有這個 API（404）就回 None：畫面請使用者更新 server。
+pub async fn retention_status(api: &Api) -> Result<Option<aiterm_intake_core::api::Retention>, ClientError> {
+    match api.get("/v1/retention").await {
+        Ok(v) => Ok(Some(v)),
+        Err(ClientError::Server(m)) if m.starts_with("HTTP 404") => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub async fn retention_apply(api: &Api, r: aiterm_intake_core::api::Retention) -> Result<aiterm_intake_core::api::Retention, ClientError> {
+    api.typed(Method::PUT, "/v1/retention", Some(serde_json::to_value(r).map_err(|e| ClientError::Server(e.to_string()))?)).await
+}
+
 pub async fn runner_status(api: &Api) -> Result<ServerRunner, ClientError> {
     api.get("/v1/runner").await
 }
@@ -1018,6 +1031,7 @@ mod tests {
         let first = &all[0];
         assert_eq!(item(&api, &first.id).await.unwrap().map(|i| i.body), Some(first.body.clone()), "單題 API 舊版本來就有");
         assert!(item(&api, "no-such-item").await.unwrap().is_none());
+        assert_eq!(retention_status(&api).await.unwrap(), None, "舊版沒有保留天數 API：回 None，畫面請使用者更新");
     }
     use aiterm_intake_core::rules::Level;
     use aiterm_intake_core::store::NewItem;
@@ -1274,6 +1288,11 @@ mod tests {
         let page = super::super::commands::intake_list(app.state(), pid.clone(), None, Some(1), app.state()).await.unwrap();
         assert_eq!(page.iter().map(|i| i.subject.as_str()).collect::<Vec<_>>(), vec!["server 上較新的題目"], "分頁也走 server");
         assert_eq!(super::super::commands::intake_count(app.state(), pid.clone(), None, app.state()).await.unwrap(), Some(2), "總數是 server 的，不含本機那一題");
+        let r = super::super::commands::intake_server_retention_status(app.state()).await.unwrap().unwrap();
+        assert_eq!((r.audit_days, r.system_days), (365, 30));
+        let r = super::super::commands::intake_server_retention_apply(app.state(), 90, 0).await.unwrap();
+        assert_eq!((r.audit_days, r.system_days), (90, 0), "改的是 server 上的設定");
+        assert!(super::super::commands::intake_server_retention_apply(app.state(), -5, 0).await.is_err());
         let full = super::super::commands::intake_item(app.state(), page[0].id.clone(), app.state()).await.unwrap().unwrap();
         assert_eq!(full.subject, "server 上較新的題目", "單題也從 server 讀");
         assert!(super::super::commands::intake_item(app.state(), "沒有這題".into(), app.state()).await.unwrap().is_none(), "不存在的題目是 None，不是錯誤");

@@ -11,6 +11,15 @@ pub const HEADER_CLIENT_PROOF: &str = "x-aiterm-proof";
 /// 配對回應中 Server 的證明（hex）所在的 header。
 pub const HEADER_HOST_PROOF: &str = "x-aiterm-host-proof";
 
+/// server 的紀錄保留天數（`/v1/retention`）；0＝永久保留。
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Retention {
+    /// 成員操作紀錄（誰核准、誰回覆、誰改設定…）。
+    pub audit_days: i64,
+    /// 系統連線的操作記錄。
+    pub system_days: i64,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Hello {
     pub server_version: String,

@@ -900,6 +900,16 @@ export const intakeBoardClaim = (cardId: string) => invoke<void>("intake_board_c
 export const intakeBoardRelease = (cardId: string) => invoke<void>("intake_board_release", { cardId });
 
 /** server 自動處理題目的執行器設定，以及 server 上 claude 能不能用。 */
+/** server 的紀錄保留天數；0＝永久保留。 */
+export interface IntakeRetention {
+  audit_days: number;
+  system_days: number;
+}
+/** 舊版 server 不支援時是 null。 */
+export const intakeServerRetentionStatus = () => invoke<IntakeRetention | null>("intake_server_retention_status");
+export const intakeServerRetentionApply = (auditDays: number, systemDays: number) =>
+  invoke<IntakeRetention>("intake_server_retention_apply", { auditDays, systemDays });
+
 export interface IntakeServerRunner {
   settings: { claude_path: string; max_concurrent: number; timeout_secs: number; max_turns: number };
   availability: { checked: boolean; available: boolean; version?: string | null; error?: string | null };

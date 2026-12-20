@@ -46,6 +46,8 @@ vi.mock("../../ipc/systems", async (orig) => ({
   systemsJobSetEnabled: vi.fn(() => Promise.resolve()),
   systemsJobRunNow: vi.fn(() => Promise.resolve()),
   systemsRecipeDelete: vi.fn(() => Promise.resolve(true)),
+  systemsRetentionGet: vi.fn(() => Promise.resolve(30)),
+  systemsRetentionSet: vi.fn((days: number) => Promise.resolve(days)),
 }));
 
 const conn = (over: Partial<SystemConnection> = {}): SystemConnection => ({
@@ -78,6 +80,18 @@ beforeEach(() => {
 });
 
 describe("SystemsView", () => {
+  it("sets how many days operation records are kept on this computer, with 0 meaning forever", async () => {
+    setup([]);
+    fireEvent.click(await screen.findByText(t.sys_retention_title));
+    const input = (await screen.findByLabelText(t.sys_retention_label)) as HTMLInputElement;
+    expect(input.value).toBe("30");
+    fireEvent.change(input, { target: { value: "0" } });
+    expect(screen.getByText(t.sys_retention_forever)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: t.sys_retention_save }));
+    await waitFor(() => expect(ipc.systemsRetentionSet).toHaveBeenCalledWith(0));
+    expect(await screen.findByText(t.sys_retention_saved)).toBeTruthy();
+  });
+
   it("shows the empty state, and lists connections with their status", async () => {
     setup([]);
     expect(await screen.findByText(t.sys_empty)).toBeTruthy();

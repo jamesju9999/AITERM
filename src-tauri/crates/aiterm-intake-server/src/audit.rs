@@ -31,6 +31,8 @@ pub async fn recent(pool: &SqlitePool, limit: i64) -> Vec<Entry> {
 pub const KEEP_DAYS: i64 = 365;
 /// 系統連線的操作記錄預設保留天數，與桌面版相同。
 pub const SYSTEM_KEEP_DAYS: i64 = 30;
+/// 天數上限（100 年）：再長就該用「永久保留」。
+pub const MAX_KEEP_DAYS: i64 = 36_500;
 const KEY_KEEP: &str = "audit_keep_days";
 const KEY_SYSTEM_KEEP: &str = "system_audit_keep_days";
 
@@ -48,6 +50,9 @@ pub async fn set_keep_days(server: &SqlitePool, member: Option<i64>, system: Opt
         let Some(v) = v else { continue };
         if v < 0 {
             return Err("天數不能是負的（0 表示永久保留）".into());
+        }
+        if v > MAX_KEEP_DAYS {
+            return Err(format!("最多 {MAX_KEEP_DAYS} 天；要一直留著請填 0（永久保留）"));
         }
         sqlx::query("INSERT INTO server_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
             .bind(key)

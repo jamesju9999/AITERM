@@ -234,6 +234,24 @@ pub async fn systems_audit(id: String, limit: Option<i64>, systems: State<'_, Ar
     audit::list(&pool, &id, limit.unwrap_or(100).clamp(1, 500)).await.map_err(|e| e.to_string())
 }
 
+/// 操作記錄保留天數；0＝永久保留。
+#[tauri::command]
+pub async fn systems_retention_get(systems: State<'_, Arc<SystemsState>>) -> Result<u64, String> {
+    let pool = systems.audit_pool().await.ok_or("操作記錄資料庫不可用")?;
+    Ok(audit::retention_days(&pool).await)
+}
+
+/// 改保留天數，並立刻依新設定清一次（不必等每天一次的排程）。
+#[tauri::command]
+pub async fn systems_retention_set(days: u64, systems: State<'_, Arc<SystemsState>>) -> Result<u64, String> {
+    let pool = systems.audit_pool().await.ok_or("操作記錄資料庫不可用")?;
+    audit::set_retention_days(&pool, days).await?;
+    if days > 0 {
+        systems.prune_old(days).await;
+    }
+    Ok(audit::retention_days(&pool).await)
+}
+
 #[tauri::command]
 pub async fn systems_recipes(id: String, systems: State<'_, Arc<SystemsState>>) -> Result<Vec<crate::systems::recipes::Recipe>, String> {
     systems.recipe_list(&id).await

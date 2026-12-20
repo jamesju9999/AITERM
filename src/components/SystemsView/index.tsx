@@ -10,6 +10,8 @@ import {
   onSystemsResolved,
   onSystemsState,
   systemsAudit,
+  systemsRetentionGet,
+  systemsRetentionSet,
   systemsRunGoal,
   systemsDecide,
   systemsHandback,
@@ -51,6 +53,68 @@ import "./index.css";
 type PanelKind = "ask" | "audit" | "jobs";
 
 const errText = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : JSON.stringify(e));
+
+/** 操作記錄（與輸出檔）在這台電腦保留幾天；0＝永久保留。 */
+function RetentionNote() {
+  const { t } = useLocale();
+  const [days, setDays] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    systemsRetentionGet()
+      .then((d) => live && setDays(d))
+      .catch((e) => live && setError(errText(e)));
+    return () => {
+      live = false;
+    };
+  }, []);
+  async function save() {
+    if (days === null) return;
+    setBusy(true);
+    setSaved(false);
+    setError(null);
+    try {
+      setDays(await systemsRetentionSet(days));
+      setSaved(true);
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <details className="systems__note">
+      <summary>{t.sys_retention_title}</summary>
+      <p className="systems__muted">{t.sys_retention_hint}</p>
+      {error && <p className="systems__error" role="alert">{t.sys_error(error)}</p>}
+      {days !== null && (
+        <div className="systems__retention">
+          <label>
+            {t.sys_retention_label}{" "}
+            <input
+              type="number"
+              min={0}
+              max={36500}
+              aria-label={t.sys_retention_label}
+              value={days}
+              onChange={(e) => {
+                setDays(Math.min(36500, Math.max(0, Math.floor(Number(e.target.value) || 0))));
+                setSaved(false);
+              }}
+            />{" "}
+            {days === 0 ? <strong>{t.sys_retention_forever}</strong> : t.sys_retention_days}
+          </label>
+          <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" disabled={busy} onClick={() => void save()}>
+            {t.sys_retention_save}
+          </button>
+          {saved && <span role="status">{t.sys_retention_saved}</span>}
+        </div>
+      )}
+    </details>
+  );
+}
 
 export function SystemsView() {
   const { t } = useLocale();
@@ -384,6 +448,8 @@ export function SystemsView() {
           })}
         </ul>
       )}
+
+      <RetentionNote />
 
       <details className="systems__note">
         <summary>{t.sys_limits_title}</summary>

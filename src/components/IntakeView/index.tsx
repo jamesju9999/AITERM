@@ -32,6 +32,8 @@ import {
   intakeServerAiLoginStart,
   intakeServerRunnerStatus,
   intakeServerRunnerApply,
+  intakeServerRetentionStatus,
+  intakeServerRetentionApply,
   intakeRemoteMerge,
   intakeRemoteRefsGet,
   intakeRemoteRefsSet,
@@ -81,7 +83,7 @@ import {
   type Level,
 } from "../../ipc/intake";
 import { MailIcon } from "../Icons";
-import type { IntakeRemoteStatus, IntakeServerAi, IntakeServerAiTest, IntakeServerMail, IntakeServerRunner, IntakeServerTelegram } from "../../ipc/intake";
+import type { IntakeRemoteStatus, IntakeServerAi, IntakeServerAiTest, IntakeServerMail, IntakeServerRunner, IntakeServerTelegram, IntakeRetention } from "../../ipc/intake";
 import { MarkdownText } from "../../lib/markdown";
 import { useNavigate } from "react-router-dom";
 import { suggestChannelId } from "./lineChannelId";
@@ -941,6 +943,70 @@ const AI_PROVIDERS: [string, string][] = [
   ["antigravity_oauth", "Gemini 訂閱"],
 ];
 
+/** 連到 server 時：紀錄保留天數（成員操作紀錄、系統連線操作記錄）。0＝永久保留；只有管理員能改。 */
+function ServerRetentionCard({ canEdit, onError }: { canEdit: boolean; onError: (m: string | null) => void }) {
+  const { t } = useLocale();
+  // undefined＝讀取中；null＝舊版 server 不支援。
+  const [view, setView] = useState<IntakeRetention | null | undefined>(undefined);
+  const [audit, setAudit] = useState(365);
+  const [system, setSystem] = useState(30);
+  const [busy, setBusy] = useState(false);
+  const [done, setDone] = useState(false);
+  const apply = (v: IntakeRetention | null) => {
+    setView(v);
+    if (v) {
+      setAudit(v.audit_days);
+      setSystem(v.system_days);
+    }
+  };
+  useEffect(() => {
+    intakeServerRetentionStatus().then(apply).catch((e) => onError(errText(e)));
+  }, [onError]);
+  async function save() {
+    setBusy(true);
+    setDone(false);
+    try {
+      apply(await intakeServerRetentionApply(audit, system));
+      setDone(true);
+      onError(null);
+    } catch (e) {
+      onError(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  const days = (v: string) => Math.min(36500, Math.max(0, Math.floor(Number(v) || 0)));
+  const row = (label: string, value: number, set: (n: number) => void) => (
+    <label className="intake__inline">
+      {label}
+      <input type="number" min={0} max={36500} aria-label={label} value={value} onChange={(e) => { set(days(e.target.value)); setDone(false); }} />
+      {value === 0 ? <span className="intake__mailcard-ok">{t.intake_retention_forever}</span> : t.intake_retention_days}
+    </label>
+  );
+  return (
+    <fieldset className="intake__mailcard" disabled={!canEdit}>
+      <div className="intake__mailcard-head">
+        <strong>{t.intake_retention}</strong>
+      </div>
+      {view === null ? (
+        <p className="intake__mailcard-hint">{t.intake_retention_old_server}</p>
+      ) : view === undefined ? null : (
+        <>
+          <div className="intake__mailcard-row">
+            {row(t.intake_retention_audit, audit, setAudit)}
+            {row(t.intake_retention_system, system, setSystem)}
+            <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" disabled={busy} onClick={() => void save()}>
+              {t.intake_retention_save}
+            </button>
+            {done && <span role="status" className="intake__mailcard-ok">{t.intake_retention_saved}</span>}
+          </div>
+          <p className="intake__mailcard-hint">{t.intake_retention_hint}</p>
+        </>
+      )}
+    </fieldset>
+  );
+}
+
 /** 連到 server 時：server 自動處理題目用的 Claude Code 執行器設定，以及它在 server 上能不能用。 */
 function ServerRunnerCard({ canEdit, onError }: { canEdit: boolean; onError: (m: string | null) => void }) {
   const { t } = useLocale();
@@ -1587,7 +1653,7 @@ function LineChannelsSection({ channels, onChanged, onError }: { channels: Intak
 const MCP_SCOPES = ["database", "knowledge", "coordination", "computer", "canvas"] as const;
 const MCP_SCOPE_DEFAULT: readonly string[] = ["database", "knowledge"];
 
-type SettingsSec = "channels" | "flow" | "verify" | "db" | "mcp" | "refs" | "senders" | "s_projects" | "s_members" | "s_mcp" | "s_ai" | "s_runner" | "s_refs";
+type SettingsSec = "channels" | "flow" | "verify" | "db" | "mcp" | "refs" | "senders" | "s_projects" | "s_members" | "s_mcp" | "s_ai" | "s_runner" | "s_refs" | "s_retention";
 type NavItem = { key: SettingsSec; label: string; status?: string; on?: boolean; warn?: boolean };
 
 function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, remote, onError, onProjectsChanged }: { projectId: string; reloadTick: number; projectName: string; legacySettings: boolean; remote: IntakeRemoteStatus; onError: (m: string | null) => void; onProjectsChanged: () => void }) {
@@ -1969,6 +2035,7 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
         { key: "s_ai", label: t.intake_nav_s_ai, ...(needSrv && !srv!.ai ? { status: t.intake_nav_required, warn: true } : {}) },
         { key: "s_runner", label: t.intake_nav_s_runner, ...(needSrv && !srv!.runner ? { status: t.intake_nav_required, warn: true } : {}) },
         { key: "s_refs", label: t.intake_nav_s_refs },
+        { key: "s_retention", label: t.intake_nav_s_retention },
       ]
     : [];
   // 「開始使用」：沒做完系統就收不到或處理不了的事。全部完成就不再顯示；唯讀成員改不了，也不顯示。
@@ -2056,6 +2123,7 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
       {activeSec === "s_ai" && <ServerAiCard canEdit={!readOnly} onError={onError} />}
       {activeSec === "s_runner" && <ServerRunnerCard canEdit={!readOnly} onError={onError} />}
       {activeSec === "s_refs" && <LocalRefsCard projectId={projectId} onError={onError} />}
+      {activeSec === "s_retention" && <ServerRetentionCard canEdit={!readOnly} onError={onError} />}
       <fieldset className="intake__fieldset" disabled={readOnly}>
       {isProject && !hasOwn && legacySettings && (
         <div className="intake__banner intake__adopt">

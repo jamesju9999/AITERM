@@ -725,9 +725,6 @@ impl JobsRuntime {
     }
 }
 
-/// 操作記錄與輸出檔保留天數。
-const RETENTION_DAYS: u64 = 30;
-
 /// 啟動背景排程：每 30 秒掃一次。
 pub fn spawn(rt: Arc<JobsRuntime>, ctx: Arc<JobsCtx>) {
     tauri::async_runtime::spawn(async move {
@@ -736,7 +733,13 @@ pub fn spawn(rt: Arc<JobsRuntime>, ctx: Arc<JobsCtx>) {
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;
             if last_prune.is_none_or(|t| t.elapsed() >= Duration::from_secs(86_400)) {
-                ctx.systems.prune_old(RETENTION_DAYS).await;
+                // 天數由使用者在「系統連線」頁設定；0＝永久保留，不清。
+                if let Some(pool) = ctx.systems.audit_pool().await {
+                    let days = super::audit::retention_days(&pool).await;
+                    if days > 0 {
+                        ctx.systems.prune_old(days).await;
+                    }
+                }
                 last_prune = Some(std::time::Instant::now());
             }
             rt.tick(&ctx, chrono::Local::now().naive_local()).await;

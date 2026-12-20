@@ -1154,6 +1154,20 @@ pub async fn intake_remote_merge(rs: State<'_, Arc<RemoteState>>, item_id: Strin
     super::remote::merge_item(&api, &item_id, approve).await.map_err(|e| super::remote::fail(&rs, e))
 }
 
+/// server 的紀錄保留天數（要先連到 server）。舊版 server 不支援時是 None。
+#[tauri::command]
+pub async fn intake_server_retention_status(rs: State<'_, Arc<RemoteState>>) -> Result<Option<aiterm_intake_core::api::Retention>, String> {
+    let api = rs.active().ok_or("尚未連到 server")?;
+    super::remote::retention_status(&api).await.map_err(|e| super::remote::fail(&rs, e))
+}
+
+/// 改 server 的紀錄保留天數（管理員）；0＝永久保留。
+#[tauri::command]
+pub async fn intake_server_retention_apply(rs: State<'_, Arc<RemoteState>>, audit_days: i64, system_days: i64) -> Result<aiterm_intake_core::api::Retention, String> {
+    let api = rs.active().ok_or("尚未連到 server")?;
+    super::remote::retention_apply(&api, aiterm_intake_core::api::Retention { audit_days, system_days }).await.map_err(|e| super::remote::fail(&rs, e))
+}
+
 /// server 的 Telegram 狀態（要先連到 server）。
 #[tauri::command]
 pub async fn intake_server_telegram_status(rs: State<'_, Arc<RemoteState>>) -> Result<super::remote::ServerTelegram, String> {

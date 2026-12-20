@@ -787,6 +787,19 @@ async fn set_runner(State(st): St, Admin(me): Admin, Json(s): Json<crate::runner
     Json(RunnerView { settings: s, availability, running: st.runner.running() }).into_response()
 }
 
+async fn get_retention(State(st): St) -> Response {
+    let (audit_days, system_days) = crate::audit::keep_days(&st.pools.server).await;
+    Json(aiterm_intake_core::api::Retention { audit_days, system_days }).into_response()
+}
+
+async fn set_retention(State(st): St, Admin(me): Admin, Json(r): Json<aiterm_intake_core::api::Retention>) -> Response {
+    if let Err(e) = crate::audit::set_keep_days(&st.pools.server, Some(r.audit_days), Some(r.system_days)).await {
+        return bad(&e);
+    }
+    crate::audit::record(&st.pools.server, &me.name, "settings.retention", &format!("{}/{}", r.audit_days, r.system_days)).await;
+    get_retention(State(st)).await
+}
+
 #[derive(Deserialize)]
 pub struct MergeBody {
     pub approve: bool,
@@ -1022,6 +1035,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/v1/ai", get(get_ai).put(set_ai))
         .route("/v1/ai/oauth", put(put_oauth).delete(delete_oauth))
         .route("/v1/runner", get(get_runner).put(set_runner))
+        .route("/v1/retention", get(get_retention).put(set_retention))
         .route("/v1/items/{id}/merge", post(merge_item))
         .route("/v1/ai/models", post(ai_models))
         .route("/v1/ai/test", post(ai_test))

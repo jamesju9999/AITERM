@@ -220,6 +220,22 @@ async fn senders_labels_and_project_management_round_trip() {
 }
 
 #[tokio::test]
+async fn retention_days_are_readable_by_everyone_and_changeable_by_admins_only() {
+    let srv = TestServer::start().await;
+    let admin = srv.paired("小華", Role::Admin).await;
+    let member = srv.paired("小明", Role::Member).await;
+    assert_eq!(member.get::<serde_json::Value>("/v1/retention").await.unwrap(), json!({"audit_days": 365, "system_days": 30}), "預設值");
+    let body = json!({"audit_days": 90, "system_days": 0});
+    assert_eq!(member.request(Method::PUT, "/v1/retention", Some(body.clone())).await.unwrap_err(), ClientError::Forbidden);
+    assert_eq!(admin.request(Method::PUT, "/v1/retention", Some(body)).await.unwrap(), json!({"audit_days": 90, "system_days": 0}));
+    assert_eq!(member.get::<serde_json::Value>("/v1/retention").await.unwrap(), json!({"audit_days": 90, "system_days": 0}));
+    assert!(admin.request(Method::PUT, "/v1/retention", Some(json!({"audit_days": -1, "system_days": 30}))).await.is_err(), "負數不接受");
+    assert!(admin.request(Method::PUT, "/v1/retention", Some(json!({"audit_days": 40000, "system_days": 30}))).await.is_err(), "超過上限不接受");
+    let audit: Vec<serde_json::Value> = admin.get("/v1/audit").await.unwrap();
+    assert!(audit.iter().any(|e| e["action"] == "settings.retention" && e["member"] == "小華"), "改設定要留紀錄");
+}
+
+#[tokio::test]
 async fn ai_settings_are_admin_only_and_report_whether_ai_is_usable() {
     let srv = TestServer::start().await;
     let admin = srv.paired("小華", Role::Admin).await;
@@ -255,6 +271,8 @@ async fn no_data_endpoint_answers_without_a_token() {
         ("GET", format!("/v1/projects/{pid}/senders")),
         ("GET", format!("/v1/projects/{pid}/items")),
         ("GET", format!("/v1/projects/{pid}/items/count")),
+        ("GET", "/v1/retention".into()),
+        ("PUT", "/v1/retention".into()),
         ("GET", "/v1/items/x".to_string()),
         ("POST", "/v1/items/x/approve".to_string()),
         ("POST", "/v1/items/x/reply".to_string()),

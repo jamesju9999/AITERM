@@ -101,6 +101,10 @@ export const systemsStop = (id: string) => invoke<number>("systems_stop", { id }
 export const systemsTakeover = (id: string) => invoke<void>("systems_takeover", { id });
 export const systemsHandback = (id: string) => invoke<void>("systems_handback", { id });
 export const systemsAudit = (id: string, limit?: number) => invoke<AuditRow[]>("systems_audit", { id, limit });
+/** 操作記錄保留天數（這台電腦）；0＝永久保留。 */
+export const systemsRetentionGet = () => invoke<number>("systems_retention_get");
+/** 改保留天數；會立刻依新設定清一次，回傳存下的值。 */
+export const systemsRetentionSet = (days: number) => invoke<number>("systems_retention_set", { days });
 export const systemsMcpConfig = () => invoke<string>("systems_mcp_config");
 
 // ── 事件 ───────────────────────────────────────────────────────────────────
