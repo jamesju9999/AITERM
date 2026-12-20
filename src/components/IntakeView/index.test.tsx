@@ -3,6 +3,16 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 
 const navigateMock = vi.hoisted(() => vi.fn());
+vi.mock("../../ipc/autosetup", () => ({
+  autosetupStatus: vi.fn(() => Promise.resolve({ view: null, has_progress: false })),
+  onAutoSetupState: vi.fn(() => Promise.resolve(() => {})),
+  autosetupStart: vi.fn(),
+  autosetupResume: vi.fn(() => Promise.resolve()),
+  autosetupTakeOver: vi.fn(() => Promise.resolve()),
+  autosetupHandBack: vi.fn(() => Promise.resolve()),
+  autosetupCancel: vi.fn(() => Promise.resolve()),
+  autosetupClearBrowser: vi.fn(() => Promise.resolve()),
+}));
 vi.mock("react-router-dom", async () => {
   const actual = await vi.importActual<typeof import("react-router-dom")>("react-router-dom");
   return { ...actual, useNavigate: () => navigateMock };

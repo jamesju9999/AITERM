@@ -6,6 +6,16 @@ import { translations } from "../../lib/i18n";
 import type { IntakeTeamsBot, IntakeTeamsStatus } from "../../ipc/intake";
 
 const saveDialog = vi.fn();
+vi.mock("../../ipc/autosetup", () => ({
+  autosetupStatus: vi.fn(() => Promise.resolve({ view: null, has_progress: false })),
+  onAutoSetupState: vi.fn(() => Promise.resolve(() => {})),
+  autosetupStart: vi.fn(),
+  autosetupResume: vi.fn(() => Promise.resolve()),
+  autosetupTakeOver: vi.fn(() => Promise.resolve()),
+  autosetupHandBack: vi.fn(() => Promise.resolve()),
+  autosetupCancel: vi.fn(() => Promise.resolve()),
+  autosetupClearBrowser: vi.fn(() => Promise.resolve()),
+}));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ save: (...a: unknown[]) => saveDialog(...a) }));
 const writeBinaryFile = vi.fn((..._a: unknown[]) => Promise.resolve());
 vi.mock("../../ipc/fs", () => ({ writeBinaryFile: (...a: unknown[]) => writeBinaryFile(...a) }));

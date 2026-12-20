@@ -16,6 +16,7 @@ import {
   type IntakeTeamsStatus,
 } from "../../ipc/intake";
 import { suggestChannelId } from "./lineChannelId";
+import { AutoSetup } from "./AutoSetup";
 import { writeBinaryFile } from "../../ipc/fs";
 import { openUrl } from "../../ipc/shell";
 import appIcon from "../../assets/icon.png";
@@ -369,6 +370,9 @@ export function TeamsBotCard({ canEdit, onError, projectId, projectName, botId, 
       {!canEdit && <p className="intake__meta intake__readonly" role="note">{t.intake_teams_readonly}</p>}
       {banner && <p className="intake__meta intake__teams-own" role="note">{banner}</p>}
       {loaded && mode === "own" && st && !st.configured && <p className="intake__error">{t.intake_set_teams_bot_need_creds}</p>}
+      {loaded && supported && mode !== "fresh" && (
+        <AutoSetup platform="teams" target={botArg[0] ?? DEFAULT_BOT} defaultPublicUrl={st?.public_url ?? ""} disabled={!canEdit} onFinished={() => void reload()} onError={onError} />
+      )}
       {loaded && supported && mode === "shared" && (
         <div className="intake__field intake__field--inline">
           <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" disabled={!canEdit} onClick={startSwitching}>

@@ -62,6 +62,8 @@ pub struct SystemsState {
     login_lock: tokio::sync::Mutex<()>,
     /// 桌面 App 類型連線的執行核心；電腦操作服務就緒後才有（見 `set_computer`）。
     desktop: Mutex<Option<Arc<DesktopRunner>>>,
+    /// 程式內部臨時用的連線（例如服務台自動設定）：不寫進設定、不出現在系統連線清單。
+    ephemeral: Mutex<HashMap<String, SystemConnection>>,
 }
 
 // 登入失效的判斷搬到共用的 aiterm-systems（server 也用）。
@@ -81,7 +83,28 @@ impl SystemsState {
             secrets: Mutex::new(None),
             login_lock: tokio::sync::Mutex::new(()),
             desktop: Mutex::new(None),
+            ephemeral: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// 登記一個臨時連線（同 id 覆蓋）。它有自己的瀏覽器設定檔，關掉後登入狀態仍保留。
+    pub fn register_ephemeral(&self, conn: SystemConnection) {
+        self.ephemeral.lock().insert(conn.id.clone(), conn);
+    }
+
+    pub fn remove_ephemeral(&self, id: &str) {
+        self.ephemeral.lock().remove(id);
+    }
+
+    /// 這個系統的瀏覽器設定檔資料夾（清除登入資料用）。
+    pub fn profile_dir(&self, id: &str) -> PathBuf {
+        aiterm_systems::browser::profile_dir(&self.data_dir, id)
+    }
+
+    /// 只給主程式用的上游呼叫（AI 看不到這些工具），例如讀元素的值。瀏覽器沒開就先開。
+    pub async fn internal_call(self: &Arc<Self>, system: &str, upstream_tool: &str, args: Value) -> Result<Value, String> {
+        let run = self.ensure_running(system).await?;
+        run.proxy.internal_call(upstream_tool, args).await
     }
 
     /// 接上電腦操作服務，桌面 App 類型的連線才能運作。
@@ -198,6 +221,9 @@ impl SystemsState {
     }
 
     pub fn connection(&self, id: &str) -> Result<SystemConnection, String> {
+        if let Some(c) = self.ephemeral.lock().get(id) {
+            return Ok(c.clone());
+        }
         self.config
             .get()
             .system_connections
@@ -628,6 +654,20 @@ mod tests {
             rules: vec![],
             enabled: true, model: None, upload_dirs: vec![], ..Default::default()
         }
+    }
+
+    #[test]
+    fn an_ephemeral_connection_is_found_but_never_listed_or_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Arc::new(ConfigStore::new_at(dir.path().join("config.json")));
+        let st = SystemsState::new(cfg.clone());
+        assert!(st.connection("autosetup-line").is_err());
+        st.register_ephemeral(SystemConnection { id: "autosetup-line".into(), ..conn() });
+        assert_eq!(st.connection("autosetup-line").unwrap().id, "autosetup-line");
+        assert!(st.connections().iter().all(|c| c.id != "autosetup-line"), "不出現在系統連線清單");
+        assert!(cfg.get().system_connections.is_empty(), "不寫進設定檔");
+        st.remove_ephemeral("autosetup-line");
+        assert!(st.connection("autosetup-line").is_err());
     }
 
     #[test]

@@ -245,6 +245,11 @@ impl Proxy {
         self.upstream.request("tools/call", json!({ "name": name, "arguments": args }), Duration::from_secs(90)).await
     }
 
+    /// 主程式自己用的上游呼叫（例如 `browser_evaluate` 讀元素的值），不經過 AI 的工具清單與意圖檢查。
+    pub async fn internal_call(&self, upstream_tool: &str, args: Value) -> Result<Value, String> {
+        self.upstream_call(upstream_tool, args).await
+    }
+
     /// 轉發一次工具呼叫，並把閘門造成的結果改寫成 AI 看得懂的話。
     pub async fn call(&self, tool: &str, mut args: Value) -> Result<Value, String> {
         let base = tool.strip_prefix("sys_").ok_or_else(|| format!("未知的工具：{tool}"))?;

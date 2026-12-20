@@ -1,0 +1,395 @@
+//! 自動設定與 App 的接線：瀏覽器用系統連線的臨時連線、AI 用使用者預設的供應商、
+//! 值用服務台既有的指令存回（連 server 時那些指令自己會走 server 的 API）。
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use parking_lot::Mutex;
+use serde_json::{json, Value};
+use tauri::{AppHandle, Emitter, Manager, State};
+
+use super::engine::{Brain, BrainReply, Browser, Progress, Session, Sink, SinkCtx, SinkOutcome, Status, Timing, View};
+use super::flows::{self, LineOptions, Platform, SinkAction, TeamsOptions};
+use super::guard;
+use crate::ai::{AiProvider, ChatMessage, GenerateChunk, GenerateRequest, GenerateWithToolsResult, McpToolDefinition, QueryMode};
+use crate::intake::remote::RemoteState;
+use crate::systems::state::SystemsState;
+use crate::systems::types::{Mode, SystemConnection};
+
+pub const STATE_EVENT: &str = "autosetup://state";
+
+/// 進行中的自動設定（同一個平台＋目標只會有一個）。
+#[derive(Default)]
+pub struct AutoSetupState {
+    sessions: Mutex<HashMap<String, Arc<Session>>>,
+}
+
+fn key(p: Platform, target: &str) -> String {
+    format!("{}:{target}", p.system_id())
+}
+
+fn data_dir() -> PathBuf {
+    dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("AITERM")
+}
+
+fn progress_path(p: Platform, target: &str) -> PathBuf {
+    let safe: String = target.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    data_dir().join("autosetup").join(format!("{}-{safe}.json", p.system_id()))
+}
+
+fn upload_dir() -> PathBuf {
+    data_dir().join("autosetup").join("upload")
+}
+
+// ───────────── 瀏覽器：系統連線的臨時連線 ─────────────
+
+struct SysBrowser {
+    st: Arc<SystemsState>,
+    id: &'static str,
+}
+
+#[async_trait]
+impl Browser for SysBrowser {
+    async fn tools(&self) -> Result<Vec<Value>, String> {
+        self.st.catalog().await
+    }
+    async fn call(&self, tool: &str, args: Value) -> Result<Value, String> {
+        self.st.call(self.id, tool, args).await
+    }
+    async fn eval(&self, target: Option<&str>, function: &str) -> Result<Option<String>, String> {
+        let mut args = json!({ "function": function });
+        if let Some(t) = target {
+            args["target"] = json!(t);
+            args["element"] = json!("自動設定讀取的元素");
+        }
+        let res = self.st.internal_call(self.id, "browser_evaluate", args).await?;
+        let text = res["content"].as_array().map(|a| a.iter().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n")).unwrap_or_default();
+        if res["isError"] == true {
+            return Err(text);
+        }
+        Ok(guard::parse_eval_result(&text))
+    }
+}
+
+// ───────────── AI：使用者預設的供應商 ─────────────
+
+struct ProviderBrain(Arc<dyn AiProvider>);
+
+#[async_trait]
+impl Brain for ProviderBrain {
+    async fn next(&self, system_prompt: &str, messages: &[ChatMessage], tools: &[McpToolDefinition]) -> Result<BrainReply, String> {
+        let req = GenerateRequest { system_prompt: system_prompt.into(), messages: messages.to_vec(), context: Default::default(), mode: QueryMode::Chat, max_tokens: None };
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<GenerateChunk>(64);
+        let provider = self.0.clone();
+        let tools = tools.to_vec();
+        let job = tokio::spawn(async move { provider.generate_with_tools(req, tools, tx).await });
+        let mut text = String::new();
+        while let Some(c) = rx.recv().await {
+            text.push_str(&c.delta);
+            if c.done {
+                break;
+            }
+        }
+        match job.await.map_err(|e| e.to_string())? {
+            Ok(GenerateWithToolsResult::ToolCalls { calls, raw }) => Ok(BrainReply::Calls { calls, raw }),
+            Ok(GenerateWithToolsResult::Text(t)) => Ok(BrainReply::Text(if t.is_empty() { text } else { t })),
+            Ok(GenerateWithToolsResult::Unsupported) => Err("目前的 AI 供應商不支援工具呼叫，請在設定換一個支援的（例如 Claude 或 OpenAI）".into()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+// ───────────── 存回 AITerm：服務台既有的指令 ─────────────
+
+struct AppSink {
+    app: AppHandle,
+    line: Option<LineOptions>,
+    teams: Option<TeamsOptions>,
+    started_at: i64,
+}
+
+fn need<'a>(ctx: &'a SinkCtx, k: &str) -> Result<&'a str, String> {
+    ctx.secrets.get(k).or_else(|| ctx.facts.get(k)).map(String::as_str).ok_or_else(|| format!("還沒讀到 {k}"))
+}
+
+#[async_trait]
+impl Sink for AppSink {
+    async fn run(&self, a: &SinkAction, ctx: &SinkCtx) -> Result<SinkOutcome, String> {
+        use crate::intake::commands as c;
+        let app = self.app.clone();
+        let done = |note: Option<String>| Ok(SinkOutcome { facts: vec![], note });
+        match a {
+            SinkAction::SaveLine => {
+                let o = self.line.as_ref().ok_or("缺少 LINE 設定")?;
+                c::intake_line_set_credentials(app.clone(), app.state(), Some(o.channel.clone()), need(ctx, "channel_secret")?.into(), need(ctx, "access_token")?.into(), app.state()).await?;
+                done(None)
+            }
+            SinkAction::TestLine => {
+                let o = self.line.as_ref().ok_or("缺少 LINE 設定")?;
+                let r = c::intake_line_test_credentials(app.clone(), Some(o.channel.clone()), app.state()).await?;
+                if r.ok { done(Some(r.message)) } else { Err(r.message) }
+            }
+            SinkAction::SaveTeams => {
+                let o = self.teams.as_ref().ok_or("缺少 Teams 設定")?;
+                c::intake_teams_set_credentials(app.clone(), Some(o.bot.clone()), need(ctx, "app_id")?.into(), need(ctx, "tenant_id")?.into(), need(ctx, "client_secret")?.into(), o.public_url.trim_end_matches('/').into(), app.state()).await?;
+                done(None)
+            }
+            SinkAction::TestTeams => {
+                let o = self.teams.as_ref().ok_or("缺少 Teams 設定")?;
+                let r = c::intake_teams_test(app.clone(), Some(o.bot.clone()), app.state()).await?;
+                if r.ok { done(Some(r.message)) } else { Err(r.message) }
+            }
+            SinkAction::TeamsPackage => {
+                let o = self.teams.as_ref().ok_or("缺少 Teams 設定")?;
+                let rs = app.state::<Arc<RemoteState>>();
+                let name = if o.bot_name.trim().is_empty() { "AITerm".to_string() } else { o.bot_name.trim().to_string() };
+                let zip = crate::intake::teams::manifest(&app, &rs, Some(&o.bot), &name, &name, "AITerm 服務台", None).await?;
+                let dir = upload_dir();
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                let path = dir.join("AITerm-Teams.zip");
+                std::fs::write(&path, zip).map_err(|e| e.to_string())?;
+                Ok(SinkOutcome { facts: vec![("package_path".into(), path.to_string_lossy().into_owned())], note: None })
+            }
+            SinkAction::WaitTeamsMessage => {
+                let o = self.teams.as_ref().ok_or("缺少 Teams 設定")?;
+                let bots = c::intake_teams_bots(app.clone(), app.state()).await?;
+                let got = bots.iter().find(|b| b.id == o.bot).and_then(|b| b.stats.last_inbound_at).is_some_and(|t| t >= self.started_at);
+                if got {
+                    done(Some("已收到 Teams 訊息".into()))
+                } else {
+                    Err("還沒收到".into())
+                }
+            }
+        }
+    }
+}
+
+// ───────────── 指令 ─────────────
+
+fn ensure_allowed(rs: &RemoteState) -> Result<(), String> {
+    if rs.active().is_some() && rs.status().role != Some(aiterm_intake_core::api::Role::Admin) {
+        return Err("連到 server 時只有管理員能使用自動設定".into());
+    }
+    Ok(())
+}
+
+fn check_public_url(u: &str) -> Result<(), String> {
+    let u = u.trim();
+    if u.is_empty() {
+        return Err("請先準備好公開的 HTTPS 網址（例如反向代理或 Tunnel 給的網址），LINE 與 Teams 才送得進訊息".into());
+    }
+    if !u.starts_with("https://") {
+        return Err("公開網址必須是 https:// 開頭".into());
+    }
+    Ok(())
+}
+
+/// 開始（或續做）一次自動設定。同一個目標已經在跑就直接回傳它的狀態。
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn autosetup_start(
+    app: AppHandle,
+    platform: Platform,
+    line: Option<LineOptions>,
+    teams: Option<TeamsOptions>,
+    resume: bool,
+    state: State<'_, AutoSetupState>,
+    systems: State<'_, Arc<SystemsState>>,
+    router: State<'_, crate::ai::router::AiRouter>,
+    rs: State<'_, Arc<RemoteState>>,
+) -> Result<View, String> {
+    ensure_allowed(&rs)?;
+    let (target, steps, public_url, mut facts) = match platform {
+        Platform::Line => {
+            let o = line.clone().ok_or("缺少 LINE 設定")?;
+            check_public_url(&o.public_url)?;
+            if let flows::LineMode::New { name, .. } = &o.mode {
+                if name.trim().is_empty() {
+                    return Err("請填新官方帳號的名稱".into());
+                }
+            }
+            let mut f = BTreeMap::new();
+            f.insert("webhook_url".to_string(), flows::line_webhook_url(&o));
+            (o.channel.clone(), flows::line_steps(&o), o.public_url.clone(), f)
+        }
+        Platform::Teams => {
+            let o = teams.clone().ok_or("缺少 Teams 設定")?;
+            check_public_url(&o.public_url)?;
+            if o.bot_name.trim().is_empty() || o.resource_group.trim().is_empty() {
+                return Err("請填 Bot 名稱與資源群組".into());
+            }
+            let mut f = BTreeMap::new();
+            f.insert("messaging_endpoint".to_string(), flows::teams_endpoint(&o));
+            let perms = flows::graph_permissions(o.features);
+            if !perms.is_empty() {
+                f.insert("graph_permissions".to_string(), perms.join(", "));
+            }
+            (o.bot.clone(), flows::teams_steps(&o), o.public_url.clone(), f)
+        }
+    };
+    facts.insert("public_url".into(), public_url.trim_end_matches('/').into());
+    let k = key(platform, &target);
+    if let Some(s) = state.sessions.lock().get(&k) {
+        if matches!(s.view().status, Status::Running | Status::Paused) {
+            return Ok(s.view());
+        }
+    }
+    let provider = router.resolve().await.map_err(|e| format!("還沒有可用的 AI 供應商：{e}"))?;
+
+    let id = platform.system_id();
+    let upload_dirs = if platform == Platform::Teams { vec![upload_dir().to_string_lossy().into_owned()] } else { vec![] };
+    if platform == Platform::Teams {
+        std::fs::create_dir_all(upload_dir()).ok();
+    }
+    systems.register_ephemeral(SystemConnection {
+        id: id.into(),
+        name: match platform { Platform::Line => "自動設定（LINE）".into(), Platform::Teams => "自動設定（Teams）".into() },
+        start_url: platform.start_url().into(),
+        allowed_hosts: platform.allowed_hosts(),
+        mode: Mode::Autonomous,
+        rules: vec![],
+        enabled: true,
+        model: None,
+        upload_dirs,
+        ..Default::default()
+    });
+
+    let path = progress_path(platform, &target);
+    let previous: Option<Progress> = if resume { std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()) } else { None };
+    if !resume {
+        let _ = std::fs::remove_file(&path);
+    }
+    let emitter = app.clone();
+    let on_change: Arc<dyn Fn(&View) + Send + Sync> = Arc::new(move |v: &View| {
+        let _ = emitter.emit(STATE_EVENT, v);
+    });
+    let sink = AppSink { app: app.clone(), line, teams, started_at: chrono::Utc::now().timestamp() };
+    let session = Session::new(
+        platform,
+        target,
+        steps,
+        Arc::new(SysBrowser { st: systems.inner().clone(), id }),
+        Arc::new(ProviderBrain(provider)),
+        Arc::new(sink),
+        on_change,
+        Some(path),
+        Timing::default(),
+        facts,
+    );
+    if let Some(p) = &previous {
+        session.restore(p);
+    }
+    state.sessions.lock().insert(k, session.clone());
+    let view = session.view();
+    tauri::async_runtime::spawn(session.run());
+    Ok(view)
+}
+
+fn session(state: &AutoSetupState, platform: Platform, target: &str) -> Result<Arc<Session>, String> {
+    state.sessions.lock().get(&key(platform, target)).cloned().ok_or_else(|| "這個自動設定沒有在進行".into())
+}
+
+/// 目前的狀態；沒有在進行時回 None。`has_progress`：磁碟上有上次沒做完的進度（可以續做）。
+#[tauri::command]
+pub fn autosetup_status(platform: Platform, target: String, state: State<'_, AutoSetupState>) -> Result<serde_json::Value, String> {
+    let view = state.sessions.lock().get(&key(platform, &target)).map(|s| s.view());
+    let has_progress = progress_path(platform, &target).exists();
+    Ok(json!({ "view": view, "has_progress": has_progress }))
+}
+
+/// 「我完成了」／「繼續」。
+#[tauri::command]
+pub fn autosetup_resume(platform: Platform, target: String, state: State<'_, AutoSetupState>) -> Result<(), String> {
+    session(&state, platform, &target)?.control.resume();
+    Ok(())
+}
+
+/// 「我來操作」。
+#[tauri::command]
+pub fn autosetup_take_over(platform: Platform, target: String, state: State<'_, AutoSetupState>) -> Result<(), String> {
+    session(&state, platform, &target)?.control.take_over();
+    Ok(())
+}
+
+/// 「交給 AI」。
+#[tauri::command]
+pub fn autosetup_hand_back(platform: Platform, target: String, state: State<'_, AutoSetupState>) -> Result<(), String> {
+    session(&state, platform, &target)?.control.hand_back();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn autosetup_cancel(platform: Platform, target: String, state: State<'_, AutoSetupState>) -> Result<(), String> {
+    session(&state, platform, &target)?.control.cancel();
+    Ok(())
+}
+
+/// 清除自動設定用的瀏覽器（關掉並刪除它的設定檔，含 LINE／Microsoft 的登入狀態）。
+#[tauri::command]
+pub async fn autosetup_clear_browser(platform: Platform, state: State<'_, AutoSetupState>, systems: State<'_, Arc<SystemsState>>) -> Result<(), String> {
+    let busy = state.sessions.lock().iter().any(|(k, s)| k.starts_with(platform.system_id()) && matches!(s.view().status, Status::Running | Status::Paused));
+    if busy {
+        return Err("自動設定還在進行，請先取消".into());
+    }
+    let id = platform.system_id();
+    systems.close(id).await;
+    let dir = systems.profile_dir(id);
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).map_err(|e| format!("無法刪除瀏覽器資料：{e}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 需要真的 Chrome 與 Playwright MCP：`cargo test -p app --lib -- --ignored real_browser_reads`。
+    /// 驗證自動設定讀網址、讀元素資訊與值的格式（Playwright `browser_evaluate` 的輸出解析）真的對。
+    #[tokio::test]
+    #[ignore]
+    async fn real_browser_reads_the_url_element_info_and_values() {
+        use crate::autosetup::engine::{INFO_FN, READ_FN, URL_FN};
+        let (port, _) = crate::systems::testsite::fake_site().await;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Arc::new(crate::config::ConfigStore::new_at(dir.path().join("config.json")));
+        let st = Arc::new(SystemsState::with_pool(cfg, crate::systems::audit::open_in_memory().await));
+        let id = "autosetup-real-browser-test";
+        st.register_ephemeral(SystemConnection { id: id.into(), name: "t".into(), start_url: format!("http://127.0.0.1:{port}/"), allowed_hosts: vec!["127.0.0.1".into()], mode: Mode::Autonomous, enabled: true, ..Default::default() });
+        let b = SysBrowser { st: st.clone(), id };
+        let url = format!("http://127.0.0.1:{port}/");
+        st.call(id, "sys_navigate", json!({"system": id, "url": url, "intent": "讀：開首頁"})).await.unwrap();
+        let here = b.eval(None, URL_FN).await.unwrap().unwrap();
+        assert!(here.starts_with(&url), "{here}");
+        let snap = st.call(id, "sys_snapshot", json!({"system": id})).await.unwrap();
+        let text = snap["content"].as_array().unwrap().iter().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n");
+        let line = text.lines().find(|l| l.contains("button \"Save\"")).unwrap_or_else(|| panic!("{text}"));
+        let r = line.split("[ref=").nth(1).unwrap().split(']').next().unwrap().to_string();
+        let info: crate::autosetup::guard::ElementInfo = serde_json::from_str(&b.eval(Some(&r), INFO_FN).await.unwrap().unwrap()).unwrap();
+        assert_eq!((info.tag.as_str(), info.text.as_str()), ("BUTTON", "Save"));
+        assert_eq!(b.eval(Some(&r), READ_FN).await.unwrap().as_deref(), Some("Save"));
+        let input = text.lines().find(|l| l.contains("textbox")).unwrap_or_else(|| panic!("{text}"));
+        let ir = input.split("[ref=").nth(1).unwrap().split(']').next().unwrap().to_string();
+        st.call(id, "sys_type", json!({"system": id, "target": ir, "text": "hello-123", "intent": "寫：測試"})).await.unwrap();
+        assert_eq!(b.eval(Some(&ir), READ_FN).await.unwrap().as_deref(), Some("hello-123"));
+        st.close(id).await;
+        let _ = std::fs::remove_dir_all(st.profile_dir(id));
+    }
+
+    #[test]
+    fn the_public_url_must_be_https() {
+        assert!(check_public_url("").unwrap_err().contains("公開"));
+        assert!(check_public_url("http://x.example.com").unwrap_err().contains("https"));
+        assert!(check_public_url("https://x.example.com/").is_ok());
+    }
+
+    #[test]
+    fn progress_files_are_per_platform_and_target_and_safe_to_name() {
+        let a = progress_path(Platform::Line, "acme");
+        let b = progress_path(Platform::Teams, "acme");
+        assert_ne!(a, b);
+        assert!(progress_path(Platform::Line, "../x").file_name().unwrap().to_string_lossy().ends_with("autosetup-line-___x.json"));
+    }
+}

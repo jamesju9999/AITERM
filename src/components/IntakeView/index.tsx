@@ -104,6 +104,7 @@ import { TelegramDetect } from "./TelegramDetect";
 import { TeamsApprovalSettings } from "./TeamsApprovalSettings";
 import { ReplyFiles } from "./ReplyFiles";
 import { TeamsBotCard } from "./TeamsBotCard";
+import { AutoSetup } from "./AutoSetup";
 import { TeamsSyncCard } from "./TeamsSyncCard";
 import { LineExportCard } from "./LineExportCard";
 import { QaExportCard } from "./QaExportCard";
@@ -1470,6 +1471,7 @@ function LineChannelCard({ ch, onChanged, onError, reveal }: { ch: IntakeLineCha
         <input type="checkbox" aria-label={t.intake_line_channel_enabled} checked={ch.enabled} onChange={(e) => void run(() => intakeLineChannelSetEnabled(ch.id, e.target.checked))} />
         {t.intake_line_channel_enabled}
       </label>
+      <AutoSetup platform="line" target={ch.id} onFinished={() => void onChanged()} onError={onError} />
       <ol className="intake__lc-steps">
         <li className="intake__lc-step">
           <StepMark done={credsDone} t={t} />

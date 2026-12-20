@@ -1,5 +1,6 @@
 pub mod agent_transcript;
 pub mod ai;
+pub mod autosetup;
 pub use aiterm_core::appimage_env;
 pub mod bridge;
 pub mod canvas_tool;
@@ -297,6 +298,7 @@ pub fn run() {
         // 必須在 Builder 上 manage、不能放進 .setup：single-instance 的 callback
         // 可能在 setup 跑完之前就被呼叫，那時 state 不存在會直接 panic。
         .manage(launch::LaunchQueue::default())
+        .manage(autosetup::app::AutoSetupState::default())
         .manage(intake::live::LiveState::default())
         .manage(resident::TrayState::default())
         .manage(resident::TrayMenu::default())
@@ -697,6 +699,13 @@ pub fn run() {
             intake::commands::intake_item,
             intake::commands::intake_server_retention_status,
             intake::commands::intake_server_retention_apply,
+            autosetup::app::autosetup_start,
+            autosetup::app::autosetup_status,
+            autosetup::app::autosetup_resume,
+            autosetup::app::autosetup_take_over,
+            autosetup::app::autosetup_hand_back,
+            autosetup::app::autosetup_cancel,
+            autosetup::app::autosetup_clear_browser,
             intake::commands::intake_senders,
             intake::commands::intake_upsert_sender,
             intake::commands::intake_set_sender_label,
