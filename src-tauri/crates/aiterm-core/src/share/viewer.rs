@@ -16,6 +16,7 @@ use tokio_rustls::client::TlsStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
+use super::upload_send::{UploadProgress, UploadRequest, UploadSender};
 use super::protocol::{ClientMessage, ServerMessage, PROTOCOL_VERSION};
 use super::tls;
 
@@ -225,13 +226,23 @@ pub enum ViewerEvent {
     /// 建立 xterm，不能用自己的視窗大小。`host_os` 見
     /// `protocol::ServerMessage::Granted` 的說明；`Resize`（見下方轉發處）
     /// 沒有這個資訊，給空字串。
-    Granted { mode: String, cols: u16, rows: u16, host_os: String },
+    Granted {
+        mode: String,
+        cols: u16,
+        rows: u16,
+        host_os: String,
+        /// 對方接受的單檔上限；`None` 代表對方是不支援傳檔的舊版。
+        /// 後續的 resize 通知（`mode` 為空）沒有這個資訊，一律 `None`。
+        upload_max_bytes: Option<u64>,
+    },
     /// 遠端 PTY 的原始位元組。
     Data(Vec<u8>),
     /// 落後太多，清空畫面，下一批 `Data` 是全量重播。
     Resync,
     /// 控制權變動。
     ControlChanged { mode: String },
+    /// 傳檔進度。結果走 `UploadRequest::done`，不走事件。
+    UploadProgress(UploadProgress),
     /// 連線結束。`reason` 是 `EndReason` 的 snake_case 字串。
     Ended { reason: String },
 }
@@ -244,10 +255,16 @@ pub async fn run_viewer_stream(
     mut ws: WebSocketStream<TlsStream<TcpStream>>,
     events: tokio::sync::mpsc::UnboundedSender<ViewerEvent>,
     mut keys: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    mut uploads: tokio::sync::mpsc::Receiver<UploadRequest>,
     key: Option<Vec<u8>>,
     auth_exporter: [u8; tls::SAS_MATERIAL_LEN],
 ) {
+    let mut sender = UploadSender::default();
     loop {
+        // 沒有在傳檔時這個時間不會被用到（下面的分支有條件）。
+        let deadline = sender
+            .deadline()
+            .unwrap_or_else(|| tokio::time::Instant::now() + super::upload::UPLOAD_TIMEOUT);
         tokio::select! {
             incoming = ws.next() => match incoming {
                 Some(Ok(Message::Binary(bytes))) => {
@@ -265,7 +282,7 @@ pub async fn run_viewer_stream(
                         break;
                     };
                     match msg {
-                        ServerMessage::Granted { mode, cols, rows, host_os, host_auth, upload_max_bytes: _ } => {
+                        ServerMessage::Granted { mode, cols, rows, host_os, host_auth, upload_max_bytes } => {
                             if !host_proof_acceptable(key.as_deref(), &auth_exporter, host_auth.as_deref()) {
                                 // 不送 Granted，也不再讀任何 Data——中間人扮演
                                 // 主控端時，這裡是唯一擋得住的地方。
@@ -279,6 +296,7 @@ pub async fn run_viewer_stream(
                                 cols,
                                 rows,
                                 host_os,
+                                upload_max_bytes,
                             });
                         }
                         ServerMessage::Resize { cols, rows } => {
@@ -291,6 +309,7 @@ pub async fn run_viewer_stream(
                                 cols,
                                 rows,
                                 host_os: String::new(),
+                                upload_max_bytes: None,
                             });
                         }
                         ServerMessage::Resync => {
@@ -309,9 +328,19 @@ pub async fn run_viewer_stream(
                         }
                         // 握手階段的訊息在串流階段不該再出現，忽略。
                         ServerMessage::SasCommit { .. } | ServerMessage::AwaitingApproval { .. } => {}
-                        ServerMessage::UploadAck { .. }
+                        reply @ (ServerMessage::UploadAck { .. }
                         | ServerMessage::UploadDone { .. }
-                        | ServerMessage::UploadFailed { .. } => {}
+                        | ServerMessage::UploadFailed { .. }) => {
+                            let next = sender.on_reply(&reply);
+                            if let Some(p) = sender.progress() {
+                                let _ = events.send(ViewerEvent::UploadProgress(p));
+                            }
+                            if let Some(msg) = next {
+                                if send_json(&mut ws, &msg).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
                 Some(Ok(Message::Close(_))) | None => {
@@ -345,6 +374,21 @@ pub async fn run_viewer_stream(
                 None => {
                     let _ = ws.close(None).await;
                     break;
+                }
+            },
+            // 上層丟掉 sender 時 pattern 不成立，這個分支只是停用——斷線由
+            // 上面的 `keys` 負責判斷。
+            Some(req) = uploads.recv(), if sender.is_idle() => {
+                let msg = sender.start(req);
+                if send_json(&mut ws, &msg).await.is_err() {
+                    break;
+                }
+            },
+            _ = tokio::time::sleep_until(deadline), if !sender.is_idle() => {
+                if let Some(msg) = sender.time_out() {
+                    if send_json(&mut ws, &msg).await.is_err() {
+                        break;
+                    }
                 }
             }
         }

@@ -12,6 +12,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
 
+use super::upload_send::UploadRequest;
 use super::viewer::{connect_and_handshake, run_viewer_stream, ViewerEvent};
 
 /// `connect` 的回傳值。
@@ -35,6 +36,16 @@ struct GrantedPayload {
     cols: u16,
     rows: u16,
     host_os: String,
+    /// 對方接受的單檔上限；`None` 代表對方不支援傳檔。
+    upload_max_bytes: Option<u64>,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct UploadPayload {
+    name: String,
+    sent: u64,
+    total: u64,
 }
 
 #[derive(Serialize, Clone)]
@@ -57,6 +68,8 @@ struct EndedPayload {
 
 struct Connection {
     keys: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    /// 檔案走自己的佇列。排進 `keys` 的話，按鍵要等整個檔案傳完。
+    uploads: tokio::sync::mpsc::Sender<UploadRequest>,
     /// 前端訂閱好之後用這個放行事件 pump。見 `connect` 裡的說明。
     ///
     /// `Option` 是因為只能放行一次：`mark_ready` 取走它，重複呼叫是 no-op。
@@ -104,17 +117,19 @@ impl ViewerManager {
 
         let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel::<ViewerEvent>();
         let (keys_tx, keys_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let (uploads_tx, uploads_rx) = tokio::sync::mpsc::channel::<UploadRequest>(4);
 
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
 
         self.connections
             .lock()
-            .insert(id.clone(), Connection { keys: keys_tx, ready: Some(ready_tx) });
+            .insert(id.clone(), Connection { keys: keys_tx, uploads: uploads_tx, ready: Some(ready_tx) });
 
         tokio::spawn(run_viewer_stream(
             handshake.ws,
             events_tx,
             keys_rx,
+            uploads_rx,
             handshake.key,
             handshake.auth_exporter,
         ));
@@ -143,10 +158,16 @@ impl ViewerManager {
             while let Some(ev) = events_rx.recv().await {
                 let id = &id_for_pump;
                 match ev {
-                    ViewerEvent::Granted { mode, cols, rows, host_os } => {
+                    ViewerEvent::Granted { mode, cols, rows, host_os, upload_max_bytes } => {
                         let _ = app.emit(
                             &format!("share-viewer://granted/{id}"),
-                            GrantedPayload { mode, cols, rows, host_os },
+                            GrantedPayload { mode, cols, rows, host_os, upload_max_bytes },
+                        );
+                    }
+                    ViewerEvent::UploadProgress(p) => {
+                        let _ = app.emit(
+                            &format!("share-viewer://upload/{id}"),
+                            UploadPayload { name: p.name, sent: p.sent, total: p.total },
                         );
                     }
                     ViewerEvent::Data(bytes) => {
@@ -200,6 +221,17 @@ impl ViewerManager {
             .send(data)
             .map_err(|_| anyhow::anyhow!("連線已結束"))?;
         Ok(())
+    }
+
+    /// 傳一個檔案，回傳它在主控端的路徑。同一條連線的檔案會依序傳。
+    pub async fn upload(&self, id: &str, name: String, data: Vec<u8>) -> Result<String, String> {
+        let gone = || "disconnected".to_string();
+        // 鎖不能跨 await，先把 sender 複製出來。
+        let tx = self.connections.lock().get(id).map(|c| c.uploads.clone()).ok_or_else(gone)?;
+        let (done, result) = tokio::sync::oneshot::channel();
+        tx.send(UploadRequest { name, data, done }).await.map_err(|_| gone())?;
+        // 串流迴圈結束時 `done` 會被丟掉，這裡就會收到 Err，不會一直等。
+        result.await.map_err(|_| gone())?
     }
 
     /// 關掉一條連線。丟掉 keys sender 會讓串流迴圈的 select 收到 None 而結束。

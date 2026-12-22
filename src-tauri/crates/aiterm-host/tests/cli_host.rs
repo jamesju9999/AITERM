@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aiterm_core::pty::PtyManager;
+use aiterm_core::share::upload_send::UploadRequest;
 use aiterm_core::share::auth;
 use aiterm_core::share::events::SilentEvents;
 use aiterm_core::share::protocol::{ServerMessage, WireAccessMode};
@@ -72,14 +73,16 @@ async fn start_host(
 /// 用同一套「收事件、斷言」的寫法，不用為了兩種被拒絕的方式分岔成兩套邏輯。
 /// 若錯誤不是預期的 Denied，直接 panic——不要把非預期的失敗誤標成
 /// "denied"，那會讓一個真正壞掉的握手看起來像是測試通過。
-async fn connect(
+async fn connect_with_uploads(
     port: u16,
     key: Option<&[u8]>,
 ) -> (
     tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    tokio::sync::mpsc::Sender<UploadRequest>,
     tokio::sync::mpsc::UnboundedReceiver<ViewerEvent>,
 ) {
     let (keys_tx, keys_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (uploads_tx, uploads_rx) = tokio::sync::mpsc::channel::<UploadRequest>(4);
     let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel::<ViewerEvent>();
 
     match connect_and_handshake("127.0.0.1", port, "", "TestViewer", key).await {
@@ -88,6 +91,7 @@ async fn connect(
                 handshake.ws,
                 events_tx,
                 keys_rx,
+                uploads_rx,
                 handshake.key,
                 handshake.auth_exporter,
             ));
@@ -102,6 +106,17 @@ async fn connect(
         }
     }
 
+    (keys_tx, uploads_tx, events_rx)
+}
+
+async fn connect(
+    port: u16,
+    key: Option<&[u8]>,
+) -> (
+    tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    tokio::sync::mpsc::UnboundedReceiver<ViewerEvent>,
+) {
+    let (keys_tx, _uploads_tx, events_rx) = connect_with_uploads(port, key).await;
     (keys_tx, events_rx)
 }
 
@@ -431,4 +446,46 @@ async fn a_second_viewer_while_control_is_held_is_granted_read_only_instead_of_h
         Some("read_only"),
         "控制權被佔用時，第二個觀看者應該以唯讀進來，而不是無限期等待裁決",
     );
+}
+
+#[tokio::test]
+async fn a_file_sent_by_the_viewer_lands_on_the_cli_host() {
+    let (_pty, _state, _tab_id, port, key) = start_host(AccessMode::Control).await;
+    let (_keys_tx, uploads_tx, mut events_rx) = connect_with_uploads(port, Some(&key)).await;
+    match tokio::time::timeout(Duration::from_secs(5), events_rx.recv()).await.unwrap().unwrap() {
+        ViewerEvent::Granted { upload_max_bytes, .. } => assert!(upload_max_bytes.is_some()),
+        other => panic!("expected Granted, got {other:?}"),
+    }
+
+    // 超過一塊，確認分塊真的有接起來。
+    let data: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+    let (done, result) = tokio::sync::oneshot::channel();
+    uploads_tx
+        .send(UploadRequest { name: "shot.png".into(), data: data.clone(), done })
+        .await
+        .unwrap();
+    let path = tokio::time::timeout(Duration::from_secs(10), result)
+        .await
+        .expect("timed out")
+        .expect("stream ended early")
+        .expect("upload refused");
+    assert_eq!(std::fs::read(&path).unwrap(), data);
+    let _ = std::fs::remove_file(path);
+
+    let mut saw_progress = false;
+    while let Ok(ev) = events_rx.try_recv() {
+        saw_progress |= matches!(ev, ViewerEvent::UploadProgress(_));
+    }
+    assert!(saw_progress);
+}
+
+#[tokio::test]
+async fn an_upload_waiting_when_the_connection_closes_does_not_hang() {
+    let (_pty, _state, _tab_id, port, key) = start_host(AccessMode::Control).await;
+    let (keys_tx, uploads_tx, _events_rx) = connect_with_uploads(port, Some(&key)).await;
+    drop(keys_tx); // 上層斷線的方式
+    let (done, result) = tokio::sync::oneshot::channel();
+    let _ = uploads_tx.send(UploadRequest { name: "a".into(), data: vec![1], done }).await;
+    // 重點是一定會有結果：不論剛好傳完或中斷，都不能一直等下去。
+    tokio::time::timeout(Duration::from_secs(5), result).await.expect("must not hang").ok();
 }

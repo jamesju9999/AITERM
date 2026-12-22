@@ -129,6 +129,7 @@ use commands::{
     },
     share_viewer::{
         share_viewer_connect, share_viewer_disconnect, share_viewer_ready, share_viewer_send,
+        share_viewer_upload_data, share_viewer_upload_path,
     },
     shell::open_url,
     projects::{
@@ -876,6 +877,8 @@ pub fn run() {
             share_viewer_send,
             share_viewer_disconnect,
             share_viewer_ready,
+            share_viewer_upload_data,
+            share_viewer_upload_path,
             remote_hosts_list,
             remote_hosts_add,
             remote_hosts_update,
