@@ -77,6 +77,9 @@ export interface ViewerGranted {
   /** 主控端的 `std::env::consts::OS`（`"windows"`/`"macos"`/`"linux"`）。
    *  後續 resize 通知（`mode` 為空字串那種）這欄也是空字串，不用理它。 */
   hostOs: string;
+  /** 對方接受的單檔上限；沒有值代表對方是不支援傳檔的舊版。
+   *  後續 resize 通知（`mode` 為空字串）沒有這個資訊，不可拿來更新。 */
+  uploadMaxBytes?: number | null;
 }
 
 export function onShareViewerGranted(
@@ -123,4 +126,46 @@ export function onShareViewerEnded(
   return listen<{ reason: string }>(`share-viewer://ended/${connId}`, (e) =>
     cb(e.payload.reason),
   );
+}
+
+/** 傳一個貼上的檔案，回傳它在主控端的路徑。失敗時 reject 一個代碼字串。 */
+export function shareViewerUploadData(
+  connId: string,
+  name: string,
+  base64Data: string,
+): Promise<string> {
+  return invoke<string>("share_viewer_upload_data", { connId, name, base64Data });
+}
+
+/** 傳一個拖進來的檔案，由後端讀取。 */
+export function shareViewerUploadPath(
+  connId: string,
+  path: string,
+  maxBytes: number,
+): Promise<string> {
+  return invoke<string>("share_viewer_upload_path", { connId, path, maxBytes });
+}
+
+export interface UploadProgress {
+  name: string;
+  sent: number;
+  total: number;
+}
+
+export function onShareViewerUpload(
+  connId: string,
+  cb: (p: UploadProgress) => void,
+): Promise<UnlistenFn> {
+  return listen<UploadProgress>(`share-viewer://upload/${connId}`, (e) => cb(e.payload));
+}
+
+export interface FileDrop {
+  paths: string[];
+  /** 實體像素。跟 DOM 座標比較前要除以 `devicePixelRatio`。 */
+  position: { x: number; y: number };
+}
+
+/** 系統拖放。Tauri 會在網頁的 `drop` 事件之前攔下它，所以只能聽這個。 */
+export function onFileDrop(cb: (d: FileDrop) => void): Promise<UnlistenFn> {
+  return listen<FileDrop>("tauri://drag-drop", (e) => cb(e.payload));
 }

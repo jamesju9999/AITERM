@@ -82,6 +82,7 @@ import { isRunningTaskTab } from "../lib/runningTaskTabRegistry";
 import { createStartupInjector, type StartupInjector } from "../lib/startupCommand";
 import { CloseConfirmDialog } from "./CloseConfirmDialog";
 import type { BusyProbe, BusyReason } from "../lib/busyProbe";
+import { fileToBase64 } from "../lib/fileToBase64";
 import "./TerminalView.css";
 
 /**
@@ -92,15 +93,7 @@ import "./TerminalView.css";
 async function resolvePastedFilePath(file: File): Promise<string> {
   const existingPath = (file as File & { path?: string }).path;
   if (existingPath) return existingPath;
-
-  const dataUrl = await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result as string);
-    reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(file);
-  });
-  const base64Data = dataUrl.slice(dataUrl.indexOf(",") + 1);
-  return writePastedFile(file.name, base64Data);
+  return writePastedFile(file.name, await fileToBase64(file));
 }
 
 

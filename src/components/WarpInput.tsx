@@ -68,6 +68,8 @@ export interface WarpInputProps {
  *  keyboard focus into this box without reaching into its internal DOM. */
 export interface WarpInputHandle {
   focus: () => void;
+  /** 插在目前游標位置（有選取就取代），不送出。 */
+  insertText: (text: string) => void;
 }
 
 const STORAGE_KEY = "aiterm-command-history";
@@ -111,6 +113,18 @@ export const WarpInput = forwardRef<WarpInputHandle, WarpInputProps>(function Wa
 
   useImperativeHandle(ref, () => ({
     focus: () => textareaRef.current?.focus(),
+    insertText: (text) => {
+      const el = textareaRef.current;
+      const start = el?.selectionStart ?? value.length;
+      const end = el?.selectionEnd ?? value.length;
+      fillInput(value.slice(0, start) + text + value.slice(end));
+      requestAnimationFrame(() => {
+        if (!el) return;
+        el.focus();
+        el.selectionStart = el.selectionEnd = start + text.length;
+        syncCaret();
+      });
+    },
   }));
 
   useEffect(() => {

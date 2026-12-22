@@ -1,3 +1,4 @@
+import { act, createRef } from "react";
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { render, screen, waitFor, fireEvent, cleanup } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -8,7 +9,7 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: (...args: unknown[]) => invokeMock(...args),
 }));
 
-import { WarpInput } from "./WarpInput";
+import { WarpInput, type WarpInputHandle } from "./WarpInput";
 
 beforeEach(() => {
   invokeMock.mockReset();
@@ -436,5 +437,19 @@ describe("WarpInput — 歷史灰字建議", () => {
     press(ta, "Enter");
     expect(onSubmit).toHaveBeenCalledWith("git s");
     expect(ghost()).toBeNull();
+  });
+});
+
+describe("WarpInput — insertText", () => {
+  it("插在游標位置，不送出", async () => {
+    const onSubmit = vi.fn();
+    const ref = createRef<WarpInputHandle>();
+    render(<WarpInput ref={ref} onSubmit={onSubmit} />);
+    const box = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "cat  | wc" } });
+    box.setSelectionRange(4, 4);
+    act(() => ref.current!.insertText("/tmp/a.png"));
+    expect(box.value).toBe("cat /tmp/a.png | wc");
+    expect(onSubmit).not.toHaveBeenCalled();
   });
 });

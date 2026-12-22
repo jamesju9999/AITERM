@@ -5,7 +5,7 @@ const listenMock = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...a: unknown[]) => invokeMock(...a) }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: (...a: unknown[]) => listenMock(...a) }));
 
-import { shareViewerConnect, shareViewerSend, onShareViewerData } from "./shareViewer";
+import { shareViewerConnect, shareViewerSend, shareViewerUploadData, shareViewerUploadPath, onShareViewerData } from "./shareViewer";
 
 beforeEach(() => {
   invokeMock.mockReset();
@@ -95,6 +95,18 @@ describe("share viewer IPC", () => {
     expect(invokeMock).toHaveBeenCalledWith("share_viewer_send", {
       connId: "conn-1",
       data: "ls\n",
+    });
+  });
+
+  it("uploads pasted bytes and dropped paths through separate commands", async () => {
+    invokeMock.mockResolvedValue("/tmp/a.png");
+    await expect(shareViewerUploadData("c1", "a.png", "QUJD")).resolves.toBe("/tmp/a.png");
+    expect(invokeMock).toHaveBeenCalledWith("share_viewer_upload_data", {
+      connId: "c1", name: "a.png", base64Data: "QUJD",
+    });
+    await shareViewerUploadPath("c1", "/home/me/a.png", 10);
+    expect(invokeMock).toHaveBeenCalledWith("share_viewer_upload_path", {
+      connId: "c1", path: "/home/me/a.png", maxBytes: 10,
     });
   });
 });
