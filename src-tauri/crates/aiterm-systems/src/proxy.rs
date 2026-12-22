@@ -119,15 +119,20 @@ pub struct Upstream {
 impl Upstream {
     /// `cdp_http` 為 `None` 時不連瀏覽器（只用來取得工具清單）。
     pub async fn spawn(cdp_http: Option<&str>, output_dir: &std::path::Path) -> Result<Self, String> {
-        Self::spawn_with(cdp_http, output_dir, false).await
+        Self::spawn_with(cdp_http, output_dir, false, true).await
     }
 
     /// `allow_files`：讓 Playwright 讀工作區以外的檔案（上傳用）。只有設了可上傳資料夾的系統才開；
     /// 能上傳哪些路徑由 AITerm 自己在 `sys_file_upload` 前檢查。
-    pub async fn spawn_with(cdp_http: Option<&str>, output_dir: &std::path::Path, allow_files: bool) -> Result<Self, String> {
+    /// `snapshot_files`：每個動作後把頁面快照存進 `output_dir`。畫面上會出現金鑰的用途（自動設定）要關掉；
+    /// `browser_snapshot` 直接回在結果裡，不受影響。
+    pub async fn spawn_with(cdp_http: Option<&str>, output_dir: &std::path::Path, allow_files: bool, snapshot_files: bool) -> Result<Self, String> {
         let mut args = vec!["-y".to_string(), crate::PLAYWRIGHT_MCP.to_string()];
         if allow_files {
             args.push("--allow-unrestricted-file-access".to_string());
+        }
+        if !snapshot_files {
+            args.extend(["--snapshot-mode".to_string(), "none".to_string()]);
         }
         if let Some(c) = cdp_http {
             args.extend(["--cdp-endpoint".to_string(), c.to_string()]);
@@ -419,7 +424,7 @@ mod tests {
         let gate = tokio::spawn(async move { run_gate(&ws, ctx).await });
         tokio::time::sleep(Duration::from_millis(800)).await;
 
-        let up = Upstream::spawn_with(Some(&b.cdp_http()), dir.path(), true).await.unwrap();
+        let up = Upstream::spawn_with(Some(&b.cdp_http()), dir.path(), true, true).await.unwrap();
         let proxy = Proxy::start("t", up, approvals, intent, manual, last_denied).await.unwrap();
         proxy.call("sys_navigate", json!({"system":"t","url":format!("http://127.0.0.1:{port}/upload"),"intent":"讀：開上傳頁"})).await.unwrap();
         let snap = result_text(&proxy.call("sys_snapshot", json!({"system":"t"})).await.unwrap());
@@ -465,7 +470,7 @@ mod tests {
         let gate = tokio::spawn(async move { run_gate(&ws, ctx).await });
         tokio::time::sleep(Duration::from_millis(800)).await;
 
-        let up = Upstream::spawn_with(Some(&b.cdp_http()), dir.path(), true).await.unwrap();
+        let up = Upstream::spawn_with(Some(&b.cdp_http()), dir.path(), true, true).await.unwrap();
         let proxy = Proxy::start("t", up, approvals, intent, manual, last_denied).await.unwrap();
         assert!(proxy.tools().iter().any(|t| t["name"] == "sys_drop"), "sys_drop 要有對外");
         proxy.call("sys_navigate", json!({"system":"t","url":format!("http://127.0.0.1:{port}/drop"),"intent":"讀：開拖曳頁"})).await.unwrap();

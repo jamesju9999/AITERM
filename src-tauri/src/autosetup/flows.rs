@@ -219,7 +219,7 @@ pub fn line_steps(o: &LineOptions) -> Vec<StepDef> {
     s.push(ai(
         "response_settings",
         "回應設定",
-        "在這個官方帳號的「設定」→「回應設定」：開啟「Webhook」，關閉「自動回應訊息」，關閉「加入好友的歡迎訊息」（聊天功能維持原狀）。三項都確認後完成。".into(),
+        "在這個官方帳號的「設定」→「回應設定」：開啟「Webhook」，關閉「自動回應訊息」，關閉「加入好友的歡迎訊息」（聊天功能維持原狀）。每一項先看目前狀態，已經正確就不要按。三項都確認後完成。".into(),
         &[],
     ));
     s.push(ai(
@@ -244,7 +244,8 @@ pub fn line_steps(o: &LineOptions) -> Vec<StepDef> {
         "webhook",
         "設定並驗證 Webhook",
         format!(
-            "在同一個 channel 的「Messaging API」分頁：把 Webhook URL 設為 {}（編輯後按 Update），再按「Verify」，看到 Success 後開啟「Use webhook」。\
+            "在同一個 channel 的「Messaging API」分頁：把 Webhook URL 設為 {}（編輯後按 Update），再按「Verify」，看到 Success 後確認「Use webhook」是開著的：\
+             下方看得到「Webhook redelivery」這一列就是開著，不要再按；看不到才按一次打開，並確認那一列出現。\
              Verify 失敗時用 autosetup_step_failed 回報畫面上的錯誤訊息。",
             line_webhook_url(o)
         ),

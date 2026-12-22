@@ -36,6 +36,9 @@ pub struct ElementInfo {
     /// 所在表單的送出按鈕文字：在這個元素按 Enter 等於按它。
     #[serde(default)]
     pub submit: String,
+    /// 是開關／勾選方塊時的目前狀態；不是就沒有值。
+    #[serde(default)]
+    pub on: Option<bool>,
 }
 
 /// 為什麼要交給人。
@@ -134,6 +137,11 @@ fn main_key(key: &str) -> String {
 /// 只移動焦點或捲動、不會觸發任何東西的按鍵。
 pub fn is_moving_key(key: &str) -> bool {
     matches!(main_key(key).as_str(), "tab" | "escape" | "arrowup" | "arrowdown" | "arrowleft" | "arrowright" | "home" | "end" | "pageup" | "pagedown")
+}
+
+/// 會觸發目前焦點元素的按鍵。
+pub fn is_pressing_key(key: &str) -> bool {
+    matches!(main_key(key).as_str(), "enter" | "numpadenter" | "space")
 }
 
 /// 按鍵前的檢查；`focused` 是有焦點的元素。

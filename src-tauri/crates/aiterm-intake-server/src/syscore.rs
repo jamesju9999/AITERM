@@ -166,7 +166,7 @@ pub async fn ensure_running(st: &Arc<AppState>, ctx: &crate::dbmcp::McpCtx, syst
 
     let out = dir.join("output");
     std::fs::create_dir_all(&out).ok();
-    let upstream = Upstream::spawn_with(Some(&browser.cdp_http()), &out, false).await?;
+    let upstream = Upstream::spawn_with(Some(&browser.cdp_http()), &out, false, true).await?;
     let proxy = Proxy::start(system_id, upstream, st.sys.approvals.clone(), gctx.intent.clone(), gctx.manual.clone(), last_denied).await?;
     proxy.warm_up().await;
     let source = crate::syslive::LiveSource::new(browser.ws_url.clone(), None, "agent", Some(gctx.manual.clone()));

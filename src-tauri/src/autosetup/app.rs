@@ -286,7 +286,13 @@ pub async fn autosetup_start(
     }
     state.sessions.lock().insert(k, session.clone());
     let view = session.view();
-    tauri::async_runtime::spawn(session.run());
+    // 瀏覽器輸出檔可能含有畫面上的金鑰：開始前清掉上次的，結束（完成或取消）再清一次。
+    let sys = systems.inner().clone();
+    sys.clear_output(id);
+    tauri::async_runtime::spawn(async move {
+        session.run().await;
+        sys.clear_output(id);
+    });
     Ok(view)
 }
 
@@ -338,6 +344,7 @@ pub async fn autosetup_clear_browser(platform: Platform, state: State<'_, AutoSe
     }
     let id = platform.system_id();
     systems.close(id).await;
+    systems.clear_output(id);
     let dir = systems.profile_dir(id);
     if dir.exists() {
         std::fs::remove_dir_all(&dir).map_err(|e| format!("無法刪除瀏覽器資料：{e}"))?;
@@ -361,6 +368,7 @@ mod tests {
         let st = Arc::new(SystemsState::with_pool(cfg, crate::systems::audit::open_in_memory().await));
         let id = "autosetup-real-browser-test";
         st.register_ephemeral(SystemConnection { id: id.into(), name: "t".into(), start_url: format!("http://127.0.0.1:{port}/"), allowed_hosts: vec!["127.0.0.1".into()], mode: Mode::Autonomous, enabled: true, ..Default::default() });
+        st.clear_output(id); // 前幾次測試留下的
         let b = SysBrowser { st: st.clone(), id };
         let url = format!("http://127.0.0.1:{port}/");
         st.call(id, "sys_navigate", json!({"system": id, "url": url, "intent": "讀：開首頁"})).await.unwrap();
@@ -380,8 +388,24 @@ mod tests {
         // 剛打完字，焦點在輸入框：按鍵前的檢查要讀得到它。
         let f: crate::autosetup::guard::ElementInfo = serde_json::from_str(&b.eval(None, FOCUS_FN).await.unwrap().unwrap()).unwrap();
         assert_eq!((f.tag.as_str(), f.text.starts_with("hello-123")), ("INPUT", true), "{f:?}");
+        // 開關讀得到目前狀態（包含只用樣式畫、藏著 checkbox 的）。
+        let add = r#"() => { document.body.insertAdjacentHTML('beforeend', '<label id=sw><input type=checkbox checked style="position:absolute;opacity:0"><span>Use webhook</span></label><button role=switch aria-checked=false>Auto reply</button>'); return 'ok'; }"#;
+        b.eval(None, add).await.unwrap();
+        let snap = st.call(id, "sys_snapshot", json!({"system": id})).await.unwrap();
+        let text = snap["content"].as_array().unwrap().iter().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n");
+        for (needle, on) in [("Use webhook", Some(true)), ("Auto reply", Some(false)), ("button \"Save\"", None)] {
+            let line = text.lines().find(|l| l.contains(needle) && l.contains("[ref=")).unwrap_or_else(|| panic!("{needle}: {text}"));
+            let r = line.split("[ref=").nth(1).unwrap().split(']').next().unwrap();
+            let e: crate::autosetup::guard::ElementInfo = serde_json::from_str(&b.eval(Some(r), INFO_FN).await.unwrap().unwrap()).unwrap();
+            assert_eq!(e.on, on, "{needle}: {line}");
+        }
+        // 頁面快照不能寫到磁碟（畫面上會有金鑰）。
+        let out = st.output_dir(id);
+        let pages: Vec<_> = std::fs::read_dir(&out).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".yml")).collect();
+        assert!(pages.is_empty(), "{pages:?}");
         st.close(id).await;
         let _ = std::fs::remove_dir_all(st.profile_dir(id));
+        let _ = std::fs::remove_dir_all(out);
     }
 
     #[test]

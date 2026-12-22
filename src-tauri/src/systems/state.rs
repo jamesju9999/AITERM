@@ -101,6 +101,26 @@ impl SystemsState {
         aiterm_systems::browser::profile_dir(&self.data_dir, id)
     }
 
+    fn is_ephemeral(&self, id: &str) -> bool {
+        self.ephemeral.lock().contains_key(id)
+    }
+
+    pub fn output_dir(&self, id: &str) -> PathBuf {
+        self.data_dir.join("system-output").join(id)
+    }
+
+    /// 刪掉這個系統的瀏覽器輸出檔（頁面快照、console 記錄）；裡面可能有畫面上的金鑰。
+    pub fn clear_output(&self, id: &str) {
+        let dir = self.output_dir(id);
+        if let Err(e) = std::fs::remove_dir_all(&dir) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("無法刪除瀏覽器輸出檔 {}：{e}", dir.display());
+            }
+        }
+        // 瀏覽器可能還開著：資料夾要留著給它寫。
+        let _ = std::fs::create_dir_all(&dir);
+    }
+
     /// 只給主程式用的上游呼叫（AI 看不到這些工具），例如讀元素的值。瀏覽器沒開就先開。
     pub async fn internal_call(self: &Arc<Self>, system: &str, upstream_tool: &str, args: Value) -> Result<Value, String> {
         let run = self.ensure_running(system).await?;
@@ -290,9 +310,9 @@ impl SystemsState {
         });
         tokio::time::sleep(Duration::from_millis(600)).await;
 
-        let out = self.data_dir.join("system-output").join(id);
+        let out = self.output_dir(id);
         std::fs::create_dir_all(&out).ok();
-        let upstream = Upstream::spawn_with(Some(&browser.cdp_http()), &out, allow_files).await?;
+        let upstream = Upstream::spawn_with(Some(&browser.cdp_http()), &out, allow_files, !self.is_ephemeral(id)).await?;
         let proxy = Proxy::start(id, upstream, self.approvals.clone(), ctx.intent.clone(), ctx.manual.clone(), last_denied).await?;
         proxy.warm_up().await;
         let run = Arc::new(Running {
@@ -675,6 +695,22 @@ mod tests {
         assert!(cfg.get().system_connections.is_empty(), "不寫進設定檔");
         st.remove_ephemeral("autosetup-line");
         assert!(st.connection("autosetup-line").is_err());
+    }
+
+    #[test]
+    fn clearing_output_removes_only_that_systems_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = SystemsState::new(Arc::new(ConfigStore::new_at(dir.path().join("config.json"))));
+        st.data_dir = dir.path().to_path_buf();
+        let out = |id: &str| dir.path().join("system-output").join(id);
+        for id in ["autosetup-line", "erp"] {
+            std::fs::create_dir_all(out(id)).unwrap();
+            std::fs::write(out(id).join("page-1.yml"), "secret").unwrap();
+        }
+        st.clear_output("autosetup-line");
+        assert!(out("autosetup-line").is_dir() && !out("autosetup-line").join("page-1.yml").exists());
+        assert!(out("erp").join("page-1.yml").exists(), "別的系統不動");
+        st.clear_output("never-opened"); // 沒有資料夾也不出錯
     }
 
     #[test]
