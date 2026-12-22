@@ -390,7 +390,7 @@ export function IntakeView() {
                 </li>
               ))}
               {(total !== null ? items.length < total : items.length >= limit) && (
-                <li className="intake__li intake__more">
+                <li className="intake__li intake__loadmore">
                   <button type="button" className="intake__more-btn" onClick={() => setPage({ key: pageKey, limit: limit + LIST_PAGE })}>
                     {t.intake_load_more}
                   </button>

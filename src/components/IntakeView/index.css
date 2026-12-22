@@ -44,7 +44,7 @@
 .intake__badge--channel { background: rgba(168, 85, 247, 0.15); color: #c084fc; }
 .intake__badge--done { background: rgba(16, 185, 129, 0.15); color: #34d399; }
 .intake__empty { color: var(--text-secondary, #888); padding: 32px 12px; list-style: none; text-align: center; font-size: 13px; }
-.intake__more { list-style: none; display: flex; justify-content: center; padding: 8px 0 4px; }
+.intake__loadmore { list-style: none; display: flex; justify-content: center; padding: 8px 0 4px; }
 .intake__more-btn { font: inherit; font-size: 13px; padding: 6px 16px; color: var(--text-secondary, #aaa); background: var(--bg-primary, #0a0b14); border: 1px solid var(--border, #333); border-radius: 6px; cursor: pointer; transition: var(--transition-smooth, all 0.2s); }
 .intake__more-btn:hover { color: var(--text-primary, #e0e0e0); border-color: var(--accent, #14b8a6); }
 
