@@ -119,6 +119,7 @@ let capturedBufferChangeHandler: (() => void) | null = null;
 // TypeError，讓這個檔案裡所有會掛載 RemoteTerminalView 的測試全部失敗。
 let capturedRawKbPushHandler: (() => boolean) | null = null;
 let capturedRawKbPopHandler: (() => boolean) | null = null;
+let capturedKeyHandler: ((e: KeyboardEvent) => boolean) | null = null;
 vi.mock("@xterm/xterm", () => ({
   Terminal: class {
     write = writeMock;
@@ -130,6 +131,9 @@ vi.mock("@xterm/xterm", () => ({
     scrollToBottom = vi.fn();
     focus = focusMock;
     resize = vi.fn();
+    attachCustomKeyEventHandler = vi.fn((h: (e: KeyboardEvent) => boolean) => {
+      capturedKeyHandler = h;
+    });
     cols = 80;
     rows = 24;
     options: Record<string, unknown> = {};
@@ -336,6 +340,17 @@ describe("RemoteTerminalView", () => {
         `ready 在 ${kind} 的 listener 註冊之前就被呼叫了——race 原封不動`,
       ).toContain(`${kind}:c9`);
     }
+  });
+
+  it("全螢幕程式裡按 Ctrl+V 交給瀏覽器貼上，不送出控制字元；其他按鍵照舊交給 xterm", async () => {
+    capturedKeyHandler = null;
+    render(<RemoteTerminalView tabId="t1" connId="c1" sas="4821" isActive onConnectClick={() => {}} />);
+    await waitFor(() => expect(capturedKeyHandler).not.toBeNull());
+    const key = (init: KeyboardEventInit, type = "keydown") => capturedKeyHandler!(new KeyboardEvent(type, init));
+    expect(key({ key: "v", ctrlKey: true })).toBe(false);
+    expect(key({ key: "c", ctrlKey: true })).toBe(true);
+    expect(key({ key: "v" })).toBe(true);
+    expect(key({ key: "v", ctrlKey: true, altKey: true })).toBe(true);
   });
 
   it("does not send keystrokes while read-only", async () => {

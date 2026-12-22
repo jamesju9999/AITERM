@@ -453,6 +453,12 @@ export function RemoteTerminalView({ tabId, connId, sas, isActive, hostLabel = "
       theme: initTheme.xterm,
       convertEol: false,
     });
+    // 跟本機分頁（TerminalView.tsx）同一個理由：xterm 會把 Ctrl+V 當成控制
+    // 字元 \x16 送出並擋掉瀏覽器的貼上，Windows／Linux 在全螢幕程式裡就貼
+    // 不上。回傳 false 讓瀏覽器自己處理貼上；macOS 用 Cmd+V，不受影響。
+    term.attachCustomKeyEventHandler(
+      (e) => !(e.type === "keydown" && e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && e.key === "v"),
+    );
     term.open(hostRef.current);
     termRef.current = term;
     setTermState(term);
