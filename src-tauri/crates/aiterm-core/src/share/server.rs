@@ -27,6 +27,7 @@ use super::protocol::{
 };
 use super::registry::{AccessMode, ShareRegistry};
 use super::tls;
+use super::upload::{UploadReceiver, MAX_UPLOAD_BYTES};
 
 /// 重播給新連線觀看者的位元組上限。
 ///
@@ -398,7 +399,7 @@ async fn handle_share(
                 .auth
                 .as_ref()
                 .map(|a| crate::share::auth::host_proof(&a.key, &auth_exporter)),
-            upload_max_bytes: None,
+            upload_max_bytes: Some(MAX_UPLOAD_BYTES),
         },
     )
     .await
@@ -427,6 +428,8 @@ async fn handle_share(
 
     // 5. 串流迴圈：PTY 輸出下行、按鍵上行、分享狀態監看，三者併行。
     let mut share_watch = tokio::time::interval(DECISION_POLL);
+    // 離開迴圈時由 Drop 刪掉沒傳完的檔案。
+    let mut uploads = UploadReceiver::default();
     loop {
         tokio::select! {
             out = rx.recv() => match out {
@@ -478,6 +481,17 @@ async fn handle_share(
                         let _ = state.pty.write(&tab_id, &keys);
                     }
                 }
+                Some(Ok(Message::Text(t))) => {
+                    // 解析不了就忽略，跟加入傳檔之前的行為一樣。
+                    if let Ok(msg) = serde_json::from_str::<ClientMessage>(&t) {
+                        let allowed = state.registry.may_send_input(&tab_id, &viewer_id);
+                        if let Some(reply) = uploads.handle(&msg, allowed) {
+                            if !send_control(&mut ws, &reply).await {
+                                break;
+                            }
+                        }
+                    }
+                }
                 Some(Ok(_)) => {}
                 Some(Err(_)) | None => break,
             },
@@ -508,6 +522,16 @@ async fn handle_share(
                     )
                     .await
                     {
+                        break;
+                    }
+                }
+                let stopped = if current == WireAccessMode::Control {
+                    uploads.expire(std::time::Instant::now())
+                } else {
+                    uploads.cancel("not_allowed")
+                };
+                if let Some(reply) = stopped {
+                    if !send_control(&mut ws, &reply).await {
                         break;
                     }
                 }

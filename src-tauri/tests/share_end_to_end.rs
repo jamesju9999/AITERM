@@ -235,7 +235,7 @@ async fn a_read_only_viewer_sees_output_but_cannot_type() {
             rows: 24,
             host_os: std::env::consts::OS.to_string(),
             host_auth: None,
-            upload_max_bytes: None,
+            upload_max_bytes: Some(aiterm_lib::share::upload::MAX_UPLOAD_BYTES),
         }
     );
 
@@ -280,7 +280,7 @@ async fn a_controlling_viewer_can_type_and_sees_the_result() {
             rows: 24,
             host_os: std::env::consts::OS.to_string(),
             host_auth: None,
-            upload_max_bytes: None,
+            upload_max_bytes: Some(aiterm_lib::share::upload::MAX_UPLOAD_BYTES),
         }
     );
 
@@ -355,7 +355,7 @@ async fn revoking_control_tells_the_viewer_it_can_no_longer_type() {
             rows: 24,
             host_os: std::env::consts::OS.to_string(),
             host_auth: None,
-            upload_max_bytes: None,
+            upload_max_bytes: Some(aiterm_lib::share::upload::MAX_UPLOAD_BYTES),
         }
     );
 
@@ -404,7 +404,7 @@ async fn resizing_the_host_pty_after_a_viewer_connects_tells_the_viewer_the_new_
             rows: 24,
             host_os: std::env::consts::OS.to_string(),
             host_auth: None,
-            upload_max_bytes: None,
+            upload_max_bytes: Some(aiterm_lib::share::upload::MAX_UPLOAD_BYTES),
         }
     );
 
@@ -452,7 +452,7 @@ async fn a_resize_notification_arrives_before_any_output_drawn_at_the_new_size()
             rows: 24,
             host_os: std::env::consts::OS.to_string(),
             host_auth: None,
-            upload_max_bytes: None,
+            upload_max_bytes: Some(aiterm_lib::share::upload::MAX_UPLOAD_BYTES),
         }
     );
 
@@ -830,4 +830,115 @@ async fn lan_reachability_probe() {
 
     println!("時間到，關閉 server。");
     state.registry.stop_share(&tab_id);
+}
+
+type TestWs = tokio_tungstenite::WebSocketStream<
+    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+>;
+
+/// 開一個分享、連進去並核准，消費掉 `Granted`。
+async fn approved_viewer(mode: AccessMode) -> (TestWs, Arc<ShareRegistry>, String, ServerMessage) {
+    let pty = Arc::new(PtyManager::new());
+    let tab_id = pty.create_with_callback(SIZE, |_| {}).expect("spawn pty");
+    let registry = Arc::new(ShareRegistry::new());
+    let code = registry.start_share(tab_id.clone());
+    let port = start_test_server(Arc::clone(&pty), Arc::clone(&registry)).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/share"))
+        .await
+        .expect("connect");
+    join_and_do_sas_handshake(&mut ws, &code, "Alice").await;
+    let request_id = registry.pending(&tab_id)[0].request_id.clone();
+    registry.approve(&request_id, mode).expect("approve");
+    let granted = next_control(&mut ws).await;
+    (ws, registry, tab_id, granted)
+}
+
+async fn send_msg(ws: &mut TestWs, msg: &ClientMessage) {
+    ws.send(Message::Text(serde_json::to_string(msg).unwrap().into())).await.unwrap();
+}
+
+/// 收檔目錄裡檔名含 `needle` 的檔案數。測試平行跑、共用同一個目錄，所以
+/// 每個測試用自己的檔名。
+fn uploaded(needle: &str) -> usize {
+    std::fs::read_dir(aiterm_lib::share::upload::process_dir())
+        .map(|d| {
+            d.flatten().filter(|e| e.file_name().to_string_lossy().contains(needle)).count()
+        })
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn a_controlling_viewer_can_upload_without_the_content_reaching_the_shell() {
+    use base64::Engine;
+    let (mut ws, _registry, _tab, granted) = approved_viewer(AccessMode::Control).await;
+    assert!(
+        matches!(granted, ServerMessage::Granted { upload_max_bytes: Some(n), .. } if n > 0),
+        "got {granted:?}"
+    );
+
+    let content = b"UPLOADSECRET";
+    let id = "u1".to_string();
+    send_msg(&mut ws, &ClientMessage::UploadBegin {
+        id: id.clone(), name: "ctl-upload.txt".into(), size: content.len() as u64,
+    }).await;
+    assert_eq!(next_control(&mut ws).await, ServerMessage::UploadAck { id: id.clone(), received: 0 });
+    send_msg(&mut ws, &ClientMessage::UploadChunk {
+        id: id.clone(), seq: 0,
+        data: base64::engine::general_purpose::STANDARD.encode(content),
+    }).await;
+    assert_eq!(
+        next_control(&mut ws).await,
+        ServerMessage::UploadAck { id: id.clone(), received: content.len() as u64 }
+    );
+
+    // 傳到一半仍然可以打字，而且檔案內容沒有出現在畫面上。
+    #[cfg(windows)]
+    ws.send(Message::Binary(b"echo STILLALIVE\r\n".to_vec().into())).await.unwrap();
+    #[cfg(not(windows))]
+    ws.send(Message::Binary(b"printf 'STILLALIVE\\n'\n".to_vec().into())).await.unwrap();
+    let screen = collect_binary_until(&mut ws, b"STILLALIVE").await;
+    let has = |needle: &[u8]| screen.windows(needle.len()).any(|w| w == needle);
+    assert!(has(b"STILLALIVE"), "typing must keep working during an upload");
+    assert!(!has(content), "file content must never be typed into the shell");
+
+    send_msg(&mut ws, &ClientMessage::UploadEnd { id }).await;
+    let ServerMessage::UploadDone { path, .. } = next_control(&mut ws).await else {
+        panic!("expected UploadDone")
+    };
+    assert_eq!(std::fs::read(&path).unwrap(), content);
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn a_read_only_viewer_cannot_upload() {
+    let (mut ws, _registry, _tab, _) = approved_viewer(AccessMode::ReadOnly).await;
+    send_msg(&mut ws, &ClientMessage::UploadBegin {
+        id: "u1".into(), name: "readonly-upload.txt".into(), size: 1,
+    }).await;
+    assert_eq!(
+        next_control(&mut ws).await,
+        ServerMessage::UploadFailed { id: "u1".into(), reason: "not_allowed".into() }
+    );
+    assert_eq!(uploaded("readonly-upload"), 0);
+}
+
+#[tokio::test]
+async fn revoking_control_cancels_an_upload_in_progress() {
+    let (mut ws, registry, tab_id, _) = approved_viewer(AccessMode::Control).await;
+    send_msg(&mut ws, &ClientMessage::UploadBegin {
+        id: "u1".into(), name: "revoked-upload.txt".into(), size: 9,
+    }).await;
+    next_control(&mut ws).await;
+    assert_eq!(uploaded("revoked-upload"), 1);
+
+    registry.revoke_control(&tab_id);
+    assert_eq!(
+        next_control(&mut ws).await,
+        ServerMessage::ControlChanged { mode: WireAccessMode::ReadOnly }
+    );
+    assert_eq!(
+        next_control(&mut ws).await,
+        ServerMessage::UploadFailed { id: "u1".into(), reason: "not_allowed".into() }
+    );
+    assert_eq!(uploaded("revoked-upload"), 0);
 }
