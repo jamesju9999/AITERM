@@ -120,6 +120,15 @@ pub enum ClientMessage {
     },
     /// 觀看端的 nonce，`hex`。收到 `SasCommit` 之後才送。
     SasNonce { nonce: String },
+    /// 開始傳一個檔案。**只有在 `Granted.upload_max_bytes` 有值時才送。**
+    UploadBegin { id: String, name: String, size: u64 },
+    /// 一塊檔案內容，`data` 是 base64。
+    ///
+    /// 不走二進位 frame：viewer→server 的二進位一律是按鍵，舊版主控端會把
+    /// 檔案內容直接打進 shell。
+    UploadChunk { id: String, seq: u32, data: String },
+    UploadEnd { id: String },
+    UploadAbort { id: String },
 }
 
 /// 主控端 → 觀看端。
@@ -155,6 +164,9 @@ pub enum ServerMessage {
         /// ——它可以自己回 `Granted`、餵假畫面、收走每一個按鍵。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host_auth: Option<String>,
+        /// 主控端接受的單檔上限；有值代表支援傳檔。舊版主控端不會送。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        upload_max_bytes: Option<u64>,
     },
     /// 主控端 resize 了，觀看端重新 fit。
     Resize { cols: u16, rows: u16 },
@@ -169,6 +181,12 @@ pub enum ServerMessage {
     /// 畫面再套用。漏掉的位元組可能截斷 ANSI 逃脫序列，帶著壞掉的畫面繼續
     /// 是不會自己好的。
     Resync,
+    /// 以下三則**只能回給主動傳檔的觀看端**，不可主動送出：舊版觀看端收到
+    /// 看不懂的訊息會結束連線。
+    UploadAck { id: String, received: u64 },
+    UploadDone { id: String, path: String },
+    /// `reason` 是字串而不是列舉，日後新增原因才不會弄斷舊版觀看端。
+    UploadFailed { id: String, reason: String },
     /// 連線結束。送出後 server 立即關閉這條 ws。
     Ended { reason: EndReason },
 }
@@ -244,6 +262,7 @@ mod tests {
             rows: 40,
             host_os: std::env::consts::OS.to_string(),
             host_auth: None,
+            upload_max_bytes: None,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains("\"type\":\"granted\""), "got {json}");
@@ -408,6 +427,7 @@ mod tests {
             rows: 40,
             host_os: "linux".to_string(),
             host_auth: None,
+            upload_max_bytes: None,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(!json.contains("host_auth"), "got {json}");
@@ -421,6 +441,7 @@ mod tests {
             rows: 40,
             host_os: "linux".to_string(),
             host_auth: Some("cd".repeat(32)),
+            upload_max_bytes: None,
         };
         let json = serde_json::to_string(&msg).unwrap();
         let back: ServerMessage = serde_json::from_str(&json).unwrap();
@@ -467,5 +488,71 @@ mod tests {
                 auth: None,
             }
         );
+    }
+
+    #[test]
+    fn upload_messages_have_a_stable_wire_shape() {
+        let begin = ClientMessage::UploadBegin { id: "u1".into(), name: "a.png".into(), size: 3 };
+        assert_eq!(
+            serde_json::to_value(&begin).unwrap(),
+            serde_json::json!({"type": "upload_begin", "id": "u1", "name": "a.png", "size": 3})
+        );
+        let done = ServerMessage::UploadDone { id: "u1".into(), path: "/tmp/a.png".into() };
+        assert_eq!(
+            serde_json::to_value(&done).unwrap(),
+            serde_json::json!({"type": "upload_done", "id": "u1", "path": "/tmp/a.png"})
+        );
+    }
+
+    #[test]
+    fn granted_from_an_old_host_means_upload_is_unsupported() {
+        let json = r#"{"type":"granted","mode":"control","cols":80,"rows":24,"host_os":"linux"}"#;
+        match serde_json::from_str::<ServerMessage>(json).unwrap() {
+            ServerMessage::Granted { upload_max_bytes, .. } => assert_eq!(upload_max_bytes, None),
+            other => panic!("got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn granted_omits_upload_max_bytes_when_absent() {
+        let msg = ServerMessage::Granted {
+            mode: WireAccessMode::Control,
+            cols: 80,
+            rows: 24,
+            host_os: "linux".to_string(),
+            host_auth: None,
+            upload_max_bytes: None,
+        };
+        assert!(!serde_json::to_string(&msg).unwrap().contains("upload_max_bytes"));
+    }
+
+    #[test]
+    fn an_old_viewer_can_still_parse_the_new_granted() {
+        // 舊版觀看端的 Granted 形狀，原樣複製。它不認得新欄位，必須忽略而
+        // 不是解析失敗——解析失敗在舊版會直接斷線。
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        #[allow(dead_code)]
+        enum OldServerMessage {
+            Granted {
+                mode: WireAccessMode,
+                cols: u16,
+                rows: u16,
+                host_os: String,
+                #[serde(default)]
+                host_auth: Option<String>,
+            },
+        }
+        let json = serde_json::to_string(&ServerMessage::Granted {
+            mode: WireAccessMode::Control,
+            cols: 80,
+            rows: 24,
+            host_os: "linux".to_string(),
+            host_auth: None,
+            upload_max_bytes: Some(1),
+        })
+        .unwrap();
+        assert!(json.contains("upload_max_bytes"));
+        serde_json::from_str::<OldServerMessage>(&json).expect("old viewers must accept this");
     }
 }

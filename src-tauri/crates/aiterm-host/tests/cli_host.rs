@@ -299,6 +299,7 @@ async fn run_fake_mitm_host(listener: tokio::net::TcpListener, wrong_key: Vec<u8
             rows: 24,
             host_os: "linux".to_string(),
             host_auth: Some(auth::host_proof(&wrong_key, &auth_material)),
+            upload_max_bytes: None,
         })
         .unwrap()
         .into(),

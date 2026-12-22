@@ -398,6 +398,7 @@ async fn handle_share(
                 .auth
                 .as_ref()
                 .map(|a| crate::share::auth::host_proof(&a.key, &auth_exporter)),
+            upload_max_bytes: None,
         },
     )
     .await

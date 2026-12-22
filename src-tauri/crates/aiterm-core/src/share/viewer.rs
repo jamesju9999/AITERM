@@ -265,7 +265,7 @@ pub async fn run_viewer_stream(
                         break;
                     };
                     match msg {
-                        ServerMessage::Granted { mode, cols, rows, host_os, host_auth } => {
+                        ServerMessage::Granted { mode, cols, rows, host_os, host_auth, upload_max_bytes: _ } => {
                             if !host_proof_acceptable(key.as_deref(), &auth_exporter, host_auth.as_deref()) {
                                 // 不送 Granted，也不再讀任何 Data——中間人扮演
                                 // 主控端時，這裡是唯一擋得住的地方。
@@ -309,6 +309,9 @@ pub async fn run_viewer_stream(
                         }
                         // 握手階段的訊息在串流階段不該再出現，忽略。
                         ServerMessage::SasCommit { .. } | ServerMessage::AwaitingApproval { .. } => {}
+                        ServerMessage::UploadAck { .. }
+                        | ServerMessage::UploadDone { .. }
+                        | ServerMessage::UploadFailed { .. } => {}
                     }
                 }
                 Some(Ok(Message::Close(_))) | None => {

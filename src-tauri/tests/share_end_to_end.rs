@@ -235,6 +235,7 @@ async fn a_read_only_viewer_sees_output_but_cannot_type() {
             rows: 24,
             host_os: std::env::consts::OS.to_string(),
             host_auth: None,
+            upload_max_bytes: None,
         }
     );
 
@@ -279,6 +280,7 @@ async fn a_controlling_viewer_can_type_and_sees_the_result() {
             rows: 24,
             host_os: std::env::consts::OS.to_string(),
             host_auth: None,
+            upload_max_bytes: None,
         }
     );
 
@@ -353,6 +355,7 @@ async fn revoking_control_tells_the_viewer_it_can_no_longer_type() {
             rows: 24,
             host_os: std::env::consts::OS.to_string(),
             host_auth: None,
+            upload_max_bytes: None,
         }
     );
 
@@ -401,6 +404,7 @@ async fn resizing_the_host_pty_after_a_viewer_connects_tells_the_viewer_the_new_
             rows: 24,
             host_os: std::env::consts::OS.to_string(),
             host_auth: None,
+            upload_max_bytes: None,
         }
     );
 
@@ -448,6 +452,7 @@ async fn a_resize_notification_arrives_before_any_output_drawn_at_the_new_size()
             rows: 24,
             host_os: std::env::consts::OS.to_string(),
             host_auth: None,
+            upload_max_bytes: None,
         }
     );
 
