@@ -33,6 +33,9 @@ pub struct ElementInfo {
     pub autocomplete: String,
     #[serde(default)]
     pub text: String,
+    /// 所在表單的送出按鈕文字：在這個元素按 Enter 等於按它。
+    #[serde(default)]
+    pub submit: String,
 }
 
 /// 為什麼要交給人。
@@ -46,6 +49,8 @@ pub enum HumanReason {
     Payment,
     /// 刪除、重新產生、撤銷：會破壞現有設定。
     Destructive,
+    /// 瀏覽器跳出的確認視窗：AI 看不到內容。
+    Dialog,
 }
 
 impl HumanReason {
@@ -55,6 +60,7 @@ impl HumanReason {
             HumanReason::Consent => "這裡要同意條款或授與權限，請你看過內容後自己按。",
             HumanReason::Payment => "這裡牽涉付款，請你自己確認。自動設定只會用免費方案。",
             HumanReason::Destructive => "這個動作會刪除或重新產生既有的設定，自動設定不會做；需要的話請你自己處理。",
+            HumanReason::Dialog => "瀏覽器跳出確認視窗，請你看過內容後自己按。",
         }
     }
 }
@@ -112,6 +118,34 @@ pub fn classify_check(el: &ElementInfo) -> Option<HumanReason> {
         return classify_click(el).filter(|r| *r == HumanReason::Consent);
     }
     None
+}
+
+/// 在這個元素送出表單（按 Enter）等於按表單的送出按鈕。
+pub fn classify_submit(el: &ElementInfo) -> Option<HumanReason> {
+    classify_click(&ElementInfo { text: el.submit.clone(), ..Default::default() })
+}
+
+/// 組合鍵的最後一個鍵（`Control+Enter` → `enter`；空白鍵 → `space`）。
+fn main_key(key: &str) -> String {
+    let k = key.rsplit('+').next().unwrap_or("").to_ascii_lowercase();
+    if k == " " { "space".into() } else { k }
+}
+
+/// 只移動焦點或捲動、不會觸發任何東西的按鍵。
+pub fn is_moving_key(key: &str) -> bool {
+    matches!(main_key(key).as_str(), "tab" | "escape" | "arrowup" | "arrowdown" | "arrowleft" | "arrowright" | "home" | "end" | "pageup" | "pagedown")
+}
+
+/// 按鍵前的檢查；`focused` 是有焦點的元素。
+pub fn classify_key(key: &str, focused: &ElementInfo) -> Option<HumanReason> {
+    if let Some(r) = classify_type(focused) {
+        return Some(r);
+    }
+    match main_key(key).as_str() {
+        "enter" | "numpadenter" => classify_click(focused).or_else(|| classify_submit(focused)),
+        "space" => classify_click(focused),
+        _ => None,
+    }
 }
 
 /// 把已讀到的祕密從要給 AI 的文字裡拿掉。
@@ -175,7 +209,7 @@ mod tests {
     use super::*;
 
     fn el(tag: &str, ty: &str, text: &str) -> ElementInfo {
-        ElementInfo { tag: tag.into(), input_type: ty.into(), autocomplete: String::new(), text: text.into() }
+        ElementInfo { tag: tag.into(), input_type: ty.into(), text: text.into(), ..Default::default() }
     }
 
     #[test]

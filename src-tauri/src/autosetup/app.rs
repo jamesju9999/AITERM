@@ -58,6 +58,9 @@ impl Browser for SysBrowser {
     async fn call(&self, tool: &str, args: Value) -> Result<Value, String> {
         self.st.call(self.id, tool, args).await
     }
+    async fn label(&self, intent: &str) {
+        self.st.set_intent(self.id, intent).await;
+    }
     async fn eval(&self, target: Option<&str>, function: &str) -> Result<Option<String>, String> {
         let mut args = json!({ "function": function });
         if let Some(t) = target {
@@ -351,7 +354,7 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn real_browser_reads_the_url_element_info_and_values() {
-        use crate::autosetup::engine::{INFO_FN, READ_FN, URL_FN};
+        use crate::autosetup::engine::{FOCUS_FN, INFO_FN, READ_FN, URL_FN};
         let (port, _) = crate::systems::testsite::fake_site().await;
         let dir = tempfile::tempdir().unwrap();
         let cfg = Arc::new(crate::config::ConfigStore::new_at(dir.path().join("config.json")));
@@ -374,6 +377,9 @@ mod tests {
         let ir = input.split("[ref=").nth(1).unwrap().split(']').next().unwrap().to_string();
         st.call(id, "sys_type", json!({"system": id, "target": ir, "text": "hello-123", "intent": "寫：測試"})).await.unwrap();
         assert_eq!(b.eval(Some(&ir), READ_FN).await.unwrap().as_deref(), Some("hello-123"));
+        // 剛打完字，焦點在輸入框：按鍵前的檢查要讀得到它。
+        let f: crate::autosetup::guard::ElementInfo = serde_json::from_str(&b.eval(None, FOCUS_FN).await.unwrap().unwrap()).unwrap();
+        assert_eq!((f.tag.as_str(), f.text.starts_with("hello-123")), ("INPUT", true), "{f:?}");
         st.close(id).await;
         let _ = std::fs::remove_dir_all(st.profile_dir(id));
     }

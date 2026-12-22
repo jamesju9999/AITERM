@@ -60,6 +60,9 @@ pub struct LineOptions {
     pub public_url: String,
     /// AITerm 這邊的 LINE 頻道 id（`default` 或自訂）。
     pub channel: String,
+    /// 啟用 Messaging API 時要綁的服務提供者（綁定後不能改）；空字串＝只有一個才自動選，否則問使用者。
+    #[serde(default)]
+    pub provider: String,
 }
 
 /// 這個 Bot 用到的 Teams 功能：決定要加哪些 Graph 權限。
@@ -203,9 +206,14 @@ pub fn line_steps(o: &LineOptions) -> Vec<StepDef> {
     s.push(ai(
         "enable_api",
         "啟用 Messaging API",
-        "在這個官方帳號的「設定」→「Messaging API」啟用 Messaging API；要選服務提供者（Provider）時，有現成的就選第一個，沒有就建立一個叫「AITerm」的。\
-         啟用完成後畫面會顯示 Channel ID，用 autosetup_capture_value 讀取（key=channel_id）。如果早就啟用過，直接讀取 Channel ID 即可。"
-            .into(),
+        format!(
+            "在這個官方帳號的「設定」→「Messaging API」啟用 Messaging API；要選服務提供者（Provider）時，{}（綁定後不能更改）。\
+             啟用完成後畫面會顯示 Channel ID，用 autosetup_capture_value 讀取（key=channel_id）。如果早就啟用過，直接讀取 Channel ID 即可。",
+            match o.provider.trim() {
+                "" => "只有一個現成的就選它，沒有就建立一個叫「AITerm」的，有好幾個就呼叫 autosetup_need_human 請使用者選".to_string(),
+                p => format!("選名稱完全等於「{p}」的；找不到就呼叫 autosetup_need_human 請使用者選，不要改選別的也不要自己建立"),
+            }
+        ),
         &["channel_id"],
     ));
     s.push(ai(
@@ -332,7 +340,7 @@ mod tests {
     use super::*;
 
     fn line(mode: LineMode) -> LineOptions {
-        LineOptions { mode, public_url: "https://bot.example.com/".into(), channel: "acme".into() }
+        LineOptions { mode, public_url: "https://bot.example.com/".into(), channel: "acme".into(), provider: String::new() }
     }
 
     fn teams(features: TeamsFeatures, new_group: bool) -> TeamsOptions {
@@ -356,6 +364,17 @@ mod tests {
         let StepKind::Ai { goal } = &new.last().unwrap().kind else { panic!() };
         assert!(goal.contains("https://bot.example.com/line/webhook/acme"), "{goal}");
         assert_eq!(new.iter().find(|s| s.id == "channel_secret").unwrap().requires, ["channel_secret"]);
+    }
+
+    #[test]
+    fn the_line_provider_is_the_chosen_one_and_never_guessed_among_several() {
+        let goal = |provider: &str| {
+            let o = LineOptions { provider: provider.into(), ..line(LineMode::Existing { account: "客服".into() }) };
+            let StepKind::Ai { goal } = line_steps(&o).into_iter().find(|s| s.id == "enable_api").unwrap().kind else { panic!() };
+            goal
+        };
+        assert!(goal(" AITERM-TEST ").contains("「AITERM-TEST」"));
+        assert!(goal("").contains("有好幾個就呼叫 autosetup_need_human") && !goal("").contains("第一個"));
     }
 
     #[test]

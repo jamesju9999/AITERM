@@ -11,6 +11,8 @@ export interface LineSetupOptions {
   public_url: string;
   /** AITerm 的 LINE 頻道 id。 */
   channel: string;
+  /** 啟用 Messaging API 時要綁的 Provider；空字串＝只有一個才自動選，否則問使用者。 */
+  provider: string;
 }
 
 export interface TeamsFeatures {

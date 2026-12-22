@@ -27,6 +27,8 @@ pub trait Browser: Send + Sync {
     async fn call(&self, tool: &str, args: Value) -> Result<Value, String>;
     /// 主程式自己讀頁面：`target` 有值時 function 收到那個元素。回傳值轉成字串；沒有值是 None。
     async fn eval(&self, target: Option<&str>, function: &str) -> Result<Option<String>, String>;
+    /// 之後的操作記錄要記成誰、在做什麼（暫停時是使用者在操作）。
+    async fn label(&self, intent: &str);
 }
 
 pub enum BrainReply {
@@ -218,7 +220,34 @@ const AI_TOOLS: &[&str] = &[
 
 pub(crate) const READ_FN: &str = "(el) => { const v = (el.value !== undefined && el.value !== '') ? el.value : (el.innerText || el.textContent || ''); return String(v).trim(); }";
 pub(crate) const BLUR_FN: &str = "(el) => { el.style.filter = 'blur(8px)'; return 'ok'; }";
-pub(crate) const INFO_FN: &str = "(el) => JSON.stringify({ tag: el.tagName || '', type: el.type || '', autocomplete: el.autocomplete || '', text: ((el.innerText || el.value || el.getAttribute('aria-label') || '') + ' ' + ((el.labels && el.labels[0] && el.labels[0].innerText) || '')).trim().slice(0, 200) })";
+/// 描述一個元素：標籤、類型、文字，以及按 Enter 會觸發的表單送出按鈕文字。
+macro_rules! describe_js {
+    () => {
+        "((el) => { \
+           const root = el.tagName === 'BODY' || el.tagName === 'HTML'; \
+           const label = (el.labels && el.labels[0] && el.labels[0].innerText) || ''; \
+           const form = el.form || (el.closest && el.closest('form')); \
+           const b = form && form.querySelector('button[type=submit],input[type=submit],button:not([type])'); \
+           return JSON.stringify({ tag: el.tagName || '', type: el.type || '', autocomplete: el.autocomplete || '', \
+             text: root ? '' : ((el.innerText || el.value || el.getAttribute('aria-label') || '') + ' ' + label).trim().slice(0, 200), \
+             submit: b ? String(b.innerText || b.value || '').trim().slice(0, 200) : '' }); })"
+    };
+}
+pub(crate) const INFO_FN: &str = concat!("(el) => ", describe_js!(), "(el)");
+/// 目前有鍵盤焦點的元素（按鍵會作用在它身上）。焦點在讀不到的跨網域 iframe 裡時回 null。
+pub(crate) const FOCUS_FN: &str = concat!(
+    "() => { let el = document.activeElement || document.body; \
+       for (;;) { \
+         if (el.shadowRoot && el.shadowRoot.activeElement) { el = el.shadowRoot.activeElement; continue; } \
+         if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') { \
+           let d = null; try { d = el.contentDocument; } catch (e) { d = null; } \
+           if (!d) return null; \
+           el = d.activeElement || d.body; continue; } \
+         break; } \
+       return ",
+    describe_js!(),
+    "(el); }"
+);
 pub(crate) const URL_FN: &str = "() => location.href";
 
 pub struct Session {
@@ -443,7 +472,16 @@ impl Session {
     }
 
     /// 暫停，直到使用者處理完（或登入完成、收到訊息）再回來。取消時回 `Cancelled`。
+    /// 這段期間的操作記錄記成「使用者操作」，才分得出是人還是 AI 做的。
     async fn pause_and_wait(&self, kind: PauseKind, message: String) -> Result<(), Cancelled> {
+        let title = self.view.lock().steps.iter().find(|s| matches!(s.state, StepState::Running | StepState::Failed)).map(|s| s.title.clone()).unwrap_or_default();
+        self.browser.label(&format!("寫：使用者操作（自動設定「{title}」暫停中）")).await;
+        let r = self.wait_for_user(kind, message).await;
+        self.browser.label(&ai_intent(&title)).await;
+        r
+    }
+
+    async fn wait_for_user(&self, kind: PauseKind, message: String) -> Result<(), Cancelled> {
         let gen = self.control.resume_gen.load(Ordering::SeqCst);
         self.update(|v| {
             v.status = Status::Paused;
@@ -605,35 +643,51 @@ impl Session {
         Outcome::Failed("步驟太多還沒完成".into())
     }
 
-    async fn element(&self, target: &str) -> Option<ElementInfo> {
-        let raw = self.browser.eval(Some(target), INFO_FN).await.ok().flatten()?;
-        serde_json::from_str(&raw).ok()
+    /// 讀元素資訊；讀不到就回錯誤，由呼叫端拒絕動作（不能當成安全放行）。
+    async fn element(&self, target: Option<&str>) -> Result<ElementInfo, String> {
+        let f = if target.is_some() { INFO_FN } else { FOCUS_FN };
+        self.browser
+            .eval(target, f)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .ok_or_else(|| "讀不到這個元素的資訊，所以沒有執行。請重新呼叫 sys_snapshot，用新的參照改以 sys_click 操作；還是不行就呼叫 autosetup_need_human。".to_string())
     }
 
     /// 動作前的檢查：碰到密碼、同意、付款、刪除類的元素就不做，改成請使用者處理。
-    async fn blocked(&self, tool: &str, args: &Value) -> Option<guard::HumanReason> {
-        match tool {
+    /// `Err`：沒辦法確認安全，不執行並把原因告訴 AI。
+    async fn blocked(&self, tool: &str, args: &Value) -> Result<Option<guard::HumanReason>, String> {
+        let need = |v: &Value| v.as_str().map(String::from).ok_or_else(|| "沒有指定元素參照（target），所以沒有執行。".to_string());
+        Ok(match tool {
             "sys_click" => {
-                let el = self.element(args["target"].as_str()?).await?;
+                let el = self.element(Some(&need(&args["target"])?)).await?;
                 guard::classify_click(&el).or_else(|| guard::classify_check(&el))
             }
             "sys_type" => {
-                let el = self.element(args["target"].as_str()?).await?;
-                guard::classify_type(&el)
+                let el = self.element(Some(&need(&args["target"])?)).await?;
+                guard::classify_type(&el).or_else(|| if args["submit"] == true { guard::classify_submit(&el) } else { None })
             }
             "sys_fill_form" => {
-                for f in args["fields"].as_array()? {
-                    let Some(t) = f["target"].as_str() else { continue };
-                    if let Some(el) = self.element(t).await {
-                        if let Some(r) = guard::classify_type(&el).or_else(|| guard::classify_check(&el)) {
-                            return Some(r);
-                        }
+                for f in args["fields"].as_array().into_iter().flatten() {
+                    let el = self.element(Some(&need(&f["target"])?)).await?;
+                    if let Some(r) = guard::classify_type(&el).or_else(|| guard::classify_check(&el)) {
+                        return Ok(Some(r));
                     }
                 }
                 None
             }
+            "sys_press_key" => {
+                let key = args["key"].as_str().unwrap_or("");
+                if guard::is_moving_key(key) {
+                    return Ok(None);
+                }
+                guard::classify_key(key, &self.element(None).await?)
+            }
+            // 對話框開著時讀不到它的內容：確認一律交給使用者，取消可以。
+            "sys_handle_dialog" if args["accept"] != false => Some(guard::HumanReason::Dialog),
             _ => None,
-        }
+        })
     }
 
     fn secret_values(&self) -> Vec<String> {
@@ -674,14 +728,16 @@ impl Session {
                 }
             }
             name if AI_TOOLS.contains(&name) || (def.uploads && name == "sys_file_upload") => {
-                if let Some(reason) = self.blocked(name, args).await {
-                    return ("這個動作要由使用者本人做，已暫停。".into(), Some(Outcome::Human(PauseKind::Human, reason.message().into())));
+                match self.blocked(name, args).await {
+                    Ok(None) => {}
+                    Ok(Some(reason)) => return ("這個動作要由使用者本人做，已暫停。".into(), Some(Outcome::Human(PauseKind::Human, reason.message().into()))),
+                    Err(e) => return (e, None),
                 }
                 let mut a = args.clone();
                 if let Some(o) = a.as_object_mut() {
                     o.insert("system".into(), json!(self.platform.system_id()));
                     if !o.get("intent").is_some_and(|v| v.as_str().is_some_and(|s| !s.is_empty())) {
-                        o.insert("intent".into(), json!(format!("寫：自動設定「{}」", def.title)));
+                        o.insert("intent".into(), json!(ai_intent(&def.title)));
                     }
                 }
                 let res = match self.browser.call(name, a).await {
@@ -699,6 +755,10 @@ impl Session {
             other => (format!("沒有這個工具：{other}"), None),
         }
     }
+}
+
+fn ai_intent(title: &str) -> String {
+    format!("寫：自動設定「{title}」")
 }
 
 fn system_prompt(p: Platform) -> String {
@@ -734,10 +794,19 @@ mod tests {
         elements: HashMap<String, ElementInfo>,
         values: HashMap<String, String>,
         snapshot: String,
+        focus: Option<ElementInfo>,
+        labels: Mutex<Vec<String>>,
+    }
+
+    fn info_json(e: &ElementInfo) -> String {
+        json!({"tag":e.tag,"type":e.input_type,"autocomplete":e.autocomplete,"text":e.text,"submit":e.submit}).to_string()
     }
 
     #[async_trait]
     impl Browser for FakeBrowser {
+        async fn label(&self, intent: &str) {
+            self.labels.lock().push(intent.into());
+        }
         async fn tools(&self) -> Result<Vec<Value>, String> {
             Ok(["sys_navigate", "sys_snapshot", "sys_click", "sys_type", "sys_file_upload", "sys_evaluate"]
                 .iter()
@@ -751,6 +820,7 @@ mod tests {
         async fn eval(&self, target: Option<&str>, function: &str) -> Result<Option<String>, String> {
             self.evals.lock().push((target.map(String::from), function.into()));
             match target {
+                None if function == FOCUS_FN => Ok(self.focus.as_ref().map(info_json)),
                 None => {
                     let mut q = self.urls.lock();
                     if let Some(u) = q.pop_front() {
@@ -758,7 +828,7 @@ mod tests {
                     }
                     Ok(Some(self.last_url.lock().clone()))
                 }
-                Some(t) if function == INFO_FN => Ok(self.elements.get(t).map(|e| json!({"tag":e.tag,"type":e.input_type,"autocomplete":e.autocomplete,"text":e.text}).to_string())),
+                Some(t) if function == INFO_FN => Ok(self.elements.get(t).map(info_json)),
                 Some(t) if function == READ_FN => Ok(self.values.get(t).cloned()),
                 Some(_) => Ok(Some("ok".into())),
             }
@@ -882,6 +952,87 @@ mod tests {
         s.control.resume();
         run.await.unwrap();
         assert_eq!(s.view().status, Status::Done);
+    }
+
+    /// 跑一個只有一個動作的步驟；回傳（有沒有暫停、那個動作有沒有真的送到瀏覽器、AI 看過的內容）。
+    async fn try_action(b: FakeBrowser, tool: &str, args: Value) -> (bool, bool, String) {
+        let b = Arc::new(b);
+        let brain = FakeBrain::with(vec![calls(vec![call(tool, args)]), calls(vec![call("autosetup_step_done", json!({"evidence":"x"}))])]);
+        let s = session(vec![ai_step("a", &[])], b.clone(), brain.clone(), Arc::new(FakeSink::default()));
+        let run = tokio::spawn(s.clone().run());
+        for _ in 0..400 {
+            if s.view().status != Status::Running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let paused = s.view().status == Status::Paused;
+        s.control.cancel();
+        run.await.unwrap();
+        let ran = b.calls.lock().iter().any(|(t, _)| t == tool);
+        let seen = all_text(&brain.seen.lock());
+        (paused, ran, seen)
+    }
+
+    fn button(text: &str) -> ElementInfo {
+        ElementInfo { tag: "BUTTON".into(), text: text.into(), ..Default::default() }
+    }
+
+    #[tokio::test]
+    async fn the_keyboard_cannot_be_used_to_press_a_consent_button() {
+        for key in ["Enter", " ", "Space", "Control+Enter"] {
+            let (paused, ran, _) = try_action(FakeBrowser { focus: Some(button("同意")), ..Default::default() }, "sys_press_key", json!({"key": key})).await;
+            assert!(paused && !ran, "{key:?}");
+        }
+        let field = ElementInfo { tag: "INPUT".into(), input_type: "text".into(), submit: "I agree".into(), ..Default::default() };
+        let (paused, ran, _) = try_action(FakeBrowser { focus: Some(field.clone()), ..Default::default() }, "sys_press_key", json!({"key":"Enter"})).await;
+        assert!(paused && !ran, "在欄位按 Enter 會送出同意表單");
+        let (paused, ran, _) = try_action(FakeBrowser { elements: HashMap::from([("e1".into(), field)]), ..Default::default() }, "sys_type", json!({"target":"e1","text":"x","submit":true})).await;
+        assert!(paused && !ran, "打字後送出也一樣");
+        let pw = ElementInfo { tag: "INPUT".into(), input_type: "password".into(), ..Default::default() };
+        let (paused, ran, _) = try_action(FakeBrowser { focus: Some(pw), ..Default::default() }, "sys_press_key", json!({"key":"a"})).await;
+        assert!(paused && !ran, "不能逐鍵打密碼");
+        // 平常的按鍵照常。
+        let (paused, ran, _) = try_action(FakeBrowser { focus: Some(button("Update")), ..Default::default() }, "sys_press_key", json!({"key":"Enter"})).await;
+        assert!(!paused && ran);
+        let (paused, ran, _) = try_action(FakeBrowser::default(), "sys_press_key", json!({"key":"Tab"})).await;
+        assert!(!paused && ran, "移動焦點不用檢查");
+    }
+
+    #[tokio::test]
+    async fn an_element_that_cannot_be_read_is_not_touched_and_the_ai_is_told_to_look_again() {
+        for (tool, args) in [
+            ("sys_click", json!({"target":"gone"})),
+            ("sys_click", json!({})),
+            ("sys_type", json!({"target":"gone","text":"x"})),
+            ("sys_fill_form", json!({"fields":[{"target":"gone","value":"x"}]})),
+            ("sys_press_key", json!({"key":"Enter"})),
+        ] {
+            let (paused, ran, seen) = try_action(FakeBrowser::default(), tool, args).await;
+            assert!(!ran, "{tool} 不能放行");
+            assert!(!paused && seen.contains("沒有執行"), "{tool}: {seen}");
+        }
+    }
+
+    #[tokio::test]
+    async fn accepting_a_browser_dialog_is_left_to_the_user_but_dismissing_is_fine() {
+        let (paused, ran, _) = try_action(FakeBrowser::default(), "sys_handle_dialog", json!({"accept":true})).await;
+        assert!(paused && !ran);
+        let (paused, ran, _) = try_action(FakeBrowser::default(), "sys_handle_dialog", json!({"accept":false})).await;
+        assert!(!paused && ran);
+    }
+
+    #[tokio::test]
+    async fn what_happens_during_a_pause_is_recorded_as_the_users_and_the_ai_gets_its_label_back() {
+        let b = Arc::new(FakeBrowser::default());
+        let brain = FakeBrain::with(vec![calls(vec![call("autosetup_need_human", json!({"reason":"請同意"}))]), calls(vec![call("autosetup_step_done", json!({"evidence":"x"}))])]);
+        let s = session(vec![ai_step("a", &[])], b.clone(), brain, Arc::new(FakeSink::default()));
+        let run = tokio::spawn(s.clone().run());
+        wait_status(&s, Status::Paused).await;
+        assert!(b.labels.lock().last().unwrap().contains("使用者操作"));
+        s.control.resume();
+        run.await.unwrap();
+        assert_eq!(b.labels.lock().last().unwrap(), "寫：自動設定「a」");
     }
 
     #[tokio::test]

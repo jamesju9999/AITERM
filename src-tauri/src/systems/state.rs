@@ -582,6 +582,13 @@ impl SystemsState {
         n
     }
 
+    /// 之後的寫入請求在操作記錄裡記成這個意圖（例如使用者接手的期間）。瀏覽器沒開就不做事。
+    pub async fn set_intent(&self, id: &str, intent: &str) {
+        if let Some(r) = self.running.lock().await.get(id) {
+            *r.ctx.intent.lock() = intent.to_string();
+        }
+    }
+
     pub async fn set_manual(&self, id: &str, manual: bool) -> Result<(), String> {
         if self.is_desktop(id) {
             let r = self.desktop_runner().ok_or("電腦操作服務還沒就緒")?;

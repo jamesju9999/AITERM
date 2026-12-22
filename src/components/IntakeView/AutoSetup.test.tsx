@@ -61,6 +61,7 @@ describe("AutoSetup", () => {
     const start = screen.getByRole("button", { name: t.autosetup_start });
     expect(screen.getByText(t.autosetup_public_url_need)).toBeTruthy();
     fireEvent.change(screen.getByLabelText(t.autosetup_line_account), { target: { value: "客服中心" } });
+    fireEvent.change(screen.getByLabelText(t.autosetup_line_provider), { target: { value: " AITERM-TEST " } });
     fireEvent.change(screen.getByLabelText(t.autosetup_public_url), { target: { value: "http://bot.example.com" } });
     expect(start.matches(":disabled")).toBe(true);
     fireEvent.change(screen.getByLabelText(t.autosetup_public_url), { target: { value: "https://bot.example.com" } });
@@ -70,7 +71,7 @@ describe("AutoSetup", () => {
       expect(ipc.autosetupStart).toHaveBeenCalledWith({
         platform: "line",
         resume: false,
-        line: { public_url: "https://bot.example.com", channel: "acme", mode: { kind: "existing", account: "客服中心" } },
+        line: { public_url: "https://bot.example.com", channel: "acme", provider: "AITERM-TEST", mode: { kind: "existing", account: "客服中心" } },
       }),
     );
     expect(await screen.findByText("AI 正在處理：啟用 Messaging API")).toBeTruthy();

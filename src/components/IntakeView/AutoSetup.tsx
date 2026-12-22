@@ -52,6 +52,7 @@ export function AutoSetup({ platform, target, defaultPublicUrl, defaultBotName, 
   const [lineMode, setLineMode] = useState<"new" | "existing">("existing");
   const [account, setAccount] = useState("");
   const [category, setCategory] = useState("");
+  const [provider, setProvider] = useState("");
   // Teams
   const [botName, setBotName] = useState(defaultBotName ?? "aiterm-bot");
   const [group, setGroup] = useState("rg-aiterm");
@@ -112,7 +113,7 @@ export function AutoSetup({ platform, target, defaultPublicUrl, defaultBotName, 
       const url = publicUrl.trim();
       const v = await autosetupStart(
         platform === "line"
-          ? { platform, resume, line: { public_url: url, channel: target, mode: lineMode === "new" ? { kind: "new", name: account.trim(), category: category.trim() } : { kind: "existing", account: account.trim() } } }
+          ? { platform, resume, line: { public_url: url, channel: target, provider: provider.trim(), mode: lineMode === "new" ? { kind: "new", name: account.trim(), category: category.trim() } : { kind: "existing", account: account.trim() } } }
           : { platform, resume, teams: { public_url: url, bot: target, subscription: subscription.trim(), resource_group: group.trim(), new_group: newGroup, bot_name: botName.trim(), features, team: team.trim() } },
       );
       setView(v);
@@ -174,6 +175,11 @@ export function AutoSetup({ platform, target, defaultPublicUrl, defaultBotName, 
                   <input aria-label={t.autosetup_line_category} placeholder={t.autosetup_line_category_ph} value={category} onChange={(e) => setCategory(e.target.value)} />
                 </label>
               )}
+              <label className="intake__field">
+                {t.autosetup_line_provider}
+                <input aria-label={t.autosetup_line_provider} placeholder={t.autosetup_line_provider_ph} value={provider} onChange={(e) => setProvider(e.target.value)} />
+              </label>
+              <p className="intake__meta intake__hint">{t.autosetup_line_provider_hint}</p>
               <p className="intake__meta intake__hint">{t.autosetup_line_will}</p>
             </>
           ) : (
