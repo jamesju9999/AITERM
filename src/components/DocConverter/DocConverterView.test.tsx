@@ -74,11 +74,11 @@ beforeEach(() => {
   });
 });
 
-function renderView() {
+function renderView(isActive = true) {
   return render(
     <MemoryRouter>
       <LocaleProvider>
-        <DocConverterView isActive={true} />
+        <DocConverterView isActive={isActive} />
       </LocaleProvider>
     </MemoryRouter>
   );
@@ -436,5 +436,11 @@ describe("DocConverterView download with save dialog", () => {
 
     expect(saveDialogMock).toHaveBeenCalledOnce();
     expect(writeTextFileMock).not.toHaveBeenCalled();
+  });
+
+  it("不是目前顯示的分頁時不聽系統拖放", async () => {
+    renderView(false);
+    await act(async () => {}); // let the initial effects run
+    expect(dragDropListenCalls.length).toBe(0);
   });
 });

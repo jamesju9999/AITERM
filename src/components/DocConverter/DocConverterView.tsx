@@ -102,7 +102,7 @@ const NORMALIZATION_SYSTEM_PROMPT = `你是資料字典格式化工具。將輸�
 4. 只輸出 Markdown，不要加解釋文字或開場白
 5. 保留原始的資料表名稱和欄位名稱（不要翻譯）`;
 
-export function DocConverterView({ isActive: _isActive }: { isActive: boolean }) {
+export function DocConverterView({ isActive }: { isActive: boolean }) {
   const { t } = useLocale();
   const navigate = useNavigate();
   const [extractState, setExtractState] = useState<ExtractState | null>(null);
@@ -175,8 +175,10 @@ export function DocConverterView({ isActive: _isActive }: { isActive: boolean })
     getConfig().then((cfg) => setDocConvertEngineState(cfg.doc_convert_engine)).catch(console.error);
   }, []);
 
-  // OS-level drag-drop (Tauri intercepts before the web DOM)
+  // OS-level drag-drop (Tauri intercepts before the web DOM).
+  // 視窗層級的事件每個分頁都收得到，只有目前顯示的分頁可以處理。
   useEffect(() => {
+    if (!isActive) return;
     type DragDropPayload = { paths: string[]; position?: unknown };
     const unlisten = listen<DragDropPayload>("tauri://drag-drop", async (event) => {
       const paths = event.payload?.paths;
@@ -184,7 +186,7 @@ export function DocConverterView({ isActive: _isActive }: { isActive: boolean })
       processFilePath(paths[0]);
     });
     return () => { unlisten.then((fn) => fn()); };
-  }, [processFilePath]);
+  }, [isActive, processFilePath]);
 
   const handleDropzoneClick = useCallback(async () => {
     const path = await documentConvertPickFile();
