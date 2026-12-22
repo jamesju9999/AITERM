@@ -1,6 +1,6 @@
 # 遠端終端機：貼檔案、貼圖片、拖放檔案
 
-狀態：草稿，待使用者審閱
+狀態：使用者已同意，實作計畫見 `docs/superpowers/plans/2026-12-22-remote-terminal-file-paste.md`
 日期：2026-12-22
 
 ## 目標
@@ -71,7 +71,7 @@ upload_max_bytes: Option<u64>,
 | `upload_done` | `id`、`path` | 檔案寫完並改成正式檔名後 |
 | `upload_failed` | `id`、`reason` | 任何拒絕或錯誤 |
 
-`reason` 用字串傳，觀看端遇到不認得的值就顯示一般錯誤訊息，日後新增原因不會弄斷舊版。第一版的值：`not_allowed`、`too_large`、`busy`、`bad_data`、`io_error`。
+`reason` 用字串傳，觀看端遇到不認得的值就顯示一般錯誤訊息，日後新增原因不會弄斷舊版。第一版的值：`not_allowed`、`too_large`、`busy`、`bad_data`、`io_error`、`timeout`。
 
 **只有觀看端看到 `upload_max_bytes` 才會送出上傳訊息，主控端也只在收到上傳訊息後才回覆。** 這兩條合起來保證新舊版混用時，沒有一方會收到看不懂的訊息而斷線。
 
@@ -98,8 +98,9 @@ upload_max_bytes: Option<u64>,
 pub struct UploadReceiver { /* 目前這個檔案的 id、暫存檔、已收位元組 */ }
 
 impl UploadReceiver {
-    pub async fn handle(&mut self, msg: UploadMessage, allowed: bool) -> Option<ServerMessage>;
-    pub async fn cancel(&mut self);
+    pub fn handle(&mut self, msg: &ClientMessage, allowed: bool) -> Option<ServerMessage>;
+    pub fn cancel(&mut self, reason: &str) -> Option<ServerMessage>;
+    pub fn expire(&mut self, now: Instant) -> Option<ServerMessage>;
 }
 ```
 
@@ -113,7 +114,7 @@ impl UploadReceiver {
 | 額外同意 | 不另外詢問主控端。擁有控制權的人本來就能執行任何指令，多問一次不會增加保護 |
 | 大小 | 單檔 10 MB，與本機貼上相同。`size` 只用來提早拒絕，實際以收到的位元組計算 |
 | 數量 | 每位觀看者同時只能傳一個檔案，第二個回 `busy` |
-| 檔名 | 只取最後一段，`/` 與 `\` 都視為分隔；文字、數字、`.`、`-`、`_` 以外的字元改成 `_`；長度最多 100 字；空的或只有點時用 `pasted-file`。加上隨機前綴，因此不會覆蓋檔案，也避開 Windows 保留名稱 |
+| 檔名 | 只取最後一段，`/` 與 `\` 都視為分隔；文字、數字、`.`、`-`、`_` 以外的字元改成 `_`；長度最多 150 bytes（從前面截，保留副檔名）；空的或只有點時用 `pasted-file`。加上隨機前綴，因此不會覆蓋檔案，也避開 Windows 保留名稱 |
 | 位置 | 系統暫存區底下、每次啟動隨機命名的 `aiterm_remote_<uuid>`。macOS／Linux 目錄權限 0700、檔案 0600；Windows 沿用使用者暫存區的權限 |
 | 未完成的檔案 | 先寫成 `.part`，完成後改名。取消、斷線、逾時或錯誤時刪除 |
 | 清理 | 每次啟動後第一次收檔時，刪除 7 天前的 `aiterm_remote_*` 目錄。停止分享時不刪，因為遠端程式可能還在讀 |
@@ -130,7 +131,8 @@ impl UploadReceiver {
 - **`RemoteTerminalView`**：
   - 在 capture 階段攔 `paste`。剪貼簿沒有檔案時完全不介入，貼文字維持現狀；焦點在 AI 面板時也不介入。
   - 拖放聽 `tauri://drag-drop`，只有目前顯示中的分頁、且放開位置落在終端機區域內才處理。
-  - 傳輸中在工具列顯示檔名與百分比，失敗時顯示原因。
+  - 傳輸中在終端機上方的橫條顯示檔名與百分比，失敗時顯示原因。
+- **`DocConverterView`**：目前不論是否顯示都會處理系統拖放，要改成只有顯示中才處理，否則拖進遠端終端機的檔案也會被拿去轉換。
 
 放入前移除路徑中的控制字元。路徑含空白時（例如 Windows 使用者名稱含空白）加上雙引號。
 
