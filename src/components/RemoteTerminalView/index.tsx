@@ -26,6 +26,7 @@ import { ProviderPalette } from "../ProviderPalette";
 import { QuotaBadge } from "../QuotaBadge";
 import { useProviderQuota } from "../../hooks/useProviderQuota";
 import { RemoteAiPanel, type RemoteAiPanelHandle } from "./RemoteAiPanel";
+import { uploadErrorText, useRemoteUpload } from "./useRemoteUpload";
 import "../TerminalView.css";
 import "./index.css";
 
@@ -107,6 +108,8 @@ export function RemoteTerminalView({ tabId, connId, sas, isActive, hostLabel = "
   // 本身沒變、也沒有其他 state 跟著變）不會讓這個元件重新 render，
   // term.rows 讀到的會是上一輪 render 當下的舊值，畫面因此不會跟著更新。
   const [hostRows, setHostRows] = useState(24);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const [uploadMaxBytes, setUploadMaxBytes] = useState<number | null>(null);
 
   const { blocks, isAlternateBuffer, isRawKeyboardModeActive, submitCommand, appendOutput, clearAllBlocks, getRemoteSession } = useTerminalBlocks(
     connId,
@@ -308,6 +311,24 @@ export function RemoteTerminalView({ tabId, connId, sas, isActive, hostLabel = "
     [submitCommand],
   );
 
+  // 全螢幕程式直接收鍵盤，路徑要當成一次貼上送出，Claude Code 才會認成附件；
+  // 其他時候放進輸入框，讓使用者自己決定要不要送出。
+  const insertRemotePaths = (paths: string) => {
+    if (isAlternateBuffer || isRawKeyboardModeActive) {
+      write(termRef.current?.modes?.bracketedPasteMode ? `\x1b[200~${paths}\x1b[201~` : paths);
+    } else {
+      warpInputRef.current?.insertText(`${paths} `);
+    }
+  };
+  const upload = useRemoteUpload({
+    connId,
+    rootRef,
+    isActive,
+    mode: phase.kind === "live" ? phase.mode : null,
+    maxBytes: uploadMaxBytes,
+    insert: insertRemotePaths,
+  });
+
   useEffect(() => {
     if (!connId) return;
     const unlisteners: Array<() => void> = [];
@@ -332,10 +353,13 @@ export function RemoteTerminalView({ tabId, connId, sas, isActive, hostLabel = "
     const decoder = new TextDecoder("utf-8");
 
     track(
-      onShareViewerGranted(connId, ({ mode, cols, rows, hostOs }) => {
+      onShareViewerGranted(connId, ({ mode, cols, rows, hostOs, uploadMaxBytes: max }) => {
         // 尺寸由主控端說了算——照它給的建立，不用自己的視窗大小。
         // `mode` 為空字串代表這是後續的 resize 通知，不是初次核准。
-        if (mode) setPhase({ kind: "live", mode });
+        if (mode) {
+          setPhase({ kind: "live", mode });
+          setUploadMaxBytes(max ?? null);
+        }
         if (hostOs) setHostPlatform(hostOs === "windows" ? "windows" : "other");
         const term = termRef.current;
         if (term && cols > 0 && rows > 0) {
@@ -547,7 +571,7 @@ export function RemoteTerminalView({ tabId, connId, sas, isActive, hostLabel = "
   }, [connId]);
 
   return (
-    <div className="aiterm-remote-terminal" data-tab-id={tabId} data-active={isActive}>
+    <div className="aiterm-remote-terminal" ref={rootRef} data-tab-id={tabId} data-active={isActive}>
       <div className="aiterm-status" data-tauri-drag-region>
         {/* whiteSpace: "normal" 只是把「這裡本來就允許換行、不要有人以後
             幫 .aiterm-status-left 加 nowrap」這個意圖寫明白——瀏覽器對
@@ -640,6 +664,23 @@ export function RemoteTerminalView({ tabId, connId, sas, isActive, hostLabel = "
       {phase.kind === "ended" && (
         <div className="aiterm-remote-terminal__banner aiterm-remote-terminal__banner--ended">
           {endReasonText(t, phase.reason)}
+        </div>
+      )}
+
+      {upload.progress && (
+        <div className="aiterm-remote-terminal__banner" role="status">
+          {t.remote_upload_progress
+            .replace("{name}", () => upload.progress!.name)
+            .replace("{percent}", String(
+              upload.progress.total > 0
+                ? Math.floor((upload.progress.sent / upload.progress.total) * 100)
+                : 100,
+            ))}
+        </div>
+      )}
+      {upload.error && (
+        <div className="aiterm-remote-terminal__banner aiterm-remote-terminal__banner--ended" role="alert">
+          {uploadErrorText(t, upload.error, uploadMaxBytes)}
         </div>
       )}
 
@@ -800,27 +841,30 @@ export function RemoteTerminalView({ tabId, connId, sas, isActive, hostLabel = "
         />
       )}
 
-      <RemoteAiPanel
-        ref={remoteAiPanelRef}
-        isOpen={aiPanelOpen}
-        onClose={() => setAiPanelOpen(false)}
-        connId={connId}
-        buildRemoteCtx={buildRemoteCtx}
-        submitCommand={(cmd, cb) => submitCommandRef.current(cmd, cb)}
-        isControl={phase.kind === "live" && phase.mode === "control"}
-        getRemoteSession={getRemoteSession}
-        maxSteps={maxAgentSteps}
-        providerName={activeProvider}
-        providerId={activeProviderId}
-        onOpenProviderPalette={() => setPaletteOpen(true)}
-        sharedAbortRef={abortRef}
-      />
-      {paletteOpen && (
-        <ProviderPalette
-          onClose={() => setPaletteOpen(false)}
-          onSwitch={(p) => { setActiveProvider(p.display_name); setActiveProviderId(p.id); }}
+      {/* 在 AI 面板裡貼檔案不是要傳給遠端終端機，useRemoteUpload 靠這個標記略過。 */}
+      <div data-remote-ai-panel style={{ display: "contents" }}>
+        <RemoteAiPanel
+          ref={remoteAiPanelRef}
+          isOpen={aiPanelOpen}
+          onClose={() => setAiPanelOpen(false)}
+          connId={connId}
+          buildRemoteCtx={buildRemoteCtx}
+          submitCommand={(cmd, cb) => submitCommandRef.current(cmd, cb)}
+          isControl={phase.kind === "live" && phase.mode === "control"}
+          getRemoteSession={getRemoteSession}
+          maxSteps={maxAgentSteps}
+          providerName={activeProvider}
+          providerId={activeProviderId}
+          onOpenProviderPalette={() => setPaletteOpen(true)}
+          sharedAbortRef={abortRef}
         />
-      )}
+        {paletteOpen && (
+          <ProviderPalette
+            onClose={() => setPaletteOpen(false)}
+            onSwitch={(p) => { setActiveProvider(p.display_name); setActiveProviderId(p.id); }}
+          />
+        )}
+      </div>
     </div>
   );
 }

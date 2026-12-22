@@ -27,6 +27,9 @@ function captureHandler(name: string) {
 
 const sendMock = vi.fn();
 const disconnectMock = vi.fn().mockResolvedValue(undefined);
+const uploadDataMock = vi.fn();
+const uploadPathMock = vi.fn();
+let dropHandler: ((d: { paths: string[]; position: { x: number; y: number } }) => void) | null = null;
 const readyMock = vi.fn().mockResolvedValue(undefined);
 
 // Task 7 新增了 useProviderQuota(activeProviderId) 這顆會直接呼叫
@@ -48,6 +51,17 @@ vi.mock("../../ipc/shareViewer", () => ({
   shareViewerSend: (...a: unknown[]) => sendMock(...a),
   shareViewerDisconnect: (...a: unknown[]) => disconnectMock(...a),
   shareViewerReady: (...a: unknown[]) => readyMock(...a),
+  // 不走 captureHandler：進度事件不在「ready 之前必須註冊完」的清單裡。
+  onShareViewerUpload: (connId: string, cb: (v: never) => void) => {
+    handlers[`upload:${connId}`] = cb;
+    return Promise.resolve(() => {});
+  },
+  shareViewerUploadData: (...a: unknown[]) => uploadDataMock(...a),
+  shareViewerUploadPath: (...a: unknown[]) => uploadPathMock(...a),
+  onFileDrop: (cb: typeof dropHandler) => {
+    dropHandler = cb;
+    return Promise.resolve(() => { dropHandler = null; });
+  },
 }));
 
 // 只包一層 spy 在真正的 appendOutput 上，其餘完全用真的 hook——這個檔案
@@ -136,6 +150,7 @@ vi.mock("@xterm/xterm", () => ({
     });
     cols = 80;
     rows = 24;
+    modes = { bracketedPasteMode: true };
     options: Record<string, unknown> = {};
     parser = {
       registerOscHandler: vi.fn((_code: number, handler: (data: string) => boolean) => {
@@ -256,6 +271,9 @@ beforeEach(() => {
   focusMock.mockClear();
   sendMock.mockReset();
   disconnectMock.mockReset().mockResolvedValue(undefined);
+  uploadDataMock.mockReset().mockResolvedValue("/tmp/r/shot.png");
+  uploadPathMock.mockReset().mockResolvedValue("/tmp/r/dropped.txt");
+  dropHandler = null;
   // localStorage 在 jsdom 下跨測試持續存在——書籤資料若不清，會讓某一個
   // 測試種下的種子書籤滲透到其他測試（例如「沒有書籤時仍然會渲染空清單」
   // 這個假設被悄悄打破）。每個測試開始前都重置成乾淨狀態。
@@ -1182,5 +1200,109 @@ describe("RemoteTerminalView：行內歷史建議的接受鍵", () => {
     } finally {
       localStorage.removeItem(HISTORY_KEY);
     }
+  });
+});
+
+describe("RemoteTerminalView — 傳檔案", () => {
+  async function live(over: Record<string, unknown> = {}, isActive = true) {
+    const view = render(
+      <RemoteTerminalView tabId="t1" connId="u1" sas="1" isActive={isActive} onConnectClick={vi.fn()} />,
+    );
+    await waitFor(() => expect(handlers["granted:u1"]).toBeDefined());
+    act(() => {
+      handlers["granted:u1"]({
+        mode: "control", cols: 80, rows: 24, hostOs: "linux", uploadMaxBytes: 1024 * 1024, ...over,
+      } as never);
+    });
+    return view;
+  }
+  function paste(target: EventTarget, files: File[]) {
+    const e = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(e, "clipboardData", { value: { files } });
+    act(() => { target.dispatchEvent(e); });
+    return e;
+  }
+  const png = () => new File(["ABC"], "shot.png", { type: "image/png" });
+  const box = () => screen.getByRole("textbox") as HTMLTextAreaElement;
+
+  it("貼上圖片會傳給對方，並把遠端路徑插進輸入框", async () => {
+    await live();
+    expect(paste(box(), [png()]).defaultPrevented).toBe(true);
+    await waitFor(() => expect(box().value).toBe("/tmp/r/shot.png "));
+    expect(uploadDataMock).toHaveBeenCalledWith("u1", "shot.png", "QUJD");
+    expect(sendMock).not.toHaveBeenCalled();
+  });
+
+  it("貼文字完全不介入", async () => {
+    await live();
+    expect(paste(box(), []).defaultPrevented).toBe(false);
+    expect(uploadDataMock).not.toHaveBeenCalled();
+  });
+
+  it("全螢幕程式裡把路徑當成貼上內容送出", async () => {
+    await live();
+    act(() => {
+      mockBufferActive.type = "alternate";
+      capturedBufferChangeHandler!();
+    });
+    paste(document.body, [png()]);
+    await waitFor(() =>
+      expect(sendMock).toHaveBeenCalledWith("u1", "\x1b[200~/tmp/r/shot.png\x1b[201~"),
+    );
+  });
+
+  it("多個檔案依序傳，合併成一次插入；路徑含空白時加引號", async () => {
+    uploadDataMock.mockResolvedValueOnce("/tmp/r/a.png").mockResolvedValueOnce("C:\\Users\\A B\\b.png");
+    await live();
+    paste(box(), [png(), png()]);
+    await waitFor(() => expect(box().value).toBe('/tmp/r/a.png "C:\\Users\\A B\\b.png" '));
+  });
+
+  it.each([
+    ["唯讀", { mode: "read_only" }, (): string => t.remote_upload_err_read_only],
+    ["對方是舊版", { uploadMaxBytes: null }, (): string => t.remote_upload_err_unsupported],
+    ["檔案太大", { uploadMaxBytes: 2 }, (): string => t.remote_upload_err_too_large.replace("{mb}", "0")],
+  ])("%s 時顯示原因且不送出", async (_name, over, message) => {
+    await live(over);
+    paste(document.body, [png()]);
+    expect(await screen.findByText(message())).toBeInTheDocument();
+    expect(uploadDataMock).not.toHaveBeenCalled();
+  });
+
+  it("傳完時已失去控制權就不插入路徑", async () => {
+    let finish!: (p: string) => void;
+    uploadDataMock.mockReturnValue(new Promise<string>((r) => { finish = r; }));
+    await live();
+    paste(box(), [png()]);
+    await waitFor(() => expect(uploadDataMock).toHaveBeenCalled());
+    act(() => handlers["control:u1"]("read_only" as never));
+    await act(async () => finish("/tmp/r/shot.png"));
+    expect(await screen.findByText(t.remote_upload_err_control_lost)).toBeInTheDocument();
+    expect(box().value).toBe("");
+  });
+
+  it("顯示進度", async () => {
+    uploadDataMock.mockReturnValue(new Promise(() => {}));
+    await live();
+    paste(box(), [png()]);
+    await waitFor(() => expect(uploadDataMock).toHaveBeenCalled());
+    act(() => handlers["upload:u1"]({ name: "shot.png", sent: 1, total: 4 } as never));
+    expect(screen.getByText("正在傳送 shot.png（25%）")).toBeInTheDocument();
+  });
+
+  it("拖放只在作用中、而且落在這個分頁裡時處理", async () => {
+    const { container, rerender } = await live();
+    const root = container.querySelector(".aiterm-remote-terminal") as HTMLElement;
+    root.getBoundingClientRect = () => ({ left: 100, top: 0, right: 200, bottom: 100 }) as DOMRect;
+    act(() => dropHandler!({ paths: ["/me/x.txt"], position: { x: 10, y: 10 } }));
+    expect(uploadPathMock).not.toHaveBeenCalled();
+    act(() => dropHandler!({ paths: ["/me/x.txt"], position: { x: 150, y: 10 } }));
+    await waitFor(() => expect(box().value).toBe("/tmp/r/dropped.txt "));
+    expect(uploadPathMock).toHaveBeenCalledWith("u1", "/me/x.txt", 1024 * 1024);
+
+    uploadPathMock.mockClear();
+    rerender(<RemoteTerminalView tabId="t1" connId="u1" sas="1" isActive={false} onConnectClick={vi.fn()} />);
+    act(() => dropHandler?.({ paths: ["/me/x.txt"], position: { x: 150, y: 10 } }));
+    expect(uploadPathMock).not.toHaveBeenCalled();
   });
 });
