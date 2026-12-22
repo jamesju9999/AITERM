@@ -11,6 +11,8 @@ pub mod protocol;
 pub mod registry;
 pub mod server;
 pub mod tls;
+pub mod upload;
+pub mod upload_send;
 pub mod viewer;
 
 /// rustls 0.23 要求行程層級的預設加密供應者。裝一次就好；重複呼叫會回

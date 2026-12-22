@@ -4,6 +4,6 @@ pub mod tauri_events;
 pub mod viewer_manager;
 
 pub use aiterm_core::share::{
-    ensure_crypto_provider, events, mdns, protocol, registry, server, tls, viewer,
+    ensure_crypto_provider, events, mdns, protocol, registry, server, tls, upload, upload_send, viewer,
     ShareServerState,
 };
