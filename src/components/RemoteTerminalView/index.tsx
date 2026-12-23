@@ -27,6 +27,7 @@ import { QuotaBadge } from "../QuotaBadge";
 import { useProviderQuota } from "../../hooks/useProviderQuota";
 import { RemoteAiPanel, type RemoteAiPanelHandle } from "./RemoteAiPanel";
 import { uploadErrorText, useRemoteUpload } from "./useRemoteUpload";
+import { copyKeyHandled, useRemoteClipboard } from "./useRemoteClipboard";
 import "../TerminalView.css";
 import "./index.css";
 
@@ -329,6 +330,13 @@ export function RemoteTerminalView({ tabId, connId, sas, isActive, hostLabel = "
     insert: insertRemotePaths,
   });
 
+  useRemoteClipboard({
+    term: termState,
+    rootRef,
+    isActive,
+    canControl: phase.kind === "live" && phase.mode === "control",
+  });
+
   useEffect(() => {
     if (!connId) return;
     const unlisteners: Array<() => void> = [];
@@ -476,12 +484,17 @@ export function RemoteTerminalView({ tabId, connId, sas, isActive, hostLabel = "
       cursorBlink: true,
       theme: initTheme.xterm,
       convertEol: false,
+      // 遠端程式自己接管滑鼠時（Claude Code、vim），Mac 按住 Option 拖曳仍能
+      // 選取文字；Windows／Linux 是按住 Shift，xterm 預設就支援。
+      macOptionClickForcesSelection: true,
     });
     // 跟本機分頁（TerminalView.tsx）同一個理由：xterm 會把 Ctrl+V 當成控制
     // 字元 \x16 送出並擋掉瀏覽器的貼上，Windows／Linux 在全螢幕程式裡就貼
     // 不上。回傳 false 讓瀏覽器自己處理貼上；macOS 用 Cmd+V，不受影響。
     term.attachCustomKeyEventHandler(
-      (e) => !(e.type === "keydown" && e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && e.key === "v"),
+      (e) =>
+        !copyKeyHandled(term, e) &&
+        !(e.type === "keydown" && e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && e.key === "v"),
     );
     term.open(hostRef.current);
     termRef.current = term;

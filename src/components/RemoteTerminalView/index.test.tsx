@@ -133,6 +133,7 @@ let capturedBufferChangeHandler: (() => void) | null = null;
 // TypeError，讓這個檔案裡所有會掛載 RemoteTerminalView 的測試全部失敗。
 let capturedRawKbPushHandler: (() => boolean) | null = null;
 let capturedRawKbPopHandler: (() => boolean) | null = null;
+let selectedText = "";
 let capturedKeyHandler: ((e: KeyboardEvent) => boolean) | null = null;
 vi.mock("@xterm/xterm", () => ({
   Terminal: class {
@@ -144,6 +145,9 @@ vi.mock("@xterm/xterm", () => ({
     loadAddon = vi.fn();
     scrollToBottom = vi.fn();
     focus = focusMock;
+    hasSelection = () => selectedText !== "";
+    getSelection = () => selectedText;
+    clearSelection = () => { selectedText = ""; };
     resize = vi.fn();
     attachCustomKeyEventHandler = vi.fn((h: (e: KeyboardEvent) => boolean) => {
       capturedKeyHandler = h;
@@ -153,8 +157,8 @@ vi.mock("@xterm/xterm", () => ({
     modes = { bracketedPasteMode: true };
     options: Record<string, unknown> = {};
     parser = {
-      registerOscHandler: vi.fn((_code: number, handler: (data: string) => boolean) => {
-        capturedOscHandler = handler;
+      registerOscHandler: vi.fn((code: number, handler: (data: string) => boolean) => {
+        if (code === 133) capturedOscHandler = handler;
         return { dispose: vi.fn() };
       }),
       registerCsiHandler: vi.fn((id: { prefix?: string; final: string }, handler: () => boolean) => {
@@ -369,6 +373,16 @@ describe("RemoteTerminalView", () => {
     expect(key({ key: "c", ctrlKey: true })).toBe(true);
     expect(key({ key: "v" })).toBe(true);
     expect(key({ key: "v", ctrlKey: true, altKey: true })).toBe(true);
+  });
+
+  it("有選取文字時 Ctrl+C 不交給 xterm，清掉選取後的下一次才是中斷", async () => {
+    capturedKeyHandler = null;
+    render(<RemoteTerminalView tabId="t1" connId="c1" sas="4821" isActive onConnectClick={() => {}} />);
+    await waitFor(() => expect(capturedKeyHandler).not.toBeNull());
+    selectedText = "abc";
+    const press = () => capturedKeyHandler!(new KeyboardEvent("keydown", { key: "c", ctrlKey: true }));
+    expect(press()).toBe(false);
+    expect(press()).toBe(true);
   });
 
   it("does not send keystrokes while read-only", async () => {

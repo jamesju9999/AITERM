@@ -27,6 +27,7 @@ pub mod reports;
 pub mod secret;
 pub mod share;
 pub mod share_viewer;
+pub mod clipboard;
 pub mod shell;
 pub mod task_board_config;
 pub mod tasks;

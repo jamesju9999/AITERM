@@ -281,6 +281,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_notification::init())
         // 記住視窗大小/位置/是否最大化，下次啟動自動還原。存檔時機是
         // RunEvent::Exit（跟下面 mail::poller::stop_all 那個收尾用的是
@@ -879,6 +880,7 @@ pub fn run() {
             share_viewer_ready,
             share_viewer_upload_data,
             share_viewer_upload_path,
+            commands::clipboard::clipboard_write_text,
             remote_hosts_list,
             remote_hosts_add,
             remote_hosts_update,
