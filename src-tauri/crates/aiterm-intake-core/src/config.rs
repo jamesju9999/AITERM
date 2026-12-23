@@ -11,7 +11,7 @@ pub enum DispatchMode {
     Manual,
 }
 
-/// Teams 回覆有附件時怎麼寄（每專案）。
+/// Teams／LINE 回覆有附件時怎麼寄（每專案、兩個管道各自設定）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TeamsAttachMode {
@@ -292,6 +292,8 @@ pub struct Config {
     pub teams_bot: String,
     /// 回覆有附件時先確認還是自動寄出（每專案）。
     pub teams_attach_mode: TeamsAttachMode,
+    /// LINE 回覆有圖片時先確認還是自動寄出（每專案）。
+    pub line_attach_mode: TeamsAttachMode,
     /// 頻道題目帶哪些前文（每專案）。
     pub teams_thread: TeamsThread,
     /// 頻道回覆標註提問者（每專案）。
@@ -396,6 +398,7 @@ impl Default for Config {
             teams_enabled: false,
             teams_bot: String::new(),
             teams_attach_mode: TeamsAttachMode::Confirm,
+            line_attach_mode: TeamsAttachMode::Confirm,
             teams_thread: TeamsThread::Asked,
             teams_mention: true,
             teams_notice: true,

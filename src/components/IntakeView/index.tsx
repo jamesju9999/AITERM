@@ -2271,6 +2271,15 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
         {t.intake_set_line_notice}
       </label>
       {hint(t.intake_set_line_notice_hint)}
+      <label className="intake__field">
+        {t.intake_set_line_attach}
+        <select aria-label={t.intake_set_line_attach} value={cfg.line_attach_mode ?? "confirm"} onChange={(e) => set("line_attach_mode", e.target.value as "confirm" | "auto")}>
+          <option value="confirm">{t.intake_set_teams_attach_confirm}</option>
+          <option value="auto">{t.intake_set_teams_attach_auto}</option>
+        </select>
+      </label>
+      {hint(t.intake_set_line_attach_hint)}
+      {cfg.line_attach_mode === "auto" && <p className="intake__meta intake__warn">{t.intake_set_line_attach_warn}</p>}
       {group(t.intake_grp_connect, (
         <>
       <LineChannelsSection channels={lineChannels} onChanged={reloadLineStatus} onError={onError} />

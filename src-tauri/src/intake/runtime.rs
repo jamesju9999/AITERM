@@ -273,7 +273,7 @@ async fn route_and_settle<R: Runtime>(app: &AppHandle<R>, pool: &sqlx::SqlitePoo
                 let cfg = config::load(pool, &item.project_id).await;
                 let auto = if item.sender_level == "internal" { cfg.reply_internal_auto } else { cfg.reply_external_auto };
                 if auto && success {
-                    if let Some(why) = reply_attach::auto_send_block_for(pool, &item.id, cfg.teams_attach_mode).await {
+                    if let Some(why) = reply_attach::auto_send_block_for(pool, &item.id, &cfg).await {
                         store::set_error(pool, &item.id, why).await.ok();
                     } else if let Err(e) = send_reply(app, &item.id).await {
                         store::set_error(pool, &item.id, &format!("自動寄出失敗：{e}")).await.ok();
@@ -469,7 +469,7 @@ async fn finish_item<R: Runtime>(app: &AppHandle<R>, tab: &str, item_id: &str, a
             store::set_error(&db.pool, item_id, "驗證未通過，已保留為草稿，請確認後再寄出").await.ok();
         }
     } else if auto {
-        if let Some(why) = reply_attach::auto_send_block_for(&db.pool, item_id, cfg.teams_attach_mode).await {
+        if let Some(why) = reply_attach::auto_send_block_for(&db.pool, item_id, &cfg).await {
             store::set_error(&db.pool, item_id, why).await.ok();
         } else if let Err(e) = send_reply(app, item_id).await {
             store::set_error(&db.pool, item_id, &format!("自動寄出失敗：{e}")).await.ok();

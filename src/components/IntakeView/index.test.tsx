@@ -1571,6 +1571,19 @@ describe("IntakeView", () => {
       await waitFor(() => expect(ipc.intakeSetConfig).toHaveBeenCalledWith("p1", expect.objectContaining({ teams_attach_mode: "auto" }), expect.anything()));
     });
 
+    it("lets the project send LINE images automatically, separately from Teams, with a warning", async () => {
+      await openTeamsTab();
+      fireEvent.click(screen.getByRole("tab", { name: new RegExp(`^${t.intake_sec_line}`) }));
+      const sel = screen.getByLabelText(t.intake_set_line_attach) as HTMLSelectElement;
+      expect(sel.value).toBe("confirm");
+      expect(screen.queryByText(t.intake_set_line_attach_warn)).toBeNull();
+      fireEvent.change(sel, { target: { value: "auto" } });
+      expect(screen.getByText(t.intake_set_line_attach_warn)).toBeInTheDocument();
+      fireEvent.click(screen.getByText(t.intake_set_save));
+      await waitFor(() => expect(ipc.intakeSetConfig).toHaveBeenCalledWith("p1", expect.objectContaining({ line_attach_mode: "auto" }), expect.anything()));
+      expect(vi.mocked(ipc.intakeSetConfig).mock.lastCall?.[1].teams_attach_mode ?? "confirm").toBe("confirm");
+    });
+
     it("shows reply attachments on a Teams draft and blocks a second send while one is running", async () => {
       vi.mocked(ipc.intakeList).mockResolvedValue([item({ source: "teams", status: "draft", reply_draft: "好" })]);
       vi.mocked(ipc.intakeReplyFiles).mockResolvedValueOnce({ supported: true, personal: false, files: [] });

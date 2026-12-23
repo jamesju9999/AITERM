@@ -3,7 +3,7 @@
 //! 來信內容不可信，AI 可能被誘導附上機密檔案，所以每個檔案都要過 [`gather`] 的檢查；
 //! 這些檢查降低風險，但不是完整防護（例如二進位檔裡的機密掃不到）。
 use crate::attach;
-use crate::config::TeamsAttachMode;
+use crate::config::{Config, TeamsAttachMode};
 use crate::reply_files::{self, ReplyFile};
 use sqlx::SqlitePool;
 use std::path::{Path, PathBuf};
@@ -97,16 +97,14 @@ pub fn outbox_rule(dir: &Path) -> Option<String> {
 pub struct Caps {
     pub images_only: bool,
     pub max_files: usize,
-    /// 能不能跟著自動寄出（還要看專案設定）；false＝一律由人員確認。
-    pub auto: bool,
 }
 
 /// 這個管道的附件能力；不支援回 `None`。
 pub fn caps(source: &str) -> Option<Caps> {
     match source {
-        "teams" => Some(Caps { images_only: false, max_files: attach::MAX_FILES, auto: true }),
-        // LINE 機器人不能傳檔案；一次最多 5 個訊息物件，至少留一個給文字。圖片要放在公開網址，所以一律人員確認。
-        "line" => Some(Caps { images_only: true, max_files: 4, auto: false }),
+        "teams" => Some(Caps { images_only: false, max_files: attach::MAX_FILES }),
+        // LINE 機器人不能傳檔案；一次最多 5 個訊息物件，至少留一個給文字。圖片要放在公開網址。
+        "line" => Some(Caps { images_only: true, max_files: 4 }),
         _ => None,
     }
 }
@@ -318,14 +316,14 @@ pub fn auto_send_block(mode: TeamsAttachMode, files: &[ReplyFile]) -> Option<&'s
 }
 
 /// [`auto_send_block`] 的資料庫版：桌面與 server 的自動寄出共用。
-pub async fn auto_send_block_for(pool: &SqlitePool, item_id: &str, mode: TeamsAttachMode) -> Option<&'static str> {
-    // 讀不到題目就不知道是哪個管道：保守當成不能自動寄。
-    let auto = match crate::store::get_item(pool, item_id).await {
-        Ok(Some(i)) => caps(&i.source).is_none_or(|c| c.auto),
-        _ => false,
+pub async fn auto_send_block_for(pool: &SqlitePool, item_id: &str, cfg: &Config) -> Option<&'static str> {
+    // 每個管道看自己的設定；讀不到題目就不知道是哪個管道，保守當成要確認。
+    let mode = match crate::store::get_item(pool, item_id).await {
+        Ok(Some(i)) if i.source == "line" => cfg.line_attach_mode,
+        Ok(Some(_)) => cfg.teams_attach_mode,
+        _ => TeamsAttachMode::Confirm,
     };
     match reply_files::list(pool, item_id).await {
-        Ok(f) if !auto && !f.is_empty() => Some("回覆有圖片，已保留為草稿，請確認後再寄出"),
         Ok(f) => auto_send_block(mode, &f),
         Err(_) => Some("讀不到附件清單，已保留為草稿，請確認後再寄出"),
     }
@@ -465,20 +463,27 @@ mod tests {
         assert_eq!(plain(Path::new(r"\\?\C:\p")), r"C:\p");
     }
 
-    /// LINE 的圖片不管專案怎麼設定、來源多可信，都不能自動寄出。
+    /// Teams 開了自動寄出不能連帶讓 LINE 的圖片也自動寄，反過來也一樣。
     #[tokio::test]
-    async fn line_pictures_always_wait_for_a_person_even_in_auto_mode() {
+    async fn each_channel_follows_its_own_automatic_sending_setting() {
         use crate::store::{insert_item, NewItem, DRAFT};
         let p = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
         crate::store::init_schema(&p).await.unwrap();
         let d = tempfile::tempdir().unwrap();
         for s in ["line", "teams"] {
             insert_item(&p, NewItem { project_id: "", id: Some(s), source: s, sender: "x", level: crate::rules::Level::Internal, subject: "s", body: "b", message_id: s, status: DRAFT }).await.unwrap();
-            assert_eq!(auto_send_block_for(&p, s, TeamsAttachMode::Auto).await, None, "沒有附件照舊");
+            assert_eq!(auto_send_block_for(&p, s, &Config::default()).await, None, "沒有附件照舊");
             reply_files::add(&p, d.path(), s, reply_files::AI, true, "a.png", b"x").await.unwrap();
         }
-        assert!(auto_send_block_for(&p, "line", TeamsAttachMode::Auto).await.is_some());
-        assert_eq!(auto_send_block_for(&p, "teams", TeamsAttachMode::Auto).await, None);
+        let teams = Config { teams_attach_mode: TeamsAttachMode::Auto, ..Config::default() };
+        let line = Config { line_attach_mode: TeamsAttachMode::Auto, ..Config::default() };
+        for (cfg, open, closed) in [(teams, "teams", "line"), (line, "line", "teams")] {
+            assert_eq!(auto_send_block_for(&p, open, &cfg).await, None);
+            assert!(auto_send_block_for(&p, closed, &cfg).await.is_some());
+            assert!(auto_send_block_for(&p, "gone", &cfg).await.is_none(), "不存在的題目沒有附件");
+        }
+        reply_files::add(&p, d.path(), "line", reply_files::AI, false, "b.png", b"x").await.unwrap();
+        assert!(auto_send_block_for(&p, "line", &Config { line_attach_mode: TeamsAttachMode::Auto, ..Config::default() }).await.is_some(), "不可信來源仍要確認");
     }
 
     fn file(trusted: bool, rejected: bool) -> ReplyFile {

@@ -731,6 +731,39 @@ async fn automatic_sending_stops_for_attachments_unless_the_project_allows_it_an
     }
 }
 
+/// LINE 外部客戶：server 唯讀處理時，參考資料夾的圖片可以跟著自動寄出；預設仍要確認，Teams 的設定不影響 LINE。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn line_pictures_from_reference_folders_go_out_automatically_only_when_line_allows_it() {
+    use aiterm_intake_core::config::TeamsAttachMode::{Auto, Confirm};
+    let refs = tempfile::tempdir().unwrap();
+    std::fs::write(refs.path().join("step.png"), b"\x89PNG\r\n\x1a\n0000").unwrap();
+    // 通過附件這關才會真的去寄；這裡沒有設定 LINE，所以寄送本身會失敗，草稿要留著。
+    for (line, teams, needle) in [(Auto, Confirm, "自動寄出失敗"), (Confirm, Auto, "回覆有附件")] {
+        let fake = teams_fake(&format!("請看圖\n[[attach:{}/step.png]]", refs.path().display()));
+        let r = rig_with(&fake, true, "", |c| {
+            (c.line_attach_mode, c.teams_attach_mode, c.reply_external_auto) = (line, teams, true);
+            c.reference_folders.shared = vec![refs.path().to_string_lossy().into()];
+        })
+        .await;
+        let p = &r.srv.state().pools.intake;
+        store::insert_item(p, NewItem { project_id: &r.pid, id: Some(TID), source: "line", sender: "line:U1", level: Level::External, subject: "VPN", body: "怎麼設定", message_id: TID, status: store::QUEUED }).await.unwrap().unwrap();
+        store::set_kind(p, TID, "question", None).await.unwrap();
+        runner::tick_once(r.srv.state()).await;
+        r.settle(TID).await;
+        let mut it = r.get(TID).await;
+        for _ in 0..100 {
+            if it.error.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            it = r.get(TID).await;
+        }
+        assert!(it.error.as_deref().is_some_and(|e| e.contains(needle)), "{line:?}: {:?}", it.error);
+        assert_eq!((it.status.as_str(), it.reply_draft.as_deref()), (store::DRAFT, Some("請看圖")), "寄不出去時草稿還在");
+        assert_eq!(files(&r).await.iter().map(|f| (f.display_name.clone(), f.trusted)).collect::<Vec<_>>(), [("step.png".to_string(), true)]);
+    }
+}
+
 /// server 還在處理時被管理員放回、成員領走並完成：server 遲到的結果不採用，也不能動到成員那一輪的附件。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_late_result_never_touches_the_files_of_whoever_took_over() {
