@@ -354,6 +354,18 @@ fn effective_cwd_with_pending(cwd: &PathBuf, pending: &VecDeque<ParsedCd>) -> Pa
     current
 }
 
+/// CWD from the last PowerShell prompt in raw PTY output.
+///
+/// ConPTY may move to the new prompt's row with a cursor-position sequence
+/// instead of a newline. Stripping that glues the prompt onto the end of the
+/// previous line, where it is not recognised — and the *previous* prompt then
+/// wins, pinning the cwd to the directory the user just left. Our integration
+/// script puts OSC 133 P directly in front of every prompt, so break there.
+fn ps_cwd_from_raw(raw: &str) -> Option<PathBuf> {
+    let split = raw.replace("\x1b]133;P", "\n\x1b]133;P");
+    ps_cwd_from_output(&crate::pty::ansi::strip_ansi(&split))
+}
+
 /// CWD from the last PowerShell prompt (`PS <path>> `) in ANSI-stripped output.
 ///
 /// Split out of `scan_output_for_ps_cwd` so it can be tested against a string
@@ -790,8 +802,7 @@ impl PtySession {
         drop(ring); // release lock before potentially slow ANSI strip
 
         let raw = String::from_utf8_lossy(&bytes);
-        let stripped = crate::pty::ansi::strip_ansi(&raw);
-        ps_cwd_from_output(&stripped)
+        ps_cwd_from_raw(&raw)
     }
 
     /// Read the shell variant detected at spawn time.
@@ -1627,6 +1638,24 @@ mod tests {
     // Suppress unused import warning - Arc is used in some test setups
     #[allow(dead_code)]
     fn _use_arc<T>(_: Arc<T>) {}
+
+    #[test]
+    fn a_prompt_reached_by_a_cursor_move_instead_of_a_newline_still_wins() {
+        // Captured from a loaded Windows CI runner: `\x1b[4;1H` is all that
+        // separates the new prompt from the line before it.
+        let raw = concat!(
+            "\x1b]133;D;0\x07\x1b]133;A\x07",
+            "\x1b]7000;shell=PowerShell;edition=Core;version=7.6.11\x07",
+            "\x1b]133;P\x07PS C:\\Users> \x1b]133;B\x07",
+            "\x1b[?25l\x1b[37m\r\n>> \x1b[2;14H\x1b[?25h",
+            "\x1b[?25l\x1b[m\x1b[93mcd \x1b[37mrunneradmin\r\n>> \x1b[2;28H\x1b[?25h",
+            "\x1b[?25l\x1b[m\x1b[4;1H\x1b[?25h\x1b]133;C\x07\x1b]133;D;0\x07\x1b]133;A\x07",
+            "\x1b]7000;shell=PowerShell;edition=Core;version=7.6.11\x07",
+            "\x1b]133;P\x07PS C:\\Users\\runneradmin> \x1b]133;B\x07",
+            "\x1b[?25l\x1b[37m\r\n>> \x1b[4;26H\x1b[?25h",
+        );
+        assert_eq!(ps_cwd_from_raw(raw), Some(PathBuf::from("C:\\Users\\runneradmin")));
+    }
 
     #[test]
     fn reads_the_cwd_out_of_a_powershell_prompt() {

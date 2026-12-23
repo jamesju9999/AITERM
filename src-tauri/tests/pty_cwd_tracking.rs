@@ -102,6 +102,12 @@ fn wait_for_shell_ready(rx: &mpsc::Receiver<Vec<u8>>) -> bool {
     false
 }
 
+/// What the shell has printed since the last look, one chunk per line — a
+/// failure that only happens on a CI runner is otherwise undiagnosable.
+fn since(rx: &mpsc::Receiver<Vec<u8>>) -> String {
+    rx.try_iter().map(|c| format!("\n  {}", c.escape_ascii())).collect()
+}
+
 #[test]
 fn tracks_cd_through_real_shell() {
     let manager = PtyManager::new();
@@ -161,7 +167,7 @@ fn tracks_cd_through_real_shell() {
         .unwrap();
 
     wait_until(|| manager.get_cwd(&id).as_deref() == Some(initial.as_path()));
-    assert_eq!(manager.get_cwd(&id).unwrap(), initial);
+    assert_eq!(manager.get_cwd(&id).unwrap(), initial, "{}", since(&rx));
 
     manager.close(&id).ok();
 }
