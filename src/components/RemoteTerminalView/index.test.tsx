@@ -3,6 +3,7 @@ import { act } from "react";
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, waitFor, fireEvent } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { invoke } from "@tauri-apps/api/core";
 
 // 事件訂閱的假實作：測試自己保留 callback，之後手動觸發。
 const handlers: Record<string, (v: never) => void> = {};
@@ -1318,5 +1319,75 @@ describe("RemoteTerminalView — 傳檔案", () => {
     rerender(<RemoteTerminalView tabId="t1" connId="u1" sas="1" isActive={false} onConnectClick={vi.fn()} />);
     act(() => dropHandler?.({ paths: ["/me/x.txt"], position: { x: 150, y: 10 } }));
     expect(uploadPathMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("RemoteTerminalView — 提問紀錄", () => {
+  async function open(over: Record<string, unknown>) {
+    vi.mocked(invoke).mockClear();
+    render(<RemoteTerminalView tabId="t1" connId="h1" sas="1" isActive onConnectClick={vi.fn()} />);
+    await waitFor(() => expect(handlers["granted:h1"]).toBeDefined());
+    act(() => {
+      handlers["granted:h1"]({ mode: "control", cols: 80, rows: 24, hostOs: "linux", claudeHistory: true, ...over } as never);
+    });
+    fireEvent.click(screen.getByRole("button", { name: t.prompt_history_btn_label }));
+  }
+  const asked = () => vi.mocked(invoke).mock.calls.filter(([c]) => String(c).startsWith("share_viewer_history"));
+
+  it.each([
+    ["唯讀", { mode: "read_only" }, () => t.prompt_history_need_control],
+    ["對方是舊版", { claudeHistory: undefined }, () => t.prompt_history_unsupported],
+  ])("%s 時說明原因，而且不發請求", async (_n, over, message) => {
+    await open(over);
+    expect(screen.getByText(message())).toBeInTheDocument();
+    expect(asked()).toHaveLength(0);
+  });
+
+  it("列出對方的問題，填回時只放進輸入框、不送出", async () => {
+    vi.mocked(invoke).mockImplementation(((cmd: string) => {
+      if (cmd === "share_viewer_history_list") {
+        return Promise.resolve({ log: "a", revision: "1", unchanged: false, truncated: false, questions: [{ id: "q", text: "遠端的問題", time: null }] });
+      }
+      if (cmd === "share_viewer_history_turn") {
+        return Promise.resolve({ id: "q", question: "遠端的問題", time: null, blocks: [], truncated: false });
+      }
+      return new Promise(() => {});
+    }) as never);
+    try {
+      await open({});
+      fireEvent.click(await screen.findByText("遠端的問題"));
+      sendMock.mockClear();
+      fireEvent.click(await screen.findByRole("button", { name: t.prompt_history_fill }));
+      expect(screen.getByDisplayValue("遠端的問題")).toBeInTheDocument();
+      expect(sendMock).not.toHaveBeenCalled();
+      expect(asked()[1]).toEqual(["share_viewer_history_turn", { connId: "h1", log: "a", question: "q" }]);
+    } finally {
+      vi.mocked(invoke).mockImplementation(() => new Promise(() => {}));
+    }
+  });
+
+  it("Claude Code 執行中時用貼上的方式送進去，不含 Enter", async () => {
+    vi.mocked(invoke).mockImplementation(((cmd: string) => {
+      if (cmd === "share_viewer_history_list") {
+        return Promise.resolve({ log: "a", revision: "1", unchanged: false, truncated: false, questions: [{ id: "q", text: "遠端的問題", time: null }] });
+      }
+      if (cmd === "share_viewer_history_turn") {
+        return Promise.resolve({ id: "q", question: "遠端的問題", time: null, blocks: [], truncated: false });
+      }
+      return new Promise(() => {});
+    }) as never);
+    try {
+      await open({});
+      act(() => { capturedRawKbPushHandler!(); });
+      fireEvent.click(await screen.findByText("遠端的問題"));
+      sendMock.mockClear();
+      fireEvent.click(await screen.findByRole("button", { name: t.prompt_history_fill }));
+      expect(sendMock).toHaveBeenCalledTimes(1);
+      const sent = sendMock.mock.calls[0][1];
+      const text = typeof sent === "string" ? sent : new TextDecoder().decode(sent);
+      expect(text).toBe("\x1b[200~遠端的問題\x1b[201~");
+    } finally {
+      vi.mocked(invoke).mockImplementation(() => new Promise(() => {}));
+    }
   });
 });

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useLocale } from "../contexts/LocaleContext";
 import { findAppCaret } from "../lib/terminalCaret";
@@ -59,13 +59,16 @@ import { CommandBookmarksPicker, bookmarkCommand } from "./CommandBookmarks";
 import { getActiveTheme, type AppTheme } from "../lib/themes";
 import { readLineExcludingInlinePrediction } from "../lib/terminalLinePrediction";
 import { attentionForExitCode, type AttentionKind } from "../lib/terminalAttention";
-import { RobotIcon, SparklesIcon, SmartphoneIcon, WorkflowIcon, ZapIcon } from "./Icons";
+import { HistoryIcon, RobotIcon, SparklesIcon, SmartphoneIcon, WorkflowIcon, ZapIcon } from "./Icons";
 import { SuggestionSplit } from "./SuggestionSidebar/SuggestionSplit";
 import { SuggestionSidebar } from "./SuggestionSidebar/SuggestionSidebar";
 import { ClaudeActivityPanel } from "./ClaudeActivity/ClaudeActivityPanel";
 import { useClaudeActivity } from "./ClaudeActivity/useClaudeActivity";
 import { setClaudeActivityEnabled, useClaudeActivityEnabled } from "./ClaudeActivity/settings";
 import { useClaudeActivityAlerts } from "./ClaudeActivity/useClaudeActivityAlerts";
+import { PromptHistoryPanel } from "./PromptHistory/PromptHistoryPanel";
+import { localHistorySource } from "../ipc/claudeHistory";
+import { fillTerminalInput } from "../lib/terminalInstanceRegistry";
 import { useSuggestionSidebar } from "./SuggestionSidebar/useSuggestionSidebar";
 import { useScreenHistory } from "./SuggestionSidebar/useScreenHistory";
 import { SCROLL_ECHO_MS } from "./SuggestionSidebar/terminalIdle";
@@ -514,6 +517,12 @@ export function TerminalView({ isActive = true, onToggleSidebar, isSidebarOpen =
   // 偵測只點亮開關按鈕，不會自動開啟——側欄一開終端機就變窄、觸發 PTY resize。
   const [customAiCliNames, setCustomAiCliNames] = useState<string[]>(loadCustomNames);
   const suggestionSidebar = useSuggestionSidebar(blocks, customAiCliNames);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const historySource = useMemo(
+    // eslint-disable-next-line react-hooks/refs -- 查詢時才讀，不在 render 期間
+    () => localHistorySource(sessionId, () => lastCwdRef.current || null),
+    [sessionId],
+  );
   const claudeActivity = useClaudeActivity(sessionId);
   const claudeActivityEnabled = useClaudeActivityEnabled();
   // 有 subagent，或主 Claude 本輪已經用過工具，就顯示（後者讓沒開 subagent 時也看得到主 Claude 在做什麼）。
@@ -2068,11 +2077,12 @@ export function TerminalView({ isActive = true, onToggleSidebar, isSidebarOpen =
   const handleCancel = () => setPreview(INITIAL_PREVIEW);
 
   const suggestionsShown = suggestionSidebar.open && !!sessionId;
+  const historyShown = historyOpen && !!sessionId;
   const sidebarContent =
-    claudeActivityVisible || suggestionsShown ? (
+    claudeActivityVisible || suggestionsShown || historyShown ? (
       <>
         {claudeActivityVisible && (
-          <ClaudeActivityPanel snapshot={claudeActivity} fill={!suggestionsShown} sessionId={sessionId} />
+          <ClaudeActivityPanel snapshot={claudeActivity} fill={!suggestionsShown && !historyShown} sessionId={sessionId} />
         )}
         {suggestionsShown && (
           <div style={{ flex: "1 1 0%", minHeight: 0, display: "flex", flexDirection: "column" }}>
@@ -2092,6 +2102,22 @@ export function TerminalView({ isActive = true, onToggleSidebar, isSidebarOpen =
               onMilestonesChange={(next) => { setSuggestionMilestones(next); onSuggestionMilestonesChange?.(next); }}
             />
           </div>
+        )}
+        {historyShown && (
+          <PromptHistoryPanel
+            key={sessionId}
+            source={historySource}
+            active={isActive ?? true}
+            onFill={(text) => {
+              if (isAlternateBuffer || isRawKeyboardModeActive) {
+                void fillTerminalInput(sessionId, text);
+                termRef.current?.focus();
+              } else {
+                warpInputRef.current?.insertText(text);
+              }
+            }}
+            onClose={() => setHistoryOpen(false)}
+          />
         )}
       </>
     ) : null;
@@ -2212,6 +2238,21 @@ export function TerminalView({ isActive = true, onToggleSidebar, isSidebarOpen =
             </button>
           )}
           <button
+            className={`aiterm-btn aiterm-btn--secondary aiterm-btn--sm aiterm-history-toggle${historyOpen ? " aiterm-sugg-toggle--open" : ""}`}
+            title={historyOpen ? t.prompt_history_close : t.prompt_history_btn_open}
+            aria-pressed={historyOpen}
+            onClick={(e) => {
+              e.stopPropagation();
+              // 兩個側欄共用同一個位置，一次開一個。
+              if (!historyOpen) suggestionSidebar.close();
+              setHistoryOpen(!historyOpen);
+            }}
+            style={{ display: "flex", alignItems: "center", gap: "6px" }}
+          >
+            <HistoryIcon size={14} />
+            <span>{t.prompt_history_btn_label}</span>
+          </button>
+          <button
             className={`aiterm-btn aiterm-btn--secondary aiterm-btn--sm aiterm-sugg-toggle${suggestionSidebar.open ? " aiterm-sugg-toggle--open" : suggestionSidebar.aiCliRunning ? " aiterm-sugg-toggle--ready" : ""}`}
             title={suggestionSidebar.open
               ? t.sugg_btn_title_close
@@ -2219,6 +2260,7 @@ export function TerminalView({ isActive = true, onToggleSidebar, isSidebarOpen =
             aria-pressed={suggestionSidebar.open}
             onClick={(e) => {
               e.stopPropagation();
+              setHistoryOpen(false);
               suggestionSidebar.toggle();
             }}
             style={{ display: "flex", alignItems: "center", gap: "6px" }}

@@ -61,6 +61,15 @@ export function serializeTerminalForAi(id: string): string | null {
   return entry.serializeAddon.serialize({ scrollback: SUGGEST_SCROLLBACK_ROWS });
 }
 
+/** 把文字變成「貼上」要送的位元組，見 fillTerminalInput。 */
+export function pastePayload(text: string, bracketedPaste: boolean): string {
+  // eslint-disable-next-line no-control-regex -- stripping real ESC/control bytes is the point
+  const clean = text.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
+  return bracketedPaste
+    ? `\x1b[200~${clean.replace(/\r\n?/g, "\n")}\x1b[201~`
+    : clean.replace(/\s*[\r\n]+\s*/g, " ");
+}
+
 /** 把文字填進該終端機目前的輸入位置，**不送 Enter**。
  *
  * 程式有開 bracketed paste（Claude Code 會開）就包成貼上序列，讓它當成一整塊
@@ -72,12 +81,7 @@ export function serializeTerminalForAi(id: string): string | null {
 export async function fillTerminalInput(id: string, text: string): Promise<boolean> {
   const entry = registry.get(id);
   if (!entry) return false;
-  // eslint-disable-next-line no-control-regex -- stripping real ESC/control bytes is the point
-  const clean = text.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
-  const payload = entry.term.modes?.bracketedPasteMode
-    ? `\x1b[200~${clean.replace(/\r\n?/g, "\n")}\x1b[201~`
-    : clean.replace(/\s*[\r\n]+\s*/g, " ");
-  await writePty(id, payload);
+  await writePty(id, pastePayload(text, !!entry.term.modes?.bracketedPasteMode));
   return true;
 }
 

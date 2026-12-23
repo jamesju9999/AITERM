@@ -172,4 +172,18 @@ describe("建議側欄與終端機並排", () => {
     expect(onMs.mock.calls[0][0].items[0].done).toBe(true);
     expect(onMs.mock.calls[0][0].forGoal).toBe("把舊系統轉成網頁版");
   });
+
+  it("提問紀錄與建議側欄共用位置：開一個就關另一個", async () => {
+    const { container } = mount();
+    const btn = (c: string) => container.querySelector(c) as HTMLButtonElement;
+    await waitFor(() => expect(btn(".aiterm-history-toggle")).not.toBeNull());
+    await act(async () => { btn(".aiterm-sugg-toggle").click(); });
+    await waitFor(() => expect(btn(".aiterm-sugg-toggle").getAttribute("aria-pressed")).toBe("true"));
+    await act(async () => { btn(".aiterm-history-toggle").click(); });
+    await waitFor(() => expect(container.querySelector(".aiterm-sugg-split__side .aiterm-ph")).not.toBeNull());
+    expect(btn(".aiterm-sugg-toggle").getAttribute("aria-pressed")).toBe("false");
+    await act(async () => { btn(".aiterm-sugg-toggle").click(); });
+    expect(container.querySelector(".aiterm-ph")).toBeNull();
+    expect(btn(".aiterm-sugg-toggle").getAttribute("aria-pressed")).toBe("true");
+  });
 });

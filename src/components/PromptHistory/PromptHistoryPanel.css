@@ -1,0 +1,96 @@
+.aiterm-ph { overflow: hidden; }
+.aiterm-ph__subtitle {
+  color: var(--text-muted, #9aa0b4);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.aiterm-ph__body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  padding: 8px 10px;
+}
+.aiterm-ph__note { margin: 10px 4px; color: var(--text-muted, #9aa0b4); line-height: 1.6; }
+.aiterm-ph__back {
+  border: 0;
+  padding: 4px;
+  background: transparent;
+  color: var(--accent, #c084fc);
+  font-size: 12px;
+  cursor: pointer;
+}
+.aiterm-ph__search {
+  width: 100%;
+  box-sizing: border-box;
+  margin: 4px 0;
+  padding: 6px 8px;
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.12));
+  border-radius: 6px;
+  background: var(--bg-input, rgba(0, 0, 0, 0.25));
+  color: inherit;
+  font-size: 12px;
+}
+.aiterm-ph__list { list-style: none; margin: 4px 0; padding: 0; }
+.aiterm-ph__list button {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: 7px 8px;
+  border: 0;
+  border-bottom: 1px solid var(--border-color, rgba(255, 255, 255, 0.06));
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.aiterm-ph__list button:hover { background: var(--accent-bg, rgba(192, 132, 252, 0.12)); }
+.aiterm-ph__list span {
+  display: -webkit-box;
+  overflow: hidden;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.aiterm-ph time { color: var(--text-muted, #9aa0b4); font-size: 11px; }
+.aiterm-ph__turn { font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; user-select: text; }
+.aiterm-ph__question {
+  margin: 6px 0;
+  padding: 8px 10px;
+  border-left: 3px solid var(--accent, #c084fc);
+  border-radius: 4px;
+  background: var(--accent-bg, rgba(192, 132, 252, 0.1));
+}
+.aiterm-ph__question > div { max-height: 240px; overflow-y: auto; white-space: pre-wrap; }
+.aiterm-ph__actions { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.aiterm-ph__tool {
+  margin: 4px 0;
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.08));
+  border-radius: 6px;
+  font-size: 12px;
+}
+.aiterm-ph__tool summary {
+  padding: 4px 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.aiterm-ph__tool summary span { color: var(--text-muted, #9aa0b4); }
+.aiterm-ph__tool--failed summary strong { color: var(--error, #f87171); }
+.aiterm-ph__tool pre {
+  max-height: 260px;
+  margin: 0;
+  padding: 6px 8px;
+  overflow: auto;
+  background: rgba(0, 0, 0, 0.25);
+  font-size: 11px;
+  white-space: pre-wrap;
+}
+.aiterm-ph__label { padding: 4px 8px 2px; color: var(--text-muted, #9aa0b4); font-size: 11px; }
+.aiterm-ph .md-pre { overflow-x: auto; }

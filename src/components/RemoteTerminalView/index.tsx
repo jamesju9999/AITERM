@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import {
   onShareViewerControlChanged,
@@ -18,7 +18,11 @@ import { WarpInput, type WarpInputHandle } from "../WarpInput";
 import { TerminalBlockCard } from "../TerminalBlockCard";
 import { CommandBookmarksPicker, bookmarkCommand } from "../CommandBookmarks";
 import { parseAiPrefix, parseAgentPrefix } from "../parseAiPrefix";
-import { LinkIcon, SparklesIcon } from "../Icons";
+import { HistoryIcon, LinkIcon, SparklesIcon } from "../Icons";
+import { PromptHistoryPanel } from "../PromptHistory/PromptHistoryPanel";
+import { SuggestionSplit } from "../SuggestionSidebar/SuggestionSplit";
+import { remoteHistorySource } from "../../ipc/claudeHistory";
+import { pastePayload } from "../../lib/terminalInstanceRegistry";
 import type { Translations } from "../../lib/i18n";
 import type { RemoteCtx } from "../../ipc/ai";
 import { getConfig, type SuggestionAcceptKey } from "../../ipc/config";
@@ -112,6 +116,9 @@ export function RemoteTerminalView({ tabId, connId, sas, isActive, hostLabel = "
   const [hostRows, setHostRows] = useState(24);
   const rootRef = useRef<HTMLDivElement>(null);
   const [uploadMaxBytes, setUploadMaxBytes] = useState<number | null>(null);
+  const [historySupported, setHistorySupported] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const historySource = useMemo(() => remoteHistorySource(connId), [connId]);
 
   const { blocks, isAlternateBuffer, isRawKeyboardModeActive, submitCommand, appendOutput, clearAllBlocks, getRemoteSession } = useTerminalBlocks(
     connId,
@@ -362,12 +369,13 @@ export function RemoteTerminalView({ tabId, connId, sas, isActive, hostLabel = "
     const decoder = new TextDecoder("utf-8");
 
     track(
-      onShareViewerGranted(connId, ({ mode, cols, rows, hostOs, uploadMaxBytes: max }) => {
+      onShareViewerGranted(connId, ({ mode, cols, rows, hostOs, uploadMaxBytes: max, claudeHistory }) => {
         // 尺寸由主控端說了算——照它給的建立，不用自己的視窗大小。
         // `mode` 為空字串代表這是後續的 resize 通知，不是初次核准。
         if (mode) {
           setPhase({ kind: "live", mode });
           setUploadMaxBytes(max ?? null);
+          setHistorySupported(!!claudeHistory);
         }
         if (hostOs) setHostPlatform(hostOs === "windows" ? "windows" : "other");
         const term = termRef.current;
@@ -586,7 +594,31 @@ export function RemoteTerminalView({ tabId, connId, sas, isActive, hostLabel = "
     };
   }, [connId]);
 
+  const historyUnavailable =
+    phase.kind === "ended" ? t.prompt_history_disconnected
+    : phase.kind === "waiting" ? t.prompt_history_waiting
+    : !historySupported ? t.prompt_history_unsupported
+    : phase.mode !== "control" ? t.prompt_history_need_control
+    : null;
+  const historyPanel = historyOpen ? (
+    <PromptHistoryPanel
+      source={historySource}
+      active={isActive}
+      unavailable={historyUnavailable}
+      onFill={(text) => {
+        if (isAlternateBuffer || isRawKeyboardModeActive) {
+          write(pastePayload(text, !!termRef.current?.modes?.bracketedPasteMode));
+          termRef.current?.focus();
+        } else {
+          warpInputRef.current?.insertText(text);
+        }
+      }}
+      onClose={() => setHistoryOpen(false)}
+    />
+  ) : null;
+
   return (
+    <SuggestionSplit sidebar={historyPanel}>
     <div className="aiterm-remote-terminal" ref={rootRef} data-tab-id={tabId} data-active={isActive}>
       <div className="aiterm-status" data-tauri-drag-region>
         {/* whiteSpace: "normal" 只是把「這裡本來就允許換行、不要有人以後
@@ -633,6 +665,19 @@ export function RemoteTerminalView({ tabId, connId, sas, isActive, hostLabel = "
             style={{ display: "flex", alignItems: "center", gap: "6px" }}
           >
             <span>{t.bookmarks_title}</span>
+          </button>
+          <button
+            className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm aiterm-history-toggle"
+            title={historyOpen ? t.prompt_history_close : t.prompt_history_btn_open}
+            aria-pressed={historyOpen}
+            onClick={(e) => {
+              e.stopPropagation();
+              setHistoryOpen(!historyOpen);
+            }}
+            style={{ display: "flex", alignItems: "center", gap: "6px" }}
+          >
+            <HistoryIcon size={14} />
+            <span>{t.prompt_history_btn_label}</span>
           </button>
           <button
             className="aiterm-btn aiterm-btn--primary aiterm-btn--sm"
@@ -882,6 +927,7 @@ export function RemoteTerminalView({ tabId, connId, sas, isActive, hostLabel = "
         )}
       </div>
     </div>
+    </SuggestionSplit>
   );
 }
 

@@ -80,6 +80,8 @@ export interface ViewerGranted {
   /** 對方接受的單檔上限；沒有值代表對方是不支援傳檔的舊版。
    *  後續 resize 通知（`mode` 為空字串）沒有這個資訊，不可拿來更新。 */
   uploadMaxBytes?: number | null;
+  /** 對方能提供 Claude Code 提問紀錄。後續 resize 通知一樣不可拿來更新。 */
+  claudeHistory?: boolean;
 }
 
 export function onShareViewerGranted(
