@@ -13,6 +13,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
 import { SerializeAddon } from "@xterm/addon-serialize";
 import "@xterm/xterm/css/xterm.css";
+import { attachImeCaret } from "../lib/imeCaret";
 
 import {
   checkPermissionDenied,
@@ -1403,6 +1404,7 @@ export function TerminalView({ isActive = true, onToggleSidebar, isSidebarOpen =
     };
     ta?.addEventListener("compositionstart", onCompositionStart);
     ta?.addEventListener("compositionend", onCompositionEnd);
+    const detachImeCaret = attachImeCaret(term);
 
     // DECTCEM（ESC[?25h / ESC[?25l）。回傳 false 代表「我只是旁聽」，xterm 自己
     // 的 handler 仍會照常執行。用 parser handler 而不是自己掃位元組，是因為序列
@@ -1956,6 +1958,7 @@ export function TerminalView({ isActive = true, onToggleSidebar, isSidebarOpen =
       liveWheelHost.removeEventListener("wheel", markWheel, { capture: true });
       ta?.removeEventListener("compositionstart", onCompositionStart);
       ta?.removeEventListener("compositionend", onCompositionEnd);
+      detachImeCaret();
       decSet.dispose();
       decReset.dispose();
       if (visibilityTimer) clearTimeout(visibilityTimer);

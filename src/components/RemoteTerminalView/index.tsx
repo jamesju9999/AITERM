@@ -12,6 +12,7 @@ import {
 } from "../../ipc/shareViewer";
 import { useLocale } from "../../contexts/LocaleContext";
 import { getActiveTheme, type AppTheme } from "../../lib/themes";
+import { attachImeCaret } from "../../lib/imeCaret";
 import { useTerminalBlocks } from "../../hooks/useTerminalBlocks";
 import { WarpInput, type WarpInputHandle } from "../WarpInput";
 import { TerminalBlockCard } from "../TerminalBlockCard";
@@ -497,6 +498,7 @@ export function RemoteTerminalView({ tabId, connId, sas, isActive, hostLabel = "
         !(e.type === "keydown" && e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && e.key === "v"),
     );
     term.open(hostRef.current);
+    const detachImeCaret = attachImeCaret(term);
     termRef.current = term;
     setTermState(term);
 
@@ -546,6 +548,7 @@ export function RemoteTerminalView({ tabId, connId, sas, isActive, hostLabel = "
       window.removeEventListener("aiterm:font-changed", onFontChanged);
       window.removeEventListener("aiterm:theme-changed", onThemeChanged);
       onData?.dispose?.();
+      detachImeCaret();
       term.dispose();
       termRef.current = null;
       setTermState(null);

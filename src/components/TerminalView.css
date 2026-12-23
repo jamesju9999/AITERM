@@ -65,6 +65,32 @@
   left: var(--ime-park-left, 0) !important;
 }
 
+/* 組字預覽的底線與游標，由 src/lib/imeCaret.ts 畫進 .composition-view。
+   游標不可佔寬度：xterm 會量這個元素的寬度來決定待選字視窗的位置。 */
+.aiterm-ime-text {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.aiterm-ime-selected {
+  background: #fff;
+  color: #000;
+}
+
+.aiterm-ime-caret {
+  position: relative;
+}
+
+.aiterm-ime-caret::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -1px;
+  width: 2px;
+  background: #4da3ff;
+}
+
 /* Cosmetic only: xterm's own .xterm-viewport still scrolls normally (wheel,
    trackpad, PageUp/Down) — this just hides the native scrollbar thumb/track
    so it doesn't flash in the live pane during full-screen TUI apps. */
