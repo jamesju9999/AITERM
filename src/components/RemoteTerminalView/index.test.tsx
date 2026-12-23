@@ -1335,8 +1335,8 @@ describe("RemoteTerminalView — 提問紀錄", () => {
   const asked = () => vi.mocked(invoke).mock.calls.filter(([c]) => String(c).startsWith("share_viewer_history"));
 
   it.each([
-    ["唯讀", { mode: "read_only" }, () => t.prompt_history_need_control],
-    ["對方是舊版", { claudeHistory: undefined }, () => t.prompt_history_unsupported],
+    ["唯讀", { mode: "read_only" }, (): string => t.prompt_history_need_control],
+    ["對方是舊版", { claudeHistory: undefined }, (): string => t.prompt_history_unsupported],
   ])("%s 時說明原因，而且不發請求", async (_n, over, message) => {
     await open(over);
     expect(screen.getByText(message())).toBeInTheDocument();
