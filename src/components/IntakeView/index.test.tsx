@@ -220,15 +220,16 @@ describe("IntakeView", () => {
   });
 
   it("loads only the newest page, shows the full count, and loads more on request", async () => {
+    // 畫面只看「回來幾筆」與「總數」，不必真的畫 200 列——那在 CI 上會超過 5 秒上限。
     const many = (n: number) => Array.from({ length: n }, (_, k) => item({ id: `i${k}`, subject: `題目${k}` }));
-    vi.mocked(ipc.intakeList).mockImplementation((_pid, _status, limit) => Promise.resolve(many(Math.min(limit ?? 9999, 250))));
-    vi.mocked(ipc.intakeCount).mockResolvedValue(250);
+    vi.mocked(ipc.intakeList).mockImplementation((_pid, _status, limit) => Promise.resolve(many(limit === 200 ? 3 : 5)));
+    vi.mocked(ipc.intakeCount).mockResolvedValue(5);
     wrap();
     await waitFor(() => expect(ipc.intakeList).toHaveBeenCalledWith("p1", undefined, 200));
-    expect(await screen.findByText(t.intake_list_title_partial.replace("{shown}", "200").replace("{n}", "250"))).toBeInTheDocument();
+    expect(await screen.findByText(t.intake_list_title_partial.replace("{shown}", "3").replace("{n}", "5"))).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: t.intake_load_more }));
     await waitFor(() => expect(ipc.intakeList).toHaveBeenCalledWith("p1", undefined, 400));
-    expect(await screen.findByText(t.intake_list_title.replace("{n}", "250"))).toBeInTheDocument();
+    expect(await screen.findByText(t.intake_list_title.replace("{n}", "5"))).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: t.intake_load_more })).toBeNull();
   });
 
@@ -236,7 +237,8 @@ describe("IntakeView", () => {
     vi.mocked(ipc.intakeList).mockImplementation((_pid, _status, limit) => Promise.resolve(Array.from({ length: limit ?? 1 }, (_, k) => item({ id: `i${k}` }))));
     vi.mocked(ipc.intakeCount).mockResolvedValue(null);
     wrap();
-    expect(await screen.findByRole("button", { name: t.intake_load_more })).toBeInTheDocument();
+    // 這裡一定要滿 200 列；用文字找，byRole 會逐一計算每一列的無障礙名稱，很慢。
+    expect((await screen.findByText(t.intake_load_more)).closest("button")).toBeInTheDocument();
   });
 
   it("the detail shows the full question and draft even though the list only carried a summary", async () => {
