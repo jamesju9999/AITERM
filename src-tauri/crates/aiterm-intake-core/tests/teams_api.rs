@@ -503,7 +503,7 @@ async fn team_members_follows_the_continuation_token_and_skips_members_without_i
         .and(path("/amer/v3/conversations/19%3Ateam%40thread.tacv2/pagedmembers"))
         .and(query_param("continuationToken", "next/1"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"members": [
-            {"id": "29:u-2", "aadObjectId": "AAD-2", "name": "李副理"}
+            {"id": "29:u-2", "aadObjectId": "AAD-2", "name": "李副理", "userRole": "guest"}
         ]})))
         .expect(1)
         .mount(&f.s)
@@ -520,8 +520,8 @@ async fn team_members_follows_the_continuation_token_and_skips_members_without_i
         .await;
     let list = f.api.team_members(&format!("{}/amer/", f.s.uri()), "19:team@thread.tacv2").await.unwrap();
     assert_eq!(list, vec![
-        TeamMember { user_id: "29:u-1".into(), aad: "aad-1".into(), name: "張經理".into() },
-        TeamMember { user_id: "29:u-2".into(), aad: "aad-2".into(), name: "李副理".into() },
+        TeamMember { user_id: "29:u-1".into(), aad: "aad-1".into(), name: "張經理".into(), guest: false },
+        TeamMember { user_id: "29:u-2".into(), aad: "aad-2".into(), name: "李副理".into(), guest: true },
     ]);
     let _ = (&f.sleeps, &f.now);
 }

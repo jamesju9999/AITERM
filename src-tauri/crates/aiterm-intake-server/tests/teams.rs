@@ -974,3 +974,43 @@ async fn a_database_write_is_approved_from_a_teams_card_by_a_high_risk_approver(
     }
     assert_eq!(audit, 1);
 }
+
+#[tokio::test]
+async fn admins_pick_team_members_who_never_wrote_and_their_questions_then_open_items() {
+    use base64::Engine;
+    let f = teams_server("external").await;
+    let svc = f.ms.uri();
+    mock_token(&f.ms).await;
+    let url = format!("/v1/projects/{}/teams-members", f.pid);
+    assert_eq!(f.admin.request(Method::GET, &url, None).await.unwrap(), json!([]), "還沒有人在團隊用過 Bot");
+
+    // 有人在團隊的頻道 @Bot 一次，AITerm 才認得這個團隊。
+    let mut v: serde_json::Value = serde_json::from_str(&activity("m1", AAD, &svc)).unwrap();
+    v["conversation"] = json!({"conversationType": "channel", "id": "19:c@thread.tacv2;messageid=m1", "tenantId": TENANT});
+    v["channelData"] = json!({"tenant": {"id": TENANT}, "team": {"id": "19:team", "name": "業務團隊"}, "channel": {"id": "19:c@thread.tacv2"}});
+    assert_eq!(post_teams(f.port, Some(&bearer(KEY_A, &svc)), &v.to_string()).await, 200);
+    wait_items(&f.admin, &f.pid, 1).await;
+    Mock::given(method("GET"))
+        .and(path("/v3/conversations/19%3Ateam/pagedmembers"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"members": [
+            {"id": "29:x", "aadObjectId": AAD, "name": "王小明"},
+            {"id": "29:y", "aadObjectId": "AAD-2", "name": "李大華"}
+        ]})))
+        .mount(&f.ms)
+        .await;
+
+    let member = f.srv.paired("小明", Role::Member).await;
+    assert!(member.request(Method::GET, &url, None).await.is_err(), "一般成員不能讀團隊名單");
+    let teams = f.admin.teams_members(&f.pid).await.unwrap();
+    assert_eq!((teams.len(), teams[0].name.as_str(), teams[0].error.as_deref()), (1, "業務團隊", None));
+    let got: Vec<_> = teams[0].members.iter().map(|m| (m.address.as_str(), m.name.as_str(), m.added)).collect();
+    assert_eq!(got, [("teams:aad-2", "李大華", false), ("teams:aad-1", "王小明", true)]);
+
+    let rows = json!({"version": 1, "senders": [{"address": teams[0].members[0].address, "level": "external", "label": "李大華", "skip_auth": false}]});
+    let body = json!({"data_base64": base64::engine::general_purpose::STANDARD.encode(rows.to_string()), "mode": "merge", "allow_loosen": false});
+    f.admin.request(Method::POST, &format!("/v1/projects/{}/senders/import", f.pid), Some(body)).await.unwrap();
+    assert!(f.admin.teams_members(&f.pid).await.unwrap()[0].members.iter().all(|m| m.added));
+    assert_eq!(post_teams(f.port, Some(&bearer(KEY_A, &svc)), &activity("m2", "aad-2", &svc)).await, 200);
+    let items = wait_items(&f.admin, &f.pid, 2).await;
+    assert!(items.iter().any(|i| i.sender == "teams:aad-2"), "加入後第一則訊息就開題");
+}

@@ -161,6 +161,11 @@ impl Api {
         self.get(&format!("/v1/projects/{project_id}/teams-directory")).await.map_err(too_old)
     }
 
+    /// 專案所用 Bot 見過的團隊與成員（管理員限定）。
+    pub async fn teams_members(&self, project_id: &str) -> Result<Vec<aiterm_intake_core::teams_members::Team>, ClientError> {
+        self.get(&format!("/v1/projects/{project_id}/teams-members")).await.map_err(too_old)
+    }
+
     pub async fn teams_unknown(&self) -> Result<Vec<aiterm_intake_core::teams_store::TeamsUnknown>, ClientError> {
         self.get("/v1/teams/unknown").await.map_err(too_old)
     }

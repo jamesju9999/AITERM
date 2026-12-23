@@ -93,6 +93,7 @@ import { listServerSystems, type ServerSystem } from "../../ipc/serverSystems";
 import { listServerDbConns, type ServerDbConn } from "../../ipc/serverDb";
 import { ServerDbSharePanel } from "../ServerDbShare";
 import { SenderTransfer } from "./SenderTransfer";
+import { TeamsMemberPicker } from "./TeamsMemberPicker";
 import { ServerDbConns } from "./ServerDbConns";
 import { McpServersCard } from "./McpServersCard";
 import { useIntakeChanged } from "../../hooks/useIntakeChanged";
@@ -1876,6 +1877,18 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
     }
   }
 
+  /** 從團隊加入的人若也在「最近出現」，跟逐一加入時一樣從清單拿掉。 */
+  async function teamsMembersAdded(addresses: string[]) {
+    loadSenders();
+    const bot = cfg?.teams_bot || "default";
+    try {
+      for (const u of teamsUnknown.filter((x) => addresses.includes(x.address) && (x.bot || "default") === bot)) await forgetTeams(u);
+      setTeamsUnknown(await intakeTeamsUnknown());
+    } catch (e) {
+      onError(errText(e));
+    }
+  }
+
   async function ignoreTeamsUnknown(u: IntakeTeamsUnknown) {
     try {
       await forgetTeams(u);
@@ -2747,6 +2760,7 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
       <section className={senders.length === 0 ? "intake__card" : "intake__card intake__card--grow"}>
       <h3 className="intake__card-title">{t.intake_senders}</h3>
       <SenderTransfer projectId={projectId} projectName={projectName} readOnly={readOnly} onImported={loadSenders} onError={onError} />
+      {cfg.teams_enabled && !readOnly && <TeamsMemberPicker key={projectId} projectId={projectId} onAdded={(a) => void teamsMembersAdded(a)} />}
       <fieldset className="intake__held" disabled={readOnly}>
         <label className="intake__check">
           <input type="checkbox" checked={cfg.held_enabled ?? true} onChange={(e) => set("held_enabled", e.target.checked)} />

@@ -185,7 +185,7 @@ pub async fn channel(pool: &SqlitePool, bot: &str, channel_id: &str) -> Result<O
 }
 
 pub async fn people(pool: &SqlitePool, bot: &str) -> Result<Vec<Person>, sqlx::Error> {
-    sqlx::query_as("SELECT * FROM teams_people WHERE bot = ? ORDER BY last_at DESC LIMIT 500").bind(bot).fetch_all(pool).await
+    sqlx::query_as("SELECT * FROM teams_people WHERE bot = ? ORDER BY last_at DESC LIMIT ?").bind(bot).bind(crate::teams_api::MAX_TEAM_MEMBERS as i64).fetch_all(pool).await
 }
 
 /// 以位址（`teams:<aad>`）找人。
@@ -266,7 +266,7 @@ mod tests {
             }
         }
         async fn team_members(&self, service_url: &str, team_id: &str) -> Result<Vec<crate::teams_api::TeamMember>, crate::teams_api::TeamsSendError> {
-            let m = |u: &str, a: &str, n: &str| crate::teams_api::TeamMember { user_id: u.into(), aad: a.into(), name: n.into() };
+            let m = |u: &str, a: &str, n: &str| crate::teams_api::TeamMember { user_id: u.into(), aad: a.into(), name: n.into(), guest: false };
             match (service_url, team_id) {
                 ("https://smba/apac/", "19:team") => Ok(vec![m("29:u-new", "aad-new", "王小明"), m("29:u-other", "aad-1", "改過的名字")]),
                 _ => Err(crate::teams_api::TeamsSendError::Http { status: 403, detail: "not in team".into() }),

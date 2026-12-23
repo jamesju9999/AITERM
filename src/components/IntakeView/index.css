@@ -346,6 +346,12 @@
 .intake__xfer-panel ul { margin: 4px 0; padding-left: 18px; max-height: 140px; overflow: auto; }
 .intake__xfer-warn { padding: 8px 10px; border-radius: 6px; background: rgba(245, 158, 11, 0.1); }
 .intake__xfer-actions { display: flex; gap: 8px; }
+.intake__pick-bar { display: flex; flex-wrap: wrap; gap: 8px; }
+.intake__settings .intake__pick-bar > * { flex: 1 1 180px; min-width: 0; max-width: 320px; }
+.intake__settings .intake__xfer-panel .intake__pick-list { list-style: none; margin: 0; padding: 6px 10px; max-height: 280px; overflow: auto; border: 1px solid var(--border, #2a2a2a); border-radius: 6px; }
+.intake__pick-list li { padding: 3px 0; overflow-wrap: anywhere; }
+.intake__pick-note { font-size: 12px; color: var(--text-secondary, #888); }
+.intake__pick-note.intake__warn { color: #fbbf24; }
 
 .intake__held { display: flex; flex-direction: column; gap: 6px; margin: 0 0 10px; padding: 0; border: 0; min-width: 0; font-size: 13px; }
 .intake__held-nums { display: flex; flex-wrap: wrap; gap: 14px; margin-left: 26px; }

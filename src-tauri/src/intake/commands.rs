@@ -830,6 +830,14 @@ pub async fn intake_teams_directory(app: AppHandle, db: State<'_, IntakeDb>, pro
     aiterm_intake_core::approvals::directory_view(&db.pool, &project_id, Some(&super::approvals::Apis(app.clone()))).await.map_err(e)
 }
 
+/// 「從 Teams 團隊加入」白名單用的成員清單。連 server 時讀 server 的。
+#[tauri::command]
+pub async fn intake_teams_members(app: AppHandle, db: State<'_, IntakeDb>, project_id: String, rs: State<'_, Arc<RemoteState>>) -> Result<Vec<aiterm_intake_core::teams_members::Team>, String> {
+    remote_or!(rs, api => api.teams_members(&project_id));
+    let cands: Vec<_> = super::all_configs(&app, &db.pool).await.into_iter().map(|(id, name, cfg)| super::telegram_source::Candidate { id, name, cfg }).collect();
+    aiterm_intake_core::teams_members::view(&db.pool, &project_id, &cands, &super::approvals::Apis(app.clone())).await.map_err(e)
+}
+
 /// 最近傳訊、但還沒加入白名單的 Teams 使用者（每筆帶 `bot`；加入白名單走既有的白名單命令，位址 `teams:<id>`）。
 
 #[tauri::command]

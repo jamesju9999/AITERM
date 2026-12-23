@@ -51,6 +51,7 @@ pub mod teams_auth;
 pub mod teams_api;
 pub mod teams_store;
 pub mod teams_directory;
+pub mod teams_members;
 pub mod approval_cards;
 pub mod approvals;
 pub mod teams_inbound;

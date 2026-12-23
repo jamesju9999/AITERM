@@ -61,7 +61,7 @@ pub fn teams_listening(st: &AppState) -> bool {
 }
 
 /// 每個專案目前的設定（歸屬判斷用）。
-async fn candidates(st: &AppState) -> Vec<Candidate> {
+pub(crate) async fn candidates(st: &AppState) -> Vec<Candidate> {
     let mut out = Vec::new();
     for p in crate::routes_data::project_list(st).await {
         let cfg = config::load(&st.pools.intake, &p.id).await;

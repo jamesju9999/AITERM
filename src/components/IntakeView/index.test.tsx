@@ -50,6 +50,8 @@ vi.mock("../../ipc/intake", async (orig) => ({
   intakeList: vi.fn(),
   intakeCount: vi.fn(() => Promise.resolve(null)),
   intakeItem: vi.fn(),
+  intakeTeamsMembers: vi.fn(() => Promise.resolve([])),
+  intakeSendersImportApply: vi.fn(() => Promise.resolve({ preview: {}, released: 0 })),
   intakeLineStatus: vi.fn(() => Promise.resolve({ has_secret: false, has_token: false, port: 8321, listening: false })),
   intakeLineSetCredentials: vi.fn(() => Promise.resolve()),
   intakeLineClearCredentials: vi.fn(() => Promise.resolve()),
@@ -1768,6 +1770,38 @@ describe("IntakeView", () => {
     await goSec(t.intake_senders);
     const list = await screen.findByLabelText(t.intake_teams_unknown);
     expect(await within(list).findByText(t.intake_held_count(3))).toBeInTheDocument();
+  });
+
+  it("adds people picked from a Teams team and clears them from the recently seen list of that bot only", async () => {
+    const seen = (bot: string) => ({ bot, address: "teams:aa", name: "王小明", last_text: "hi", last_at: 1 });
+    vi.mocked(ipc.intakeTeamsUnknown).mockResolvedValue([seen("default"), seen("b2")]);
+    vi.mocked(ipc.intakeTeamsForgetUnknown).mockClear();
+    vi.mocked(ipc.intakeTeamsMembers).mockResolvedValue([
+      { id: "t1", name: "業務", truncated: false, error: null, members: [{ address: "teams:aa", name: "王小明", guest: false, added: false, other_project: null }] },
+    ]);
+    vi.mocked(ipc.intakeList).mockResolvedValue([]);
+    vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ teams_enabled: true }));
+    wrap();
+    fireEvent.click(await screen.findByText(t.intake_settings));
+    await goSec(t.intake_senders);
+    await screen.findByLabelText(t.intake_teams_unknown);
+    fireEvent.click(screen.getByRole("button", { name: t.intake_pick_open }));
+    fireEvent.click(await screen.findByRole("checkbox", { name: "王小明" }));
+    vi.mocked(ipc.intakeSenders).mockClear();
+    fireEvent.click(screen.getByRole("button", { name: t.intake_pick_add(1) }));
+    await waitFor(() => expect(ipc.intakeTeamsForgetUnknown).toHaveBeenCalledWith("teams:aa", "default"));
+    expect(ipc.intakeTeamsForgetUnknown).toHaveBeenCalledTimes(1);
+    expect(ipc.intakeSenders).toHaveBeenCalledWith("p1");
+  });
+
+  it("does not offer picking from a Teams team when the project does not take Teams questions", async () => {
+    vi.mocked(ipc.intakeList).mockResolvedValue([]);
+    vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView());
+    wrap();
+    fireEvent.click(await screen.findByText(t.intake_settings));
+    await goSec(t.intake_senders);
+    expect(await screen.findByRole("button", { name: t.intake_xfer_import })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: t.intake_pick_open })).toBeNull();
   });
 
   it("accepts telegram chat ids in the allowlist but rejects malformed addresses", () => {

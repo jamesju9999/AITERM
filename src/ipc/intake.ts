@@ -449,6 +449,27 @@ export interface IntakeTeamsDirectory {
 
 export const intakeTeamsDirectory = (projectId: string) => invoke<IntakeTeamsDirectory>("intake_teams_directory", { projectId });
 
+export interface IntakeTeamsMember {
+  /** 白名單位址 `teams:<aad>`。 */
+  address: string;
+  name: string;
+  guest: boolean;
+  /** 已在這個專案的白名單。 */
+  added: boolean;
+  /** 已在接同一個 Bot 的另一個專案白名單（專案名稱）。 */
+  other_project: string | null;
+}
+export interface IntakeTeamsTeam {
+  id: string;
+  name: string;
+  members: IntakeTeamsMember[];
+  truncated: boolean;
+  /** 這個團隊讀不到的原因。 */
+  error: string | null;
+}
+/** 專案所用 Bot 見過的 Teams 團隊與成員（即時向 Teams 讀）。 */
+export const intakeTeamsMembers = (projectId: string) => invoke<IntakeTeamsTeam[]>("intake_teams_members", { projectId });
+
 export const intakeTeamsUnknown = () => invoke<IntakeTeamsUnknown[]>("intake_teams_unknown");
 export const intakeTeamsForgetUnknown = (address: string, bot?: string) => invoke<boolean>("intake_teams_forget_unknown", { address, ...botArg(bot) });
 /** Teams 應用程式安裝包（zip）。`icon`：自訂圖示（PNG 位元組），沒給用預設純色圖。 */

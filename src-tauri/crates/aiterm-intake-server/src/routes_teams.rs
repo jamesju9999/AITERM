@@ -59,6 +59,15 @@ async fn directory(State(st): St, Path(pid): Path<String>) -> Response {
     }
 }
 
+/// 「從 Teams 團隊加入」白名單用的成員清單。限管理員：寫白名單本來就限管理員。
+async fn members(State(st): St, Admin(_): Admin, Path(pid): Path<String>) -> Response {
+    let cands = crate::channels::candidates(&st).await;
+    match aiterm_intake_core::teams_members::view(&st.pools.intake, &pid, &cands, &crate::approvals::Apis(st.clone())).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => internal(e),
+    }
+}
+
 async fn bots(State(st): St) -> Response {
     let g = config::load_global(&st.pools.intake).await;
     let configs = crate::routes_line::project_configs(&st).await;
@@ -260,6 +269,7 @@ pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/v1/teams/status", get(status))
         .route("/v1/projects/{pid}/teams-directory", get(directory))
+        .route("/v1/projects/{pid}/teams-members", get(members))
         .route("/v1/teams/credentials", axum::routing::put(set_credentials).delete(clear_credentials))
         .route("/v1/teams/test", post(test))
         .route("/v1/teams/unknown", get(unknown))
