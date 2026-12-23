@@ -786,7 +786,12 @@ export function TerminalView({ isActive = true, onToggleSidebar, isSidebarOpen =
       if (searchOpen || bookmarksOpen || panelOpen || paletteOpen || preview.visible) return;
       termRef.current?.focus();
     };
-    const onKeyDown = () => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      // 選了畫面上的文字要複製（側欄、卡片）：按下 Cmd／Ctrl 就搶焦點的話，
+      // 選取會在按到 C 之前消失。其他按鍵照舊拉回來。
+      const copying = e.key === "Meta" || e.key === "Control"
+        || ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "c");
+      if (copying && !(document.getSelection()?.isCollapsed ?? true)) return;
       refocus();
     };
     const onWindowFocus = () => refocus();

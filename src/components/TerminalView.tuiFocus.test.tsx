@@ -158,4 +158,27 @@ describe("已知 AI CLI 送出後，焦點要落在 xterm 輸入元素", () => {
     expect(document.activeElement).not.toBe(helper);
     document.body.removeChild(decoy);
   });
+
+  it("選了畫面上的文字後按 Cmd/Ctrl+C 不搶焦點（否則選取會消失），接著打字仍會拉回", async () => {
+    const { helper } = await submitClaude();
+    const text = document.createElement("p");
+    text.textContent = "側欄裡的回答";
+    document.body.appendChild(text);
+    act(() => { (document.activeElement as HTMLElement | null)?.blur(); });
+    document.getSelection()!.selectAllChildren(text);
+    for (const [mod, flag] of [["Meta", "metaKey"], ["Control", "ctrlKey"]]) {
+      act(() => { fireEvent.keyDown(document.body, { key: mod, [flag]: true }); });
+      act(() => { fireEvent.keyDown(document.body, { key: "c", [flag]: true }); });
+      expect(document.activeElement).toBe(document.body);
+    }
+    act(() => { fireEvent.keyDown(document.body, { key: "c" }); });
+    expect(document.activeElement).toBe(helper);
+
+    // 沒有選取文字時照舊拉回，Ctrl+C 才送得到程式。
+    act(() => { helper.blur(); });
+    document.getSelection()!.removeAllRanges();
+    act(() => { fireEvent.keyDown(document.body, { key: "Control", ctrlKey: true }); });
+    expect(document.activeElement).toBe(helper);
+    text.remove();
+  });
 });
