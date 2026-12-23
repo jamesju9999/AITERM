@@ -44,7 +44,7 @@
 比照傳檔：不升 `PROTOCOL_VERSION`，用能力欄位協商。
 
 - `Granted.claude_history: bool`（預設 false；false 時不送）。
-- 觀看端 → 主控端：`HistoryList { id, known }`、`HistoryTurn { id, log, prompt }`。只有 `claude_history` 為真時才送。
+- 觀看端 → 主控端：`HistoryList { id, known }`、`HistoryTurn { id, log, question }`。只有 `claude_history` 為真時才送。
 - 主控端 → 觀看端：`HistoryReply { id, data, error }`。**只回給發問的觀看端**，不主動推送。
 
 權限：只有控制權者能要；送出回覆前再檢查一次。只給目前分享的那個終端機**目前的對話**，沒有列過去對話的訊息。讀檔在另外的執行緒做，不擋按鍵與畫面；同一條連線最多同時 4 筆。
