@@ -91,6 +91,7 @@ dependencies = [
  "hyper-util",
  "log",
  "mdns-sd",
+ "memchr",
  "parking_lot",
  "portable-pty",
  "rand 0.9.2",

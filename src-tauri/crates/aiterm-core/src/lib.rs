@@ -5,5 +5,6 @@
 //! 的伺服器上編譯並執行。任何 `tauri` 的 import 都會讓那件事失效。
 
 pub mod appimage_env;
+pub mod claude_log;
 pub mod pty;
 pub mod share;
