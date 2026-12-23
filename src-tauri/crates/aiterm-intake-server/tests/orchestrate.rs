@@ -38,11 +38,14 @@ impl Fake {
 if [ "$1" = "--version" ]; then echo '9.9.9 (Fake Claude)'; exit 0; fi
 D='@D@'
 ALLOWED=''; prev=''; for a in "$@"; do if [ "$prev" = "--allowedTools" ]; then ALLOWED="$a"; fi; prev="$a"; done
-cat > "$D/last_prompt.txt"
+# 兩位 Coder 可能同時開工：提示詞各存各的，編號與紀錄一次只讓一個人寫，否則會互相蓋掉。
+P="$D/prompt.$$"; cat > "$P"
+until mkdir "$D/lock" 2>/dev/null; do sleep 0.02; done
+trap 'rmdir "$D/lock"' EXIT
 case "$ALLOWED" in
   *Edit*)
     k=$(cat "$D/k" 2>/dev/null || echo 0); k=$((k+1)); echo $k > "$D/k"
-    printf '%s\n' "$@" > "$D/call_args_$k.txt"; cp "$D/last_prompt.txt" "$D/call_prompt_$k.txt"
+    printf '%s\n' "$@" > "$D/call_args_$k.txt"; cp "$P" "$D/call_prompt_$k.txt"
     if [ -s "$D/lost" ] && printf '%s\n' "$@" | grep -qx -- '--resume'; then
       rm "$D/lost"; echo "lost-session" >> "$D/log.txt"
       echo "No conversation found with session ID: gone" >&2; exit 1
@@ -53,25 +56,26 @@ case "$ALLOWED" in
     fi
     n=$(cat "$D/n" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$D/n"
     echo "coder $n start $(pwd)" >> "$D/log.txt"
-    cp "$D/last_prompt.txt" "$D/coder_prompt_$n.txt"
+    cp "$P" "$D/coder_prompt_$n.txt"
     ls > "$D/files_$n.txt"
     printf '%s\n' "$@" > "$D/coder_args_$n.txt"
+    rmdir "$D/lock"; trap - EXIT
     sleep @SECS@
     echo "change $n" >> "work-$n.txt"
     echo "coder $n end" >> "$D/log.txt"
     printf '{"type":"result","is_error":false,"result":"做完了"}'
     ;;
   *)
-    if grep -q '拆解成可以分頭實作' "$D/last_prompt.txt"; then
+    if grep -q '拆解成可以分頭實作' "$P"; then
       echo "planner $(pwd)" >> "$D/log.txt"
-      cp "$D/last_prompt.txt" "$D/plan_prompt.txt"
+      cp "$P" "$D/plan_prompt.txt"
       PLAN=$(cat "$D/plan.json" 2>/dev/null | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\n' ' ')
       printf '{"type":"result","is_error":false,"result":"%s"}' "$PLAN"
       exit 0
     fi
     m=$(cat "$D/m" 2>/dev/null || echo 0); m=$((m+1)); echo $m > "$D/m"
     echo "reviewer $m $(pwd) $ALLOWED" >> "$D/log.txt"
-    cp "$D/last_prompt.txt" "$D/review_prompt_$m.txt"
+    cp "$P" "$D/review_prompt_$m.txt"
     printf '%s\n' "$@" > "$D/review_args_$m.txt"
     v=$(head -1 "$D/verdicts"); sed -i.bak 1d "$D/verdicts"
     printf '{"type":"result","is_error":false,"result":"{\\"verdict\\":\\"%s\\",\\"reasons\\":[\\"缺測試\\"]}"}' "$v"
