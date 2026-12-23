@@ -9,6 +9,7 @@ use tauri::{AppHandle, State};
 
 use crate::commands::remote_hosts::resolve_connect_key;
 use crate::secret::SecretStore;
+use crate::share::history_send::HistoryQuery;
 use crate::share::viewer_manager::{Connected, ViewerManager};
 
 #[tauri::command]
@@ -74,6 +75,27 @@ pub async fn share_viewer_ready(
 ) -> Result<(), String> {
     viewers.mark_ready(&conn_id);
     Ok(())
+}
+
+/// 遠端目前這段 Claude Code 對話的問題清單（`claude_log::QuestionList`）。
+#[tauri::command]
+pub async fn share_viewer_history_list(
+    conn_id: String,
+    known: Option<String>,
+    viewers: State<'_, Arc<ViewerManager>>,
+) -> Result<serde_json::Value, String> {
+    viewers.history(&conn_id, HistoryQuery::List { known }).await
+}
+
+/// 某個問題那一輪的內容（`claude_log::Turn`）。
+#[tauri::command]
+pub async fn share_viewer_history_turn(
+    conn_id: String,
+    log: String,
+    question: String,
+    viewers: State<'_, Arc<ViewerManager>>,
+) -> Result<serde_json::Value, String> {
+    viewers.history(&conn_id, HistoryQuery::Turn { log, question }).await
 }
 
 /// 傳一個貼上的檔案給主控端，回傳它在主控端的路徑。

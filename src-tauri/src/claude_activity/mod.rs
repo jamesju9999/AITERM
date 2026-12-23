@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
+use aiterm_core::claude_log::ClaudeLogs;
 use axum::extract::{Path as AxPath, State};
 use axum::routing::post;
 use parking_lot::Mutex;
@@ -104,6 +105,8 @@ pub struct ClaudeActivity {
     /// 第一次 `prepare` 時才啟動接收器；啟動失敗＝`None`（分頁照開，只是沒有側欄）。
     server: OnceLock<Option<HookServer>>,
     observer: OnceLock<HookObserver>,
+    /// 每個分頁目前的對話記錄檔，給「提問紀錄」側欄與遠端分享用。
+    pub logs: Arc<ClaudeLogs>,
 }
 
 impl ClaudeActivity {
@@ -127,6 +130,7 @@ impl ClaudeActivity {
             sessions: Mutex::new(HashMap::new()),
             server: OnceLock::new(),
             observer: OnceLock::new(),
+            logs: Arc::default(),
         })
     }
 
@@ -194,6 +198,7 @@ impl ClaudeActivity {
     /// PTY 關閉：丟掉狀態並刪設定檔。只處理登記過的 id，所以不能拿路徑字元亂刪檔。
     pub fn forget(&self, session_id: &str) {
         if self.sessions.lock().remove(session_id).is_some() {
+            self.logs.forget(session_id);
             let _ = std::fs::remove_file(self.dir.join(format!("{session_id}.json")));
             if let Some(p) = self.mcp_config_path(session_id) {
                 let _ = std::fs::remove_file(p);
@@ -230,6 +235,12 @@ async fn handle(
     // 只接受自己發出去的網址；本機其他程式猜不到密鑰。
     if secret == st.secret {
         let json: Value = serde_json::from_slice(&body).unwrap_or_default();
+        // 每種事件都帶主對話的路徑；`/clear` 之後會換一份。
+        if let Some(p) = json.get("transcript_path").and_then(Value::as_str) {
+            if st.activity.sessions.lock().contains_key(&sid) {
+                st.activity.logs.note(&sid, p);
+            }
+        }
         st.activity.observe(&sid, &kind, &json);
         if let Some(kind) = Kind::parse(&kind) {
             st.activity.ingest(&sid, kind, &json, now_ms());
@@ -466,6 +477,27 @@ mod tests {
         assert_eq!(resp.text().await.unwrap(), "{}", "Claude 會把回應當 hook 輸出解析，空物件＝沒意見");
         assert_eq!(seen.lock().unwrap().len(), 1);
         assert_eq!(a.snapshot("s1").nodes[0].id, "a1");
+    }
+
+    #[tokio::test]
+    async fn a_hook_event_tells_us_the_tabs_transcript_until_the_tab_closes() {
+        let (a, _) = activity("logs");
+        let env = a.prepare("s1");
+        let settings: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&env[0].1).unwrap()).unwrap();
+        let url = settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["url"].as_str().unwrap().to_owned();
+        let dir = temp_dir("projects-parent").join("projects/x");
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("a.jsonl");
+        std::fs::write(&log, "{\"type\":\"user\",\"uuid\":\"q\",\"message\":{\"content\":\"一\"}}\n").unwrap();
+        let body = json!({ "prompt": "一", "transcript_path": log });
+
+        let client = reqwest::Client::new();
+        client.post(url.replace("/s1/", "/unknown/")).json(&body).send().await.unwrap();
+        assert!(a.logs.current_list("unknown", None).is_err(), "沒登記過的分頁不記");
+        client.post(&url).json(&body).send().await.unwrap();
+        assert_eq!(a.logs.current_list("s1", None).unwrap().questions[0].text, "一");
+        a.forget("s1");
+        assert!(a.logs.current_list("s1", None).is_err());
     }
 
     /// 手動驗收（要有登入過的 `claude`，會花一點額度）：真的 claude → AITerm 的整合 shell 裡的

@@ -186,6 +186,17 @@ async fn main() -> Result<()> {
 
     let pty = Arc::new(PtyManager::new());
     let session_id = "cli".to_string();
+
+    // 讓觀看端看得到這個 shell 裡 Claude Code 的提問紀錄。起不來不影響分享本身。
+    // `hooks` 要活到程式結束，丟掉時會刪除設定檔。
+    let logs = Arc::new(aiterm_core::claude_log::ClaudeLogs::default());
+    let hooks = match aiterm_core::claude_log::hooks::start(Arc::clone(&logs), &session_id).await {
+        Ok(h) => Some(h),
+        Err(e) => {
+            eprintln!("提問紀錄無法使用：{e}");
+            None
+        }
+    };
     let (cols, rows) = (120u16, 40u16);
 
     // 輸出丟掉：CLI host 自己不畫任何東西，觀看端是透過
@@ -194,13 +205,17 @@ async fn main() -> Result<()> {
         PtySize { rows, cols, pixel_width: 0, pixel_height: 0 },
         session_id.clone(),
         args.cwd.clone(),
-        Vec::new(),
-        Vec::new(),
+        hooks.as_ref().map(|h| h.envs.clone()).unwrap_or_default(),
+        // 從 Claude Code 裡啟動 aiterm-host 時會繼承這個標記，shell 裡的 claude 就不存對話檔。
+        vec!["CLAUDE_CODE_CHILD_SESSION".to_string()],
         |_chunk| {},
     )
     .context("開不出 shell")?;
 
     let server = ShareServerState::new();
+    if hooks.is_some() {
+        let _ = server.claude_logs.set(logs);
+    }
     // registry 以短碼為索引，所以還是要走一次 start_share。它回傳的 6 位短碼
     // 在金鑰模式下不印、不用——身分完全由金鑰決定。
     let code = server.registry.start_share(session_id.clone());

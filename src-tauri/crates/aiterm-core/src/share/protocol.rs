@@ -129,6 +129,15 @@ pub enum ClientMessage {
     UploadChunk { id: String, seq: u32, data: String },
     UploadEnd { id: String },
     UploadAbort { id: String },
+    /// 目前這段 Claude Code 對話的問題清單。`known` 是手上那份的 revision。
+    /// **這兩則只有在 `Granted.claude_history` 為真時才送。**
+    HistoryList {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        known: Option<String>,
+    },
+    /// 某個問題那一輪的內容。
+    HistoryTurn { id: String, log: String, question: String },
 }
 
 /// 主控端 → 觀看端。
@@ -167,6 +176,9 @@ pub enum ServerMessage {
         /// 主控端接受的單檔上限；有值代表支援傳檔。舊版主控端不會送。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         upload_max_bytes: Option<u64>,
+        /// 主控端能提供 Claude Code 的提問紀錄。舊版主控端不會送。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        claude_history: bool,
     },
     /// 主控端 resize 了，觀看端重新 fit。
     Resize { cols: u16, rows: u16 },
@@ -187,6 +199,15 @@ pub enum ServerMessage {
     UploadDone { id: String, path: String },
     /// `reason` 是字串而不是列舉，日後新增原因才不會弄斷舊版觀看端。
     UploadFailed { id: String, reason: String },
+    /// `HistoryList`／`HistoryTurn` 的回答，**只能回給發問的觀看端**，理由同上。
+    /// 成功時有 `data`（`claude_log` 的 `QuestionList` 或 `Turn`），失敗時有 `error`。
+    HistoryReply {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     /// 連線結束。送出後 server 立即關閉這條 ws。
     Ended { reason: EndReason },
 }
@@ -263,6 +284,7 @@ mod tests {
             host_os: std::env::consts::OS.to_string(),
             host_auth: None,
             upload_max_bytes: None,
+            claude_history: false,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains("\"type\":\"granted\""), "got {json}");
@@ -428,6 +450,7 @@ mod tests {
             host_os: "linux".to_string(),
             host_auth: None,
             upload_max_bytes: None,
+            claude_history: false,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(!json.contains("host_auth"), "got {json}");
@@ -442,6 +465,7 @@ mod tests {
             host_os: "linux".to_string(),
             host_auth: Some("cd".repeat(32)),
             upload_max_bytes: None,
+            claude_history: false,
         };
         let json = serde_json::to_string(&msg).unwrap();
         let back: ServerMessage = serde_json::from_str(&json).unwrap();
@@ -522,8 +546,16 @@ mod tests {
             host_os: "linux".to_string(),
             host_auth: None,
             upload_max_bytes: None,
+            claude_history: false,
         };
         assert!(!serde_json::to_string(&msg).unwrap().contains("upload_max_bytes"));
+    }
+
+    #[test]
+    fn an_old_hosts_granted_means_no_prompt_history() {
+        let old = r#"{"type":"granted","mode":"control","cols":80,"rows":24,"host_os":"linux"}"#;
+        let ServerMessage::Granted { claude_history, .. } = serde_json::from_str(old).unwrap() else { panic!() };
+        assert!(!claude_history);
     }
 
     #[test]
@@ -550,9 +582,10 @@ mod tests {
             host_os: "linux".to_string(),
             host_auth: None,
             upload_max_bytes: Some(1),
+            claude_history: true,
         })
         .unwrap();
-        assert!(json.contains("upload_max_bytes"));
+        assert!(json.contains("upload_max_bytes") && json.contains("claude_history"));
         serde_json::from_str::<OldServerMessage>(&json).expect("old viewers must accept this");
     }
 }

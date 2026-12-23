@@ -6,6 +6,8 @@
 pub mod auth;
 pub mod backoff;
 pub mod events;
+mod history;
+pub mod history_send;
 pub mod mdns;
 pub mod protocol;
 pub mod registry;
@@ -47,6 +49,8 @@ use registry::ShareRegistry;
 pub struct ShareServerState {
     running: Mutex<Option<Running>>,
     pub registry: Arc<ShareRegistry>,
+    /// 有設定才提供 Claude Code 提問紀錄給觀看端。要在 server 啟動前設定。
+    pub claude_logs: std::sync::OnceLock<Arc<crate::claude_log::ClaudeLogs>>,
 }
 
 struct Running {
@@ -61,7 +65,7 @@ struct Running {
 
 impl Default for ShareServerState {
     fn default() -> Self {
-        Self { running: Mutex::new(None), registry: Arc::new(ShareRegistry::new()) }
+        Self { running: Mutex::new(None), registry: Arc::new(ShareRegistry::new()), claude_logs: Default::default() }
     }
 }
 
@@ -137,7 +141,7 @@ impl ShareServerState {
         ensure_crypto_provider();
         let listener = tokio::net::TcpListener::bind(SocketAddr::from((addr, port))).await?;
         let bound = listener.local_addr()?;
-        let app_router = server::router(pty, Arc::clone(&self.registry), events, auth);
+        let app_router = server::router(pty, Arc::clone(&self.registry), events, auth, self.claude_logs.get().cloned());
         let identity = tls::ShareIdentity::generate()?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         // 自己的 accept 迴圈而不是 axum::serve——見下方「TLS 的接線」。

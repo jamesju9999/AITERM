@@ -67,7 +67,8 @@ impl UploadReceiver {
                 }
                 return None;
             }
-            ClientMessage::Join { .. } | ClientMessage::SasNonce { .. } => return None,
+            ClientMessage::Join { .. } | ClientMessage::SasNonce { .. }
+            | ClientMessage::HistoryList { .. } | ClientMessage::HistoryTurn { .. } => return None,
         };
         if !allowed {
             self.discard();

@@ -7,7 +7,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use aiterm_core::claude_log::{Block, ClaudeLogs, QuestionList, Turn};
 use aiterm_core::pty::PtyManager;
+use aiterm_core::share::history_send::{HistoryQuery, HistoryRequest};
 use aiterm_core::share::upload_send::UploadRequest;
 use aiterm_core::share::auth;
 use aiterm_core::share::events::SilentEvents;
@@ -41,6 +43,7 @@ async fn start_host(
 
     let key = auth::generate_key().to_vec();
     let state = Arc::new(ShareServerState::new());
+    let _ = state.claude_logs.set(Arc::new(ClaudeLogs::default()));
     let code = state.registry.start_share(tab_id.clone());
     let host_auth = Arc::new(HostAuth { key: key.clone(), code, mode });
 
@@ -73,16 +76,18 @@ async fn start_host(
 /// 用同一套「收事件、斷言」的寫法，不用為了兩種被拒絕的方式分岔成兩套邏輯。
 /// 若錯誤不是預期的 Denied，直接 panic——不要把非預期的失敗誤標成
 /// "denied"，那會讓一個真正壞掉的握手看起來像是測試通過。
-async fn connect_with_uploads(
+async fn connect_all(
     port: u16,
     key: Option<&[u8]>,
 ) -> (
     tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     tokio::sync::mpsc::Sender<UploadRequest>,
+    tokio::sync::mpsc::Sender<HistoryRequest>,
     tokio::sync::mpsc::UnboundedReceiver<ViewerEvent>,
 ) {
     let (keys_tx, keys_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     let (uploads_tx, uploads_rx) = tokio::sync::mpsc::channel::<UploadRequest>(4);
+    let (history_tx, history_rx) = tokio::sync::mpsc::channel::<HistoryRequest>(4);
     let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel::<ViewerEvent>();
 
     match connect_and_handshake("127.0.0.1", port, "", "TestViewer", key).await {
@@ -92,6 +97,7 @@ async fn connect_with_uploads(
                 events_tx,
                 keys_rx,
                 uploads_rx,
+                history_rx,
                 handshake.key,
                 handshake.auth_exporter,
             ));
@@ -106,6 +112,18 @@ async fn connect_with_uploads(
         }
     }
 
+    (keys_tx, uploads_tx, history_tx, events_rx)
+}
+
+async fn connect_with_uploads(
+    port: u16,
+    key: Option<&[u8]>,
+) -> (
+    tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    tokio::sync::mpsc::Sender<UploadRequest>,
+    tokio::sync::mpsc::UnboundedReceiver<ViewerEvent>,
+) {
+    let (keys_tx, uploads_tx, _, events_rx) = connect_all(port, key).await;
     (keys_tx, uploads_tx, events_rx)
 }
 
@@ -315,6 +333,7 @@ async fn run_fake_mitm_host(listener: tokio::net::TcpListener, wrong_key: Vec<u8
             host_os: "linux".to_string(),
             host_auth: Some(auth::host_proof(&wrong_key, &auth_material)),
             upload_max_bytes: None,
+            claude_history: false,
         })
         .unwrap()
         .into(),
@@ -488,4 +507,65 @@ async fn an_upload_waiting_when_the_connection_closes_does_not_hang() {
     let _ = uploads_tx.send(UploadRequest { name: "a".into(), data: vec![1], done }).await;
     // 重點是一定會有結果：不論剛好傳完或中斷，都不能一直等下去。
     tokio::time::timeout(Duration::from_secs(5), result).await.expect("must not hang").ok();
+}
+
+async fn ask(
+    tx: &tokio::sync::mpsc::Sender<HistoryRequest>,
+    query: HistoryQuery,
+) -> Result<serde_json::Value, String> {
+    let (done, result) = tokio::sync::oneshot::channel();
+    tx.send(HistoryRequest { query, done }).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), result).await.expect("timed out").expect("stream ended early")
+}
+
+/// 這個分頁有一段對話：問「一」，答「好」。
+fn with_conversation(state: &ShareServerState, tab: &str) -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("projects/x");
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("a.jsonl");
+    std::fs::write(
+        &p,
+        concat!(
+            r#"{"type":"user","uuid":"q1","message":{"content":"一"}}"#, "\n",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"好"}]}}"#, "\n",
+        ),
+    )
+    .unwrap();
+    state.claude_logs.get().unwrap().note(tab, p.to_str().unwrap());
+    tmp
+}
+
+#[tokio::test]
+async fn a_viewer_with_control_can_read_the_prompt_history() {
+    let (_pty, state, tab_id, port, key) = start_host(AccessMode::Control).await;
+    let (_keys_tx, _uploads, history, mut events_rx) = connect_all(port, Some(&key)).await;
+    match tokio::time::timeout(Duration::from_secs(5), events_rx.recv()).await.unwrap().unwrap() {
+        ViewerEvent::Granted { claude_history, .. } => assert!(claude_history),
+        other => panic!("expected Granted, got {other:?}"),
+    }
+    let list = |known| HistoryQuery::List { known };
+    assert_eq!(ask(&history, list(None)).await, Err("no_session".to_string()));
+
+    let _tmp = with_conversation(&state, &tab_id);
+    let l: QuestionList = serde_json::from_value(ask(&history, list(None)).await.unwrap()).unwrap();
+    assert_eq!(l.questions[0].text, "一");
+    let same: QuestionList = serde_json::from_value(ask(&history, list(Some(l.revision))).await.unwrap()).unwrap();
+    assert!(same.unchanged);
+
+    let turn = |log: &str| HistoryQuery::Turn { log: log.into(), question: "q1".into() };
+    let t: Turn = serde_json::from_value(ask(&history, turn("a")).await.unwrap()).unwrap();
+    assert_eq!(t.blocks, [Block::Text { text: "好".into() }]);
+    assert_eq!(ask(&history, turn("別段")).await, Err("gone".to_string()));
+}
+
+#[tokio::test]
+async fn a_read_only_viewer_cannot_read_the_prompt_history() {
+    let (_pty, state, tab_id, port, key) = start_host(AccessMode::ReadOnly).await;
+    let _tmp = with_conversation(&state, &tab_id);
+    let (_keys_tx, _uploads, history, mut events_rx) = connect_all(port, Some(&key)).await;
+    assert_eq!(first_granted(&mut events_rx).await.as_deref(), Some("read_only"));
+    assert_eq!(ask(&history, HistoryQuery::List { known: None }).await, Err("not_allowed".to_string()));
+    let q = HistoryQuery::Turn { log: "a".into(), question: "q1".into() };
+    assert_eq!(ask(&history, q).await, Err("not_allowed".to_string()));
 }

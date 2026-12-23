@@ -129,7 +129,8 @@ use commands::{
     },
     share_viewer::{
         share_viewer_connect, share_viewer_disconnect, share_viewer_ready, share_viewer_send,
-        share_viewer_upload_data, share_viewer_upload_path,
+        share_viewer_history_list, share_viewer_history_turn, share_viewer_upload_data,
+        share_viewer_upload_path,
     },
     shell::open_url,
     projects::{
@@ -394,6 +395,7 @@ pub fn run() {
                     let _ = handle.emit(&format!("claude-activity://{sid}"), nodes);
                 });
                 let activity = claude_activity::ClaudeActivity::new(dir, emit);
+                let _ = app.state::<Arc<share::ShareServerState>>().claude_logs.set(activity.logs.clone());
                 app.manage(activity.clone());
                 app.manage(intake::approvals::question_bridge(app.handle().clone()));
                 intake::runtime::install(app.handle(), &activity);
@@ -604,6 +606,9 @@ pub fn run() {
             pty_close,
             claude_activity::commands::claude_activity_snapshot,
             claude_activity::commands::claude_activity_tool_detail,
+            claude_activity::commands::claude_history_list,
+            claude_activity::commands::claude_history_turn,
+            claude_activity::commands::claude_history_sessions,
             intake::commands::intake_remote_status,
             intake::commands::intake_remote_pair,
             intake::commands::intake_remote_disconnect,
@@ -879,6 +884,8 @@ pub fn run() {
             share_viewer_disconnect,
             share_viewer_ready,
             share_viewer_upload_data,
+            share_viewer_history_list,
+            share_viewer_history_turn,
             share_viewer_upload_path,
             commands::clipboard::clipboard_write_text,
             remote_hosts_list,

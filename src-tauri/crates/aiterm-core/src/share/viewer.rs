@@ -16,6 +16,7 @@ use tokio_rustls::client::TlsStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
+use super::history_send::{HistoryPending, HistoryRequest};
 use super::upload_send::{UploadProgress, UploadRequest, UploadSender};
 use super::protocol::{ClientMessage, ServerMessage, PROTOCOL_VERSION};
 use super::tls;
@@ -234,6 +235,8 @@ pub enum ViewerEvent {
         /// 對方接受的單檔上限；`None` 代表對方是不支援傳檔的舊版。
         /// 後續的 resize 通知（`mode` 為空）沒有這個資訊，一律 `None`。
         upload_max_bytes: Option<u64>,
+        /// 對方能提供 Claude Code 提問紀錄；resize 通知一律 `false`，不可拿來更新。
+        claude_history: bool,
     },
     /// 遠端 PTY 的原始位元組。
     Data(Vec<u8>),
@@ -256,10 +259,12 @@ pub async fn run_viewer_stream(
     events: tokio::sync::mpsc::UnboundedSender<ViewerEvent>,
     mut keys: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
     mut uploads: tokio::sync::mpsc::Receiver<UploadRequest>,
+    mut history: tokio::sync::mpsc::Receiver<HistoryRequest>,
     key: Option<Vec<u8>>,
     auth_exporter: [u8; tls::SAS_MATERIAL_LEN],
 ) {
     let mut sender = UploadSender::default();
+    let mut asked = HistoryPending::default();
     loop {
         // 沒有在傳檔時這個時間不會被用到（下面的分支有條件）。
         let deadline = sender
@@ -282,7 +287,7 @@ pub async fn run_viewer_stream(
                         break;
                     };
                     match msg {
-                        ServerMessage::Granted { mode, cols, rows, host_os, host_auth, upload_max_bytes } => {
+                        ServerMessage::Granted { mode, cols, rows, host_os, host_auth, upload_max_bytes, claude_history } => {
                             if !host_proof_acceptable(key.as_deref(), &auth_exporter, host_auth.as_deref()) {
                                 // 不送 Granted，也不再讀任何 Data——中間人扮演
                                 // 主控端時，這裡是唯一擋得住的地方。
@@ -297,6 +302,7 @@ pub async fn run_viewer_stream(
                                 rows,
                                 host_os,
                                 upload_max_bytes,
+                                claude_history,
                             });
                         }
                         ServerMessage::Resize { cols, rows } => {
@@ -310,6 +316,7 @@ pub async fn run_viewer_stream(
                                 rows,
                                 host_os: String::new(),
                                 upload_max_bytes: None,
+                                claude_history: false,
                             });
                         }
                         ServerMessage::Resync => {
@@ -328,6 +335,7 @@ pub async fn run_viewer_stream(
                         }
                         // 握手階段的訊息在串流階段不該再出現，忽略。
                         ServerMessage::SasCommit { .. } | ServerMessage::AwaitingApproval { .. } => {}
+                        ServerMessage::HistoryReply { id, data, error } => asked.on_reply(&id, data, error),
                         reply @ (ServerMessage::UploadAck { .. }
                         | ServerMessage::UploadDone { .. }
                         | ServerMessage::UploadFailed { .. }) => {
@@ -380,6 +388,12 @@ pub async fn run_viewer_stream(
             // 上面的 `keys` 負責判斷。
             Some(req) = uploads.recv(), if sender.is_idle() => {
                 let msg = sender.start(req);
+                if send_json(&mut ws, &msg).await.is_err() {
+                    break;
+                }
+            },
+            Some(req) = history.recv() => {
+                let msg = asked.start(req);
                 if send_json(&mut ws, &msg).await.is_err() {
                     break;
                 }

@@ -12,8 +12,11 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
 
+use super::history_send::{HistoryQuery, HistoryRequest};
 use super::upload_send::UploadRequest;
 use super::viewer::{connect_and_handshake, run_viewer_stream, ViewerEvent};
+
+const HISTORY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// `connect` 的回傳值。
 ///
@@ -38,6 +41,8 @@ struct GrantedPayload {
     host_os: String,
     /// 對方接受的單檔上限；`None` 代表對方不支援傳檔。
     upload_max_bytes: Option<u64>,
+    /// 對方能提供 Claude Code 提問紀錄。
+    claude_history: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -70,6 +75,7 @@ struct Connection {
     keys: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     /// 檔案走自己的佇列。排進 `keys` 的話，按鍵要等整個檔案傳完。
     uploads: tokio::sync::mpsc::Sender<UploadRequest>,
+    history: tokio::sync::mpsc::Sender<HistoryRequest>,
     /// 前端訂閱好之後用這個放行事件 pump。見 `connect` 裡的說明。
     ///
     /// `Option` 是因為只能放行一次：`mark_ready` 取走它，重複呼叫是 no-op。
@@ -118,18 +124,20 @@ impl ViewerManager {
         let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel::<ViewerEvent>();
         let (keys_tx, keys_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let (uploads_tx, uploads_rx) = tokio::sync::mpsc::channel::<UploadRequest>(4);
+        let (history_tx, history_rx) = tokio::sync::mpsc::channel::<HistoryRequest>(4);
 
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
 
         self.connections
             .lock()
-            .insert(id.clone(), Connection { keys: keys_tx, uploads: uploads_tx, ready: Some(ready_tx) });
+            .insert(id.clone(), Connection { keys: keys_tx, uploads: uploads_tx, history: history_tx, ready: Some(ready_tx) });
 
         tokio::spawn(run_viewer_stream(
             handshake.ws,
             events_tx,
             keys_rx,
             uploads_rx,
+            history_rx,
             handshake.key,
             handshake.auth_exporter,
         ));
@@ -158,10 +166,10 @@ impl ViewerManager {
             while let Some(ev) = events_rx.recv().await {
                 let id = &id_for_pump;
                 match ev {
-                    ViewerEvent::Granted { mode, cols, rows, host_os, upload_max_bytes } => {
+                    ViewerEvent::Granted { mode, cols, rows, host_os, upload_max_bytes, claude_history } => {
                         let _ = app.emit(
                             &format!("share-viewer://granted/{id}"),
-                            GrantedPayload { mode, cols, rows, host_os, upload_max_bytes },
+                            GrantedPayload { mode, cols, rows, host_os, upload_max_bytes, claude_history },
                         );
                     }
                     ViewerEvent::UploadProgress(p) => {
@@ -232,6 +240,18 @@ impl ViewerManager {
         tx.send(UploadRequest { name, data, done }).await.map_err(|_| gone())?;
         // 串流迴圈結束時 `done` 會被丟掉，這裡就會收到 Err，不會一直等。
         result.await.map_err(|_| gone())?
+    }
+
+    /// 問對方的 Claude Code 提問紀錄。錯誤是機器可讀的代碼。
+    pub async fn history(&self, id: &str, query: HistoryQuery) -> Result<serde_json::Value, String> {
+        let gone = || "disconnected".to_string();
+        let tx = self.connections.lock().get(id).map(|c| c.history.clone()).ok_or_else(gone)?;
+        let (done, result) = tokio::sync::oneshot::channel();
+        let ask = async {
+            tx.send(HistoryRequest { query, done }).await.map_err(|_| gone())?;
+            result.await.map_err(|_| gone())?
+        };
+        tokio::time::timeout(HISTORY_TIMEOUT, ask).await.unwrap_or_else(|_| Err("timeout".to_string()))
     }
 
     /// 關掉一條連線。丟掉 keys sender 會讓串流迴圈的 select 收到 None 而結束。

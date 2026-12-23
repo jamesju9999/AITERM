@@ -34,6 +34,7 @@ async fn start_test_server(
         registry,
         Arc::new(aiterm_lib::share::events::SilentEvents),
         None,
+        None,
     )
     .layer(axum::Extension(
         aiterm_lib::share::protocol::ConnectionExporter(
@@ -236,6 +237,7 @@ async fn a_read_only_viewer_sees_output_but_cannot_type() {
             host_os: std::env::consts::OS.to_string(),
             host_auth: None,
             upload_max_bytes: Some(aiterm_lib::share::upload::MAX_UPLOAD_BYTES),
+            claude_history: false,
         }
     );
 
@@ -281,6 +283,7 @@ async fn a_controlling_viewer_can_type_and_sees_the_result() {
             host_os: std::env::consts::OS.to_string(),
             host_auth: None,
             upload_max_bytes: Some(aiterm_lib::share::upload::MAX_UPLOAD_BYTES),
+            claude_history: false,
         }
     );
 
@@ -356,6 +359,7 @@ async fn revoking_control_tells_the_viewer_it_can_no_longer_type() {
             host_os: std::env::consts::OS.to_string(),
             host_auth: None,
             upload_max_bytes: Some(aiterm_lib::share::upload::MAX_UPLOAD_BYTES),
+            claude_history: false,
         }
     );
 
@@ -405,6 +409,7 @@ async fn resizing_the_host_pty_after_a_viewer_connects_tells_the_viewer_the_new_
             host_os: std::env::consts::OS.to_string(),
             host_auth: None,
             upload_max_bytes: Some(aiterm_lib::share::upload::MAX_UPLOAD_BYTES),
+            claude_history: false,
         }
     );
 
@@ -453,6 +458,7 @@ async fn a_resize_notification_arrives_before_any_output_drawn_at_the_new_size()
             host_os: std::env::consts::OS.to_string(),
             host_auth: None,
             upload_max_bytes: Some(aiterm_lib::share::upload::MAX_UPLOAD_BYTES),
+            claude_history: false,
         }
     );
 

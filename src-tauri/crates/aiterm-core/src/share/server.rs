@@ -17,10 +17,12 @@ use axum::routing::{any, get};
 use axum::Router;
 use tokio::sync::broadcast::error::RecvError;
 
+use crate::claude_log::ClaudeLogs;
 use crate::pty::PtyManager;
 
 use super::backoff::AuthBackoff;
 use super::events::ShareEvents;
+use super::history::HistoryAnswerer;
 use super::protocol::{
     AuthExporter, ClientMessage, ConnectionExporter, EndReason, PeerAddr, PendingRequestEvent,
     ServerMessage, WireAccessMode, PROTOCOL_VERSION,
@@ -68,6 +70,8 @@ pub struct ShareAppState {
     /// `JoinDecision::Reject`（`decide_join` 在那條路上一律回
     /// `UseCode`），所以這個欄位對 GUI 主控端完全是死代碼。
     pub backoff: Arc<AuthBackoff>,
+    /// `None` 代表不提供 Claude Code 提問紀錄。
+    pub claude_logs: Option<Arc<ClaudeLogs>>,
 }
 
 pub fn router(
@@ -75,6 +79,7 @@ pub fn router(
     registry: Arc<ShareRegistry>,
     events: Arc<dyn ShareEvents>,
     auth: Option<Arc<HostAuth>>,
+    claude_logs: Option<Arc<ClaudeLogs>>,
 ) -> Router {
     Router::new()
         .route("/health", get(|| async { "ok" }))
@@ -85,6 +90,7 @@ pub fn router(
             events,
             auth,
             backoff: Arc::new(AuthBackoff::new()),
+            claude_logs,
         })
 }
 
@@ -400,6 +406,7 @@ async fn handle_share(
                 .as_ref()
                 .map(|a| crate::share::auth::host_proof(&a.key, &auth_exporter)),
             upload_max_bytes: Some(MAX_UPLOAD_BYTES),
+            claude_history: state.claude_logs.is_some(),
         },
     )
     .await
@@ -430,6 +437,7 @@ async fn handle_share(
     let mut share_watch = tokio::time::interval(DECISION_POLL);
     // 離開迴圈時由 Drop 刪掉沒傳完的檔案。
     let mut uploads = UploadReceiver::default();
+    let mut history = HistoryAnswerer::new(state.claude_logs.clone(), &tab_id);
     loop {
         tokio::select! {
             out = rx.recv() => match out {
@@ -485,7 +493,7 @@ async fn handle_share(
                     // 解析不了就忽略，跟加入傳檔之前的行為一樣。
                     if let Ok(msg) = serde_json::from_str::<ClientMessage>(&t) {
                         let allowed = state.registry.may_send_input(&tab_id, &viewer_id);
-                        if let Some(reply) = uploads.handle(&msg, allowed) {
+                        if let Some(reply) = history.ask(&msg, allowed).or_else(|| uploads.handle(&msg, allowed)) {
                             if !send_control(&mut ws, &reply).await {
                                 break;
                             }
@@ -495,6 +503,13 @@ async fn handle_share(
                 Some(Ok(_)) => {}
                 Some(Err(_)) | None => break,
             },
+            reply = history.next() => {
+                // 讀檔期間控制權可能被收回，送出前再確認一次。
+                let allowed = state.registry.may_send_input(&tab_id, &viewer_id);
+                if !send_control(&mut ws, &super::history::guard(reply, allowed)).await {
+                    break;
+                }
+            }
             _ = share_watch.tick() => {
                 if state.registry.tab_for_code(&effective_code).is_none() {
                     end_with(&mut ws, EndReason::HostStoppedSharing).await;
