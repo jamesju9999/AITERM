@@ -213,7 +213,7 @@ dependencies = [
 
 [[package]]
 name = "aiterm-intake-server"
-version = "0.21.3"
+version = "0.22.0"
 dependencies = [
  "aes-gcm",
  "aiterm-ai-oauth",
