@@ -605,7 +605,8 @@ describe("TeamsBotCard", () => {
       wrap(true, { botId: "sales" });
       const shared = await screen.findByRole("group", { name: t.intake_teams_shared_title });
       expect(within(shared).getByLabelText(t.intake_teams_public_url)).toBeInTheDocument();
-      expect(within(shared).getByText("https://bot.example.com/teams/messages")).toBeInTheDocument();
+      // 區塊會先出現、設定晚一點才載入，要等到網址出來。
+      expect(await within(shared).findByText("https://bot.example.com/teams/messages")).toBeInTheDocument();
       expect(within(shared).getByRole("group", { name: t.intake_teams_status_title })).toBeInTheDocument();
       expect(within(shared).getByText(t.intake_teams_shared_hint)).toBeInTheDocument();
       const creds = screen.getByRole("group", { name: t.intake_teams_step2_title });
