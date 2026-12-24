@@ -789,3 +789,44 @@ async fn a_late_result_never_touches_the_files_of_whoever_took_over() {
     assert_eq!(r.get(TID).await.reply_draft.as_deref(), Some("成員的答案"));
     assert_eq!(files(&r).await.iter().map(|f| f.display_name.clone()).collect::<Vec<_>>(), vec!["m.csv"]);
 }
+
+/// 內部題目預設會自動寄出：回覆寫著密碼就要停在草稿；沒寫的照常寄。
+#[tokio::test]
+async fn a_reply_that_writes_out_a_password_is_kept_as_a_draft_with_the_reason() {
+    for (answer, held) in [("正式機的密碼：Zebra99x", true), ("密碼不能提供，請洽資訊室", false)] {
+        let fake = Fake::new("", answer);
+        let r = rig(&fake, true, "").await;
+        let it = r.item("帳密", "web", Level::Internal).await;
+        runner::tick_once(r.srv.state()).await;
+        r.settle(&it.id).await;
+        // 自動寄出在變成草稿之後才判斷；兩種情況最後都會留下說明（測試環境沒有設定寄信，照常寄的那題是寄出失敗）。
+        let mut why = String::new();
+        for _ in 0..100 {
+            why = r.get(&it.id).await.error.unwrap_or_default();
+            if !why.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(why.contains("疑似含有密碼"), held, "{answer}：{why}");
+        assert_eq!(why.contains("自動寄出失敗"), !held, "{answer}：{why}");
+    }
+}
+
+#[tokio::test]
+async fn secret_files_are_denied_to_claude_whether_it_answers_or_edits() {
+    let fake = Fake::new("", "好");
+    let r = rig(&fake, true, "").await;
+    for kind in ["question", "code_change"] {
+        let it = r.item(kind, "web", Level::Internal).await;
+        store::set_kind(&r.srv.state().pools.intake, &it.id, kind, None).await.unwrap();
+        runner::tick_once(r.srv.state()).await;
+        r.settle(&it.id).await;
+        let deny = fake.arg_after("--disallowedTools");
+        for f in [".env", ".env.*", "*.pem", ".ssh/**"] {
+            assert!(deny.contains(&format!("Read(//**/{f})")), "{kind}：{deny}");
+        }
+        assert_eq!(fake.arg_after("--allowedTools").contains("Edit"), kind == "code_change");
+        assert!(fake.read("prompt.txt").contains("【保密規則】"));
+    }
+}

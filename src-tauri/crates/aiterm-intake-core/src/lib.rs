@@ -2,6 +2,7 @@
 //! AITERM 與 aiterm-intake-server 共用這一份邏輯。
 pub mod host;
 pub mod attach;
+pub mod confidential;
 pub mod filter;
 pub mod rules;
 pub mod refs;

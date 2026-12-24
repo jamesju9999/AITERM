@@ -315,10 +315,17 @@ pub fn auto_send_block(mode: TeamsAttachMode, files: &[ReplyFile]) -> Option<&'s
     }
 }
 
-/// [`auto_send_block`] 的資料庫版：桌面與 server 的自動寄出共用。
+/// 這題不能自動寄出的原因（回覆疑似含密碼、附件要確認）；可以寄就回 `None`。桌面與 server 的自動寄出共用。
 pub async fn auto_send_block_for(pool: &SqlitePool, item_id: &str, cfg: &Config) -> Option<&'static str> {
+    let item = crate::store::get_item(pool, item_id).await;
+    // 不靠 AI 自律的最後一關：回覆寫著密碼就要有人看過，不管有沒有附件。
+    if let Ok(Some(i)) = &item {
+        if i.reply_draft.as_deref().is_some_and(crate::filter::leaks_credential) {
+            return Some("回覆內容疑似含有密碼或連線字串，已保留為草稿，請確認後再寄出");
+        }
+    }
     // 每個管道看自己的設定；讀不到題目就不知道是哪個管道，保守當成要確認。
-    let mode = match crate::store::get_item(pool, item_id).await {
+    let mode = match item {
         Ok(Some(i)) if i.source == "line" => cfg.line_attach_mode,
         Ok(Some(_)) => cfg.teams_attach_mode,
         _ => TeamsAttachMode::Confirm,
@@ -484,6 +491,21 @@ mod tests {
         }
         reply_files::add(&p, d.path(), "line", reply_files::AI, false, "b.png", b"x").await.unwrap();
         assert!(auto_send_block_for(&p, "line", &Config { line_attach_mode: TeamsAttachMode::Auto, ..Config::default() }).await.is_some(), "不可信來源仍要確認");
+    }
+
+    #[tokio::test]
+    async fn a_reply_with_a_password_waits_for_a_person_on_every_channel() {
+        use crate::store::{finish, insert_item, NewItem, RUNNING};
+        let p = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        crate::store::init_schema(&p).await.unwrap();
+        for s in ["line", "teams", "email", "telegram", "web"] {
+            for (n, reply, blocked) in [(1, "正式機的密碼：hunter22", true), (2, "帳密請洽資訊室申請", false)] {
+                let id = format!("{s}{n}");
+                insert_item(&p, NewItem { project_id: "", id: Some(&id), source: s, sender: "x", level: crate::rules::Level::Internal, subject: "s", body: "b", message_id: &id, status: RUNNING }).await.unwrap();
+                assert!(finish(&p, &id, reply, false).await.unwrap());
+                assert_eq!(auto_send_block_for(&p, &id, &Config::default()).await.is_some(), blocked, "{id}");
+            }
+        }
     }
 
     fn file(trusted: bool, rejected: bool) -> ReplyFile {

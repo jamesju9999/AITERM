@@ -105,7 +105,7 @@ pub fn build_prompt(item: &IntakeItem, images: &[AttachmentRow], note: impl Into
         subject = item.subject,
         body = item.body,
         pics = pics,
-        note = format!("{}{}{}", limit_note(note.into()), if item.source == "line" { crate::line_text::PLAIN_NOTE } else { "" }, revise_note(item)),
+        note = format!("{}{}{}{}", crate::confidential::note(item), limit_note(note.into()), if item.source == "line" { crate::line_text::PLAIN_NOTE } else { "" }, revise_note(item)),
     )
 }
 

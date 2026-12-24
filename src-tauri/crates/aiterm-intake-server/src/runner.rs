@@ -630,6 +630,7 @@ async fn process_inner(st: &Arc<AppState>, item: &IntakeItem) -> Result<Done, St
     let skills = crate::skills::SkillCtx::for_intake(st, item, &cfg).await;
     let mut attach = skills.attach();
     attach.dirs.extend(extra.iter().cloned());
+    attach.disallow.extend(aiterm_intake_core::confidential::deny_read_rules());
     let prompt = format!("{}{}{history}{}", dispatcher::build_prompt(item, &attachments, cfg.handling(&item.source).run_note(internal, matches!(mode, Mode::ReadOnly))), dispatcher::refs_note(&refs), skills.note());
 
     let files_on = reply_attach::can_attach(item, &refs);

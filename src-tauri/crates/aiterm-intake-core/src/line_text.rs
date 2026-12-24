@@ -10,6 +10,25 @@ fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
 pub const PLAIN_NOTE: &str = "\n\n這段回答會以 LINE 純文字送出，LINE 不會渲染 Markdown：請不要使用 **粗體**、# 標題、表格、程式碼圍欄，\
      用換行與「・」條列即可。";
 
+/// `.md`、`.py` 這些副檔名剛好是真的網域結尾，LINE 會把「客戶總表.md」變成可點的外部連結。
+/// `.md` 直接拿掉；其他寫成「main（.rs）」。真的網址、信箱與含空白的行內指令（`cat a.md`）不動。
+fn unlink_filenames(s: &str) -> String {
+    static FILE: OnceLock<Regex> = OnceLock::new();
+    let re = re(&FILE, r"(?i)`[^`]*\s[^`]*`|https?://[!-~]+|[!-~]+@[!-~]+|([\w)）\]】])\.(md|py|sh|rs|zip)");
+    re.replace_all(s, |c: &regex::Captures| {
+        let whole = c.get(0).unwrap();
+        let (Some(before), Some(ext)) = (c.get(1), c.get(2)) else { return whole.as_str().to_string() };
+        // 後面還接著英數（`.mdx`）或另一段副檔名（`.md.bak`）就不是這種檔名。
+        let mut rest = s[whole.end()..].chars();
+        let next = rest.next();
+        if next.is_some_and(|n| n.is_ascii_alphanumeric() || n == '_' || n == '-') || (next == Some('.') && rest.next().is_some_and(|n| n.is_ascii_alphanumeric())) {
+            return whole.as_str().to_string();
+        }
+        if ext.as_str().eq_ignore_ascii_case("md") { before.as_str().to_string() } else { format!("{}（.{}）", before.as_str(), ext.as_str()) }
+    })
+    .into_owned()
+}
+
 pub fn to_plain(md: &str) -> String {
     static LINK: OnceLock<Regex> = OnceLock::new();
     static BOLD: OnceLock<Regex> = OnceLock::new();
@@ -55,6 +74,7 @@ pub fn to_plain(md: &str) -> String {
         s = re(&BOLD, r"\*\*(.+?)\*\*").replace_all(&s, "$1").into_owned();
         s = re(&BOLD_U, r"__(.+?)__").replace_all(&s, "$1").into_owned();
         s = re(&ITAL, r"(^|[^*\w])\*([^*\s][^*]*?)\*($|[^*\w])").replace_all(&s, "$1$2$3").into_owned();
+        s = unlink_filenames(&s);
         s = re(&CODE, r"`([^`]+)`").replace_all(&s, "$1").into_owned();
         out.push(s);
     }
@@ -69,6 +89,16 @@ mod tests {
     #[test]
     fn strips_bold_italic_and_inline_code() {
         assert_eq!(to_plain("請按 **確定**，再執行 `ipconfig`，*謝謝*"), "請按 確定，再執行 ipconfig，謝謝");
+    }
+
+    #[test]
+    fn file_names_do_not_turn_into_links() {
+        assert_eq!(to_plain("引用自 01_客戶總表.md）"), "引用自 01_客戶總表）");
+        assert_eq!(to_plain("見 `docs/說明.md` 與 README.md。main.rs說明，a.pdf"), "見 docs/說明 與 README。main（.rs）說明，a.pdf");
+        for s in ["https://example.com/a.md", "x.mdx 與 a.md.bak", "bob@corp.md", "app.sharp"] {
+            assert_eq!(to_plain(s), s);
+        }
+        assert_eq!(to_plain("執行 `cat a.md`\n```\ncat b.md\n```"), "執行 cat a.md\ncat b.md", "指令不能改");
     }
 
     #[test]

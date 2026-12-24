@@ -39,9 +39,96 @@ pub fn mentions_credential(text: &str) -> bool {
     R.get_or_init(|| Regex::new(r#"(?i)(?:passw(?:or)?d|pwd|secret|api[_-]?key|access[_-]?key|token|密碼|密鑰|金鑰)["'\s]{0,3}[:=：]\s*["']?[^\s"',;]{6,}"#).unwrap()).is_match(text)
 }
 
+const CRED_KEY: &str = r"(?:passw(?:or)?d|passphrase|pwd|secret|api[_-]?key|access[_-]?key|token|密碼|密鑰|金鑰|口令)";
+
+/// 看起來是說明或程式碼裡的佔位，不是真的密碼。
+fn is_placeholder(v: &str) -> bool {
+    let v = v.trim_end_matches(['"', '\'', '`', ',', ';', '.', '|']).to_ascii_lowercase();
+    static VAR: OnceLock<Regex> = OnceLock::new();
+    v.len() < 4
+        || v.chars().all(|c| "*x.-_#=".contains(c))
+        || ["string", "null", "none", "undefined", "true", "false", "required", "optional", "text", "bytes", "bearer", "expired", "invalid", "missing"].contains(&v.as_str())
+        || ["http://", "https://", "your", "varchar", "nvarchar", "char(", "process.env", "os.environ", "getenv", "env(", "config.", "request.", "req.", "this.", "self."].iter().any(|p| v.starts_with(p))
+        || v.ends_with("()")
+        // <密碼>、${VAR}、$VAR、%VAR%、{{ var }}
+        || VAR.get_or_init(|| Regex::new(r"^(?:<.*|\$\{.*|\$[a-z_]+|%[a-z_]+%.*|\{\{.*)$").unwrap()).is_match(&v)
+}
+
+/// 回覆文字裡是不是寫著真的密碼或連線字串。用來決定能不能自動寄出，所以寧可多攔；
+/// 但「密碼：請洽管理員」這種正常的婉拒不能攔（值要是一串英數符號才算）。
+pub fn leaks_credential(text: &str) -> bool {
+    static KV: OnceLock<Regex> = OnceLock::new();
+    static PROSE: OnceLock<Regex> = OnceLock::new();
+    static URI: OnceLock<Regex> = OnceLock::new();
+    static SQLPLUS: OnceLock<Regex> = OnceLock::new();
+    // 關鍵字後面可以夾括號說明（`密碼（sa）：`）與 Markdown 符號。
+    let head = format!(r#"(?i){CRED_KEY}(?:\s*[（(][^（()）\n]{{1,20}}[)）])?[\s"'`*_\]」』]{{0,5}}"#);
+    let kv = KV.get_or_init(|| Regex::new(&format!(r#"{head}[:=：＝][\s"'`*_「『]{{0,6}}([!-~]{{4,}})"#)).unwrap());
+    let prose = PROSE.get_or_init(|| Regex::new(&format!(r#"{head}(?:是|為|is\b)[\s:："'`*_「『]{{0,6}}([!-~]{{6,}})"#)).unwrap());
+    let uri = URI.get_or_init(|| Regex::new(r"(?i)\b[a-z][a-z0-9+.\-]*://[^\s/:@]*:([^\s/@]+)@").unwrap());
+    let has_digit = |v: &str| v.bytes().any(|b| b.is_ascii_digit());
+    let real = |v: &str| !is_placeholder(v);
+    kv.captures_iter(text).any(|c| real(&c[1]))
+        || prose.captures_iter(text).any(|c| real(&c[1]) && has_digit(&c[1]))
+        || uri.captures_iter(text).any(|c| real(&c[1]) && !matches!(c[1].to_ascii_lowercase().as_str(), "password" | "pass" | "passwd"))
+        || SQLPLUS.get_or_init(|| Regex::new(r"(?i)\bsqlplus\s+[^\s/]+/[^\s/@]+@").unwrap()).is_match(text)
+        || table_leaks(text)
+}
+
+/// Markdown 表格：密碼欄底下的值，或「| 密碼 | 值 |」這種直式的列。
+fn table_leaks(text: &str) -> bool {
+    static KEY: OnceLock<Regex> = OnceLock::new();
+    let key = KEY.get_or_init(|| Regex::new(&format!("(?i){CRED_KEY}")).unwrap());
+    let value = |c: &str| c.len() >= 4 && c.bytes().all(|b| b.is_ascii_graphic()) && !is_placeholder(c);
+    let mut column: Option<usize> = None;
+    let mut in_table = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if !t.starts_with('|') {
+            (column, in_table) = (None, false);
+            continue;
+        }
+        let cells: Vec<&str> = t.trim_matches('|').split('|').map(|c| c.trim().trim_matches(['`', '*', '"'])).collect();
+        if !in_table {
+            in_table = true;
+            column = cells.iter().position(|c| key.is_match(c));
+        } else if column.and_then(|i| cells.get(i)).is_some_and(|c| value(c)) {
+            return true;
+        }
+        if cells.windows(2).any(|w| key.is_match(w[0]) && value(w[1]) && w[1].bytes().any(|b| b.is_ascii_digit())) {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replies_that_write_out_a_password_are_caught() {
+        for t in [
+            "密碼：abc12345", "密碼: hunter", "**密碼**：`P@ssw0rd`", "資料庫密碼（sa）：Zebra99", "密碼是 abc12345", "The password is hunter22",
+            "Server=db;User ID=sa;Password=Zebra99;", "\"client_secret\": \"abcdef123\"", "DB_PASSWORD=$ecret99", "密碼：\nZebra99",
+            "postgres://app:Zebra99@db.local:5432/x", "redis://:Zebra99@cache", "sqlplus scott/tiger@orcl",
+            "| 主機 | 帳號 | 密碼 |\n|---|---|---|\n| db1 | sa | Zebra99 |", "| 項目 | 值 |\n|---|---|\n| 密碼 | Zebra99 |",
+        ] {
+            assert!(leaks_credential(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn refusals_explanations_and_placeholders_are_not_caught() {
+        for t in [
+            "抱歉，資料庫的連線帳號與密碼我不能提供。", "密碼：請洽資訊室管理員申請", "帳號與密碼：\n・請向專案經理申請", "忘記密碼：https://example.com/reset",
+            "Password=***;", "密碼：xxxxxxxx", "password: <your password>", "DB_PASSWORD=${DB_PASSWORD}", "password = process.env.DB_PASSWORD", "token: string",
+            "密碼是 8-16 碼", "password is required", "postgres://user:password@host/db", "| 欄位 | 型別 |\n|---|---|\n| password | varchar(50) |",
+            "| 欄位 | 密碼 |\n|---|---|\n| 規則 | 至少 8 碼 |", "Authorization: Bearer [已遮蔽]", "（貼上來之前，請先遮蔽帳號、密碼與主機位址）",
+        ] {
+            assert!(!leaks_credential(t), "{t}");
+        }
+    }
 
     #[test]
     fn written_down_passwords_are_noticed_but_plain_prose_is_not() {

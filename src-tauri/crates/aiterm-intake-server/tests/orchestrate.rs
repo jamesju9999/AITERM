@@ -238,6 +238,23 @@ async fn a_module_is_built_in_the_coders_own_worktree_reviewed_read_only_and_wai
     assert!(r.admin.request(Method::POST, &format!("/v1/board/cards/{}/merge", merge.id), None).await.is_err());
 }
 
+/// 服務台建成的卡（與它的審查）結果會寄回給提問的人，不能讀機密檔；一般看板卡不受影響。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cards_from_the_service_desk_and_their_reviews_cannot_read_secret_files_but_ordinary_cards_can() {
+    for (label, denied) in [(Some(aiterm_intake_core::intake_route::WORK_LABEL), true), (None, false)] {
+        let fake = Fake::new(&["pass"], "0");
+        let r = rig(&fake).await;
+        r.enable().await;
+        let c = bs::create_card(r.pool(), NewCard { project_id: &r.pid, title: "修", body: "修", parallel_ok: true, interactive: false, label, created_by: "t" }).await.unwrap();
+        let Change::Ok(c) = bs::assign_card(r.pool(), &c.id, c.version, Some(&r.coder.id)).await.unwrap() else { panic!("指派失敗") };
+        let Change::Ok(_) = bs::move_card(r.pool(), &c.id, c.version, "queued", None, None).await.unwrap() else { panic!("排入失敗") };
+        r.pump("審查做完", |c| done(c, "review", 1)).await;
+        for f in ["coder_args_1.txt", "review_args_1.txt"] {
+            assert_eq!(fake.read(f).contains("Read(//**/.env)"), denied, "{label:?} {f}");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_review_sends_the_reasons_back_to_the_coder_and_the_second_review_checks_the_fix() {
     let fake = Fake::new(&["fail", "pass"], "0");
