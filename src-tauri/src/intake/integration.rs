@@ -316,6 +316,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_local_api_is_https_only_and_keeps_its_certificate() {
         let app = app().await;
+        ready(app.handle()).await;
         let hub = hub(app.handle()).unwrap();
         let (_, key) = store::add_system(&hub.pool, "s", Default::default(), 1).await.unwrap();
         let dir = tempfile::tempdir().unwrap();
