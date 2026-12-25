@@ -50,6 +50,24 @@ pub fn no_files() -> Fetch {
     Box::new(|| Box::pin(async { (Vec::new(), 0) }))
 }
 
+/// Telegram 的一則訊息。
+pub fn telegram_inbound(chat: i64, private: bool, from: Option<i64>, message_id: i64, text: &str, reply_to: Option<i64>) -> Inbound {
+    Inbound {
+        channel: TELEGRAM,
+        bot: String::new(),
+        place: if private { Place::Direct } else { Place::Group },
+        chat: chat.to_string(),
+        address: from.map(|f| f.to_string()).unwrap_or_default(),
+        // 訊息編號只在聊天室內唯一。
+        message_id: format!("{chat}:{message_id}"),
+        text: text.to_string(),
+        mentioned: false,
+        reply_to: reply_to.map(|r| r.to_string()),
+        reply_token: None,
+        teams_conv: None,
+    }
+}
+
 #[derive(Debug, Clone, sqlx::FromRow)]
 struct Conv {
     id: String,
@@ -340,7 +358,8 @@ impl Hub {
             TELEGRAM => {
                 let mut b = json!({"chat_id": super::outbox::tg_chat(&m.chat), "text": text});
                 if m.place == Place::Group {
-                    b["reply_parameters"] = json!({"message_id": super::outbox::tg_chat(&m.message_id), "allow_sending_without_reply": true});
+                    let id = m.message_id.rsplit(':').next().unwrap_or_default();
+                    b["reply_parameters"] = json!({"message_id": super::outbox::tg_chat(id), "allow_sending_without_reply": true});
                 }
                 match self.tg("sendMessage", b).await { Sent::Ok(_) => Ok(()), Sent::Rejected(e) | Sent::Dropped(e) | Sent::Unknown(e) | Sent::Retry(e) => Err(e) }
             }
@@ -354,6 +373,26 @@ impl Hub {
         if let Err(e) = r {
             log::warn!("訊息平台：回覆使用者失敗：{e}");
         }
+    }
+
+    // ───────── Telegram ─────────
+
+    /// Telegram 按鈕。不是訊息平台的按鈕回 `false`。
+    pub async fn telegram_callback(&self, callback_id: &str, chat: i64, from: i64, data: &str) -> bool {
+        if !self.gw.active() {
+            return false;
+        }
+        let Some(text) = self.button(TELEGRAM, "", &chat.to_string(), &from.to_string(), data).await else { return false };
+        // 按鈕上的提示一下就消失、上限 200 字；要使用者接著輸入的話另外傳一則。
+        let _ = self.tg("answerCallbackQuery", json!({"callback_query_id": callback_id, "text": cut(&text, 190)})).await;
+        if text.contains("需要說明") {
+            let mut b = json!({"chat_id": chat, "text": text});
+            if chat == from {
+                b["reply_markup"] = json!({"force_reply": true});
+            }
+            let _ = self.tg("sendMessage", b).await;
+        }
+        true
     }
 
     // ───────── Email ─────────

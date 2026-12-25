@@ -4,6 +4,7 @@ pub mod audit;
 pub mod channels;
 pub mod notices;
 pub mod approvals;
+pub mod integration;
 pub mod cli;
 pub mod db;
 pub mod deny;

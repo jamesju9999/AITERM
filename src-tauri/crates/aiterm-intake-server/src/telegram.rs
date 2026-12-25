@@ -259,6 +259,26 @@ async fn handle(st: &Arc<AppState>, client: &reqwest::Client, base: &str, token_
     }
 }
 
+/// 先問訊息平台要不要接手；接手了回 `None`，否則把訊息還回來照原本的流程處理。
+async fn platform_message(hub: &Arc<aiterm_intake_core::integration::Hub>, client: &reqwest::Client, base: &str, token: &str, msg: Message) -> Option<Message> {
+    let m = aiterm_intake_core::integration::conversations::telegram_inbound(
+        msg.chat.id, msg.chat.kind == "private", msg.from.as_ref().and_then(|u| u.id), msg.message_id, msg.body_text().unwrap_or(""), msg.reply_to_message.as_ref().map(|r| r.message_id),
+    );
+    let files = msg.attachment_ids();
+    let (client, base, token) = (client.clone(), base.to_string(), token.to_string());
+    let fetch: aiterm_intake_core::integration::conversations::Fetch = Box::new(move || Box::pin(async move {
+        let (mut out, mut failed) = (Vec::new(), 0);
+        for (id, name) in files.into_iter().take(attach::MAX_FILES) {
+            match download_file(&client, &base, &token, &id, &name).await {
+                Ok(f) => out.push(f),
+                Err(_) => failed += 1,
+            }
+        }
+        (out, failed)
+    }));
+    if hub.route(m, fetch).await { None } else { Some(msg) }
+}
+
 /// 長輪詢一次。回傳新開出的題目數；沒設定就直接回 0。
 pub async fn poll_once(st: &Arc<AppState>, offset: &mut i64) -> Result<usize, String> {
     let Some(token_value) = token(st) else { return Ok(0) };
@@ -266,7 +286,8 @@ pub async fn poll_once(st: &Arc<AppState>, offset: &mut i64) -> Result<usize, St
     let owner = load(&st.pools.intake).await.owner_chat_id.trim().parse::<i64>().ok();
     // 沒有專案啟用 Telegram、也沒有主人聊天室（Agent 提問的通知與回答用）：不必輪詢。
     let detect = detecting(st);
-    if cands.is_empty() && owner.is_none() && !detect {
+    let platform = aiterm_intake_core::integration::uses(&st.pools.intake, aiterm_intake_core::integration::TELEGRAM).await;
+    if cands.is_empty() && owner.is_none() && !detect && !platform {
         return Ok(0);
     }
     let base = st.telegram_api_base.lock().clone();
@@ -285,15 +306,26 @@ pub async fn poll_once(st: &Arc<AppState>, offset: &mut i64) -> Result<usize, St
         return Err(format!("Telegram 回傳 ok=false（HTTP {status}）"));
     }
     let mut opened = 0;
+    let hub = crate::integration::hub(st);
     for update in data.result {
         *offset = (*offset).max(update.update_id + 1);
         if let Some(cb) = &update.callback_query {
+            let n = |p: &str| cb.pointer(p).and_then(serde_json::Value::as_i64);
+            if let (Some(data), Some(chat), Some(from)) = (cb["data"].as_str(), n("/message/chat/id"), n("/from/id")) {
+                if hub.telegram_callback(cb["id"].as_str().unwrap_or_default(), chat, from, data).await {
+                    continue;
+                }
+            }
             crate::asknotify::handle_callback(st, &base, &token_value, owner, cb).await;
         }
         if let Some(msg) = update.message {
             if detect {
                 note_chat(st, &msg.chat);
             }
+            let msg = match platform_message(&hub, &client, &base, &token_value, msg).await {
+                Some(m) => m,
+                None => continue,
+            };
             // 主人「回覆」Agent 的問題：回覆文字就是答案，不當成新題目。
             let reply_to = msg.reply_to_message.as_ref().map(|r| r.message_id);
             if crate::asknotify::handle_reply(st, owner, msg.chat.id, reply_to, msg.body_text().unwrap_or("")).await {

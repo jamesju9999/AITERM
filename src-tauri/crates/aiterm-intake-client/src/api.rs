@@ -170,6 +170,11 @@ impl Api {
         self.get("/v1/teams/unknown").await.map_err(too_old)
     }
 
+    /// 訊息平台（內部系統整合）的管理操作，限管理員。`body` 是 `{"op": …}`。
+    pub async fn integration_admin(&self, body: &serde_json::Value) -> Result<serde_json::Value, ClientError> {
+        self.request(reqwest::Method::POST, "/v1/admin/integrations", Some(body.clone())).await.map_err(too_old)
+    }
+
     // ---- 問題處理可用的第三方 MCP 伺服器（`/v1/mcp-servers`）。寫入限管理員；回應只有定義與每個 env／header 鍵「是否已設定」，永遠不含值。
 
     pub async fn mcp_servers(&self) -> Result<Vec<serde_json::Value>, ClientError> {

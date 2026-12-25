@@ -119,7 +119,7 @@ pub async fn poll_once(st: &Arc<AppState>) -> Result<usize, String> {
         return Ok(0);
     }
     let cands = candidates(st).await;
-    if cands.is_empty() {
+    if cands.is_empty() && !aiterm_intake_core::integration::uses(&st.pools.intake, aiterm_intake_core::integration::EMAIL).await {
         return Ok(0);
     }
     let password = st.secrets.get(mail::PASSWORD_SECRET).unwrap_or_default();
@@ -158,6 +158,11 @@ async fn poll_session(st: &Arc<AppState>, session: &mut Session, cands: &[Candid
                 .await?;
                 // 取不到內文的信（例如這時剛被刪）直接略過，不讓它卡住之後的信。
                 if let Some(raw) = fetched.iter().find_map(|f| f.body()) {
+                    if crate::integration::hub(st).route_mail(raw).await {
+                        last = uid;
+                        save_state(st, &State { uid_validity: validity, last_uid: last }).await;
+                        continue;
+                    }
                     match mail_source::ingest_routed(&st.pools.intake, cands, raw, &root).await {
                         Ok(Ingested::Queued(_)) => opened += 1,
                         Ok(_) => {}

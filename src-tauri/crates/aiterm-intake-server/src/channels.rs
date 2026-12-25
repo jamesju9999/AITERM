@@ -162,8 +162,11 @@ pub async fn reload(st: &Arc<AppState>) {
     }
     // LINE 與 Teams 共用同一個監聽（同一埠，使用者既有的隧道不必改）：任何一個要用就開。
     let global = config::load_global(&st.pools.intake).await;
-    let line_wanted = cands.iter().any(|c| c.cfg.line_enabled && runtimes.contains_key(line_channels::channel_of(&c.cfg)));
-    let teams_wanted = teams_server::wanted(&aiterm_intake_core::teams_bots::list(&st.pools.intake).await, &cands.iter().map(|c| &c.cfg).collect::<Vec<_>>());
+    let platform_line = !runtimes.is_empty() && aiterm_intake_core::integration::uses(&st.pools.intake, aiterm_intake_core::integration::LINE).await;
+    let desk = cands.iter().any(|c| c.cfg.line_enabled && runtimes.contains_key(line_channels::channel_of(&c.cfg)));
+    let line_wanted = desk || platform_line;
+    let teams_wanted = teams_server::wanted(&aiterm_intake_core::teams_bots::list(&st.pools.intake).await, &cands.iter().map(|c| &c.cfg).collect::<Vec<_>>())
+        || aiterm_intake_core::integration::wants_teams(&st.pools.intake).await;
     if !line_wanted && !teams_wanted {
         return;
     }
@@ -193,8 +196,11 @@ pub async fn reload(st: &Arc<AppState>) {
             Box::pin(async move { candidates(&st).await })
         }),
         on_change: Box::new(move || for_change.events.changed()),
+        integration: Some(crate::integration::hub(st)),
+        desk,
     });
-    let mut app = line_server::router(state).merge(aiterm_intake_core::port_diag::ping_router(aiterm_intake_core::port_diag::Kind::Server));
+    // 公開確認頁也掛在這裡：LINE／Teams 需要的公開網址通常就是指到這個埠。
+    let mut app = line_server::router(state).merge(aiterm_intake_core::integration::http::public(crate::integration::hub(st))).merge(aiterm_intake_core::port_diag::ping_router(aiterm_intake_core::port_diag::Kind::Server));
     if teams_wanted {
         let (for_cands, for_change, for_api) = (st.clone(), st.clone(), st.clone());
         let teams = Arc::new(teams_server::TeamsState {
@@ -204,6 +210,7 @@ pub async fn reload(st: &Arc<AppState>) {
             stats: st.teams_stats.clone(),
             clock: aiterm_intake_core::teams_auth::system_clock(),
             approvals: Some(crate::approvals::wiring(st)),
+            integration: Some(crate::integration::hub(st)),
             candidates: Box::new(move || {
                 let st = for_cands.clone();
                 Box::pin(async move { candidates(&st).await })

@@ -647,6 +647,7 @@ pub fn run() {
             intake::commands::intake_server_mail_apply,
             intake::commands::intake_get_config,
             intake::commands::intake_set_config,
+            intake::commands::intake_integration,
             intake::commands::intake_mcp_servers,
             intake::commands::intake_mcp_server_upsert,
             intake::commands::intake_mcp_server_remove,

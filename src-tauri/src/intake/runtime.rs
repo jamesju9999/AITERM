@@ -72,12 +72,15 @@ pub fn install<R: Runtime>(app: &AppHandle<R>, activity: &Arc<ClaudeActivity>) {
     // 處理中提示（Teams 訊息、LINE 載入動畫）。
     super::notices::start(app);
     super::approvals::start(app);
+    // 訊息平台：內部系統經由 AITerm 通知、提問、對話。
+    super::integration::install(app);
     // 先還原上次連到 server 的狀態，再決定本機的收訊要不要開（連到 server 時本機不收）。
     let h = app.clone();
     tauri::async_runtime::spawn(async move {
         super::remote::restore(&h).await;
         super::web::restart(&h).await;
         super::line_server::restart(&h).await;
+        super::integration::apply(&h).await;
     });
 
     let h = app.clone();
@@ -501,7 +504,12 @@ pub(super) fn mail_creds<R: Runtime>(app: &AppHandle<R>, account_id: &str) -> Re
 pub async fn send_plain_mail<R: Runtime>(app: &AppHandle<R>, project_id: &str, to: &str, subject: &str, body: &str) -> Result<(), String> {
     let db = app.try_state::<IntakeDb>().ok_or("intake 未就緒")?;
     let cfg = config::load(&db.pool, project_id).await;
-    let (account, password) = mail_creds(app, &cfg.account_id)?;
+    send_mail_from(app, &cfg.account_id, to, subject, body).await
+}
+
+/// 用指定的郵件帳號寄一封一般信。
+pub(super) async fn send_mail_from<R: Runtime>(app: &AppHandle<R>, account_id: &str, to: &str, subject: &str, body: &str) -> Result<(), String> {
+    let (account, password) = mail_creds(app, account_id)?;
     let msg = smtp::build_plain(&account.email, to, subject, body)?;
     smtp::send(&account.smtp_host, account.smtp_port, &account.username, &password, msg).await
 }

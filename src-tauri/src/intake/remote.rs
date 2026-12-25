@@ -293,6 +293,8 @@ fn stop_local<R: Runtime>(app: &AppHandle<R>) {
     if let Some(s) = app.try_state::<Arc<super::web::WebServer>>() {
         s.stop();
     }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move { super::integration::apply(&app).await });
 }
 
 const BUSY: &str = "正在處理從 server 領來的工作，請先完成或放回 server，再切換連線。";
@@ -399,6 +401,7 @@ pub async fn disconnect<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     // 切回本機：重開本機的收訊。
     super::web::restart(app).await;
     super::line_server::restart(app).await;
+    super::integration::apply(app).await;
     Ok(())
 }
 

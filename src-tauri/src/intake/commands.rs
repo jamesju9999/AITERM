@@ -313,6 +313,13 @@ pub async fn intake_send_reply(app: AppHandle, db: State<'_, IntakeDb>, id: Stri
     r
 }
 
+/// 訊息平台（內部系統整合）的所有管理操作；連到 server 時轉給 server（限管理員）。
+#[tauri::command]
+pub async fn intake_integration(body: serde_json::Value, app: AppHandle, rs: State<'_, Arc<RemoteState>>) -> Result<serde_json::Value, String> {
+    remote_or!(rs, api => api.integration_admin(&body));
+    super::integration::admin(&app, body).await
+}
+
 /// 問題處理可用的第三方 MCP 伺服器清單（定義＋每個 env／header 鍵是否已設定，不含值）。
 /// 連 server 時是 server 的清單；本機模式是「設定 → MCP 伺服器」那份。
 #[tauri::command]

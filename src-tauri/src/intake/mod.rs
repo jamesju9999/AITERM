@@ -18,6 +18,7 @@ pub use aiterm_intake_core::dispatcher;
 pub use aiterm_intake_core::filter;
 pub mod line_server;
 mod notices;
+pub mod integration;
 pub mod approvals;
 pub use aiterm_intake_core::line_store;
 pub use aiterm_intake_core::line_source;
@@ -90,12 +91,16 @@ pub(crate) async fn all_configs<R: tauri::Runtime>(app: &tauri::AppHandle<R>, po
 }
 
 /// 郵件輪詢每收到一封信就呼叫。依各專案的別名／標籤決定歸屬；沒有專案符合就什麼都不做。
-pub async fn on_mail<R: tauri::Runtime>(app: &tauri::AppHandle<R>, account_id: &str, raw: &[u8]) {
+/// 回傳 `true`＝這封是訊息平台的對話，已經處理完。
+pub async fn on_mail<R: tauri::Runtime>(app: &tauri::AppHandle<R>, account_id: &str, raw: &[u8]) -> bool {
     use tauri::{Emitter, Manager};
     if remote::is_remote(app) {
-        return;
+        return false;
     }
-    let Some(db) = app.try_state::<IntakeDb>() else { return };
+    if integration::on_mail(app, account_id, raw).await {
+        return true;
+    }
+    let Some(db) = app.try_state::<IntakeDb>() else { return false };
     let candidates: Vec<mail_source::Candidate> = all_configs(app, &db.pool)
         .await
         .into_iter()
@@ -103,7 +108,7 @@ pub async fn on_mail<R: tauri::Runtime>(app: &tauri::AppHandle<R>, account_id: &
         .map(|(id, _, c)| (id, c))
         .collect();
     if candidates.is_empty() {
-        return;
+        return false;
     }
     match mail_source::ingest_routed(&db.pool, &candidates, raw, &attach::root()).await {
         Ok(queue::Ingested::Queued(_)) => {
@@ -112,6 +117,7 @@ pub async fn on_mail<R: tauri::Runtime>(app: &tauri::AppHandle<R>, account_id: &
         Ok(_) => {}
         Err(e) => log::warn!("intake: ingest failed for account {account_id}: {e}"),
     }
+    false
 }
 
 /// 這個郵件帳號目前是不是問題收集專用的（任一專案已啟用並選它為收信帳號）。

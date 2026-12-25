@@ -875,10 +875,10 @@ async fn sync_and_persist(
             };
 
             // 問題收集：只看標頭判斷，符合才入 intake.db；不影響下面郵件分頁的處理。
-            crate::intake::on_mail(app, &account.id, &raw.raw).await;
+            let handled = crate::intake::on_mail(app, &account.id, &raw.raw).await;
 
             // 問題收集專用的帳號不顯示在信箱分頁，逐封呼叫 LLM 分類只是白花額度。
-            let mut classification = if crate::intake::owns_account(app, &account.id).await {
+            let mut classification = if handled || crate::intake::owns_account(app, &account.id).await {
                 Default::default()
             } else {
                 classify_message(provider.clone(), &parsed.sender, &parsed.subject, &parsed.body_text)

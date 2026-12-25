@@ -109,11 +109,15 @@ struct TelegramCallback {
     id: String,
     data: Option<String>,
     message: Option<TelegramMessage>,
+    /// 按下按鈕的人。
+    from: Option<TelegramUser>,
 }
 
 #[derive(Debug, Deserialize)]
 struct TelegramChat {
     id: i64,
+    #[serde(default, rename = "type")]
+    kind: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -130,6 +134,11 @@ pub fn init(app: &AppHandle) {
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
         restart_polling(&app_handle).await;
+        // 訊息平台開始或停止使用 Telegram 時，重新決定要不要收訊。
+        while let Some(p) = crate::intake::integration::platform(&app_handle) {
+            p.telegram_changed.notified().await;
+            restart_polling(&app_handle).await;
+        }
     });
 }
 
@@ -148,8 +157,13 @@ async fn restart_polling(app: &AppHandle) {
     let chat_id = config_store.get().telegram_chat_id;
     let bot_token = secret_store.get(TELEGRAM_SECRET_ID).ok().flatten();
 
-    if let (Some(token), Some(chat_id_str)) = (bot_token, chat_id) {
-        if let Ok(allowed_chat_id) = chat_id_str.parse::<i64>() {
+    let owner = match chat_id.and_then(|c| c.parse::<i64>().ok()) {
+        Some(id) => Some(id),
+        None if crate::intake::integration::wants_telegram(app).await => Some(NO_OWNER),
+        None => None,
+    };
+    if let (Some(token), Some(allowed_chat_id)) = (bot_token, owner) {
+        {
             let app_clone = app.clone();
             let task = tokio::spawn(async move {
                 poll_updates(app_clone, token, allowed_chat_id).await;
@@ -158,6 +172,33 @@ async fn restart_polling(app: &AppHandle) {
             info!("Telegram polling task started for chat ID {}", allowed_chat_id);
         }
     }
+}
+
+/// 沒設主人的聊天室，只為訊息平台收訊（真的聊天室 id 不會是 0）。
+const NO_OWNER: i64 = 0;
+
+/// 先問訊息平台要不要接手這則更新。
+async fn platform_update(app: &AppHandle, token: &str, u: &TelegramUpdate) -> bool {
+    let Some(hub) = crate::intake::integration::hub(app) else { return false };
+    if let Some(cb) = &u.callback_query {
+        let (Some(data), Some(m), Some(from)) = (&cb.data, &cb.message, cb.from.as_ref().and_then(|f| f.id)) else { return false };
+        return hub.telegram_callback(&cb.id, m.chat.id, from, data).await;
+    }
+    let Some(msg) = &u.message else { return false };
+    let inbound = aiterm_intake_core::integration::conversations::telegram_inbound(
+        msg.chat.id, msg.chat.kind == "private", msg.from.as_ref().and_then(|f| f.id), msg.message_id, msg.body_text().unwrap_or(""), msg.reply_to_message.as_ref().map(|r| r.message_id),
+    );
+    let (files, token) = (msg.attachment_ids(), token.to_string());
+    hub.route(inbound, Box::new(move || Box::pin(async move {
+        let (mut out, mut failed) = (Vec::new(), 0);
+        for (id, name) in files.into_iter().take(crate::intake::attach::MAX_FILES) {
+            match download_file(&token, &id, &name, crate::intake::attach::MAX_BYTES).await {
+                Ok(f) => out.push(f),
+                Err(_) => failed += 1,
+            }
+        }
+        (out, failed)
+    }))).await
 }
 
 async fn poll_updates(app: AppHandle, token: String, allowed_chat_id: i64) {
@@ -196,6 +237,9 @@ async fn poll_updates(app: AppHandle, token: String, allowed_chat_id: i64) {
                         }
                         for update in data.result {
                             offset = offset.max(update.update_id + 1);
+                            if platform_update(&app, &token, &update).await || allowed_chat_id == NO_OWNER {
+                                continue;
+                            }
                             // Agent 問題的選項按鈕。
                             if let Some(cb) = update.callback_query {
                                 let in_chat = cb.message.as_ref().is_some_and(|m| m.chat.id == allowed_chat_id);

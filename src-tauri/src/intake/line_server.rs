@@ -108,8 +108,11 @@ pub async fn restart<R: Runtime>(app: &AppHandle<R>) {
     // LINE 與 Teams 共用同一個監聽（同一埠，使用者既有的隧道不必改）：任何一個要用就開。
     let configs: Vec<super::config::Config> = super::all_configs(app, &db.pool).await.into_iter().map(|(_, _, c)| c).collect();
     let global = super::config::load_global(&db.pool).await;
-    let line_wanted = configs.iter().any(|c| c.line_enabled && runtimes.contains_key(lc::channel_of(c)));
-    let teams_wanted = aiterm_intake_core::teams_server::wanted(&aiterm_intake_core::teams_bots::list(&db.pool).await, &configs.iter().collect::<Vec<_>>());
+    let desk = configs.iter().any(|c| c.line_enabled && runtimes.contains_key(lc::channel_of(c)));
+    let platform = super::integration::hub(app);
+    let line_wanted = desk || (!runtimes.is_empty() && aiterm_intake_core::integration::uses(&db.pool, aiterm_intake_core::integration::LINE).await);
+    let teams_wanted = aiterm_intake_core::teams_server::wanted(&aiterm_intake_core::teams_bots::list(&db.pool).await, &configs.iter().collect::<Vec<_>>())
+        || aiterm_intake_core::integration::wants_teams(&db.pool).await;
     if !line_wanted && !teams_wanted {
         return;
     }
@@ -145,8 +148,14 @@ pub async fn restart<R: Runtime>(app: &AppHandle<R>) {
             use tauri::Emitter;
             let _ = a_change.emit(super::CHANGED_EVENT, ());
         }),
+        integration: platform.clone(),
+        desk,
     });
     let mut routes = router(st).merge(aiterm_intake_core::port_diag::ping_router(aiterm_intake_core::port_diag::Kind::Desktop));
+    if let Some(hub) = platform {
+        // 公開確認頁：LINE／Teams 需要的公開網址通常就是指到這個埠。
+        routes = routes.merge(aiterm_intake_core::integration::http::public(hub));
+    }
     if teams_wanted {
         routes = routes.merge(aiterm_intake_core::teams_server::router(super::teams::state(app, &db.pool, &server)));
     }

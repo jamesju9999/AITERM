@@ -50,10 +50,13 @@ async fn me(Extension(me): Extension<Me>) -> Json<Me> {
 
 /// 已登入的路由（各功能模組在這裡掛上去）。
 fn protected() -> Router<Arc<AppState>> {
-    Router::new().route("/v1/me", get(me)).route("/v1/events", get(crate::events::events)).merge(crate::routes_data::routes()).merge(crate::routes_reply_files::routes()).merge(crate::routes_line::routes()).merge(crate::routes_teams::routes()).merge(crate::routes_teams_sync::routes()).merge(crate::routes_line_export::routes()).merge(crate::routes_qa_export::routes()).merge(crate::routes_board::routes()).merge(crate::routes_verify::routes()).merge(crate::routes_skills::routes()).merge(crate::routes_db::routes()).merge(crate::routes_mcp::routes()).merge(crate::routes_sys::routes()).merge(crate::routes_ask::routes()).merge(crate::routes_formations::routes()).merge(crate::routes_members::routes())
+    Router::new().route("/v1/me", get(me)).route("/v1/events", get(crate::events::events)).merge(crate::routes_data::routes()).merge(crate::routes_reply_files::routes()).merge(crate::routes_line::routes()).merge(crate::routes_teams::routes()).merge(crate::routes_teams_sync::routes()).merge(crate::routes_line_export::routes()).merge(crate::routes_qa_export::routes()).merge(crate::routes_board::routes()).merge(crate::routes_verify::routes()).merge(crate::routes_skills::routes()).merge(crate::routes_db::routes()).merge(crate::routes_mcp::routes()).merge(crate::routes_sys::routes()).merge(crate::routes_ask::routes()).merge(crate::routes_formations::routes()).merge(crate::routes_members::routes()).merge(crate::integration::routes())
 }
 
 pub fn build(state: Arc<AppState>) -> Router {
+    let hub = crate::integration::hub(&state);
     let guarded = protected().layer(middleware::from_fn_with_state(state.clone(), require_member));
     Router::new().route("/v1/hello", get(hello)).route("/v1/pair", post(crate::pairing::pair)).merge(guarded).with_state(state)
+        // 內部系統用自己的金鑰，不是成員；確認頁靠一次性連結。
+        .merge(aiterm_intake_core::integration::http::api(hub.clone())).merge(aiterm_intake_core::integration::http::public(hub))
 }
