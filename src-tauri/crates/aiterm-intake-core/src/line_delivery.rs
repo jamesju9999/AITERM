@@ -44,12 +44,15 @@ pub enum OutMessage {
     Text(String),
     /// 兩個公開的 HTTPS 網址（原圖、預覽圖）。
     Image { original: String, preview: String },
+    /// 已組好的 LINE 訊息物件（訊息平台的按鈕訊息）。
+    Raw(serde_json::Value),
 }
 
 impl OutMessage {
     fn json(&self) -> serde_json::Value {
         match self {
             OutMessage::Text(t) => serde_json::json!({ "type": "text", "text": t }),
+            OutMessage::Raw(v) => v.clone(),
             OutMessage::Image { original, preview } => serde_json::json!({ "type": "image", "originalContentUrl": original, "previewImageUrl": preview }),
         }
     }
@@ -2013,7 +2016,7 @@ mod image_tests {
         }
         /// 例如 `["reply:文字,圖"]`。
         fn log(&self) -> Vec<String> {
-            self.sent.lock().iter().map(|(k, m)| format!("{k}:{}", m.iter().map(|x| match x { OutMessage::Text(t) => t.clone(), OutMessage::Image { original, preview } => {
+            self.sent.lock().iter().map(|(k, m)| format!("{k}:{}", m.iter().map(|x| match x { OutMessage::Text(t) => t.clone(), OutMessage::Raw(v) => v.to_string(), OutMessage::Image { original, preview } => {
                 assert!(original.starts_with("https://pub.example/line/files/") && original.ends_with("/original") && preview.ends_with("/preview"), "{original}");
                 "圖".into()
             } }).collect::<Vec<_>>().join(","))).collect()
