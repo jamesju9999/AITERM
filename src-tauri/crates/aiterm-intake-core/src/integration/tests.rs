@@ -781,3 +781,9 @@ async fn taking_permissions_away_applies_to_open_questions_and_conversations() {
     assert_eq!(w.types().await, ["conversation.started", "conversation.ended"]);
     assert_eq!(w.h.question(&w.sys, q["id"].as_str().unwrap()).await.unwrap()["status"], "open");
 }
+
+#[test]
+fn the_desktop_api_port_does_not_clash_with_the_other_intake_ports() {
+    let (s, g) = (Settings::default(), crate::config::GlobalConfig::default());
+    assert!(s.desktop_port != g.line_port && s.desktop_port != g.web_port);
+}

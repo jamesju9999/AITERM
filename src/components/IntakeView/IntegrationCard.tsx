@@ -454,9 +454,14 @@ function SettingsCard({ data, busy, run, reload, remote, accounts }: Shared & { 
 
 // ───────── 事件與紀錄 ─────────
 
-function EventsCard({ data, busy, run, reload }: Shared) {
+function EventsCard({ data, busy, run, reload, setError }: Shared & { setError: (e: string) => void }) {
   const { t } = useLocale();
   const [rows, setRows] = useState<PlatformAuditRow[] | null>(null);
+  const [open, setOpen] = useState(false);
+  // 展開時，任何操作重新載入資料後紀錄也跟著更新。
+  useEffect(() => {
+    if (open) platformOp<PlatformAuditRow[]>("audit", { limit: 100 }).then(setRows).catch((e) => setError(errText(e)));
+  }, [open, data, setError]);
   const nameOf = (id: string) => data.systems.find((s) => s.id === id)?.name ?? "";
   return (
     <fieldset className="intake__mailcard">
@@ -478,9 +483,7 @@ function EventsCard({ data, busy, run, reload }: Shared) {
           </ul>
         </>
       )}
-      <details className="intake__more" onToggle={(e) => {
-        if (e.currentTarget.open) void run(async () => setRows(await platformOp<PlatformAuditRow[]>("audit", { limit: 100 })));
-      }}>
+      <details className="intake__more" onToggle={(e) => setOpen(e.currentTarget.open)}>
         <summary>{t.itg_audit}</summary>
         {rows?.length === 0 && <p className="intake__mailcard-hint">{t.itg_audit_none}</p>}
         <ul className="intake__srvlist">
@@ -540,7 +543,7 @@ export function IntegrationCard({ remote, accounts }: { remote: boolean; account
           <PeopleCard {...shared} candidates={candidates} />
           <TargetsCard {...shared} candidates={candidates} refresh={refresh} />
           <SettingsCard {...shared} remote={remote} accounts={accounts} />
-          <EventsCard {...shared} />
+          <EventsCard {...shared} setError={setError} />
         </>
       )}
     </div>

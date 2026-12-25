@@ -361,7 +361,7 @@ mod tests {
         assert!(wants_telegram(h).await && hub(h).unwrap().gw.active());
         // 之前沒有人在等也收得到通知。
         tokio::time::timeout(std::time::Duration::from_secs(1), platform(h).unwrap().telegram_changed.notified()).await.unwrap();
-        assert_eq!(bind_addr(&Settings::default()).to_string(), "127.0.0.1:8321");
+        assert_eq!(bind_addr(&Settings::default()).to_string(), "127.0.0.1:8322");
         assert_eq!(admin(h, json!({"op": "nope"})).await.unwrap_err().contains("看不懂"), true);
     }
 }

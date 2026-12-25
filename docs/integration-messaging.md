@@ -20,7 +20,7 @@
 | AITerm | API 位址 |
 |---|---|
 | server | `https://<server>:<port>/v1/integrations` |
-| 桌面版 | `https://localhost:8321/v1/integrations`，要先在設定裡開啟 |
+| 桌面版 | `https://localhost:8322/v1/integrations`，要先在設定裡開啟 |
 
 - 每個請求都要帶 `Authorization: Bearer aitk_…`。這組金鑰只能用在 `/v1/integrations`。
 - 憑證可能是自簽的。請讓系統**信任那張憑證**，不要關閉憑證檢查。桌面版的憑證檔位置會顯示在設定畫面。
@@ -44,7 +44,7 @@
 ## 3. 發送通知
 
 ```bash
-curl https://localhost:8321/v1/integrations/messages \
+curl https://localhost:8322/v1/integrations/messages \
   --cacert cert.pem -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
   -d '{"to":"person:alice","text":"訂單系統 1.4.2 已部署到測試環境","link":{"title":"查看","url":"https://deploy.example.com/42"},"idempotency_key":"deploy-42-done"}'
 ```

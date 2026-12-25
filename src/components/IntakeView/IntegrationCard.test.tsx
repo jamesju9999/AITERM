@@ -17,7 +17,7 @@ const base = (): PlatformOverview => ({
   systems: [system],
   people: [{ id: "p1", display_name: "甲", external_ref: "alice", preferred: "", active: true, bindings: [{ person_id: "p1", channel: "line", bot: "default", address: "U1", verified_at: 1, method: "code" }] }],
   targets: [{ alias: "ops", label: "維運群組", dest: { channel: "line", bot: "default", address: "C1" } }],
-  settings: { public_url: "", keep_days: 30, audit_keep_days: 365, desktop_enabled: false, desktop_lan: false, desktop_port: 8321, mail_account: "" },
+  settings: { public_url: "", keep_days: 30, audit_keep_days: 365, desktop_enabled: false, desktop_lan: false, desktop_port: 8322, mail_account: "" },
   undelivered: [],
   mail_ready: false,
   desktop: { listening: false, error: null, fingerprint: null, cert_path: null },
@@ -111,7 +111,7 @@ describe("IntegrationCard", () => {
     data = { ...data, settings: { ...data.settings, desktop_enabled: true }, desktop: { listening: true, error: null, fingerprint: "ab12", cert_path: "/x/cert.pem" } };
     click(t.save);
     expect(await screen.findByText("ab12")).toBeInTheDocument();
-    expect(op).toHaveBeenCalledWith("settings_save", { settings: expect.objectContaining({ desktop_enabled: true, desktop_lan: false, desktop_port: 8321 }) });
+    expect(op).toHaveBeenCalledWith("settings_save", { settings: expect.objectContaining({ desktop_enabled: true, desktop_lan: false, desktop_port: 8322 }) });
   });
 
   it("lists undelivered events and resends one", async () => {
@@ -120,5 +120,18 @@ describe("IntegrationCard", () => {
     expect(screen.getByText(t.itg_event_failed)).toBeInTheDocument();
     click(`${t.itg_resend} e1`);
     await waitFor(() => expect(op).toHaveBeenCalledWith("event_resend", { id: "e1" }));
+  });
+
+  it("keeps the open activity log up to date after a change", async () => {
+    replies.audit = [];
+    await mount();
+    const log = screen.getByText(t.itg_audit).closest("details")!;
+    log.open = true;
+    fireEvent(log, new Event("toggle"));
+    expect(await screen.findByText(t.itg_audit_none)).toBeInTheDocument();
+    replies.audit = [{ ts: 1, integration_id: "", actor: "本機", action: "person.disable", target: "p1", detail: "" }];
+    data = base(); // 每次載入都是新的物件
+    click(`${t.itg_disable} 甲`);
+    expect(await screen.findByText("person.disable")).toBeInTheDocument();
   });
 });
