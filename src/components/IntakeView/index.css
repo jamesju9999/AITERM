@@ -546,3 +546,15 @@
 .intake__autosetup-step--failed { color: var(--danger, #ef4444); }
 .intake__autosetup-step--needs_admin { color: var(--warning, #e0a030); }
 .intake__autosetup-notes { margin: 0; padding-left: 18px; font-size: 13px; color: var(--warning, #e0a030); }
+
+/* 內部系統整合 */
+.intake__itg { display: flex; flex-direction: column; min-width: 0; }
+.intake__itg > .intake__mailcard-hint { margin-bottom: 14px; }
+.intake__itg-title { margin: 0 0 6px; font-size: 15px; }
+.intake__itg-form { display: flex; flex-direction: column; gap: 10px; margin-top: 8px; padding: 12px 14px; border: 1px solid var(--border, #2a2a2a); border-radius: 8px; }
+.intake__itg-group { display: flex; flex-direction: column; gap: 8px; }
+.intake__itg-area { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+.intake__itg-area textarea { max-width: 420px; padding: 6px 10px; font: inherit; color: inherit; background: var(--bg-primary, #0a0b14); border: 1px solid var(--border, #333); border-radius: 6px; }
+.intake__itg-secret { user-select: all; overflow-wrap: anywhere; font-size: 13px; }
+.intake__itg-x { margin-left: 4px; padding: 0 2px; font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
+.intake__settings .intake__itg .intake__error { position: sticky; top: 0; z-index: 1; margin: 0 0 10px; padding: 8px 12px; background: var(--bg-primary, #0a0b14); border: 1px solid currentColor; border-radius: 6px; }

@@ -95,6 +95,7 @@ import { ServerDbSharePanel } from "../ServerDbShare";
 import { SenderTransfer } from "./SenderTransfer";
 import { TeamsMemberPicker } from "./TeamsMemberPicker";
 import { ServerDbConns } from "./ServerDbConns";
+import { IntegrationCard } from "./IntegrationCard";
 import { McpServersCard } from "./McpServersCard";
 import { useIntakeChanged } from "../../hooks/useIntakeChanged";
 import { useIntakeRemote } from "../../hooks/useIntakeRemote";
@@ -1656,7 +1657,7 @@ function LineChannelsSection({ channels, onChanged, onError }: { channels: Intak
 const MCP_SCOPES = ["database", "knowledge", "coordination", "computer", "canvas"] as const;
 const MCP_SCOPE_DEFAULT: readonly string[] = ["database", "knowledge"];
 
-type SettingsSec = "channels" | "flow" | "verify" | "db" | "mcp" | "refs" | "senders" | "s_projects" | "s_members" | "s_mcp" | "s_ai" | "s_runner" | "s_refs" | "s_retention";
+type SettingsSec = "channels" | "flow" | "verify" | "db" | "mcp" | "refs" | "senders" | "s_projects" | "s_members" | "s_mcp" | "s_ai" | "s_runner" | "s_refs" | "s_retention" | "s_platform";
 type NavItem = { key: SettingsSec; label: string; status?: string; on?: boolean; warn?: boolean };
 
 function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, remote, onError, onProjectsChanged }: { projectId: string; reloadTick: number; projectName: string; legacySettings: boolean; remote: IntakeRemoteStatus; onError: (m: string | null) => void; onProjectsChanged: () => void }) {
@@ -2051,8 +2052,9 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
         { key: "s_runner", label: t.intake_nav_s_runner, ...(needSrv && !srv!.runner ? { status: t.intake_nav_required, warn: true } : {}) },
         { key: "s_refs", label: t.intake_nav_s_refs },
         { key: "s_retention", label: t.intake_nav_s_retention },
+        ...(!readOnly ? [{ key: "s_platform" as const, label: t.itg_nav }] : []),
       ]
-    : [];
+    : [{ key: "s_platform", label: t.itg_nav }];
   // 「開始使用」：沒做完系統就收不到或處理不了的事。全部完成就不再顯示；唯讀成員改不了，也不顯示。
   const steps: { key: string; label: string; done: boolean; go?: SettingsSec }[] = [
     { key: "enabled", label: t.intake_guide_enable, done: cfg.enabled },
@@ -2118,7 +2120,7 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
       <nav className="intake__nav" aria-label={t.intake_nav_label}>
         <div className="intake__nav-group">{t.intake_nav_project}</div>
         {projectNav.map(navButton)}
-        {serverNav.length > 0 && <div className="intake__nav-group">{t.intake_nav_server}</div>}
+        {serverNav.length > 0 && <div className="intake__nav-group">{remote.connected ? t.intake_nav_server : t.itg_nav_group}</div>}
         {serverNav.map(navButton)}
       </nav>
       <div className="intake__pane">
@@ -2135,6 +2137,7 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
           }}
         />
       )}
+      {activeSec === "s_platform" && <IntegrationCard key={remote.connected ? remote.addr : "local"} remote={remote.connected} accounts={accounts} />}
       {activeSec === "s_ai" && <ServerAiCard canEdit={!readOnly} onError={onError} />}
       {activeSec === "s_runner" && <ServerRunnerCard canEdit={!readOnly} onError={onError} />}
       {activeSec === "s_refs" && <LocalRefsCard projectId={projectId} onError={onError} />}
