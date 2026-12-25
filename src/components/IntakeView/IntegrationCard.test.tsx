@@ -46,6 +46,7 @@ describe("IntegrationCard", () => {
     expect(screen.getAllByRole("button", { name: t.save })[0]).toBeDisabled();
     fill(t.itg_name, "請假系統");
     fireEvent.click(within(screen.getByRole("group", { name: t.itg_channels })).getByLabelText("Telegram"));
+    fireEvent.click(screen.getByLabelText(t.itg_notify));
     fill(t.itg_people_some, "alice\n\nbob");
     fireEvent.click(screen.getAllByRole("button", { name: t.save })[0]);
     expect(await screen.findByText("aitk_K")).toBeInTheDocument();

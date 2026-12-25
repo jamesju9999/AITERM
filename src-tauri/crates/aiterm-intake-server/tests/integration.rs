@@ -141,3 +141,25 @@ async fn the_webhook_port_opens_for_the_platform_alone_and_closes_again() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(up().await, None);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_email_only_setup_opens_the_port_for_the_confirmation_pages() {
+    let r = rig().await;
+    let port = free_port();
+    let mut g = aiterm_intake_core::config::load_global(&r.srv.state().pools.intake).await;
+    g.line_port = port;
+    aiterm_intake_core::config::save_global(&r.srv.state().pools.intake, &g).await.unwrap();
+    r.system(json!({"channels": ["email"]})).await;
+    let up = || async { reqwest::get(format!("http://127.0.0.1:{port}/i/q/none")).await.map(|x| x.status().as_u16()).ok() };
+    assert_eq!(up().await, None, "還沒設公開網址");
+    let mut set = r.op(json!({"op": "overview"})).await["settings"].clone();
+    set["public_url"] = json!("https://desk.example.com");
+    r.op(json!({"op": "settings_save", "settings": set})).await;
+    for _ in 0..50 {
+        if up().await == Some(404) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("公開頁面的埠沒有打開");
+}

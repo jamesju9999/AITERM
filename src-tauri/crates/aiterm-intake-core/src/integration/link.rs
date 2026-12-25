@@ -49,6 +49,10 @@ impl Hub {
         if ext.is_empty() {
             return Err(err(400, "external_ref 不能是空的"));
         }
+        // 只能替這個系統可以聯絡的人申請；人還不存在時也要先擋。
+        if !sys.config.targets.iter().any(|t| t == "person:*" || t.strip_prefix("person:") == Some(ext)) {
+            return Err(err(403, "這個系統不能替這個人申請綁定"));
+        }
         let known: Option<Person> = store::person(&self.pool, ext).await?.filter(|p| p.external_ref.as_deref() == Some(ext));
         let p = match known {
             Some(p) => p,
@@ -106,16 +110,16 @@ impl Hub {
             sqlx::query("INSERT INTO link_attempts (sender, at) VALUES (?, ?)").bind(&sender).bind(now).execute(&self.pool).await?;
             return Ok("代碼不正確或已過期，請重新申請。".into());
         };
-        let Some(p) = store::person(&self.pool, &person_id).await?.filter(|p| p.active) else {
+        let Some(p) = store::person_by_id(&self.pool, &person_id).await?.filter(|p| p.active) else {
             return Ok("這個帳號已停用，無法綁定。".into());
         };
-        match store::bind(&self.pool, &p.id, channel, bot, address, "code", now).await {
+        match store::bind_with(&self.pool, &p.id, channel, bot, address, "code", now, system.is_empty()).await {
             Ok(()) => {
                 store::audit(&self.pool, now, &system, &p.display_name, "link.bound", &p.id, channel).await?;
                 self.gw.changed();
                 Ok(format!("✅ 已綁定為「{}」。", p.display_name))
             }
-            Err(e) if e.status == 409 => Ok("這個帳號已經綁定其他人，請聯絡管理員。".into()),
+            Err(e) if e.status == 409 => Ok(format!("無法綁定：{}。", e.msg)),
             Err(e) => Err(e),
         }
     }
@@ -133,7 +137,7 @@ impl Hub {
         }
         let hit: Option<(String, String, String)> = sqlx::query_as("UPDATE link_codes SET used_at = ?1 WHERE hash = ?2 AND kind = 'mail' AND used_at IS NULL AND expires_at > ?1 RETURNING person_id, address, integration_id").bind(now).bind(hash(code)).fetch_optional(&self.pool).await?;
         let Some((person, address, system)) = hit else { return Ok(false) };
-        store::bind(&self.pool, &person, EMAIL, "", &address, "email_link", now).await?;
+        store::bind_with(&self.pool, &person, EMAIL, "", &address, "email_link", now, system.is_empty()).await?;
         store::audit(&self.pool, now, &system, &person, "link.bound", &person, EMAIL).await?;
         self.gw.changed();
         Ok(true)

@@ -157,6 +157,17 @@ pub(crate) fn parse_button(data: &str) -> Option<(&str, usize)> {
     Some((code, i.parse().ok()?))
 }
 
+/// 在交易裡結束還開著的提問；已經結束的回 `false`。
+async fn close_in(tx: &mut sqlx::SqliteConnection, q: &QuestionRow, status: &str, reason: &str, now: i64) -> Res<bool> {
+    if sqlx::query("UPDATE integration_questions SET status = ?, closed_at = ? WHERE id = ? AND status = 'open'").bind(status).bind(now).bind(&q.id).execute(&mut *tx).await?.rows_affected() == 0 {
+        return Ok(false);
+    }
+    sqlx::query("DELETE FROM integration_pending WHERE question_id = ?").bind(&q.id).execute(&mut *tx).await?;
+    events::emit(&mut *tx, &q.integration_id, &format!("question.{status}"), &q.id, json!({"question_id": q.id, "reason": reason, "subject_ref": q.subject_ref, "subject_hash": q.subject_hash}), now).await?;
+    store::audit(&mut *tx, now, &q.integration_id, "system", &format!("question.{status}"), &q.id, reason).await?;
+    Ok(true)
+}
+
 impl Hub {
     pub(crate) async fn question_row(&self, id: &str) -> Res<Option<QuestionRow>> {
         Ok(sqlx::query_as(&format!("SELECT {COLS} FROM integration_questions WHERE id = ?")).bind(id).fetch_optional(&self.pool).await?)
@@ -252,9 +263,13 @@ impl Hub {
         let payload = Payload::Question { id: id.clone() };
         enqueue(&mut tx, &NewOut { system: sys, kind: "question", ref_id: &id, target: r.to.trim(), dest: &dest, payload: &payload, idem: None, cost }, now).await?;
         store::audit(&mut *tx, now, &sys.id, &sys.name, "question.create", r.to.trim(), &id).await?;
+        // 舊的在同一次交易裡失效，不會出現兩題都能按的空檔。
+        if let Some(old) = &superseded {
+            close_in(&mut tx, old, "cancelled", "superseded", now).await?;
+        }
         tx.commit().await?;
-        if let Some(old) = superseded {
-            self.close_question(&old, "cancelled", "superseded").await?;
+        if let Some(old) = &superseded {
+            self.refresh(&old.id).await;
         }
         self.kick();
         let mut v = self.question(sys, &id).await?;
@@ -281,18 +296,22 @@ impl Hub {
         self.question(sys, id).await
     }
 
+    /// 更新已送出的訊息；結果已經成立，更新失敗只記錄。
+    pub(crate) async fn refresh(&self, id: &str) {
+        if let Err(e) = self.refresh_if_closed(id).await {
+            log::warn!("訊息平台：更新提問訊息失敗：{e}");
+        }
+    }
+
     /// 結束還開著的提問；已經結束的回 `false`。
     pub(crate) async fn close_question(&self, q: &QuestionRow, status: &str, reason: &str) -> Res<bool> {
         let now = self.now();
         let mut tx = self.pool.begin().await?;
-        if sqlx::query("UPDATE integration_questions SET status = ?, closed_at = ? WHERE id = ? AND status = 'open'").bind(status).bind(now).bind(&q.id).execute(&mut *tx).await?.rows_affected() == 0 {
+        if !close_in(&mut tx, q, status, reason, now).await? {
             return Ok(false);
         }
-        sqlx::query("DELETE FROM integration_pending WHERE question_id = ?").bind(&q.id).execute(&mut *tx).await?;
-        events::emit(&mut tx, &q.integration_id, &format!("question.{status}"), &q.id, json!({"question_id": q.id, "reason": reason, "subject_ref": q.subject_ref, "subject_hash": q.subject_hash}), now).await?;
-        store::audit(&mut *tx, now, &q.integration_id, "system", &format!("question.{status}"), &q.id, reason).await?;
         tx.commit().await?;
-        self.refresh_if_closed(&q.id).await?;
+        self.refresh(&q.id).await;
         self.gw.changed();
         Ok(true)
     }
@@ -339,8 +358,9 @@ impl Hub {
         }
         let opts = q.opts();
         let Some(o) = opts.get(opt) else { return Ok(Answered::No("這個選項不存在。".into())) };
-        if store::system(&self.pool, &q.integration_id).await?.is_none_or(|s| !s.enabled) {
-            return Ok(Answered::No("這個系統已停用，無法作答。".into()));
+        // 送出之後權限可能被收回。
+        if store::system(&self.pool, &q.integration_id).await?.is_none_or(|s| !s.enabled || !s.config.ask || !s.config.allows_channel(channel) || !s.config.allows_person(p)) {
+            return Ok(Answered::No("這個系統已停用，或已經不能請你作答。".into()));
         }
         let reason: String = reason.trim().chars().take(MAX_REASON).collect();
         if o.require_reason && reason.is_empty() {
@@ -369,7 +389,7 @@ impl Hub {
         store::audit(&mut *tx, now, &q.integration_id, &p.display_name, "question.answered", &q.id, &shown).await?;
         tx.commit().await?;
         self.gw.changed();
-        self.refresh_if_closed(&q.id).await?;
+        self.refresh(&q.id).await;
         let done = self.question_row(&q.id).await?.map(|q| q.outcome()).unwrap_or_default();
         Ok(Answered::Ok(done))
     }
@@ -448,7 +468,7 @@ impl Hub {
             Answered::Ok(m) | Answered::No(m) => m,
             Answered::NeedReason => {
                 let p = person.ok_or_else(|| err(500, ""))?;
-                sqlx::query("INSERT INTO integration_pending (channel, bot, chat, person_id, question_id, opt, expires_at) VALUES (?,?,?,?,?,?,?) ON CONFLICT(channel, bot, chat, person_id) DO UPDATE SET question_id = excluded.question_id, opt = excluded.opt, expires_at = excluded.expires_at")
+                sqlx::query("INSERT INTO integration_pending (channel, bot, chat, person_id, question_id, opt, expires_at) VALUES (?,?,?,?,?,?,?) ON CONFLICT(channel, bot, chat, person_id) DO UPDATE SET question_id = excluded.question_id, opt = excluded.opt, prompt = NULL, expires_at = excluded.expires_at")
                     .bind(channel).bind(bot).bind(chat).bind(&p.id).bind(&q.id).bind(opt as i64).bind(self.now() + PENDING_SECS).execute(&self.pool).await?;
                 let label = q.opts().get(opt).map(|o| o.label.clone()).unwrap_or_default();
                 let how = if chat == address { "請直接輸入內容" } else if channel == LINE { "請 @ 機器人並輸入內容" } else { "請回覆這則訊息並輸入內容" };
@@ -464,35 +484,40 @@ impl Hub {
         if text.trim().is_empty() {
             return Ok(Some("請用文字說明。".into()));
         }
-        sqlx::query("DELETE FROM integration_pending WHERE channel = ? AND bot = ? AND chat = ? AND person_id = ?").bind(channel).bind(bot).bind(chat).bind(&p.id).execute(&self.pool).await?;
-        if matches!(text.trim(), "取消" | "cancel" | "Cancel") {
-            return Ok(Some("已放棄，可以重新按選項。".into()));
-        }
-        let Some(q) = self.question_row(&qid).await? else { return Ok(Some("這個提問已經失效。".into())) };
         let method = if channel == LINE { "line_user_id" } else { "telegram_user_id" };
-        Ok(Some(match self.answer(&q, Some(p), opt as usize, text, channel, method).await? {
-            Answered::Ok(m) | Answered::No(m) => m,
-            Answered::NeedReason => "請用文字說明。".into(),
-        }))
+        let reply = if matches!(text.trim(), "取消" | "cancel" | "Cancel") {
+            "已放棄，可以重新按選項。".into()
+        } else {
+            match self.question_row(&qid).await? {
+                Some(q) => match self.answer(&q, Some(p), opt as usize, text, channel, method).await? {
+                    Answered::Ok(m) | Answered::No(m) => m,
+                    Answered::NeedReason => return Ok(Some("請用文字說明。".into())),
+                },
+                None => "這個提問已經失效。".into(),
+            }
+        };
+        // 有結果才清掉：途中出錯時重試還認得這是說明。
+        sqlx::query("DELETE FROM integration_pending WHERE channel = ? AND bot = ? AND chat = ? AND person_id = ?").bind(channel).bind(bot).bind(chat).bind(&p.id).execute(&self.pool).await?;
+        Ok(Some(reply))
     }
 
     // ───────── Email 連結 ─────────
 
     /// 產生作答連結的代碼（只存雜湊）；重送時舊連結失效。
-    pub(crate) async fn new_answer_link(&self, q: &QuestionRow, person_id: &str) -> Res<String> {
+    pub(crate) async fn new_answer_link(&self, q: &QuestionRow, person_id: &str, address: &str) -> Res<String> {
         let code = random();
         sqlx::query("DELETE FROM link_codes WHERE kind = 'answer' AND ref_id = ? AND person_id = ?").bind(&q.id).bind(person_id).execute(&self.pool).await?;
-        sqlx::query("INSERT INTO link_codes (hash, kind, person_id, ref_id, integration_id, expires_at) VALUES (?, 'answer', ?, ?, ?, ?)").bind(hash(&code)).bind(person_id).bind(&q.id).bind(&q.integration_id).bind(q.expires_at).execute(&self.pool).await?;
+        sqlx::query("INSERT INTO link_codes (hash, kind, person_id, address, ref_id, integration_id, expires_at) VALUES (?, 'answer', ?, ?, ?, ?, ?)").bind(hash(&code)).bind(person_id).bind(address).bind(&q.id).bind(&q.integration_id).bind(q.expires_at).execute(&self.pool).await?;
         Ok(code)
     }
 
     /// 連結對應的提問與作答人；只查看，不會作答。
     pub(crate) async fn answer_link(&self, code: &str) -> Res<Option<(QuestionRow, Person)>> {
-        let hit: Option<(String, String)> = sqlx::query_as("SELECT ref_id, person_id FROM link_codes WHERE hash = ? AND kind = 'answer'").bind(hash(code)).fetch_optional(&self.pool).await?;
-        let Some((qid, pid)) = hit else { return Ok(None) };
-        let (q, p) = (self.question_row(&qid).await?, store::person(&self.pool, &pid).await?);
-        // 解除綁定後，先前寄出的連結也不能再用。
-        let bound = store::bindings(&self.pool, &pid).await?.iter().any(|b| b.channel == EMAIL);
+        let hit: Option<(String, String, String)> = sqlx::query_as("SELECT ref_id, person_id, address FROM link_codes WHERE hash = ? AND kind = 'answer'").bind(hash(code)).fetch_optional(&self.pool).await?;
+        let Some((qid, pid, address)) = hit else { return Ok(None) };
+        let (q, p) = (self.question_row(&qid).await?, store::person_by_id(&self.pool, &pid).await?);
+        // 解除綁定或換信箱後，先前寄到舊信箱的連結不能再用。
+        let bound = store::bindings(&self.pool, &pid).await?.iter().any(|b| b.channel == EMAIL && b.address == address);
         let allowed = bound && match &q {
             Some(q) => store::system(&self.pool, &q.integration_id).await?.is_some_and(|s| s.enabled && s.config.email_answers),
             None => false,

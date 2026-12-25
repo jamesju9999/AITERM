@@ -13,7 +13,8 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio_rustls::rustls;
 
-struct Host<R: Runtime>(AppHandle<R>);
+/// 第二欄：已經確定這台是不是連著 server。確定之前不收也不送。
+struct Host<R: Runtime>(AppHandle<R>, Arc<AtomicBool>);
 
 #[async_trait::async_trait]
 impl<R: Runtime> Gateway for Host<R> {
@@ -40,7 +41,7 @@ impl<R: Runtime> Gateway for Host<R> {
         super::teams::secrets(&self.0)
     }
     fn active(&self) -> bool {
-        !super::remote::is_remote(&self.0)
+        self.1.load(Ordering::SeqCst) && !super::remote::is_remote(&self.0)
     }
     fn changed(&self) {
         let _ = self.0.emit(super::CHANGED_EVENT, ());
@@ -62,6 +63,7 @@ pub struct Platform {
     applying: tokio::sync::Mutex<()>,
     api: parking_lot::Mutex<Option<Listening>>,
     error: parking_lot::Mutex<Option<String>>,
+    ready: Arc<AtomicBool>,
     telegram: AtomicBool,
     /// Telegram 要重新決定收不收訊。
     pub telegram_changed: tokio::sync::Notify,
@@ -70,16 +72,39 @@ pub struct Platform {
 struct Listening {
     addr: SocketAddr,
     fingerprint: String,
+    /// 關閉後，還連著的連線也不再受理。
+    open: Arc<AtomicBool>,
     tasks: Vec<tauri::async_runtime::JoinHandle<()>>,
 }
 
 pub fn install<R: Runtime>(app: &AppHandle<R>) {
     let Some(pool) = app.try_state::<IntakeDb>().map(|d| d.pool.clone()) else { return };
-    let hub = Hub::new(pool, Arc::new(Host(app.clone())), data_dir().join("integration-files"), Arc::new(|| chrono::Utc::now().timestamp()));
-    app.manage(Arc::new(Platform { hub: hub.clone(), applying: Default::default(), api: Default::default(), error: Default::default(), telegram: AtomicBool::new(false), telegram_changed: Default::default() }));
+    let ready = Arc::new(AtomicBool::new(false));
+    let hub = Hub::new(pool, Arc::new(Host(app.clone(), ready.clone())), data_dir().join("integration-files"), Arc::new(|| chrono::Utc::now().timestamp()));
+    app.manage(Arc::new(Platform { hub: hub.clone(), applying: Default::default(), api: Default::default(), error: Default::default(), ready, telegram: AtomicBool::new(false), telegram_changed: Default::default() }));
     tauri::async_runtime::spawn(async move {
         hub.start();
     });
+}
+
+/// 已還原上次的 server 連線：從這時起才收送。
+pub async fn ready<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(p) = platform(app) {
+        p.ready.store(true, Ordering::SeqCst);
+        p.hub.kick();
+    }
+    apply(app).await;
+}
+
+/// 等到確定這台是不是連著 server；最多 30 秒，不讓異常卡住既有的收訊。
+pub async fn wait_ready<R: Runtime>(app: &AppHandle<R>) {
+    let Some(p) = platform(app) else { return };
+    for _ in 0..300 {
+        if p.ready.load(Ordering::SeqCst) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 }
 
 fn data_dir() -> std::path::PathBuf {
@@ -97,7 +122,7 @@ pub fn hub<R: Runtime>(app: &AppHandle<R>) -> Option<Arc<Hub>> {
 /// 有系統用 Telegram，而且由本機負責（沒連到 server）。
 pub async fn wants_telegram<R: Runtime>(app: &AppHandle<R>) -> bool {
     match app.try_state::<IntakeDb>().map(|d| d.pool.clone()) {
-        Some(pool) => !super::remote::is_remote(app) && itg::uses(&pool, itg::TELEGRAM).await,
+        Some(pool) => platform(app).is_some_and(|p| p.ready.load(Ordering::SeqCst)) && !super::remote::is_remote(app) && itg::uses(&pool, itg::TELEGRAM).await,
         None => false,
     }
 }
@@ -105,7 +130,19 @@ pub async fn wants_telegram<R: Runtime>(app: &AppHandle<R>) -> bool {
 /// 收到的信是不是訊息平台的對話；只看設定用來寄送的那個帳號。
 pub async fn on_mail<R: Runtime>(app: &AppHandle<R>, account_id: &str, raw: &[u8]) -> bool {
     let Some(hub) = hub(app) else { return false };
-    itg::store::settings(&hub.pool).await.mail_account == account_id && hub.route_mail(raw).await
+    if itg::store::settings(&hub.pool).await.mail_account != account_id {
+        return false;
+    }
+    wait_ready(app).await;
+    // 這裡不能重取同一封信：多試幾次，仍失敗就只記錄，不可以交給服務台的 AI。
+    for wait in [300, 1000, 0] {
+        match hub.route_mail(raw).await {
+            Ok(v) => return v,
+            Err(e) => log::warn!("訊息平台：處理信件失敗：{e}"),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+    }
+    true
 }
 
 /// 依設定開關本機 API 與 Telegram 收訊。設定變更、連上或離開 server 時呼叫；沒變就什麼都不做。
@@ -123,6 +160,7 @@ pub async fn apply<R: Runtime>(app: &AppHandle<R>) {
     }
     let old = p.api.lock().take();
     if let Some(l) = old {
+        l.open.store(false, Ordering::SeqCst);
         for t in l.tasks {
             t.abort();
             let _ = t.await;
@@ -172,13 +210,23 @@ async fn serve(hub: Arc<Hub>, addr: SocketAddr, tls_dir: &Path) -> Result<Listen
             });
         }
     });
-    let routes = itg::http::api(hub.clone()).merge(itg::http::public(hub));
+    let open = Arc::new(AtomicBool::new(true));
+    let gate = open.clone();
+    let routes = itg::http::api(hub.clone()).merge(itg::http::public(hub)).layer(axum::middleware::from_fn(move |req: axum::extract::Request, next: axum::middleware::Next| {
+        let open = gate.load(Ordering::SeqCst);
+        async move {
+            if open {
+                return next.run(req).await;
+            }
+            axum::response::IntoResponse::into_response((axum::http::StatusCode::SERVICE_UNAVAILABLE, [(axum::http::header::CONNECTION, "close")], "closed"))
+        }
+    }));
     let web = tauri::async_runtime::spawn(async move {
         if let Err(e) = axum::serve(TlsListener { rx, addr }, routes).await {
             log::warn!("訊息平台 API 結束：{e}");
         }
     });
-    Ok(Listening { addr, fingerprint, tasks: vec![accept, web] })
+    Ok(Listening { addr, fingerprint, open, tasks: vec![accept, web] })
 }
 
 struct TlsListener {
@@ -231,8 +279,7 @@ pub async fn admin<R: Runtime>(app: &AppHandle<R>, body: Value) -> Result<Value,
     let p = platform(app).ok_or("訊息平台尚未就緒")?;
     let overview = body["op"] == "overview";
     let op: Op = serde_json::from_value(body).map_err(|e| format!("看不懂的操作：{e}"))?;
-    let wants = || async { (itg::uses(&p.hub.pool, itg::LINE).await, itg::wants_teams(&p.hub.pool).await) };
-    let before = wants().await;
+    let before = itg::wants_listeners(&p.hub.pool).await;
     let mut out = p.hub.admin("本機", op).await.map_err(|ApiErr { msg, .. }| msg)?;
     if overview {
         let api = p.api.lock();
@@ -244,7 +291,7 @@ pub async fn admin<R: Runtime>(app: &AppHandle<R>, body: Value) -> Result<Value,
         });
         return Ok(out);
     }
-    if wants().await != before {
+    if itg::wants_listeners(&p.hub.pool).await != before {
         super::line_server::restart(app).await;
     }
     apply(app).await;
@@ -289,6 +336,9 @@ mod tests {
         assert!(reqwest::get(format!("http://127.0.0.1:{port}/v1/integrations/events")).await.is_err());
         let (again, _) = identity(dir.path()).unwrap();
         assert_eq!(aiterm_core::share::tls::hex_of(&<sha2::Sha256 as sha2::Digest>::digest(&again)), first.fingerprint);
+        // 關閉之後，已經連著的連線也不能再用。
+        first.open.store(false, Ordering::SeqCst);
+        assert_eq!(http.get(&url).bearer_auth(&key).send().await.unwrap().status(), 503);
         for t in first.tasks {
             t.abort();
         }
@@ -304,7 +354,12 @@ mod tests {
         admin(h, json!({"op": "overview"})).await.unwrap();
         let pool = hub(h).unwrap().pool.clone();
         store::add_system(&pool, "s", store::SystemConfig { channels: vec!["telegram".into()], ..Default::default() }, 1).await.unwrap();
-        assert!(wants_telegram(h).await);
+        assert!(!wants_telegram(h).await, "還沒確定是不是連著 server");
+        assert!(!hub(h).unwrap().gw.active());
+        ready(h).await;
+        assert!(wants_telegram(h).await && hub(h).unwrap().gw.active());
+        // 之前沒有人在等也收得到通知。
+        tokio::time::timeout(std::time::Duration::from_secs(1), platform(h).unwrap().telegram_changed.notified()).await.unwrap();
         assert_eq!(bind_addr(&Settings::default()).to_string(), "127.0.0.1:8321");
         assert_eq!(admin(h, json!({"op": "nope"})).await.unwrap_err().contains("看不懂"), true);
     }

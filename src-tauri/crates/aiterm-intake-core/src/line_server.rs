@@ -276,7 +276,9 @@ fn platform_message(st: &LineState, ch: &ChannelRuntime, ev: &line_source::Incom
     };
     let Some(media) = ev.media.clone() else { return (m, c::no_files()) };
     let (base, token) = (st.api_base.clone(), ch.token.clone());
-    (m, Box::new(move || Box::pin(async move {
+    (m, Arc::new(move || {
+        let (base, token, media) = (base.clone(), token.clone(), media.clone());
+        Box::pin(async move {
         match download_media(&base, token.as_deref(), &media.id).await {
             Some(bytes) => {
                 let name = if media.file_name.is_empty() { format!("line-{}", media.id) } else { media.file_name };
@@ -284,7 +286,8 @@ fn platform_message(st: &LineState, ch: &ChannelRuntime, ev: &line_source::Incom
             }
             None => (Vec::new(), 1),
         }
-    })))
+        })
+    }))
 }
 
 /// 下載圖片／檔案訊息的內容。失敗（沒憑證、逾時、太大、LINE 說不行）回 `None`。

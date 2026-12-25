@@ -567,7 +567,10 @@ fn platform_message(st: &Arc<TeamsState>, m: &TeamsInbound) -> (crate::integrati
         teams_conv: Some(crate::teams_api::CardRef { service_url: m.conv.service_url.clone(), conversation_id: m.conv.conversation_id.clone(), message_id: m.activity_id.clone() }),
     };
     let (st, m) = (st.clone(), m.clone());
-    (msg, Box::new(move || Box::pin(async move { download_all(&st, &m).await })))
+    (msg, Arc::new(move || {
+        let (st, m) = (st.clone(), m.clone());
+        Box::pin(async move { download_all(&st, &m).await })
+    }))
 }
 
 /// 白名單內的寄件者：下載訊息附的圖片與檔案，並把結果寫進題目文字（成功幾個、失敗幾個）。

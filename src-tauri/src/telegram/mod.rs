@@ -189,7 +189,9 @@ async fn platform_update(app: &AppHandle, token: &str, u: &TelegramUpdate) -> bo
         msg.chat.id, msg.chat.kind == "private", msg.from.as_ref().and_then(|f| f.id), msg.message_id, msg.body_text().unwrap_or(""), msg.reply_to_message.as_ref().map(|r| r.message_id),
     );
     let (files, token) = (msg.attachment_ids(), token.to_string());
-    hub.route(inbound, Box::new(move || Box::pin(async move {
+    hub.route(inbound, Arc::new(move || {
+        let (files, token) = (files.clone(), token.clone());
+        Box::pin(async move {
         let (mut out, mut failed) = (Vec::new(), 0);
         for (id, name) in files.into_iter().take(crate::intake::attach::MAX_FILES) {
             match download_file(&token, &id, &name, crate::intake::attach::MAX_BYTES).await {
@@ -198,10 +200,13 @@ async fn platform_update(app: &AppHandle, token: &str, u: &TelegramUpdate) -> bo
             }
         }
         (out, failed)
-    }))).await
+        })
+    })).await
 }
 
 async fn poll_updates(app: AppHandle, token: String, allowed_chat_id: i64) {
+    // 還不知道這台是不是連著 server 之前先不收：收了就回不去了。
+    crate::intake::integration::wait_ready(&app).await;
     let client = reqwest::Client::new();
     let mut offset = 0i64;
     let base_url = format!("https://api.telegram.org/bot{}", token);

@@ -10,6 +10,8 @@ use sqlx::SqliteConnection;
 
 /// reply token 收到後多久內還能用（官方約 1 分鐘，留餘裕）。
 const TOKEN_TTL: i64 = 50;
+/// LINE 的重試鍵有效 24 小時，留一點餘裕。
+const RETRY_KEY_SECS: i64 = 23 * 3600;
 const MAX_ATTEMPTS: i64 = 6;
 pub const MAX_TEXT: usize = 8000;
 
@@ -73,12 +75,13 @@ pub struct Row {
     pub body_hash: String,
     pub cost: i64,
     pub attempts: i64,
+    pub first_at: Option<i64>,
     pub via_reply: bool,
     pub created_at: i64,
     pub sent_at: Option<i64>,
 }
 
-const COLS: &str = "id, integration_id, kind, ref_id, target, channel, dest, payload, state, error, body_hash, cost, attempts, via_reply, created_at, sent_at";
+const COLS: &str = "id, integration_id, kind, ref_id, target, channel, dest, payload, state, error, body_hash, cost, attempts, first_at, via_reply, created_at, sent_at";
 
 impl Row {
     pub fn view(&self) -> Value {
@@ -265,14 +268,15 @@ impl Hub {
         r.map(|r| r.view()).ok_or_else(|| err(404, "找不到這則訊息"))
     }
 
-    /// 上次行程中斷時正在送的：LINE push 用同一把重試鍵可以再送；其他一律標成結果不明。
-    pub async fn recover(&self) -> Res<()> {
+    /// 送到一半就中斷的（程式結束，或記錄結果時資料庫出錯）。呼叫時沒有人在送，所以留在 `sending` 的都是。
+    /// LINE push 用同一把重試鍵可以再送；其他一律標成結果不明。
+    async fn recover(&self) -> Res<()> {
         let rows: Vec<Row> = sqlx::query_as(&format!("SELECT {COLS} FROM integration_outbox WHERE state = 'sending'")).fetch_all(&self.pool).await?;
         for r in rows {
             if r.channel == LINE && !r.via_reply {
                 sqlx::query("UPDATE integration_outbox SET state = 'waiting' WHERE id = ?").bind(&r.id).execute(&self.pool).await?;
             } else {
-                self.finish(&r, Sent::Unknown("程式在送出途中結束".into())).await?;
+                self.finish(&r, Sent::Unknown("送出途中中斷".into())).await?;
             }
         }
         Ok(())
@@ -281,6 +285,7 @@ impl Hub {
     /// 送出等待中的訊息：不同地方同時送，同一個地方依序送。
     pub(crate) async fn tick_outbox(&self) -> Res<()> {
         let _one = self.sending.lock().await;
+        self.recover().await?;
         for _ in 0..50 {
             let rows: Vec<Row> = sqlx::query_as(&format!(
                 "SELECT {COLS} FROM integration_outbox o WHERE state = 'waiting' AND next_at <= ? AND NOT EXISTS (SELECT 1 FROM integration_outbox p WHERE p.lane = o.lane AND p.state = 'waiting' AND p.seq < o.seq) ORDER BY seq LIMIT 20"
@@ -296,11 +301,12 @@ impl Hub {
     }
 
     async fn send_row(&self, r: &Row) -> Res<()> {
-        let claimed = sqlx::query("UPDATE integration_outbox SET state = 'sending', attempts = attempts + 1 WHERE id = ? AND state = 'waiting'").bind(&r.id).execute(&self.pool).await?.rows_affected() == 1;
+        let claimed = sqlx::query("UPDATE integration_outbox SET state = 'sending', attempts = attempts + 1, first_at = COALESCE(first_at, ?) WHERE id = ? AND state = 'waiting'").bind(self.now()).bind(&r.id).execute(&self.pool).await?.rows_affected() == 1;
         if !claimed {
             return Ok(());
         }
-        let sent = self.dispatch(r).await?;
+        // 途中資料庫出錯：不確定送到哪一步，不能留在寄送中。
+        let sent = self.dispatch(r).await.unwrap_or_else(|e| Sent::Unknown(format!("送出途中發生錯誤：{e}")));
         self.finish(r, sent).await
     }
 
@@ -363,7 +369,7 @@ impl Hub {
         tx.commit().await?;
         // 送出期間剛好被作答或撤回：補上更新，不留可以按的舊按鈕。
         if r.kind == "question" && state == "sent" {
-            self.refresh_if_closed(&r.ref_id).await?;
+            self.refresh(&r.ref_id).await;
         }
         if error.is_some() {
             self.gw.changed();
@@ -454,14 +460,21 @@ impl Hub {
         let chat = sender_key(&d.address);
         let now = self.now();
         let day = chrono::DateTime::from_timestamp(now, 0).unwrap_or_default().format("%Y-%m-%d").to_string();
+        // LINE 只在 24 小時內認得同一把重試鍵；更久以前送過的再送可能重複。
+        if r.attempts > 0 && r.first_at.is_some_and(|t| now - t > RETRY_KEY_SECS) {
+            return Ok(Sent::Unknown("距離第一次送出太久，無法確認是否已送達".into()));
+        }
         // 之前 push 過（可能已送到）就不能改用 reply，否則會重複。
         if r.attempts == 0 && msgs.len() <= line_source::MAX_PER_REQUEST {
             if let Some(token) = line_store::take_fresh_token(&self.pool, &d.bot, &chat, now, TOKEN_TTL).await? {
                 sqlx::query("UPDATE integration_outbox SET via_reply = 1 WHERE id = ?").bind(&r.id).execute(&self.pool).await?;
                 match api.reply_messages(&token, &msgs).await {
                     Ok(()) => {
-                        sqlx::query("UPDATE integration_outbox SET cost = 0 WHERE id = ?").bind(&r.id).execute(&self.pool).await?;
-                        line_store::usage_add(&self.pool, &d.bot, &day, &chat, "reply", 1, 0).await?;
+                        // 已經送出：記帳失敗不能改變結果。
+                        if let Err(e) = sqlx::query("UPDATE integration_outbox SET cost = 0 WHERE id = ?").bind(&r.id).execute(&self.pool).await {
+                            log::warn!("訊息平台：記錄 LINE 用量失敗：{e}");
+                        }
+                        self.count_usage(&d.bot, &day, &chat, "reply", 0).await;
                         return Ok(Sent::Ok(Value::Null));
                     }
                     Err(ReplyError::InvalidToken) => {}
@@ -486,11 +499,17 @@ impl Hub {
         }
         match api.push_messages(&d.address, &msgs, &r.id).await {
             Ok(()) => {
-                line_store::usage_add(&self.pool, &d.bot, &day, &chat, "push", 1, cost).await?;
+                self.count_usage(&d.bot, &day, &chat, "push", cost).await;
                 Ok(Sent::Ok(Value::Null))
             }
             Err(e) if e.contains("HTTP 4") || e.contains("尚未設定") => Ok(Sent::Rejected(e)),
             Err(e) => Ok(Sent::Retry(e)),
+        }
+    }
+
+    async fn count_usage(&self, bot: &str, day: &str, chat: &str, kind: &str, cost: i64) {
+        if let Err(e) = line_store::usage_add(&self.pool, bot, day, chat, kind, 1, cost).await {
+            log::warn!("訊息平台：記錄 LINE 用量失敗：{e}");
         }
     }
 
@@ -503,7 +522,7 @@ impl Hub {
                 return Ok(Sent::Rejected("Email 作答已停用".into()));
             }
             let Some(person) = store::person_by_address(&self.pool, EMAIL, "", &d.address).await? else { return Ok(Sent::Rejected("信箱已解除綁定".into())) };
-            let code = self.new_answer_link(q, &person.id).await?;
+            let code = self.new_answer_link(q, &person.id, &d.address).await?;
             body.push_str(&format!("\n\n請開啟以下連結作答（{} 前有效，請勿轉寄）：\n{base}/i/q/{code}\n\n直接回覆這封信不會算作答案。", local_time(q.expires_at)));
         }
         if let Some(t) = &d.mail_token {

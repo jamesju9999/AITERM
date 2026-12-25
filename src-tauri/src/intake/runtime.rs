@@ -80,7 +80,7 @@ pub fn install<R: Runtime>(app: &AppHandle<R>, activity: &Arc<ClaudeActivity>) {
         super::remote::restore(&h).await;
         super::web::restart(&h).await;
         super::line_server::restart(&h).await;
-        super::integration::apply(&h).await;
+        super::integration::ready(&h).await;
     });
 
     let h = app.clone();

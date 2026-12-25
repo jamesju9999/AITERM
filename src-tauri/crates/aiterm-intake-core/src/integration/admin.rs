@@ -143,7 +143,7 @@ impl Hub {
     }
 
     async fn active_person(&self, id: &str) -> Res<store::Person> {
-        store::person(&self.pool, id).await?.filter(|p| p.active).ok_or_else(|| err(404, "找不到這個人，或已停用"))
+        store::person_by_id(&self.pool, id).await?.filter(|p| p.active).ok_or_else(|| err(404, "找不到這個人，或已停用"))
     }
 
     async fn overview(&self) -> Res<Value> {

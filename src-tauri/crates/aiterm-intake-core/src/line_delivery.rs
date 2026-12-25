@@ -314,6 +314,7 @@ impl HttpLineApi {
         let res = reqwest::Client::new()
             .post(format!("{}/v2/bot/message/reply", self.base))
             .bearer_auth(&self.token)
+            .timeout(std::time::Duration::from_secs(30))
             .json(&serde_json::json!({ "replyToken": token, "messages": messages }))
             .send()
             .await

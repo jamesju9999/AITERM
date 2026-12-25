@@ -234,7 +234,6 @@ async fn after_a_crash_line_resends_safely_and_others_become_unknown() {
     w.teams_person(&w.b, "aad-b").await;
     let (l, t) = (w.notify("person:alice", "1").await.unwrap(), w.notify("person:bob", "2").await.unwrap());
     sqlx::query("UPDATE integration_outbox SET state = 'sending'").execute(&w.h.pool).await.unwrap();
-    w.h.recover().await.unwrap();
     w.h.tick().await.unwrap();
     assert_eq!((w.status(&l).await.as_str(), w.status(&t).await.as_str()), ("sent", "unknown"));
     assert!(w.g.rec.cards.lock().is_empty());
@@ -344,9 +343,10 @@ async fn telegram_buttons_check_the_user_not_the_chat_and_reasons_come_from_that
     assert!(w.h.button(TELEGRAM, "", "-100", "66", &yes).await.unwrap().contains("名單"));
     assert!(w.h.button(TELEGRAM, "", "-100", "55", &no).await.unwrap().contains("需要說明"));
     let say = |id: &str, from: &str, text: &str, reply: Option<&str>| Inbound { place: Place::Group, chat: "-100".into(), reply_to: reply.map(String::from), ..dm(TELEGRAM, from, id, text) };
+    assert!(!w.h.route(say("0", "55", "等一下", Some("9")), no_files()).await, "回覆別人的訊息不是說明");
     assert!(!w.h.route(say("1", "66", "別人說話", Some("9")), no_files()).await, "別人的話不是說明");
     assert!(!w.h.route(say("2", "55", "跟同事聊天", None), no_files()).await, "群組裡沒回覆機器人就不算");
-    assert!(w.h.route(say("3", "55", "還沒測試", Some("9")), no_files()).await);
+    assert!(w.h.route(say("3", "55", "還沒測試", Some("77")), no_files()).await);
     let ev = w.events().await;
     assert_eq!((ev[0]["data"]["option"].as_str(), ev[0]["data"]["reason"].as_str()), (Some("reject"), Some("還沒測試")));
     assert!(w.h.button(TELEGRAM, "", "55", "55", "1:2").await.is_none(), "看板提問的按鈕不歸這裡管");
@@ -495,9 +495,9 @@ async fn email_conversations_match_the_token_and_the_bound_address_and_are_marke
     w.h.tick().await.unwrap();
     let subject = w.g.mails.lock()[0].1.clone();
     let mail = |from: &str, id: &str, body: &str| format!("From: {from}\r\nTo: desk@example.com\r\nSubject: =?utf-8?B?{}?=\r\nMessage-ID: <{id}>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}", base64::engine::general_purpose::STANDARD.encode(format!("Re: {subject}"))).into_bytes();
-    assert!(w.h.route_mail(&mail("evil@example.com", "x@1", "核准")).await, "收下但不轉交");
-    assert!(w.h.route_mail(&mail("a@example.com", "x@2", "1.2.3\r\n\r\nOn Mon, desk wrote:\r\n> 請問版本號？")).await);
-    assert!(!w.h.route_mail(b"From: a@example.com\r\nSubject: hello\r\n\r\nhi").await);
+    assert!(w.h.route_mail(&mail("evil@example.com", "x@1", "核准")).await.unwrap(), "收下但不轉交");
+    assert!(w.h.route_mail(&mail("a@example.com", "x@2", "1.2.3\r\n\r\nOn Mon, desk wrote:\r\n> 請問版本號？")).await.unwrap());
+    assert!(!w.h.route_mail(b"From: a@example.com\r\nSubject: hello\r\n\r\nhi").await.unwrap());
     let ev = w.events().await;
     assert_eq!(ev.len(), 2);
     assert_eq!((ev[1]["data"]["text"].as_str(), ev[1]["data"]["trust"].as_str(), &ev[1]["data"]["conversation_id"]), (Some("1.2.3"), Some("low"), &c["id"]));
@@ -507,7 +507,7 @@ async fn email_conversations_match_the_token_and_the_bound_address_and_are_marke
 async fn attachments_are_kept_for_the_owning_system_until_they_expire() {
     let w = world().await;
     w.teams_person(&w.a, "aad-a").await;
-    let fetch: super::conversations::Fetch = Box::new(|| Box::pin(async { (vec![crate::attach::Raw { name: "log.txt".into(), bytes: b"hello".to_vec() }], 1) }));
+    let fetch: super::conversations::Fetch = Arc::new(|| Box::pin(async { (vec![crate::attach::Raw { name: "log.txt".into(), bytes: b"hello".to_vec() }], 1) }));
     w.h.route(dm(TEAMS, "aad-a", "1", "/deploy"), fetch).await;
     let f = w.events().await[0]["data"]["files"][0].clone();
     let id = f["url"].as_str().unwrap().rsplit('/').next().unwrap().to_string();
@@ -618,4 +618,166 @@ async fn webhooks_carry_the_answer_end_to_end() {
     let r = &srv.received_requests().await.unwrap()[0];
     let v: Value = serde_json::from_slice(&r.body).unwrap();
     assert_eq!((v["type"].as_str(), v["data"]["reason"].as_str(), v["data"]["question_id"].as_str()), (Some("question.answered"), Some("先不要"), q["id"].as_str()));
+}
+
+// ───────── 審查後補上的邊界 ─────────
+
+/// 讓寫入事件失敗，模擬資料庫暫時出錯。
+async fn break_events(w: &World) {
+    sqlx::query("CREATE TRIGGER broken BEFORE INSERT ON integration_events BEGIN SELECT RAISE(ABORT, 'broken'); END").execute(&w.h.pool).await.unwrap();
+}
+
+fn link(ext: &str) -> super::link::LinkReq {
+    serde_json::from_value(json!({"external_ref": ext, "display_name": "丙"})).unwrap()
+}
+
+#[tokio::test]
+async fn a_system_cannot_request_links_outside_its_people() {
+    let mut w = world().await;
+    w.config(|c| c.targets = vec!["person:alice".into()]).await;
+    assert_eq!(w.h.request_link(&w.sys, link("bob")).await.unwrap_err().status, 403);
+    assert_eq!(w.h.request_link(&w.sys, link("carol")).await.unwrap_err().status, 403);
+    assert!(person(&w.h.pool, "carol").await.unwrap().is_none(), "被拒絕時不建立人員");
+    assert!(w.h.request_link(&w.sys, link("alice")).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_system_requested_code_never_replaces_an_existing_account() {
+    let w = world().await;
+    w.bind(&w.a, TELEGRAM, "55").await;
+    let v = w.h.request_link(&w.sys, link("alice")).await.unwrap();
+    let said = w.h.redeem(TELEGRAM, "", "999", v["code"].as_str().unwrap()).await.unwrap();
+    assert!(said.contains("無法綁定"), "{said}");
+    assert_eq!(bindings(&w.h.pool, &w.a.id).await.unwrap()[0].address, "55");
+    // 管理員產生的代碼可以換帳號。
+    let v = w.h.link_code(&w.a, "", "admin").await.unwrap();
+    assert!(w.h.redeem(TELEGRAM, "", "999", v["code"].as_str().unwrap()).await.unwrap().contains("已綁定為"));
+    assert_eq!(bindings(&w.h.pool, &w.a.id).await.unwrap()[0].address, "999");
+}
+
+#[tokio::test]
+async fn an_external_ref_cannot_stand_in_for_someone_elses_id() {
+    let w = world().await;
+    assert_eq!(save_person(&w.h.pool, None, "丙", &w.a.id, "", NOW).await.unwrap_err().status, 400);
+    // 就算資料庫裡已經有這種資料，存下來的 id 仍指向原本的人。
+    sqlx::query("UPDATE people SET external_ref = ? WHERE id = ?").bind(&w.a.id).bind(&w.b.id).execute(&w.h.pool).await.unwrap();
+    let v = w.h.link_code(&w.a, "", "admin").await.unwrap();
+    w.h.redeem(TELEGRAM, "", "55", v["code"].as_str().unwrap()).await.unwrap();
+    assert_eq!(person_by_address(&w.h.pool, TELEGRAM, "", "55").await.unwrap().unwrap().id, w.a.id);
+}
+
+#[tokio::test]
+async fn in_a_telegram_group_replying_to_the_prompt_is_the_reason() {
+    let w = world().await;
+    w.telegram().await;
+    w.bind(&w.a, TELEGRAM, "55").await;
+    save_target(&w.h.pool, "ops", "", TELEGRAM, "", "-100", NOW).await.unwrap();
+    let q = w.ask("ops", &["person:alice"], "1").await.unwrap();
+    w.h.tick().await.unwrap();
+    sqlx::query("UPDATE integration_questions SET sent_ref = '{\"message_id\":5}'").execute(&w.h.pool).await.unwrap();
+    assert!(w.h.telegram_callback("cb", -100, 55, &format!("itg:{}:1", w.code(&q).await)).await);
+    let say = |id: &str, reply: &str| Inbound { place: Place::Group, chat: "-100".into(), reply_to: Some(reply.into()), ..dm(TELEGRAM, "55", id, "還沒測試") };
+    assert!(!w.h.route(say("1", "9"), no_files()).await);
+    assert!(w.h.route(say("2", "77"), no_files()).await);
+    assert_eq!(w.types().await, ["question.answered"]);
+}
+
+#[tokio::test]
+async fn a_brief_database_error_does_not_lose_the_message() {
+    let w = world().await;
+    w.bind(&w.a, LINE, UID).await;
+    break_events(&w).await;
+    let pool = w.h.pool.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        sqlx::query("DROP TRIGGER broken").execute(&pool).await.unwrap();
+    });
+    assert!(w.h.route(dm(LINE, UID, "m1", "/deploy 查進度"), no_files()).await);
+    assert_eq!(w.types().await, ["conversation.started"]);
+}
+
+#[tokio::test]
+async fn when_it_keeps_failing_the_user_is_told_and_the_service_desk_never_sees_it() {
+    let w = world().await;
+    let tg = w.telegram().await;
+    w.bind(&w.a, TELEGRAM, "55").await;
+    break_events(&w).await;
+    assert!(w.h.route(dm(TELEGRAM, "55", "m1", "/deploy 查進度"), no_files()).await, "不可以交給服務台");
+    let sent = tg.received_requests().await.unwrap();
+    assert!(sent.iter().any(|r| String::from_utf8_lossy(&r.body).contains("請再傳一次")));
+}
+
+#[tokio::test]
+async fn bookkeeping_errors_do_not_leave_messages_stuck() {
+    let w = world().await;
+    w.bind(&w.a, LINE, UID).await;
+    w.teams_person(&w.b, "aad-b").await;
+    let (l, t) = (w.notify("person:alice", "1").await.unwrap(), w.notify("person:bob", "2").await.unwrap());
+    for q in ["DROP TABLE line_usage", "DROP TABLE teams_people"] {
+        sqlx::query(q).execute(&w.h.pool).await.unwrap();
+    }
+    w.h.tick().await.unwrap();
+    assert_eq!((w.status(&l).await.as_str(), w.status(&t).await.as_str()), ("sent", "unknown"));
+}
+
+#[tokio::test]
+async fn line_stops_retrying_once_the_retry_key_is_too_old() {
+    let w = world().await;
+    w.bind(&w.a, LINE, UID).await;
+    let v = w.notify("person:alice", "1").await.unwrap();
+    *w.g.rec.push_fail.lock() = vec!["LINE 回覆失敗：timeout".into()];
+    w.h.tick().await.unwrap();
+    assert_eq!(w.status(&v).await, "waiting");
+    w.g.advance(24 * 3600);
+    w.h.tick().await.unwrap();
+    assert_eq!(w.status(&v).await, "unknown");
+    assert_eq!(w.g.rec.pushes.lock().len(), 1, "沒有再送一次");
+}
+
+#[tokio::test]
+async fn replacing_a_question_is_all_or_nothing() {
+    let w = world().await;
+    w.teams_person(&w.a, "aad-a").await;
+    let old = w.ask("person:alice", &["person:alice"], "1").await.unwrap();
+    break_events(&w).await;
+    let mut r = question("person:alice", &["person:alice"], "2");
+    r.supersedes = old["id"].as_str().map(String::from);
+    assert!(w.h.ask(&w.sys, r).await.is_err());
+    let open: Vec<String> = sqlx::query_scalar("SELECT id FROM integration_questions WHERE status = 'open'").fetch_all(&w.h.pool).await.unwrap();
+    assert_eq!(open, [old["id"].as_str().unwrap()], "失敗時只剩舊的那題");
+}
+
+#[tokio::test]
+async fn an_answer_link_dies_when_the_mailbox_changes() {
+    let w = world().await;
+    w.bind(&w.a, EMAIL, "a@example.com").await;
+    w.ask("person:alice", &["person:alice"], "1").await.unwrap();
+    w.h.tick().await.unwrap();
+    let body = w.g.mails.lock()[0].2.clone();
+    let code = body.split("/i/q/").nth(1).unwrap().split_whitespace().next().unwrap().to_string();
+    assert!(w.h.answer_link(&code).await.unwrap().is_some());
+    w.bind(&w.a, EMAIL, "new@example.com").await;
+    assert!(w.h.answer_link(&code).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn email_only_setups_still_need_the_public_pages() {
+    let mut w = world().await;
+    w.config(|c| c.channels = vec![EMAIL.into()]).await;
+    assert_eq!(wants_listeners(&w.h.pool).await, (false, false, true));
+    save_settings(&w.h.pool, Settings::default()).await.unwrap();
+    assert_eq!(wants_listeners(&w.h.pool).await, (false, false, false));
+}
+
+#[tokio::test]
+async fn taking_permissions_away_applies_to_open_questions_and_conversations() {
+    let mut w = world().await;
+    w.teams_person(&w.a, "aad-a").await;
+    let q = w.ask("person:alice", &["person:alice"], "1").await.unwrap();
+    assert!(w.h.route(dm(TEAMS, "aad-a", "m1", "/deploy 你好"), no_files()).await);
+    w.config(|c| c.targets = vec!["person:bob".into()]).await;
+    w.h.teams_action(&teams_click(&w.code(&q).await, "aad-a", 0, "")).await.unwrap();
+    assert!(w.h.route(dm(TEAMS, "aad-a", "m2", "機密內容"), no_files()).await);
+    assert_eq!(w.types().await, ["conversation.started", "conversation.ended"]);
+    assert_eq!(w.h.question(&w.sys, q["id"].as_str().unwrap()).await.unwrap()["status"], "open");
 }

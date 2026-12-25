@@ -208,6 +208,11 @@ pub async fn person(pool: &SqlitePool, reference: &str) -> Result<Option<Person>
     sqlx::query_as(&format!("SELECT {PERSON_COLS} FROM people WHERE external_ref = ?1 OR id = ?1 ORDER BY external_ref = ?1 DESC LIMIT 1")).bind(reference).fetch_optional(pool).await
 }
 
+/// 以內部 id 找人。已經存下來的 id 一律用這個：識別碼由外部填寫，不能讓它冒充別人的 id。
+pub async fn person_by_id(pool: &SqlitePool, id: &str) -> Result<Option<Person>, sqlx::Error> {
+    sqlx::query_as(&format!("SELECT {PERSON_COLS} FROM people WHERE id = ?")).bind(id).fetch_optional(pool).await
+}
+
 pub async fn bindings(pool: &SqlitePool, person_id: &str) -> Result<Vec<Binding>, sqlx::Error> {
     sqlx::query_as("SELECT * FROM person_channels WHERE person_id = ? ORDER BY channel, bot").bind(person_id).fetch_all(pool).await
 }
@@ -225,7 +230,9 @@ pub async fn person_by_address(pool: &SqlitePool, channel: &str, bot: &str, addr
 pub async fn save_person(pool: &SqlitePool, id: Option<&str>, name: &str, external_ref: &str, preferred: &str, now: i64) -> Res<Person> {
     let name = checked_name(name)?;
     let ext = external_ref.trim();
-    if ext.chars().count() > 120 || ext == "*" {
+    // 看起來像內部 id 的識別碼會讓系統指到別人。
+    let like_id = ext.len() == 32 && ext.bytes().all(|b| b.is_ascii_hexdigit());
+    if ext.chars().count() > 120 || ext == "*" || like_id {
         return Err(err(400, "員工識別碼不合法"));
     }
     if !preferred.is_empty() && !CHANNELS.contains(&preferred) {
@@ -246,7 +253,7 @@ pub async fn save_person(pool: &SqlitePool, id: Option<&str>, name: &str, extern
             id
         }
     };
-    sqlx::query_as(&format!("SELECT {PERSON_COLS} FROM people WHERE id = ?")).bind(id).fetch_optional(pool).await?.ok_or_else(|| err(404, "找不到這個人"))
+    person_by_id(pool, &id).await?.ok_or_else(|| err(404, "找不到這個人"))
 }
 
 /// 把帳號寫成同一種樣子，綁定與比對才會一致。
@@ -262,10 +269,20 @@ pub fn normalize_address(channel: &str, address: &str) -> String {
 
 /// 綁定已驗證的帳號。已屬於別人就拒絕；這個人在同一個 Bot 的舊帳號會被取代。
 pub async fn bind(pool: &SqlitePool, person_id: &str, channel: &str, bot: &str, address: &str, method: &str, now: i64) -> Res<()> {
+    bind_with(pool, person_id, channel, bot, address, method, now, true).await
+}
+
+/// `replace` 為 `false` 時不取代既有帳號（整合系統申請的綁定）：否則有綁定權限的系統可以把別人換成自己。
+#[allow(clippy::too_many_arguments)]
+pub async fn bind_with(pool: &SqlitePool, person_id: &str, channel: &str, bot: &str, address: &str, method: &str, now: i64, replace: bool) -> Res<()> {
     let address = normalize_address(channel, address);
     let mut tx = pool.begin().await?;
     // 先寫再讀：交易一開始就拿到寫入權，不會讀完才發現別人剛改過。
-    sqlx::query("DELETE FROM person_channels WHERE person_id = ? AND channel = ? AND bot = ?").bind(person_id).bind(channel).bind(bot).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM person_channels WHERE person_id = ?1 AND channel = ?2 AND bot = ?3 AND (?4 OR address = ?5)").bind(person_id).bind(channel).bind(bot).bind(replace).bind(&address).execute(&mut *tx).await?;
+    let has_other: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM person_channels WHERE person_id = ? AND channel = ? AND bot = ?)").bind(person_id).bind(channel).bind(bot).fetch_one(&mut *tx).await?;
+    if has_other {
+        return Err(err(409, "這個人已經綁定另一個帳號，請管理員先解除原本的綁定"));
+    }
     let owner: Option<String> = sqlx::query_scalar("SELECT person_id FROM person_channels WHERE channel = ?1 AND (bot = ?2 OR ?1 = 'teams') AND address = ?3 AND person_id != ?4 LIMIT 1").bind(channel).bind(bot).bind(&address).bind(person_id).fetch_optional(&mut *tx).await?;
     if owner.is_some() {
         return Err(err(409, "這個帳號已經綁定其他人"));

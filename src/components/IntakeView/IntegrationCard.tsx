@@ -18,7 +18,7 @@ const errText = (e: unknown) => (typeof e === "string" ? e : e instanceof Error 
 const CHANNEL_NAME: Record<PlatformChannel, string> = { teams: "Teams", line: "LINE", telegram: "Telegram", email: "Email" };
 const ALL_PEOPLE = "person:*";
 const emptyConfig = (): PlatformConfig => ({
-  notify: true, ask: false, converse: false, link: false, channels: [], targets: [], rate_per_min: 30, line_monthly_cap: 0, command: "", webhook_url: "", email_answers: false, reply_timeout_secs: 120,
+  notify: false, ask: false, converse: false, link: false, channels: [], targets: [], rate_per_min: 30, line_monthly_cap: 0, command: "", webhook_url: "", email_answers: false, reply_timeout_secs: 120,
 });
 
 type Run = (fn: () => Promise<void>) => Promise<void>;

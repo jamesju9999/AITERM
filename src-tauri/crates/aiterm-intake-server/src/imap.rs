@@ -158,7 +158,7 @@ async fn poll_session(st: &Arc<AppState>, session: &mut Session, cands: &[Candid
                 .await?;
                 // 取不到內文的信（例如這時剛被刪）直接略過，不讓它卡住之後的信。
                 if let Some(raw) = fetched.iter().find_map(|f| f.body()) {
-                    if crate::integration::hub(st).route_mail(raw).await {
+                    if crate::integration::hub(st).route_mail(raw).await.map_err(|e| format!("處理對話信件失敗：{e}"))? {
                         last = uid;
                         save_state(st, &State { uid_validity: validity, last_uid: last }).await;
                         continue;

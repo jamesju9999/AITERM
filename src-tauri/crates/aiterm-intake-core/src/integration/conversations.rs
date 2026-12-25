@@ -44,10 +44,10 @@ pub struct Inbound {
 }
 
 /// 確定要收下這則訊息才會呼叫：不替服務台或陌生人下載東西。回傳（檔案, 失敗幾個）。
-pub type Fetch = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = (Vec<Raw>, usize)> + Send>> + Send>;
+pub type Fetch = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = (Vec<Raw>, usize)> + Send>> + Send + Sync>;
 
 pub fn no_files() -> Fetch {
-    Box::new(|| Box::pin(async { (Vec::new(), 0) }))
+    Arc::new(|| Box::pin(async { (Vec::new(), 0) }))
 }
 
 /// Telegram 的一則訊息。
@@ -131,23 +131,32 @@ fn person_json(p: &Person) -> Value {
 
 impl Hub {
     /// 收到一則訊息：由這裡處理就回 `true`，宿主不要再開題；`false` 表示照原本的服務台流程走。
-    pub async fn route(&self, m: Inbound, fetch: Fetch) -> bool {
+    /// 另開工作執行：收訊迴圈被重啟時，處理到一半的訊息仍會做完。
+    pub async fn route(self: &Arc<Self>, m: Inbound, fetch: Fetch) -> bool {
         if !self.gw.active() {
             return false;
         }
-        match self.route_inner(m, fetch).await {
-            Ok(v) => v,
-            Err(e) => {
-                // 不確定該給誰時不能交給服務台：內容可能是給別的系統的。
-                log::warn!("訊息平台：處理訊息失敗：{e}");
-                true
+        let hub = self.clone();
+        tokio::spawn(async move { hub.route_retrying(m, fetch).await }).await.unwrap_or(true)
+    }
+
+    async fn route_retrying(&self, m: Inbound, fetch: Fetch) -> bool {
+        // 各平台都已回覆收到、不會再送一次：暫時的錯誤在這裡重試。
+        for wait in [300, 1000, 0] {
+            match self.route_inner(m.clone(), fetch.clone()).await {
+                Ok(v) => return v,
+                Err(e) => log::warn!("訊息平台：處理訊息失敗：{e}"),
             }
+            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
         }
+        // 不確定該給誰時不能交給服務台：內容可能是給別的系統的。請使用者重傳。
+        self.say(&m, "剛才的訊息沒有處理成功，請再傳一次。").await;
+        true
     }
 
     async fn route_inner(&self, mut m: Inbound, fetch: Fetch) -> Res<bool> {
         // 沒有用到訊息平台：完全不介入。
-        let used: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM integrations) OR EXISTS (SELECT 1 FROM link_codes WHERE kind = 'code' AND used_at IS NULL)").fetch_one(&self.pool).await?;
+        let used: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM integrations) OR EXISTS (SELECT 1 FROM link_codes WHERE kind = 'code' AND used_at IS NULL)").fetch_one(&self.pool).await.unwrap_or(false);
         if !used {
             return Ok(false);
         }
@@ -157,7 +166,7 @@ impl Hub {
         if m.place == Place::Direct {
             m.chat = m.address.clone();
         }
-        let seen: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM integration_seen WHERE channel = ? AND bot = ? AND message_id = ?)").bind(m.channel).bind(&m.bot).bind(&m.message_id).fetch_one(&self.pool).await?;
+        let seen: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM integration_seen WHERE channel = ? AND bot = ? AND message_id = ? AND (done = 1 OR owner = ?))").bind(m.channel).bind(&m.bot).bind(&m.message_id).bind(&self.boot).fetch_one(&self.pool).await?;
         if seen {
             return Ok(true);
         }
@@ -172,11 +181,14 @@ impl Hub {
             return Ok(false);
         }
         let Some(p) = store::person_by_address(&self.pool, m.channel, &m.bot, &m.address).await?.filter(|p| p.active) else { return Ok(false) };
-        // 群組裡要明確對機器人說，才算是補說明。
-        let to_us = match m.place { Place::Direct | Place::Thread => true, Place::Group => m.mentioned || m.reply_to.is_some() };
-        if to_us {
-            let waiting: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM integration_pending WHERE channel = ? AND bot = ? AND chat = ? AND person_id = ? AND expires_at > ?)").bind(m.channel).bind(&m.bot).bind(&m.chat).bind(&p.id).bind(self.now()).fetch_one(&self.pool).await?;
-            if waiting {
+        let waiting: Option<(Option<String>, Option<String>)> = sqlx::query_as("SELECT w.prompt, CAST(json_extract(q.sent_ref, '$.message_id') AS TEXT) FROM integration_pending w LEFT JOIN integration_questions q ON q.id = w.question_id WHERE w.channel = ? AND w.bot = ? AND w.chat = ? AND w.person_id = ? AND w.expires_at > ?").bind(m.channel).bind(&m.bot).bind(&m.chat).bind(&p.id).bind(self.now()).fetch_optional(&self.pool).await?;
+        if let Some((prompt, question)) = waiting {
+            // 群組裡要明確對機器人說才算補說明：LINE 要 @，Telegram 要回覆機器人的那則提示或提問。
+            let to_us = match m.place {
+                Place::Direct | Place::Thread => true,
+                Place::Group => m.mentioned || m.reply_to.as_ref().is_some_and(|r| prompt.as_ref() == Some(r) || question.as_ref() == Some(r)),
+            };
+            if to_us {
                 return self.claimed(&m, async {
                     let text = strip_mention(&m);
                     if let Some(r) = self.pending_reason(m.channel, &m.bot, &m.chat, &p, &text).await? {
@@ -212,17 +224,19 @@ impl Hub {
         self.claimed(&m, self.start_by_user(&m, &p, &sys, &rest, fetch)).await
     }
 
-    /// 記下「這則由我們處理」再做事；同一則重送只做一次。做失敗就取消記號，讓平台重送時能再試。
+    /// 記下「這則由我們處理」再做事；同一則重送只做一次。做失敗就取消記號，才能重試。
     async fn claimed(&self, m: &Inbound, work: impl Future<Output = Res<()>>) -> Res<bool> {
-        let first = sqlx::query("INSERT OR IGNORE INTO integration_seen (channel, bot, message_id, at) VALUES (?,?,?,?)").bind(m.channel).bind(&m.bot).bind(&m.message_id).bind(self.now()).execute(&self.pool).await?.rows_affected() == 1;
+        // 上次執行中斷、沒做完的可以接手重做。
+        let first = sqlx::query("INSERT INTO integration_seen (channel, bot, message_id, at, owner) VALUES (?,?,?,?,?) ON CONFLICT DO UPDATE SET at = excluded.at, owner = excluded.owner WHERE done = 0 AND owner != excluded.owner").bind(m.channel).bind(&m.bot).bind(&m.message_id).bind(self.now()).bind(&self.boot).execute(&self.pool).await?.rows_affected() == 1;
         if !first {
             return Ok(true);
         }
         if let Err(e) = work.await {
             sqlx::query("DELETE FROM integration_seen WHERE channel = ? AND bot = ? AND message_id = ?").bind(m.channel).bind(&m.bot).bind(&m.message_id).execute(&self.pool).await?;
-            self.say(m, "處理時發生錯誤，請稍後再試。").await;
             return Err(e);
         }
+        // 標記失敗沒關係：這次執行期間不會重做。
+        sqlx::query("UPDATE integration_seen SET done = 1 WHERE channel = ? AND bot = ? AND message_id = ?").bind(m.channel).bind(&m.bot).bind(&m.message_id).execute(&self.pool).await.ok();
         Ok(true)
     }
 
@@ -246,6 +260,11 @@ impl Hub {
         let dest = Dest { channel: m.channel.into(), bot: m.bot.clone(), address: m.address.clone(), group: false, teams_conv: m.teams_conv.clone(), mail_token: None };
         let (id, now) = (new_id(), self.now());
         let files = self.store_files(&sys.id, fetch).await?;
+        // LINE 的免費回覆憑證留給系統的第一則回覆，不拿來說「已開始」。要在通知系統之前存好。
+        let kept = m.channel == LINE && m.reply_token.is_some();
+        if kept {
+            self.keep_token(m).await?;
+        }
         let mut tx = self.pool.begin().await?;
         let n = sqlx::query("INSERT INTO integration_conversations (id, integration_id, person_id, channel, bot, chat, dest, started_by, started_at, last_at, waiting_since) VALUES (?,?,?,?,?,?,?,'user',?,?,?) ON CONFLICT DO NOTHING")
             .bind(&id).bind(&sys.id).bind(&p.id).bind(m.channel).bind(&m.bot).bind(&m.chat).bind(store::json(&dest)).bind(now).bind(now).bind(now).execute(&mut *tx).await?.rows_affected();
@@ -255,10 +274,7 @@ impl Hub {
         events::emit(&mut tx, &sys.id, "conversation.started", &id, json!({"conversation_id": id, "person": person_json(p), "channel": m.channel, "started_by": "user", "text": text, "files": files.0, "files_failed": files.1, "trust": "verified"}), now).await?;
         store::audit(&mut *tx, now, &sys.id, &p.display_name, "conversation.started", &id, m.channel).await?;
         tx.commit().await?;
-        // LINE 的免費回覆憑證留給系統的第一則回覆，不拿來說「已開始」。
-        if m.channel == LINE && m.reply_token.is_some() {
-            self.keep_token(m).await?;
-        } else {
+        if !kept {
             self.say(m, &format!("已開始與「{}」的對話，傳「結束」可以離開。", sys.name)).await;
         }
         Ok(())
@@ -272,10 +288,10 @@ impl Hub {
     }
 
     async fn continue_conv(&self, m: &Inbound, p: &Person, c: Conv, fetch: Fetch) -> Res<()> {
-        let sys = store::system(&self.pool, &c.integration_id).await?.filter(|s| s.enabled && s.config.converse);
+        let sys = store::system(&self.pool, &c.integration_id).await?.filter(|s| s.enabled && s.config.converse && s.config.allows_channel(m.channel) && s.config.allows_person(p));
         let Some(sys) = sys else {
-            self.end_conv(&c, "system_disabled", false).await?;
-            self.say(m, "這個系統目前停用，對話已結束。").await;
+            self.end_conv(&c, "not_allowed", false).await?;
+            self.say(m, "這個系統已停用，或已經不能與你對話，對話已結束。").await;
             return Ok(());
         };
         if is_end(&m.text) {
@@ -290,11 +306,11 @@ impl Hub {
             }
         }
         let files = self.store_files(&sys.id, fetch).await?;
-        let ok = self.forward(&c, p, &m.message_id, &m.text, files, m.teams_conv.as_ref(), "verified").await?;
-        if !ok {
-            self.say(m, "這段對話已經結束。").await;
-        } else if m.channel == LINE {
+        if m.channel == LINE {
             self.keep_token(m).await?;
+        }
+        if !self.forward(&c, p, &m.message_id, &m.text, files, m.teams_conv.as_ref(), "verified").await? {
+            self.say(m, "這段對話已經結束。").await;
         }
         Ok(())
     }
@@ -390,7 +406,15 @@ impl Hub {
             if chat == from {
                 b["reply_markup"] = json!({"force_reply": true});
             }
-            let _ = self.tg("sendMessage", b).await;
+            // 記住提示是哪一則：群組裡只有回覆它（或提問本身）才算補說明。
+            if let Sent::Ok(v) = self.tg("sendMessage", b).await {
+                if let Some(id) = v.pointer("/result/message_id").and_then(Value::as_i64) {
+                    let r = sqlx::query("UPDATE integration_pending SET prompt = ?1 WHERE channel = 'telegram' AND chat = ?2 AND person_id = (SELECT person_id FROM person_channels WHERE channel = 'telegram' AND address = ?3)").bind(id.to_string()).bind(chat.to_string()).bind(from.to_string()).execute(&self.pool).await;
+                    if let Err(e) = r {
+                        log::warn!("訊息平台：{e}");
+                    }
+                }
+            }
         }
         true
     }
@@ -398,17 +422,12 @@ impl Hub {
     // ───────── Email ─────────
 
     /// 收到一封信：主旨帶有對話編號就由這裡處理。寄件人可以偽造，所以只當成低可信度的訊息。
-    pub async fn route_mail(&self, raw: &[u8]) -> bool {
+    /// 出錯時呼叫端不可以改交給服務台；能重取這封信的就稍後再試。
+    pub async fn route_mail(&self, raw: &[u8]) -> Res<bool> {
         if !self.gw.active() {
-            return false;
+            return Ok(false);
         }
-        match self.route_mail_inner(raw).await {
-            Ok(v) => v,
-            Err(e) => {
-                log::warn!("訊息平台：處理信件失敗：{e}");
-                false
-            }
-        }
+        self.route_mail_inner(raw).await
     }
 
     async fn route_mail_inner(&self, raw: &[u8]) -> Res<bool> {
@@ -427,7 +446,7 @@ impl Hub {
         };
         let m = Inbound { channel: EMAIL, bot: String::new(), place: Place::Direct, chat: token, address: from, message_id: if mail.message_id.is_empty() { hash(&String::from_utf8_lossy(raw)) } else { mail.message_id.clone() }, text: new_part(&mail.body), mentioned: false, reply_to: None, reply_token: None, teams_conv: None };
         self.claimed(&m, async {
-            let on = store::system(&self.pool, &c.integration_id).await?.is_some_and(|s| s.enabled && s.config.converse);
+            let on = store::system(&self.pool, &c.integration_id).await?.is_some_and(|s| s.enabled && s.config.converse && s.config.allows_channel(EMAIL) && s.config.allows_person(&p));
             if c.status != "open" || !on {
                 // 不自動回信：對方可能是自動回覆，兩邊會一直互寄。
                 return Ok(());
@@ -437,7 +456,7 @@ impl Hub {
                 return Ok(());
             }
             let files = mail.files;
-            let files = self.store_files(&c.integration_id, Box::new(move || Box::pin(async move { (files, 0) }))).await?;
+            let files = self.store_files(&c.integration_id, Arc::new(move || { let f = files.clone(); Box::pin(async move { (f, 0) }) })).await?;
             self.forward(&c, &p, &m.message_id, &m.text, files, None, "low").await?;
             Ok(())
         }).await
@@ -519,7 +538,7 @@ impl Hub {
         if c.status != "open" {
             return Err(ended());
         }
-        if !store::person(&self.pool, &c.person_id).await?.is_some_and(|p| p.active && sys.config.allows_person(&p)) || !sys.config.allows_channel(&c.channel) {
+        if !store::person_by_id(&self.pool, &c.person_id).await?.is_some_and(|p| p.active && sys.config.allows_person(&p)) || !sys.config.allows_channel(&c.channel) {
             return Err(err(403, "這個系統已經不能與這個人對話"));
         }
         super::outbox::checked_link(&r.link)?;

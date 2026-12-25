@@ -10,6 +10,7 @@ pub const MAX_BYTES: usize = 20 * 1024 * 1024;
 /// 一題所有附件加起來的上限，避免一封信塞滿磁碟。
 pub const MAX_TOTAL_BYTES: usize = 60 * 1024 * 1024;
 
+#[derive(Clone)]
 pub struct Raw {
     pub name: String,
     pub bytes: Vec<u8>,

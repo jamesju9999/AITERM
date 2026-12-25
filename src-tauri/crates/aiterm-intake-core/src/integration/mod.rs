@@ -116,13 +116,15 @@ pub struct Hub {
     wake: tokio::sync::Notify,
     sending: tokio::sync::Mutex<()>,
     posting: tokio::sync::Mutex<()>,
+    /// 這次執行的識別碼：分辨「正在處理」與「上次執行中斷、沒做完」的訊息。
+    boot: String,
 }
 
 impl Hub {
     pub fn new(pool: SqlitePool, gw: Arc<dyn Gateway>, files_root: PathBuf, clock: Clock) -> Arc<Self> {
         // webhook 不跟隨轉址：避免被用來探測其他內部服務。
         let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(10)).build().unwrap_or_default();
-        Arc::new(Self { pool, gw, files_root, clock, http, rate: Default::default(), wake: Default::default(), sending: Default::default(), posting: Default::default() })
+        Arc::new(Self { pool, gw, files_root, clock, http, rate: Default::default(), wake: Default::default(), sending: Default::default(), posting: Default::default(), boot: new_id() })
     }
 
     pub fn now(&self) -> i64 {
@@ -149,18 +151,14 @@ impl Hub {
         true
     }
 
-    /// 背景迴圈：寄件、webhook、逾時與清理。行程剛啟動時先處理上次沒送完的。
+    /// 背景迴圈：寄件、webhook、逾時與清理。
     pub fn start(self: &Arc<Self>) -> Vec<tokio::task::JoinHandle<()>> {
         let (a, b) = (self.clone(), self.clone());
         vec![
             tokio::spawn(async move {
-                let mut recovered = false;
                 let mut cleaned = 0;
                 loop {
                     if a.gw.active() {
-                        if !recovered {
-                            recovered = a.recover().await.map_err(|e| log::warn!("訊息平台：{e}")).is_ok();
-                        }
                         if let Err(e) = a.tick().await {
                             log::warn!("訊息平台：{e}");
                         }
@@ -236,6 +234,16 @@ pub async fn wants_teams(pool: &SqlitePool) -> bool {
     uses(pool, TEAMS).await && crate::teams_bots::list(pool).await.iter().any(|b| b.enabled && !b.app_id.trim().is_empty())
 }
 
+/// 只用 Email 時也要把確認頁開在公開網址指到的那個埠。
+pub async fn wants_pages(pool: &SqlitePool) -> bool {
+    uses(pool, EMAIL).await && !store::settings(pool).await.public_url.is_empty()
+}
+
+/// 這個整合需要哪些入站監聽（LINE, Teams, 確認頁）；宿主比對前後有沒有變，決定要不要重開。
+pub async fn wants_listeners(pool: &SqlitePool) -> (bool, bool, bool) {
+    (uses(pool, LINE).await, wants_teams(pool).await, wants_pages(pool).await)
+}
+
 /// 32 bytes 系統亂數，URL 安全。
 pub(crate) fn random() -> String {
     let mut b = [0u8; 32];
@@ -265,13 +273,13 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         "CREATE TABLE IF NOT EXISTS link_codes (hash TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL, person_id TEXT NOT NULL, ref_id TEXT NOT NULL DEFAULT '', channel TEXT NOT NULL DEFAULT '', address TEXT NOT NULL DEFAULT '', integration_id TEXT NOT NULL DEFAULT '', expires_at INTEGER NOT NULL, used_at INTEGER)",
         "CREATE TABLE IF NOT EXISTS link_attempts (sender TEXT NOT NULL, at INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS message_targets (alias TEXT PRIMARY KEY NOT NULL, label TEXT NOT NULL DEFAULT '', dest TEXT NOT NULL, created_at INTEGER NOT NULL)",
-        "CREATE TABLE IF NOT EXISTS integration_outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, integration_id TEXT NOT NULL, kind TEXT NOT NULL, ref_id TEXT NOT NULL DEFAULT '', target TEXT NOT NULL, channel TEXT NOT NULL, lane TEXT NOT NULL, dest TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'waiting', error TEXT, idem_key TEXT, body_hash TEXT NOT NULL DEFAULT '', cost INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0, via_reply INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, sent_at INTEGER, UNIQUE (integration_id, idem_key))",
+        "CREATE TABLE IF NOT EXISTS integration_outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, integration_id TEXT NOT NULL, kind TEXT NOT NULL, ref_id TEXT NOT NULL DEFAULT '', target TEXT NOT NULL, channel TEXT NOT NULL, lane TEXT NOT NULL, dest TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'waiting', error TEXT, idem_key TEXT, body_hash TEXT NOT NULL DEFAULT '', cost INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0, first_at INTEGER, via_reply INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, sent_at INTEGER, UNIQUE (integration_id, idem_key))",
         "CREATE INDEX IF NOT EXISTS idx_integration_outbox_state ON integration_outbox(state, next_at)",
         "CREATE INDEX IF NOT EXISTS idx_integration_outbox_cost ON integration_outbox(integration_id, channel, created_at)",
         "CREATE TABLE IF NOT EXISTS integration_questions (id TEXT PRIMARY KEY NOT NULL, integration_id TEXT NOT NULL, code TEXT NOT NULL UNIQUE, target TEXT NOT NULL, dest TEXT NOT NULL, answerers TEXT NOT NULL, text TEXT NOT NULL, options TEXT NOT NULL, subject_ref TEXT NOT NULL DEFAULT '', subject_hash TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'open', answer TEXT, sent_ref TEXT, idem_key TEXT, body_hash TEXT NOT NULL DEFAULT '', expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL, closed_at INTEGER, UNIQUE (integration_id, idem_key))",
         "CREATE INDEX IF NOT EXISTS idx_integration_questions_open ON integration_questions(status, expires_at)",
         // 按了需要說明的選項之後，等這個人的下一則訊息。
-        "CREATE TABLE IF NOT EXISTS integration_pending (channel TEXT NOT NULL, bot TEXT NOT NULL, chat TEXT NOT NULL, person_id TEXT NOT NULL, question_id TEXT NOT NULL, opt INTEGER NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY (channel, bot, chat, person_id))",
+        "CREATE TABLE IF NOT EXISTS integration_pending (channel TEXT NOT NULL, bot TEXT NOT NULL, chat TEXT NOT NULL, person_id TEXT NOT NULL, question_id TEXT NOT NULL, opt INTEGER NOT NULL, prompt TEXT, expires_at INTEGER NOT NULL, PRIMARY KEY (channel, bot, chat, person_id))",
         "CREATE TABLE IF NOT EXISTS integration_conversations (id TEXT PRIMARY KEY NOT NULL, integration_id TEXT NOT NULL, person_id TEXT NOT NULL, channel TEXT NOT NULL, bot TEXT NOT NULL, chat TEXT NOT NULL, dest TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', started_by TEXT NOT NULL, started_at INTEGER NOT NULL, last_at INTEGER NOT NULL, waiting_since INTEGER, ended_at INTEGER, end_reason TEXT)",
         // 同一人在同一聊天室同時只有一段。
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_integration_conv_open ON integration_conversations(channel, bot, chat, person_id) WHERE status = 'open'",
@@ -279,7 +287,7 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         "CREATE TABLE IF NOT EXISTS integration_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, integration_id TEXT NOT NULL, type TEXT NOT NULL, lane TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0, retry_from INTEGER NOT NULL, last_error TEXT, created_at INTEGER NOT NULL)",
         "CREATE INDEX IF NOT EXISTS idx_integration_events_state ON integration_events(state, next_at)",
         "CREATE INDEX IF NOT EXISTS idx_integration_events_system ON integration_events(integration_id, seq)",
-        "CREATE TABLE IF NOT EXISTS integration_seen (channel TEXT NOT NULL, bot TEXT NOT NULL, message_id TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (channel, bot, message_id))",
+        "CREATE TABLE IF NOT EXISTS integration_seen (channel TEXT NOT NULL, bot TEXT NOT NULL, message_id TEXT NOT NULL, at INTEGER NOT NULL, owner TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (channel, bot, message_id))",
         "CREATE TABLE IF NOT EXISTS integration_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, integration_id TEXT NOT NULL DEFAULT '', actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '')",
     ] {
         sqlx::query(q).execute(pool).await?;

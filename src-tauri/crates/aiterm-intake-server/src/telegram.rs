@@ -266,7 +266,9 @@ async fn platform_message(hub: &Arc<aiterm_intake_core::integration::Hub>, clien
     );
     let files = msg.attachment_ids();
     let (client, base, token) = (client.clone(), base.to_string(), token.to_string());
-    let fetch: aiterm_intake_core::integration::conversations::Fetch = Box::new(move || Box::pin(async move {
+    let fetch: aiterm_intake_core::integration::conversations::Fetch = Arc::new(move || {
+        let (files, client, base, token) = (files.clone(), client.clone(), base.clone(), token.clone());
+        Box::pin(async move {
         let (mut out, mut failed) = (Vec::new(), 0);
         for (id, name) in files.into_iter().take(attach::MAX_FILES) {
             match download_file(&client, &base, &token, &id, &name).await {
@@ -275,7 +277,8 @@ async fn platform_message(hub: &Arc<aiterm_intake_core::integration::Hub>, clien
             }
         }
         (out, failed)
-    }));
+        })
+    });
     if hub.route(m, fetch).await { None } else { Some(msg) }
 }
 

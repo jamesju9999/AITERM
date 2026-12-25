@@ -167,7 +167,7 @@ pub async fn reload(st: &Arc<AppState>) {
     let line_wanted = desk || platform_line;
     let teams_wanted = teams_server::wanted(&aiterm_intake_core::teams_bots::list(&st.pools.intake).await, &cands.iter().map(|c| &c.cfg).collect::<Vec<_>>())
         || aiterm_intake_core::integration::wants_teams(&st.pools.intake).await;
-    if !line_wanted && !teams_wanted {
+    if !line_wanted && !teams_wanted && !aiterm_intake_core::integration::wants_pages(&st.pools.intake).await {
         return;
     }
     if !line_wanted {

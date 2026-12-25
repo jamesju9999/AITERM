@@ -2,7 +2,7 @@
 use crate::routes::Admin;
 use crate::state::AppState;
 use aiterm_intake_core::host::Secrets;
-use aiterm_intake_core::integration::{admin::Op, uses, wants_teams, ApiErr, Gateway, Hub, LINE};
+use aiterm_intake_core::integration::{admin::Op, wants_listeners, ApiErr, Gateway, Hub};
 use aiterm_intake_core::teams_api::{NoCredentialsApi, TeamsApi};
 use aiterm_intake_core::{approvals::Apis as _, line_channels, line_delivery::{self, LineApi}};
 use axum::extract::State;
@@ -72,16 +72,12 @@ pub fn stop(st: &AppState) {
     }
 }
 
-/// 訊息平台需要哪些入站監聽；有變才重開（重開會短暫中斷收訊）。
-async fn wants(st: &AppState) -> (bool, bool) {
-    (uses(&st.pools.intake, LINE).await, wants_teams(&st.pools.intake).await)
-}
-
 async fn admin(State(st): State<Arc<AppState>>, Admin(me): Admin, Json(body): Json<Value>) -> Result<Json<Value>, ApiErr> {
     let op: Op = serde_json::from_value(body).map_err(|e| ApiErr { status: 400, msg: format!("看不懂的操作：{e}") })?;
-    let before = wants(&st).await;
+    let before = wants_listeners(&st.pools.intake).await;
     let out = hub(&st).admin(&me.name, op).await?;
-    if wants(&st).await != before {
+    // 有變才重開：重開會短暫中斷收訊。
+    if wants_listeners(&st.pools.intake).await != before {
         crate::channels::reload(&st).await;
     }
     Ok(Json(out))
