@@ -152,7 +152,11 @@ impl Gateway for Fake {
 pub async fn hub_with_fake() -> (Arc<Hub>, Arc<Fake>) {
     let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
     crate::store::init_schema(&pool).await.unwrap();
-    init_schema(&pool).await.unwrap();
+    hub_on(pool)
+}
+
+/// 接在既有資料庫上的 Hub（收訊點的測試用）。
+pub fn hub_on(pool: SqlitePool) -> (Arc<Hub>, Arc<Fake>) {
     let g = Arc::new(Fake { now: AtomicI64::new(NOW), on: true.into(), secrets: Default::default(), rec: Default::default(), mails: Default::default(), mail_fail: Default::default(), telegram: Default::default() });
     let c = g.clone();
     let root = std::env::temp_dir().join(format!("aiterm-itg-{}", new_id()));

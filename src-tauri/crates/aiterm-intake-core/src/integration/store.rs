@@ -264,11 +264,12 @@ pub fn normalize_address(channel: &str, address: &str) -> String {
 pub async fn bind(pool: &SqlitePool, person_id: &str, channel: &str, bot: &str, address: &str, method: &str, now: i64) -> Res<()> {
     let address = normalize_address(channel, address);
     let mut tx = pool.begin().await?;
+    // 先寫再讀：交易一開始就拿到寫入權，不會讀完才發現別人剛改過。
+    sqlx::query("DELETE FROM person_channels WHERE person_id = ? AND channel = ? AND bot = ?").bind(person_id).bind(channel).bind(bot).execute(&mut *tx).await?;
     let owner: Option<String> = sqlx::query_scalar("SELECT person_id FROM person_channels WHERE channel = ?1 AND (bot = ?2 OR ?1 = 'teams') AND address = ?3 AND person_id != ?4 LIMIT 1").bind(channel).bind(bot).bind(&address).bind(person_id).fetch_optional(&mut *tx).await?;
     if owner.is_some() {
         return Err(err(409, "這個帳號已經綁定其他人"));
     }
-    sqlx::query("DELETE FROM person_channels WHERE person_id = ? AND channel = ? AND bot = ?").bind(person_id).bind(channel).bind(bot).execute(&mut *tx).await?;
     sqlx::query("INSERT INTO person_channels (person_id, channel, bot, address, verified_at, method) VALUES (?,?,?,?,?,?)").bind(person_id).bind(channel).bind(bot).bind(&address).bind(now).bind(method).execute(&mut *tx).await.map_err(|e| unique(e, "這個帳號已經綁定其他人"))?;
     tx.commit().await?;
     Ok(())

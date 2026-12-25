@@ -73,6 +73,8 @@ pub struct TeamsState {
     pub api: Box<dyn Fn(String) -> ApiFuture + Send + Sync>,
     /// 核准卡片的按鈕；`None`＝這個宿主不處理（按了只回一句說明）。
     pub approvals: Option<ApprovalWiring>,
+    /// 訊息平台：按鈕與訊息先問它要不要接手。
+    pub integration: Option<Arc<crate::integration::Hub>>,
 }
 
 /// 核准卡片按鈕要用的宿主介面。
@@ -98,7 +100,12 @@ async fn webhook(State(st): State<Arc<TeamsState>>, headers: HeaderMap, body: By
             st.stats.inbound(now);
             // 卡片按鈕（已驗章）：要同步回應新的卡片。
             if let Some(v) = serde_json::from_slice::<serde_json::Value>(&body).ok().filter(crate::approvals::is_card_action) {
+                let platform = match (&outcome, &st.integration) {
+                    (InboundOutcome::Duplicate(_), _) | (_, None) => None,
+                    (_, Some(hub)) => hub.teams_action(&v).await,
+                };
                 let reply = match (&outcome, &st.approvals) {
+                    _ if platform.is_some() => platform.unwrap_or_default(),
                     (InboundOutcome::Duplicate(_), _) => crate::approvals::message_response("這個按鈕已經處理過了。"),
                     (_, Some(w)) => crate::approvals::handle_invoke(&st.pool, w.host.clone(), w.apis.clone(), &v, now).await,
                     (_, None) => crate::approvals::message_response("AITerm 目前沒有處理核准卡片。"),
@@ -490,6 +497,12 @@ pub fn wanted(bots: &[crate::teams_bots::TeamsBot], configs: &[&Config]) -> bool
 
 /// 背景建立項目；有新題或未知寄件者清單有變動就通知畫面。
 async fn ingest(st: Arc<TeamsState>, m: TeamsInbound, now: i64) {
+    if let Some(hub) = &st.integration {
+        let (msg, fetch) = platform_message(&st, &m);
+        if hub.route(msg, fetch).await {
+            return;
+        }
+    }
     let cands = (st.candidates)().await;
     let (mut m, files) = fetch_attachments(&st, &cands, m).await;
     m.thread = fetch_thread(&st, &cands, &m).await;
@@ -536,6 +549,27 @@ async fn fetch_thread(st: &TeamsState, cands: &[Candidate], m: &TeamsInbound) ->
     }
 }
 
+/// 交給訊息平台的樣子；附件等它決定接手才下載。
+fn platform_message(st: &Arc<TeamsState>, m: &TeamsInbound) -> (crate::integration::conversations::Inbound, crate::integration::conversations::Fetch) {
+    use crate::integration::{conversations as c, TEAMS};
+    let msg = c::Inbound {
+        channel: TEAMS,
+        bot: if m.bot.is_empty() { crate::teams_bots::DEFAULT_BOT.to_string() } else { m.bot.clone() },
+        place: if m.kind == crate::teams_source::TeamsKind::Personal { c::Place::Direct } else { c::Place::Thread },
+        chat: m.conv.conversation_id.clone(),
+        address: m.sender_aad.clone(),
+        // activity id 只在對話內唯一。
+        message_id: format!("{}:{}", m.conv.conversation_id, m.activity_id),
+        text: m.text.clone(),
+        mentioned: true,
+        reply_to: None,
+        reply_token: None,
+        teams_conv: Some(crate::teams_api::CardRef { service_url: m.conv.service_url.clone(), conversation_id: m.conv.conversation_id.clone(), message_id: m.activity_id.clone() }),
+    };
+    let (st, m) = (st.clone(), m.clone());
+    (msg, Box::new(move || Box::pin(async move { download_all(&st, &m).await })))
+}
+
 /// 白名單內的寄件者：下載訊息附的圖片與檔案，並把結果寫進題目文字（成功幾個、失敗幾個）。
 /// 沒有附件、或寄件者不在白名單時原樣回傳，什麼都不下載。
 async fn fetch_attachments(st: &TeamsState, cands: &[Candidate], mut m: TeamsInbound) -> (TeamsInbound, Vec<crate::attach::Raw>) {
@@ -548,10 +582,28 @@ async fn fetch_attachments(st: &TeamsState, cands: &[Candidate], mut m: TeamsInb
         }
         return (m, Vec::new());
     }
-    let bot = if m.bot.is_empty() { crate::teams_bots::DEFAULT_BOT.to_string() } else { m.bot.clone() };
-    let api = (st.api)(bot).await;
+    let (files, failed) = download_all(st, &m).await;
+    if files.is_empty() && failed == 0 {
+        return (m, files); // 只有訊號、實際沒有可下載的檔案：不加說明
+    }
+    let note = match (files.len(), failed) {
+        (n, 0) => format!("（附 {n} 個圖片／檔案，請看附件）"),
+        (0, f) => format!("（有 {f} 個圖片／檔案，但下載失敗，沒有附件）"),
+        (n, f) => format!("（附 {n} 個圖片／檔案，另有 {f} 個下載失敗）"),
+    };
+    m.text = if m.text.is_empty() { note } else { format!("{}\n\n{note}", m.text) };
+    (m, files)
+}
+
+/// 下載訊息附的所有圖片與檔案；回傳（檔案, 失敗幾個）。
+async fn download_all(st: &TeamsState, m: &TeamsInbound) -> (Vec<crate::attach::Raw>, usize) {
     let mut files = Vec::new();
     let mut failed = 0usize;
+    if m.attachments.is_empty() && m.channel_msg.is_none() {
+        return (files, failed);
+    }
+    let bot = if m.bot.is_empty() { crate::teams_bots::DEFAULT_BOT.to_string() } else { m.bot.clone() };
+    let api = (st.api)(bot).await;
     for (i, a) in m.attachments.iter().enumerate() {
         match api.download(a, &m.conv.service_url).await {
             Ok(bytes) => {
@@ -583,16 +635,7 @@ async fn fetch_attachments(st: &TeamsState, cands: &[Candidate], mut m: TeamsInb
             }
         }
     }
-    if files.is_empty() && failed == 0 {
-        return (m, files); // 只有訊號、實際沒有可下載的檔案：不加說明
-    }
-    let note = match (files.len(), failed) {
-        (n, 0) => format!("（附 {n} 個圖片／檔案，請看附件）"),
-        (0, f) => format!("（有 {f} 個圖片／檔案，但下載失敗，沒有附件）"),
-        (n, f) => format!("（附 {n} 個圖片／檔案，另有 {f} 個下載失敗）"),
-    };
-    m.text = if m.text.is_empty() { note } else { format!("{}\n\n{note}", m.text) };
-    (m, files)
+    (files, failed)
 }
 
 /// 決定 Teams 訊息屬於哪個專案再入列：`teams:<aad>` 在哪個（已啟用 Teams 的）專案白名單就進哪個。
@@ -920,7 +963,7 @@ mod webhook_tests {
             keys: Arc::new(StaticKeys(vec![jwk(KEY_A, "k")])),
             stats: stats.clone(),
             clock: Arc::new(|| NOW),
-            approvals: None,
+            approvals: None, integration: Some(crate::integration::testing::hub_on(pool.clone()).0),
             candidates: Box::new(move || {
                 let g = g.clone();
                 Box::pin(async move {
@@ -1033,6 +1076,44 @@ mod webhook_tests {
         assert_eq!(post(&f.r, Some(&bearer(KEY_A)), &activity("m1", AAD, "tid-1")).await, StatusCode::SERVICE_UNAVAILABLE);
         let f = fx(APP).await;
         assert_eq!(post(&f.r, Some(&bearer(KEY_A)), "not json").await, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_platform_conversation_opens_no_item_and_its_buttons_are_answered_in_place() {
+        use crate::integration::{questions::QuestionReq, store as is};
+        let f = fx(APP).await;
+        f.gate.add_permits(10);
+        let cfg = is::SystemConfig { ask: true, converse: true, channels: vec!["teams".into()], targets: vec!["person:*".into()], command: "/deploy".into(), ..Default::default() };
+        let (sys, _) = is::add_system(&f.pool, "s", cfg, 1).await.unwrap();
+        let p = is::save_person(&f.pool, None, "甲", "e1", "", 1).await.unwrap();
+        is::bind(&f.pool, &p.id, "teams", "default", AAD, "admin", 1).await.unwrap();
+        let with = |id: &str, t: &str| activity(id, AAD, "tid-1").replace("VPN 連不上", t);
+        assert_eq!(post(&f.r, Some(&bearer(KEY_A)), &with("m1", "/deploy 訂單")).await, StatusCode::OK);
+        for _ in 0..200 {
+            let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM integration_conversations").fetch_one(&f.pool).await.unwrap();
+            if n == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let kinds: Vec<String> = sqlx::query_scalar("SELECT type FROM integration_events").fetch_all(&f.pool).await.unwrap();
+        assert_eq!(kinds, ["conversation.started"]);
+        assert!(store::list_items(&f.pool, "p1", None).await.unwrap().is_empty());
+
+        let (hub, _) = crate::integration::testing::hub_on(f.pool.clone());
+        let q: QuestionReq = serde_json::from_value(json!({"to": "person:e1", "answerers": ["person:e1"], "text": "好嗎", "options": [{"id": "ok", "label": "好"}], "expires_in": 3600, "idempotency_key": "1"})).unwrap();
+        hub.ask(&sys, q).await.unwrap();
+        let code: String = sqlx::query_scalar("SELECT code FROM integration_questions").fetch_one(&f.pool).await.unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(&activity("m2", AAD, "tid-1")).unwrap();
+        v["type"] = json!("invoke");
+        v["name"] = json!("adaptiveCard/action");
+        v["value"] = json!({"action": {"type": "Action.Execute", "verb": "integration", "data": {"itg": code, "opt": 0}}});
+        let req = Request::post(WEBHOOK_PATH).header("content-type", "application/json").header("authorization", bearer(KEY_A)).body(Body::from(v.to_string())).unwrap();
+        let res = f.r.clone().oneshot(req).await.unwrap();
+        let body = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("adaptive"), "回新的卡片");
+        let s: String = sqlx::query_scalar("SELECT status FROM integration_questions").fetch_one(&f.pool).await.unwrap();
+        assert_eq!(s, "answered");
     }
 
     #[tokio::test]
@@ -1344,7 +1425,7 @@ mod reply_tests {
             keys: Arc::new(StaticKeys(vec![])),
             stats: Arc::new(TeamsStats::default()),
             clock: Arc::new(|| 0),
-            approvals: None,
+            approvals: None, integration: None,
             candidates: Box::new(|| Box::pin(async { Vec::new() })),
             on_change: Box::new(|| {}),
             api: Box::new(move |bot| {
@@ -1408,7 +1489,7 @@ mod reply_tests {
                 keys: Arc::new(StaticKeys(vec![])),
                 stats: Arc::new(TeamsStats::default()),
                 clock: Arc::new(|| 0),
-                approvals: None,
+                approvals: None, integration: None,
                 candidates: Box::new(|| Box::pin(async { Vec::new() })),
                 on_change: Box::new(|| {}),
                 api: Box::new(move |_bot| {
@@ -1583,7 +1664,7 @@ mod reply_tests {
             let s2 = seen.clone();
             let st = Arc::new(TeamsState {
                 pool: p.clone(), attach_root: std::env::temp_dir().join("aiterm-teams-test"), keys: Arc::new(crate::teams_auth::StaticKeys(vec![])),
-                stats: Arc::new(TeamsStats::default()), clock: Arc::new(|| 0), approvals: None,
+                stats: Arc::new(TeamsStats::default()), clock: Arc::new(|| 0), approvals: None, integration: None,
                 candidates: Box::new(move || { let c = c2.clone(); Box::pin(async move { vec![Candidate { id: "p1".into(), name: "甲".into(), cfg: c }] }) }),
                 on_change: Box::new(move || s2.notify_one()),
                 api: Box::new(move |_| { let a = api.clone(); Box::pin(async move { a }) }),

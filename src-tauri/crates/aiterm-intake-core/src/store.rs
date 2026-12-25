@@ -205,6 +205,7 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     crate::line_public::init(pool).await?;
     crate::notices::init(pool).await?;
     crate::approvals::init(pool).await?;
+    crate::integration::init_schema(pool).await?;
     Ok(())
 }
 

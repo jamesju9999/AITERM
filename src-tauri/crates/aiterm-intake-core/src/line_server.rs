@@ -45,6 +45,10 @@ pub struct LineState {
     pub channels: HashMap<String, ChannelRuntime>,
     pub candidates: Box<dyn Fn() -> Candidates + Send + Sync>,
     pub on_change: Box<dyn Fn() + Send + Sync>,
+    /// 訊息平台：收到的訊息先問它要不要接手。
+    pub integration: Option<Arc<crate::integration::Hub>>,
+    /// 有專案接 LINE。只為訊息平台開監聽時是 `false`：平台不接的訊息不留存，只記下群組編號供登記收件目標。
+    pub desk: bool,
 }
 
 /// 回覆圖片（每台看訊息的裝置直接來抓，沒有簽章可驗；靠長亂數代碼與期限）。
@@ -103,6 +107,23 @@ async fn handle(st: &LineState, ch: &ChannelRuntime, cands: &[Candidate], parsed
     let retention = global.line_retention_days;
     let policy = crate::line_delivery::Policy::from(&global);
     let mut changed = false;
+    let mut parsed = parsed;
+    if let Some(hub) = &st.integration {
+        let mut rest = Vec::new();
+        for pb in parsed.postbacks {
+            let addr = |id: &str| crate::integration::store::normalize_address(crate::integration::LINE, id);
+            let chat = addr(pb.chat.as_deref().unwrap_or(&pb.user_id));
+            match hub.button(crate::integration::LINE, &ch.id, &chat, &pb.user_id, &pb.data).await {
+                Some(text) => {
+                    if let Err(e) = ch.api.reply(&pb.reply_token, &[text]).await {
+                        log::warn!("訊息平台：LINE 回覆按鈕失敗：{e:?}");
+                    }
+                }
+                None => rest.push(pb),
+            }
+        }
+        parsed.postbacks = rest;
+    }
     // 第二期：按鈕只有開關開啟（且有憑證）才處理；關閉時 postback 一律忽略。
     let buttons_on = policy.ack_with_button && ch.token.is_some();
     if buttons_on {
@@ -123,6 +144,19 @@ async fn handle(st: &LineState, ch: &ChannelRuntime, cands: &[Candidate], parsed
         }
     }
     for ev in parsed.messages {
+        if let Some(hub) = &st.integration {
+            let (m, fetch) = platform_message(st, ch, &ev);
+            if hub.route(m, fetch).await {
+                continue;
+            }
+        }
+        if !st.desk {
+            if let Some(chat) = &ev.chat {
+                note_unknown(st, ch, chat, "group", now).await?;
+                changed = true;
+            }
+            continue;
+        }
         // 文字指令：傳「查看回覆」且該聊天室有等著送的答案，視同點了按鈕（按鈕在群組有人發言後會消失）。不開題。
         if buttons_on && ev.text.trim() == crate::line_delivery::BUTTON_LABEL {
             if let Some(token) = ev.reply_token.as_deref() {
@@ -224,10 +258,39 @@ fn data_base(api_base: &str) -> String {
     if api_base == API_BASE { "https://api-data.line.me".to_string() } else { api_base.to_string() }
 }
 
+/// 交給訊息平台的樣子；附件等它決定接手才下載。
+fn platform_message(st: &LineState, ch: &ChannelRuntime, ev: &line_source::Incoming) -> (crate::integration::conversations::Inbound, crate::integration::conversations::Fetch) {
+    use crate::integration::{conversations as c, store::normalize_address, LINE};
+    let m = c::Inbound {
+        channel: LINE,
+        bot: ch.id.clone(),
+        place: if ev.chat.is_some() { c::Place::Group } else { c::Place::Direct },
+        chat: ev.chat.as_deref().map(|g| normalize_address(LINE, g)).unwrap_or_default(),
+        address: ev.user_id.clone(),
+        message_id: ev.message_id.clone(),
+        text: ev.text.clone(),
+        mentioned: ev.mentioned,
+        reply_to: None,
+        reply_token: ev.reply_token.clone(),
+        teams_conv: None,
+    };
+    let Some(media) = ev.media.clone() else { return (m, c::no_files()) };
+    let (base, token) = (st.api_base.clone(), ch.token.clone());
+    (m, Box::new(move || Box::pin(async move {
+        match download_media(&base, token.as_deref(), &media.id).await {
+            Some(bytes) => {
+                let name = if media.file_name.is_empty() { format!("line-{}", media.id) } else { media.file_name };
+                (vec![crate::attach::Raw { name, bytes }], 0)
+            }
+            None => (Vec::new(), 1),
+        }
+    })))
+}
+
 /// 下載圖片／檔案訊息的內容。失敗（沒憑證、逾時、太大、LINE 說不行）回 `None`。
-async fn download_media(st: &LineState, ch: &ChannelRuntime, id: &str) -> Option<Vec<u8>> {
-    let token = ch.token.as_deref()?;
-    let res = reqwest::Client::new().get(format!("{}/v2/bot/message/{id}/content", data_base(&st.api_base))).bearer_auth(token).timeout(std::time::Duration::from_secs(30)).send().await.ok()?;
+async fn download_media(api_base: &str, token: Option<&str>, id: &str) -> Option<Vec<u8>> {
+    let token = token?;
+    let res = reqwest::Client::new().get(format!("{}/v2/bot/message/{id}/content", data_base(api_base))).bearer_auth(token).timeout(std::time::Duration::from_secs(30)).send().await.ok()?;
     if !res.status().is_success() || res.content_length().is_some_and(|n| n as usize > crate::attach::MAX_BYTES) {
         return None;
     }
@@ -241,7 +304,7 @@ async fn media_item(st: &LineState, ch: &ChannelRuntime, cands: &[Candidate], us
     if !line_source::is_whitelisted(&st.pool, cands, &line_source::sender_key(user_id)).await? {
         return Ok((format!("（傳來{what}）"), Vec::new()));
     }
-    match download_media(st, ch, &m.id).await {
+    match download_media(&st.api_base, ch.token.as_deref(), &m.id).await {
         Some(bytes) => {
             let name = if m.is_image || m.file_name.is_empty() { format!("line-{}", m.id) } else { m.file_name.clone() };
             Ok((format!("（傳來{what}，請看附件）"), vec![crate::attach::Raw { name, bytes }]))
@@ -422,6 +485,9 @@ mod tests {
             on_change: Box::new(move || {
                 c.fetch_add(1, Ordering::SeqCst);
             }),
+            // 一律接上訊息平台：沒有整合系統時，下面所有既有行為都不能變。
+            integration: Some(crate::integration::testing::hub_on(pool.clone()).0),
+            desk: true,
         });
         (router(st), pool, changes)
     }
@@ -436,6 +502,42 @@ mod tests {
 
     fn text_event(id: &str, text: &str) -> String {
         format!(r#"{{"events":[{{"type":"message","source":{{"type":"user","userId":"{UID}"}},"message":{{"type":"text","id":"{id}","text":"{text}"}}}}]}}"#)
+    }
+
+    #[tokio::test]
+    async fn a_conversation_goes_to_the_system_and_other_messages_still_open_items() {
+        use crate::integration::store as is;
+        let (r, pool, _) = app().await;
+        let cfg = is::SystemConfig { converse: true, channels: vec!["line".into()], targets: vec!["person:*".into()], command: "/deploy".into(), ..Default::default() };
+        is::add_system(&pool, "s", cfg, 1).await.unwrap();
+        let p = is::save_person(&pool, None, "甲", "", "", 1).await.unwrap();
+        is::bind(&pool, &p.id, "line", DEFAULT_CHANNEL, UID, "code", 1).await.unwrap();
+        for (id, t) in [("1", "電腦壞了"), ("2", "/deploy 訂單"), ("3", "正式環境")] {
+            let b = text_event(id, t);
+            assert_eq!(post_hook(&r, &b, Some(&sign(SECRET, b.as_bytes()))).await, StatusCode::OK);
+        }
+        let items = store::list_items(&pool, "", None).await.unwrap();
+        assert_eq!(items.iter().map(|i| i.body.as_str()).collect::<Vec<_>>(), ["電腦壞了"]);
+        let kinds: Vec<String> = sqlx::query_scalar("SELECT type FROM integration_events ORDER BY seq").fetch_all(&pool).await.unwrap();
+        assert_eq!(kinds, ["conversation.started", "conversation.message"]);
+    }
+
+    #[tokio::test]
+    async fn a_question_button_on_line_answers_for_the_bound_user() {
+        use crate::integration::{questions::QuestionReq, store as is};
+        let (r, pool, _) = app().await;
+        let cfg = is::SystemConfig { ask: true, channels: vec!["line".into()], targets: vec!["person:*".into()], line_monthly_cap: 5, ..Default::default() };
+        let (sys, _) = is::add_system(&pool, "s", cfg, 1).await.unwrap();
+        let p = is::save_person(&pool, None, "甲", "e1", "", 1).await.unwrap();
+        is::bind(&pool, &p.id, "line", DEFAULT_CHANNEL, UID, "code", 1).await.unwrap();
+        let (hub, _) = crate::integration::testing::hub_on(pool.clone());
+        let q: QuestionReq = serde_json::from_value(serde_json::json!({"to": "person:e1", "answerers": ["person:e1"], "text": "好嗎", "options": [{"id": "ok", "label": "好"}], "expires_in": 3600, "idempotency_key": "1"})).unwrap();
+        hub.ask(&sys, q).await.unwrap();
+        let code: String = sqlx::query_scalar("SELECT code FROM integration_questions").fetch_one(&pool).await.unwrap();
+        let b = format!(r#"{{"events":[{{"type":"postback","replyToken":"t","source":{{"type":"user","userId":"{UID}"}},"postback":{{"data":"itg:{code}:0"}}}}]}}"#);
+        assert_eq!(post_hook(&r, &b, Some(&sign(SECRET, b.as_bytes()))).await, StatusCode::OK);
+        let s: String = sqlx::query_scalar("SELECT status FROM integration_questions").fetch_one(&pool).await.unwrap();
+        assert_eq!(s, "answered");
     }
 
     #[tokio::test]
@@ -1040,6 +1142,8 @@ mod tests {
                 Box::pin(async move { c })
             }),
             on_change: Box::new(|| {}),
+            integration: None,
+            desk: true,
         });
         (router(st), pool)
     }

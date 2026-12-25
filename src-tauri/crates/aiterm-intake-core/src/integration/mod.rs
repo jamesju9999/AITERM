@@ -231,6 +231,11 @@ pub async fn uses(pool: &SqlitePool, channel: &str) -> bool {
     store::systems(pool).await.unwrap_or_default().iter().any(|s| s.enabled && s.config.channels.iter().any(|c| c == channel))
 }
 
+/// 要為訊息平台開 Teams 的入站監聽：有系統用 Teams，而且有啟用、設好 App ID 的 Bot。
+pub async fn wants_teams(pool: &SqlitePool) -> bool {
+    uses(pool, TEAMS).await && crate::teams_bots::list(pool).await.iter().any(|b| b.enabled && !b.app_id.trim().is_empty())
+}
+
 /// 32 bytes 系統亂數，URL 安全。
 pub(crate) fn random() -> String {
     let mut b = [0u8; 32];
