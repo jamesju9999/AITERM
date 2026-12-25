@@ -349,6 +349,9 @@ async fn telegram_buttons_check_the_user_not_the_chat_and_reasons_come_from_that
     assert!(w.h.route(say("3", "55", "還沒測試", Some("77")), no_files()).await);
     let ev = w.events().await;
     assert_eq!((ev[0]["data"]["option"].as_str(), ev[0]["data"]["reason"].as_str()), (Some("reject"), Some("還沒測試")));
+    // 選項由各系統自訂，結果不能帶「通過」的符號。
+    let id = ev[0]["data"]["question_id"].as_str().unwrap();
+    assert_eq!(w.h.question_row(id).await.unwrap().unwrap().outcome(), "已回答：退回：還沒測試（甲）");
     assert!(w.h.button(TELEGRAM, "", "55", "55", "1:2").await.is_none(), "看板提問的按鈕不歸這裡管");
 }
 

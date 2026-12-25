@@ -130,7 +130,7 @@ impl QuestionRow {
                 let s = |p: &str| a.pointer(p).and_then(Value::as_str).unwrap_or_default().to_string();
                 let reason = s("/reason");
                 let main = if s("/option") == TEXT_OPTION { reason } else if reason.is_empty() { s("/option_label") } else { format!("{}：{reason}", s("/option_label")) };
-                format!("✅ {}（{}）", main, s("/person/name"))
+                format!("已回答：{}（{}）", main, s("/person/name"))
             }
             "expired" => "⌛ 已逾時".into(),
             "cancelled" => "🚫 已撤回".into(),
