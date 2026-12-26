@@ -91,13 +91,13 @@ impl Hub {
             }
             Op::PersonRemove { id } => {
                 // 先走停用：撤回沒人能答的提問、結束對話。
-                self.set_person_active(&id, false, actor).await?;
+                let name = self.set_person_active(&id, false, actor).await?;
                 let mut tx = self.pool.begin().await?;
                 for q in ["DELETE FROM person_channels WHERE person_id = ?", "DELETE FROM link_codes WHERE person_id = ?", "DELETE FROM people WHERE id = ?"] {
                     sqlx::query(q).bind(&id).execute(&mut *tx).await?;
                 }
                 tx.commit().await?;
-                log("person.remove", String::new(), id).await?;
+                store::audit(&self.pool, now, "", actor, "person.remove", &id, &name).await?;
                 json!({})
             }
             Op::PersonCode { id } => self.link_code(&self.active_person(&id).await?, "", actor).await?,

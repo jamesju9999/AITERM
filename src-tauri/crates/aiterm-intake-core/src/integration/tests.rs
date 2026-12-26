@@ -591,6 +591,18 @@ async fn opening_an_email_link_never_answers_only_the_form_does() {
 // ───────── 管理 ─────────
 
 #[tokio::test]
+async fn the_log_still_names_a_person_after_they_are_removed() {
+    let w = world().await;
+    for op in [json!({"op": "person_active", "id": w.a.id, "active": false}), json!({"op": "person_active", "id": w.a.id, "active": true}), json!({"op": "person_remove", "id": w.a.id})] {
+        w.h.admin("管理員", serde_json::from_value(op).unwrap()).await.unwrap();
+    }
+    let log = audit_recent(&w.h.pool, 10).await.unwrap();
+    let got: Vec<_> = log.iter().filter(|r| r.action.starts_with("person.")).take(4).map(|r| (r.action.as_str(), r.target.as_str(), r.detail.as_str())).collect();
+    let id = w.a.id.as_str();
+    assert_eq!(got, [("person.remove", id, "甲"), ("person.disable", id, "甲"), ("person.enable", id, "甲"), ("person.disable", id, "甲")]);
+}
+
+#[tokio::test]
 async fn admin_shows_keys_once_and_removing_a_system_cleans_up() {
     let (h, g) = hub_with_fake().await;
     let op = |v: Value| serde_json::from_value::<admin::Op>(v).unwrap();

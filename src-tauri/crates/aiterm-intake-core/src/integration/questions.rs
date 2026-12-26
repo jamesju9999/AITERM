@@ -324,15 +324,13 @@ impl Hub {
         Ok(())
     }
 
-    /// 停用人員：已經沒有人能回答的提問撤回並通知系統；進行中的對話也結束。
-    pub async fn set_person_active(&self, id: &str, active: bool, actor: &str) -> Res<()> {
-        let n = sqlx::query("UPDATE people SET active = ? WHERE id = ?").bind(active).bind(id).execute(&self.pool).await?.rows_affected();
-        if n == 0 {
-            return Err(err(404, "找不到這個人"));
-        }
-        store::audit(&self.pool, self.now(), "", actor, if active { "person.enable" } else { "person.disable" }, id, "").await?;
+    /// 停用人員：已經沒有人能回答的提問撤回並通知系統；進行中的對話也結束。回傳這個人的姓名。
+    pub async fn set_person_active(&self, id: &str, active: bool, actor: &str) -> Res<String> {
+        let name: Option<String> = sqlx::query_scalar("UPDATE people SET active = ? WHERE id = ? RETURNING display_name").bind(active).bind(id).fetch_optional(&self.pool).await?;
+        let name = name.ok_or_else(|| err(404, "找不到這個人"))?;
+        store::audit(&self.pool, self.now(), "", actor, if active { "person.enable" } else { "person.disable" }, id, &name).await?;
         if active {
-            return Ok(());
+            return Ok(name);
         }
         let open: Vec<QuestionRow> = sqlx::query_as(&format!("SELECT {COLS} FROM integration_questions WHERE status = 'open'")).fetch_all(&self.pool).await?;
         let actives: Vec<String> = sqlx::query_scalar("SELECT id FROM people WHERE active = 1").fetch_all(&self.pool).await?;
@@ -341,7 +339,8 @@ impl Hub {
                 self.close_question(&q, "cancelled", "answerer_inactive").await?;
             }
         }
-        self.end_all_for_person(id, "person_inactive").await
+        self.end_all_for_person(id, "person_inactive").await?;
+        Ok(name)
     }
 
     /// 作答。`person` 是由管道驗證過的帳號對應到的人。
