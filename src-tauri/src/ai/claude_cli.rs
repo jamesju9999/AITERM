@@ -529,12 +529,16 @@ mod tests {
     #[cfg(unix)]
     mod fake {
         use super::*;
-        use std::os::unix::fs::PermissionsExt;
+        use std::io::Write;
+        use std::process::{Command, Stdio};
 
+        /// 由子行程寫檔，本行程不開啟可寫的 fd。否則其他測試剛好在寫檔時 fork，
+        /// 子行程會帶著這個 fd，Linux 執行腳本就回「Text file busy」。
         fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
             let p = dir.join(name);
-            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut sh = Command::new("/bin/sh").args(["-c", "cat > \"$0\" && chmod 755 \"$0\""]).arg(&p).stdin(Stdio::piped()).spawn().unwrap();
+            sh.stdin.take().unwrap().write_all(format!("#!/bin/sh\n{body}\n").as_bytes()).unwrap();
+            assert!(sh.wait().unwrap().success());
             p
         }
 

@@ -35,14 +35,26 @@ const TOKEN: &str = "e2e-test-token";
 /// 若會漂移，已開的分頁會指向死位址，所以刻意不做「被占用就換一個」），
 /// 測試若寫死埠會在平行執行（`cargo test` 預設多執行緒跑各測試函式）時
 /// 互撞。改成「先 bind `:0` 問 OS 要一個空埠、立刻釋放、再讓
-/// `BridgeState` 綁上同一個埠」：釋放到重新綁定之間有極小的 race window
-/// 理論上可能被别的行程搶走，但這只是本機/CI 測試環境，機率低到可以接受
-/// ——比起寫死一批高位埠去賭它們沒被別的服務占用，這個做法更不脆弱。
+/// `BridgeState` 綁上同一個埠」。釋放到重新綁定之間可能被別人搶走
+/// （CI 實際發生過），所以一律經由 `start_on_free_port` 換埠重試。
 async fn free_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("borrow a free port");
     let port = listener.local_addr().unwrap().port();
     drop(listener);
     port
+}
+
+/// 啟動在一個空埠上並回傳網址；埠被搶走就換一個再試。
+async fn start_on_free_port(bridge: &BridgeState, config: Arc<ConfigStore>) -> String {
+    let mut last = None;
+    for _ in 0..10 {
+        let port = free_port().await;
+        match bridge.start(config.clone(), Arc::new(SecretStore::new()), TOKEN.to_string(), port).await {
+            Ok(()) => return format!("http://127.0.0.1:{port}"),
+            Err(e) => last = Some(e),
+        }
+    }
+    panic!("bridge 啟動不應失敗：{last:?}");
 }
 
 /// 啟動一個真的橋接 server。`sonnet_upstream` 給 `Some(wiremock_uri)` 時會把
@@ -78,12 +90,8 @@ async fn start_bridge(dir: &tempfile::TempDir, sonnet_upstream: Option<&str>) ->
     }
 
     let bridge = BridgeState::new();
-    let port = free_port().await;
-    bridge
-        .start(Arc::new(config), Arc::new(SecretStore::new()), TOKEN.to_string(), port)
-        .await
-        .expect("bridge 啟動不應失敗");
-    (bridge, format!("http://127.0.0.1:{port}"))
+    let base = start_on_free_port(&bridge, Arc::new(config)).await;
+    (bridge, base)
 }
 
 fn simple_request() -> Value {
@@ -600,12 +608,7 @@ async fn codex_provider_without_credentials_returns_a_clean_error_frame() {
         .expect("寫入暫存 config 不應失敗");
 
     let bridge = BridgeState::new();
-    let port = free_port().await;
-    bridge
-        .start(Arc::new(config), Arc::new(SecretStore::new()), TOKEN.to_string(), port)
-        .await
-        .expect("bridge 啟動不應失敗");
-    let base = format!("http://127.0.0.1:{port}");
+    let base = start_on_free_port(&bridge, Arc::new(config)).await;
 
     let resp = post_messages(&base, Some(TOKEN), &simple_request()).await;
     // `build()` 是在 SSE stream 裡才被 await 的（見 stream.rs），headers 早就

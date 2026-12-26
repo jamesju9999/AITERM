@@ -61,12 +61,17 @@ async fn free_port() -> u16 {
 
 async fn start(dir: &tempfile::TempDir, upstream: &str) -> (OpenAiServerState, String) {
     let server = OpenAiServerState::new();
-    let port = free_port().await;
-    server
-        .start(config(dir, upstream), Arc::new(SecretStore::new()), KEY.into(), port, false)
-        .await
-        .unwrap();
-    (server, format!("http://127.0.0.1:{port}"))
+    let config = config(dir, upstream);
+    // 借來的埠在釋放後可能被同時執行的測試搶走，換一個再試。
+    let mut last = None;
+    for _ in 0..10 {
+        let port = free_port().await;
+        match server.start(config.clone(), Arc::new(SecretStore::new()), KEY.into(), port, false).await {
+            Ok(()) => return (server, format!("http://127.0.0.1:{port}")),
+            Err(e) => last = Some(e),
+        }
+    }
+    panic!("server 啟動失敗：{last:?}");
 }
 
 async fn chat(base: &str, key: Option<&str>, body: &Value) -> reqwest::Response {
