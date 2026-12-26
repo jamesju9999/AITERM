@@ -34,7 +34,7 @@ interface Shared {
   reload: () => Promise<void>;
 }
 
-function Btn({ children, kind = "secondary", ...rest }: { children: ReactNode; kind?: "primary" | "secondary" | "danger"; onClick: () => void; disabled?: boolean; "aria-label"?: string }) {
+function Btn({ children, kind = "secondary", ...rest }: { children: ReactNode; kind?: "primary" | "secondary" | "danger"; onClick: () => void; disabled?: boolean; "aria-label"?: string; "aria-expanded"?: boolean }) {
   return (
     <button type="button" className={`aiterm-btn aiterm-btn--${kind} aiterm-btn--sm`} {...rest}>
       {children}
@@ -494,8 +494,17 @@ function TargetsCard({ data, busy, run, reload, candidates, refresh }: Shared & 
 
 // ───────── 設定步驟 ─────────
 
-function StepsCard({ data, remote, accounts, bots, onSetup }: { data: PlatformOverview; remote: boolean; accounts: { id: string }[]; bots: Partial<Record<PlatformChannel, BotState>>; onSetup: (c: PlatformChannel) => void }) {
+interface Bots {
+  bots: Partial<Record<PlatformChannel, BotState>>;
+  /** 能在這一頁直接設定的管道；沒有的（本機郵件帳號）用 `onOpenMail` 帶過去。 */
+  setup: Partial<Record<PlatformChannel, ReactNode>>;
+  setupError: string | null;
+  onOpenMail: () => void;
+}
+
+function StepsCard({ data, remote, accounts, bots, setup, setupError, onOpenMail, onOpen }: Bots & { data: PlatformOverview; remote: boolean; accounts: { id: string }[]; onOpen: () => void }) {
   const { t } = useLocale();
+  const [open, setOpen] = useState<PlatformChannel | null>(null);
   const state = (c: PlatformChannel): BotState => (c === "email" ? (data.mail_ready ? "on" : "off") : bots[c]);
   const steps = [
     { label: t.itg_step_bot, done: PLATFORM_CHANNELS.some((c) => state(c) === "on") },
@@ -522,7 +531,20 @@ function StepsCard({ data, remote, accounts, bots, onSetup }: { data: PlatformOv
             <div key={c} role="group" aria-label={CHANNEL_NAME[c]} className="intake__srvlist-row">
               <span className="intake__itg-bot">{CHANNEL_NAME[c]}</span>
               {v && <span className={`intake__tab-chip${v === "on" ? " intake__tab-chip--on" : ""}`}>{v === "on" ? t.itg_bot_on : v === "off" ? t.itg_bot_off : t.itg_bot_unknown}</span>}
-              {v === "off" && (pickBelow ? <span className="intake__mailcard-hint">{t.itg_bot_mail_pick}</span> : <Btn aria-label={`${t.itg_bot_setup} ${CHANNEL_NAME[c]}`} onClick={() => onSetup(c)}>{t.itg_bot_setup}</Btn>)}
+              {setup[c] ? (
+                <Btn aria-expanded={open === c} aria-label={`${open === c ? t.itg_bot_close : v === "on" ? t.itg_bot_manage : t.itg_bot_setup} ${CHANNEL_NAME[c]}`}
+                  onClick={() => { if (open !== c) onOpen(); setOpen(open === c ? null : c); }}>
+                  {open === c ? t.itg_bot_close : v === "on" ? t.itg_bot_manage : t.itg_bot_setup}
+                </Btn>
+              ) : v === "off" && (pickBelow
+                ? <span className="intake__mailcard-hint">{t.itg_bot_mail_pick}</span>
+                : <Btn aria-label={`${t.itg_bot_goto_mail} ${CHANNEL_NAME[c]}`} onClick={onOpenMail}>{t.itg_bot_goto_mail}</Btn>)}
+              {open === c && setup[c] && (
+                <div className="intake__itg-setup">
+                  {setupError && <p className="intake__error" role="alert">{setupError}</p>}
+                  {setup[c]}
+                </div>
+              )}
             </div>
           );
         })}
@@ -644,7 +666,12 @@ function EventsCard({ data, busy, run, reload, setError }: Shared & { setError: 
 }
 
 /** 訊息平台的設定：整合系統、人員、群組、共用設定、未送達事件。本機與 server 共用同一個畫面。 */
-export function IntegrationCard({ remote, accounts, bots, onSetup }: { remote: boolean; accounts: { id: string; email: string }[]; bots: Partial<Record<PlatformChannel, BotState>>; onSetup: (c: PlatformChannel) => void }) {
+export function IntegrationCard({ remote, accounts, version = 0, ...bots }: Bots & {
+  remote: boolean;
+  accounts: { id: string; email: string }[];
+  /** 機器人設定改過就會變，用來重讀總覽與可選的群組、帳號。 */
+  version?: number;
+}) {
   const { t } = useLocale();
   const [data, setData] = useState<PlatformOverview | null>(null);
   const [candidates, setCandidates] = useState<PlatformCandidates | null>(null);
@@ -661,7 +688,7 @@ export function IntegrationCard({ remote, accounts, bots, onSetup }: { remote: b
   useEffect(() => {
     reload().catch((e) => setError(errText(e)));
     platformOp<PlatformCandidates>("candidates").then(setCandidates).catch((e) => setError(errText(e)));
-  }, [reload]);
+  }, [reload, version]);
 
   const run: Run = async (fn) => {
     setBusy(true);
@@ -682,7 +709,8 @@ export function IntegrationCard({ remote, accounts, bots, onSetup }: { remote: b
       {!shared && !error && <p className="intake__mailcard-hint">{t.itg_loading}</p>}
       {shared && (
         <>
-          <StepsCard data={shared.data} remote={remote} accounts={accounts} bots={bots} onSetup={onSetup} />
+          {/* 打開設定就先開始收訊：LINE 後台驗證網址、Teams 認得團隊，都要這裡已經在聽。 */}
+          <StepsCard data={shared.data} remote={remote} accounts={accounts} {...bots} onOpen={refresh} />
           <PeopleCard {...shared} candidates={candidates} reading={reading} refresh={refresh} />
           <TargetsCard {...shared} candidates={candidates} refresh={refresh} />
           <SystemsCard {...shared} />

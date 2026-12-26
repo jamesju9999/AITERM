@@ -289,7 +289,7 @@ pub async fn poll_once(st: &Arc<AppState>, offset: &mut i64) -> Result<usize, St
     let owner = load(&st.pools.intake).await.owner_chat_id.trim().parse::<i64>().ok();
     // 沒有專案啟用 Telegram、也沒有主人聊天室（Agent 提問的通知與回答用）：不必輪詢。
     let detect = detecting(st);
-    let platform = aiterm_intake_core::integration::uses(&st.pools.intake, aiterm_intake_core::integration::TELEGRAM).await;
+    let platform = aiterm_intake_core::integration::wants(&st.pools.intake, aiterm_intake_core::integration::TELEGRAM).await;
     if cands.is_empty() && owner.is_none() && !detect && !platform {
         return Ok(0);
     }

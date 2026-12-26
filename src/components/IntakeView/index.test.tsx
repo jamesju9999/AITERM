@@ -1835,30 +1835,6 @@ describe("IntakeView", () => {
       fireEvent.click(await screen.findByRole("button", { name: t.itg_nav_link }));
       expect(navigateMock).toHaveBeenCalledWith("/settings", { state: { tab: "messaging" } });
     });
-
-    it("opens the settings on the requested channel and forgets the request", async () => {
-      mountAt({ intakeChannel: "line" });
-      expect(await screen.findByLabelText(t.intake_set_line)).toBeInTheDocument();
-      expect(navigateMock).toHaveBeenCalledWith("/", { replace: true, state: null });
-    });
-
-    it("switches to the requested channel without dropping unsaved edits when settings are already open", async () => {
-      vi.mocked(ipc.intakeList).mockResolvedValue([]);
-      vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView());
-      const { useNavigate } = await vi.importActual<typeof import("react-router-dom")>("react-router-dom");
-      const Go = () => {
-        const nav = useNavigate();
-        return <button onClick={() => nav("/", { state: { intakeChannel: "teams" } })}>go</button>;
-      };
-      render(<LocaleProvider><MemoryRouter initialEntries={[{ pathname: "/", state: { intakeChannel: "line" } }]}><Go /><IntakeView /></MemoryRouter></LocaleProvider>);
-      const line = await screen.findByLabelText(t.intake_set_line);
-      const was = (line as HTMLInputElement).checked;
-      fireEvent.click(line);
-      fireEvent.click(screen.getByText("go"));
-      expect(await screen.findByLabelText(t.intake_set_teams)).toBeInTheDocument();
-      fireEvent.click(screen.getByRole("tab", { name: /LINE/ }));
-      expect((screen.getByLabelText(t.intake_set_line) as HTMLInputElement).checked).toBe(!was);
-    });
   });
 
   describe("connected to a server", () => {

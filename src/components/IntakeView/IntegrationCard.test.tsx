@@ -32,7 +32,7 @@ beforeEach(() => {
   op.mockImplementation((name: string) => (replies[name] instanceof Error ? Promise.reject((replies[name] as Error).message) : Promise.resolve(name === "overview" ? data : (replies[name] ?? {}))));
 });
 const mount = async (remote = false) => {
-  render(<LocaleProvider><IntegrationCard remote={remote} accounts={[{ id: "m1", email: "desk@example.com" }]} bots={{}} onSetup={() => {}} /></LocaleProvider>);
+  render(<LocaleProvider><IntegrationCard remote={remote} accounts={[{ id: "m1", email: "desk@example.com" }]} bots={{}} setup={{}} setupError={null} onOpenMail={() => {}} /></LocaleProvider>);
   await screen.findByText(t.itg_systems);
 };
 const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));

@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { TeamsBotCard } from "./TeamsBotCard";
+import { TeamsBotCard, TeamsBotsSection } from "./TeamsBotCard";
 import { LocaleProvider } from "../../contexts/LocaleContext";
 import { translations } from "../../lib/i18n";
 import type { IntakeTeamsBot, IntakeTeamsStatus } from "../../ipc/intake";
@@ -459,13 +459,56 @@ describe("TeamsBotCard", () => {
     };
     const order = () => [ipc.intakeTeamsBotAdd, bind, ipc.intakeTeamsSetCredentials].map((f) => vi.mocked(f as (...a: never[]) => unknown).mock.invocationCallOrder[0]);
 
-    it("has no bot list, no select and no add-bot button on the project page", async () => {
+    it("a project picks any bot that is ready, including ones made in Messaging; it is bound at once", async () => {
       vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([DEFAULT_BOT, SALES, SUPPORT]);
       vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
       wrap(true, { botId: "sales" });
+      const pick = await screen.findByLabelText(t.intake_teams_pick);
+      expect(pick).toHaveValue("sales");
+      expect(within(pick).getAllByRole("option").map((o) => o.textContent)).toEqual([t.intake_teams_pick_new, "預設", "銷售庫"]);
+      fireEvent.change(pick, { target: { value: "default" } });
+      await waitFor(() => expect(screen.getByLabelText(t.intake_teams_app_id)).toHaveValue("app-1"));
+      expect(bind).toHaveBeenCalledWith("");
+      fireEvent.change(pick, { target: { value: "sales" } });
       await waitFor(() => expect(screen.getByLabelText(t.intake_teams_app_id)).toHaveValue("app-2"));
-      expect(screen.queryByRole("button", { name: /新增 Bot/ })).toBeNull();
-      expect(screen.queryByRole("combobox")).toBeNull();
+      expect(bind).toHaveBeenLastCalledWith("sales");
+      expect(ipc.intakeTeamsSetCredentials).not.toHaveBeenCalled();
+    });
+
+    it("a project on another bot can still get a new one of its own, and nothing changes until it is saved", async () => {
+      vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([DEFAULT_BOT, SALES]);
+      vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
+      wrap(true, { botId: "sales" });
+      const pick = await screen.findByLabelText(t.intake_teams_pick);
+      const optionValue = (within(pick).getByRole("option", { name: t.intake_teams_pick_new }) as HTMLOptionElement).value;
+      fireEvent.change(pick, { target: { value: optionValue } });
+      expect(screen.getByLabelText(t.intake_teams_app_id)).toHaveValue("");
+      expect(bind).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: t.intake_teams_own_switch_cancel }));
+      expect(screen.getByLabelText(t.intake_teams_app_id)).toHaveValue("app-2");
+      fireEvent.change(pick, { target: { value: optionValue } });
+      await typeCreds();
+      fireEvent.click(screen.getByRole("button", { name: t.intake_teams_save }));
+      await waitFor(() => expect(bind).toHaveBeenCalledWith("sales-project"));
+      expect(ipc.intakeTeamsSetCredentials).toHaveBeenCalledWith(expect.objectContaining({ bot: "sales-project", appId: "app-9" }));
+    });
+
+    it("a project with no bot yet can pick one made in Messaging instead of creating its own", async () => {
+      vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([bot("default", "預設"), SALES]);
+      wrap();
+      const pick = await screen.findByLabelText(t.intake_teams_pick);
+      expect(within(pick).getAllByRole("option").map((o) => o.textContent)).toEqual([t.intake_teams_pick_new, "銷售庫"]);
+      fireEvent.change(pick, { target: { value: "sales" } });
+      await waitFor(() => expect(bind).toHaveBeenCalledWith("sales"));
+      expect(ipc.intakeTeamsBotAdd).not.toHaveBeenCalled();
+    });
+
+    it("shows no choice when there is nothing else to pick", async () => {
+      vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([DEFAULT_BOT, SUPPORT]);
+      vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
+      wrap();
+      await waitFor(() => expect(screen.getByLabelText(t.intake_teams_app_id)).toHaveValue("app-1"));
+      expect(screen.queryByLabelText(t.intake_teams_pick)).toBeNull();
     });
 
     it("a project with no bot yet: the first save creates a bot named after the project, binds it, then stores the credentials (in that order)", async () => {
@@ -719,5 +762,73 @@ describe("TeamsBotCard", () => {
       expect((translations.en as Record<string, unknown>)[k], k).toBeTruthy();
       expect((translations["zh-TW"] as Record<string, unknown>)[k], k).toBeTruthy();
     }
+  });
+});
+
+describe("TeamsBotsSection (Settings → Messaging)", () => {
+  const onChanged = vi.fn();
+  const mount = () => render(<LocaleProvider><TeamsBotsSection onError={vi.fn()} onChanged={onChanged} /></LocaleProvider>);
+
+  it("sets up the default bot without a project", async () => {
+    vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([bot("default", "預設")]);
+    mount();
+    fireEvent.change(await screen.findByLabelText(t.intake_teams_app_id), { target: { value: "app-9" } });
+    expect(screen.queryByText(t.intake_teams_intro)).toBeNull();
+    fireEvent.change(screen.getByLabelText(t.intake_teams_tenant_id), { target: { value: "tid-9" } });
+    fireEvent.change(screen.getByLabelText(t.intake_teams_secret), { target: { value: "s" } });
+    fireEvent.click(screen.getByRole("button", { name: t.intake_teams_save }));
+    await waitFor(() => expect(ipc.intakeTeamsSetCredentials).toHaveBeenCalledWith({ appId: "app-9", tenantId: "tid-9", secret: "s", publicUrl: "" }));
+    expect(ipc.intakeTeamsBotAdd).not.toHaveBeenCalled();
+    await waitFor(() => expect(onChanged).toHaveBeenCalled());
+  });
+
+  it("adds a bot that belongs to no project and opens it", async () => {
+    vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([DEFAULT_BOT, SALES]);
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: t.itg_teams_add }));
+    expect(screen.queryByLabelText(t.intake_teams_app_id)).toBeNull();
+    fireEvent.change(screen.getByLabelText(t.itg_teams_add_name), { target: { value: "Notices" } });
+    vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([DEFAULT_BOT, SALES, bot("notices", "Notices")]);
+    fireEvent.click(screen.getByRole("button", { name: t.intake_line_channel_create }));
+    expect(await screen.findByLabelText(t.intake_teams_app_id)).toHaveValue("");
+    expect(ipc.intakeTeamsBotAdd).toHaveBeenCalledWith("notices", "Notices");
+    expect(bind).not.toHaveBeenCalled();
+  });
+
+  it("opens one bot at a time, each with its own saved values", async () => {
+    vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
+    vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([DEFAULT_BOT, SALES]);
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: `${t.itg_bot_setup} 銷售庫` }));
+    await waitFor(() => expect(screen.getByLabelText(t.intake_teams_app_id)).toHaveValue("app-2"));
+    fireEvent.click(screen.getByRole("button", { name: `${t.itg_bot_setup} 預設` }));
+    await waitFor(() => expect(screen.getByLabelText(t.intake_teams_app_id)).toHaveValue("app-1"));
+    fireEvent.click(screen.getByRole("button", { name: `${t.itg_bot_close} 預設` }));
+    expect(screen.queryByLabelText(t.intake_teams_app_id)).toBeNull();
+  });
+
+  it("keeps checking until it is receiving, without touching what is being typed", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const idle = { ...SAVED, listening: false };
+      vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(idle);
+      vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([bot("default", "預設", idle)]);
+      mount();
+      expect(await screen.findByText(t.itg_teams_not_listening)).toBeInTheDocument();
+      fireEvent.change(screen.getByLabelText(t.intake_teams_app_id), { target: { value: "typing" } });
+      vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
+      await vi.advanceTimersByTimeAsync(3100);
+      expect(await screen.findByText(t.intake_teams_listening)).toBeInTheDocument();
+      expect(screen.getByLabelText(t.intake_teams_app_id)).toHaveValue("typing");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("still sets up the single bot of an older server", async () => {
+    vi.mocked(ipc.intakeTeamsBots).mockRejectedValue("404");
+    vi.mocked(ipc.intakeTeamsStatus).mockResolvedValue(SAVED);
+    mount();
+    await waitFor(() => expect(screen.getByLabelText(t.intake_teams_app_id)).toHaveValue("app-1"));
   });
 });

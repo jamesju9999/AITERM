@@ -110,7 +110,7 @@ pub async fn restart<R: Runtime>(app: &AppHandle<R>) {
     let global = super::config::load_global(&db.pool).await;
     let desk = configs.iter().any(|c| c.line_enabled && runtimes.contains_key(lc::channel_of(c)));
     let platform = super::integration::hub(app);
-    let line_wanted = desk || (!runtimes.is_empty() && aiterm_intake_core::integration::uses(&db.pool, aiterm_intake_core::integration::LINE).await);
+    let line_wanted = desk || (!runtimes.is_empty() && aiterm_intake_core::integration::wants(&db.pool, aiterm_intake_core::integration::LINE).await);
     let teams_wanted = aiterm_intake_core::teams_server::wanted(&aiterm_intake_core::teams_bots::list(&db.pool).await, &configs.iter().collect::<Vec<_>>())
         || aiterm_intake_core::integration::wants_teams(&db.pool).await;
     if !line_wanted && !teams_wanted && !aiterm_intake_core::integration::wants_pages(&db.pool).await {

@@ -122,7 +122,7 @@ pub fn hub<R: Runtime>(app: &AppHandle<R>) -> Option<Arc<Hub>> {
 /// 有系統用 Telegram，而且由本機負責（沒連到 server）。
 pub async fn wants_telegram<R: Runtime>(app: &AppHandle<R>) -> bool {
     match app.try_state::<IntakeDb>().map(|d| d.pool.clone()) {
-        Some(pool) => platform(app).is_some_and(|p| p.ready.load(Ordering::SeqCst)) && !super::remote::is_remote(app) && itg::uses(&pool, itg::TELEGRAM).await,
+        Some(pool) => platform(app).is_some_and(|p| p.ready.load(Ordering::SeqCst)) && !super::remote::is_remote(app) && itg::wants(&pool, itg::TELEGRAM).await,
         None => false,
     }
 }
@@ -363,5 +363,29 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(1), platform(h).unwrap().telegram_changed.notified()).await.unwrap();
         assert_eq!(bind_addr(&Settings::default()).to_string(), "127.0.0.1:8322");
         assert_eq!(admin(h, json!({"op": "nope"})).await.unwrap_err().contains("看不懂"), true);
+    }
+
+    /// 沒有專案、也還沒有整合系統：管理者開始找人，Teams 的入站就要開著，這個 Bot 也顯示監聽中。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bot_no_project_uses_starts_listening_once_the_admin_looks_for_people() {
+        let app = app().await;
+        let h = app.handle();
+        ready(h).await;
+        let server = Arc::new(super::super::line_server::LineServer::default());
+        app.manage(server.clone());
+        let pool = hub(h).unwrap().pool.clone();
+        let mut g = aiterm_intake_core::config::load_global(&pool).await;
+        g.line_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        aiterm_intake_core::config::save_global(&pool, &g).await.unwrap();
+        let (rs, sec) = (super::super::remote::RemoteState::default(), super::super::teams::bot_tests::MemSecrets::default());
+        super::super::teams::bot_add(h, &rs, "notices", "公司通知").await.unwrap();
+        let creds = aiterm_intake_core::teams_server::Credentials { app_id: "app-1".into(), tenant_id: "t".into(), secret: "s".into(), public_url: String::new() };
+        super::super::teams::set_credentials(h, &rs, &sec, Some("notices"), &creds).await.unwrap();
+        assert!(!server.teams_listening());
+        admin(h, json!({"op": "candidates", "refresh": true})).await.unwrap();
+        assert!(server.teams_listening());
+        let on: Vec<_> = super::super::teams::bots(h, &rs, &sec).await.unwrap().into_iter().filter(|b| b.listening).map(|b| b.id).collect();
+        assert_eq!(on, ["notices"], "沒填憑證的預設 Bot 不算");
+        server.stop();
     }
 }

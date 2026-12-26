@@ -495,6 +495,11 @@ pub fn wanted(bots: &[crate::teams_bots::TeamsBot], configs: &[&Config]) -> bool
     bots.iter().any(|b| b.enabled && !b.app_id.trim().is_empty() && configs.iter().any(|c| (c.teams_enabled || c.teams_approval != config::TeamsApproval::Off) && crate::teams_bots::bot_of(c) == b.id))
 }
 
+/// 這個 Bot 現在收不收得到：監聽開著（`on`），而且有專案接它，或訊息平台要收 Teams（`platform`，見 `integration::wants_teams`）。
+pub fn receives(bot: &crate::teams_bots::TeamsBot, configs: &[&Config], on: bool, platform: bool) -> bool {
+    on && (wanted(std::slice::from_ref(bot), configs) || (platform && bot.enabled && !bot.app_id.trim().is_empty()))
+}
+
 /// 背景建立項目；有新題或未知寄件者清單有變動就通知畫面。
 async fn ingest(st: Arc<TeamsState>, m: TeamsInbound, now: i64) {
     if let Some(hub) = &st.integration {

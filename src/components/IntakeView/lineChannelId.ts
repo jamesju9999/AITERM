@@ -1,3 +1,5 @@
+import type { IntakeLineChannel, IntakeLineStatus } from "../../ipc/intake";
+
 const VALID = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const CHARS = "abcdefghijklmnopqrstuvwxyz0123456789";
 
@@ -23,4 +25,16 @@ export function suggestChannelId(name: string, existingIds: string[], rand: () =
     const id = base.slice(0, 32 - suffix.length).replace(/-+$/, "") + suffix;
     if (!taken.has(id)) return id;
   }
+}
+
+/** 舊 server 沒有 line_channels：用頂層欄位（對應 default）補出一張 default 頻道卡。 */
+export function channelsOf(s: IntakeLineStatus | null, defaultName: string): IntakeLineChannel[] {
+  if (!s) return [];
+  const list = s.line_channels ?? [];
+  if (list.some((c) => c.id === "default")) return list;
+  const def: IntakeLineChannel = {
+    id: "default", name: defaultName, enabled: true, has_secret: s.has_secret, has_token: s.has_token,
+    path: "/line/webhook", listening: s.listening, usage: s.usage, outbox: s.outbox ?? [], top_chats: s.top_chats ?? [], projects: [],
+  };
+  return [def, ...list];
 }

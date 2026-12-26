@@ -47,9 +47,13 @@ function pngDataUrl(bytes: Uint8Array): string {
 }
 
 const DEFAULT_BOT = "default";
+/** 選單裡的「建立專屬 Bot」；Bot 代號只有小寫英數與連字號，不會撞名。 */
+const NEW_BOT = "+new";
 
-/** 管理所有 Bot：改名、停用、刪除（沒人用的 Bot 在這裡手動清）。新增 Bot 不在這裡：專案第一次儲存憑證時自動建立。 */
-function BotList({ bots, highlight, canEdit, onChanged }: {
+/** 管理所有 Bot：改名、停用、刪除（沒人用的 Bot 在這裡手動清）。 */
+function BotList({ bots, highlight, canEdit, onChanged, onOpen }: {
+  /** 有給就多一顆「設定」：打開或收起這個 Bot 的設定。 */
+  onOpen?: (id: string) => void;
   bots: IntakeTeamsBot[]; highlight: string | null; canEdit: boolean; onChanged: () => Promise<void>;
 }) {
   const { t } = useLocale();
@@ -70,7 +74,7 @@ function BotList({ bots, highlight, canEdit, onChanged }: {
     !b.enabled ? t.intake_teams_bot_st_disabled : !b.configured ? t.intake_teams_bot_st_need_creds : t.intake_teams_bot_st_ready;
   return (
     <div className="intake__teams-bots">
-      <p className="intake__meta intake__hint">{t.intake_teams_bots_intro}</p>
+      {!onOpen && <p className="intake__meta intake__hint">{t.intake_teams_bots_intro}</p>}
       <ul className="intake__teams-bot-list" aria-label={t.intake_teams_bots_title}>
         {bots.map((b) => (
           <li key={b.id} className={`intake__teams-bot-row${b.id === highlight ? " intake__teams-bot-row--on" : ""}`}>
@@ -86,6 +90,12 @@ function BotList({ bots, highlight, canEdit, onChanged }: {
               <strong>{b.name}</strong>
             )}
             <span className="intake__meta">{b.id === DEFAULT_BOT ? t.intake_teams_bot_default_tag : b.id} · {status(b)}</span>
+            {onOpen && (
+              <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" aria-expanded={highlight === b.id}
+                aria-label={`${highlight === b.id ? t.itg_bot_close : t.itg_bot_setup} ${b.name}`} onClick={() => onOpen(b.id)}>
+                {highlight === b.id ? t.itg_bot_close : t.itg_bot_setup}
+              </button>
+            )}
             <label className="intake__teams-bot-enabled">
               <input type="checkbox" aria-label={`${t.intake_teams_bot_enabled} ${b.name}`} checked={b.enabled} disabled={!canEdit}
                 onChange={(e) => void run(() => intakeTeamsBotRenameEnable(b.id, undefined, e.target.checked))} />
@@ -122,28 +132,36 @@ type Mode = "own" | "shared" | "fresh" | "legacy";
  * - own：專案綁了專屬 Bot，直接編輯它；
  * - shared：還在用已設定好的共用預設 Bot（舊專案），可改為專屬；
  * - fresh：還沒有 Bot（或正在改為專屬），第一次儲存時自動建立；
- * - legacy：後端沒有 Bot 清單命令，直接編輯預設 Bot（等同舊版單一 Bot）。
+ * - legacy：直接編輯預設 Bot，不談專案（訊息平台裡的預設 Bot，或後端沒有 Bot 清單命令）。
  */
-function resolveMode(p: { ownId: string | null; supported: boolean; switching: boolean; loaded: boolean; defaultSt: IntakeTeamsStatus | null; bots: IntakeTeamsBot[] }): { mode: Mode; st: IntakeTeamsStatus | null } {
-  if (!p.supported) return { mode: "legacy", st: p.defaultSt };
+function resolveMode(p: { platform: boolean; ownId: string | null; supported: boolean; switching: boolean; loaded: boolean; defaultSt: IntakeTeamsStatus | null; bots: IntakeTeamsBot[] }): { mode: Mode; st: IntakeTeamsStatus | null } {
+  if (!p.supported || (p.platform && !p.ownId)) return { mode: "legacy", st: p.defaultSt };
+  if (p.switching) return { mode: "fresh", st: null };
   if (p.ownId) {
     const own = p.bots.find((b) => b.id === p.ownId) ?? null;
     return own || !p.loaded ? { mode: "own", st: own } : { mode: "fresh", st: null };
   }
   const defaultUsed = !!p.defaultSt && (p.defaultSt.configured || !!p.defaultSt.app_id || p.defaultSt.has_secret);
-  if (p.switching || (p.loaded && !defaultUsed)) return { mode: "fresh", st: null };
+  if (p.loaded && !defaultUsed) return { mode: "fresh", st: null };
   return { mode: "shared", st: p.defaultSt };
 }
 
-export function TeamsBotCard({ canEdit, onError, projectId, projectName, botId, onBind }: {
+/** Bot id 的「沒有專屬 Bot」寫法統一成 null。 */
+const ownOf = (id: string | null): string | null => (id && id !== DEFAULT_BOT ? id : null);
+
+export function TeamsBotCard({ canEdit, onError, projectId, projectName, botId, onBind, platform = false, onChanged }: {
   canEdit: boolean;
+  /** 訊息平台裡：直接設定 `botId` 這個 Bot，不綁任何專案（專案相關的說明與選擇都不顯示）。 */
+  platform?: boolean;
+  /** 存了任何東西之後呼叫。 */
+  onChanged?: () => void;
   onError: (m: string | null) => void;
   projectId: string;
   projectName: string;
   /** 專案設定裡的 teams_bot（空字串或 "default" ＝ 預設 Bot）。 */
   botId: string;
   /** 把專案綁到這個 Bot 並立刻存起來（只動 teams_bot，不能順便存走使用者還沒按儲存的其他設定）。 */
-  onBind: (botId: string) => Promise<void>;
+  onBind?: (botId: string) => Promise<void>;
 }) {
   const { t } = useLocale();
   const [defaultSt, setDefaultSt] = useState<IntakeTeamsStatus | null>(null);
@@ -153,13 +171,13 @@ export function TeamsBotCard({ canEdit, onError, projectId, projectName, botId, 
   const [switching, setSwitchingState] = useState(false);
   const switchingRef = useRef(false);
   const setSwitching = (v: boolean) => { switchingRef.current = v; setSwitchingState(v); };
-  // 這個畫面剛替專案建立並綁定的 Bot（父層的設定還沒重繪時先用它）；失敗重試沿用同一個，不重複建立。
+  // 這個畫面剛替專案綁定的 Bot（父層的設定還沒重繪時先用它）；建立失敗重試沿用同一個，不重複建立。
   const [bound, setBound] = useState<string | null>(null);
   const createdRef = useRef<string | null>(null);
-  const ownId = (botId && botId !== DEFAULT_BOT ? botId : null) ?? bound;
+  const ownId = ownOf(bound ?? botId);
   const ownIdRef = useRef<string | null>(null);
   useEffect(() => { ownIdRef.current = ownId; }, [ownId]);
-  const { mode, st } = resolveMode({ ownId, supported, switching, loaded, defaultSt, bots });
+  const { mode, st } = resolveMode({ platform, ownId, supported, switching, loaded, defaultSt, bots });
   // default 以外才帶 bot 參數：default 的呼叫形狀與單 Bot 版完全相同。
   const botArg: [] | [string] = mode === "own" && ownId ? [ownId] : [];
   const [appId, setAppId] = useState("");
@@ -180,7 +198,7 @@ export function TeamsBotCard({ canEdit, onError, projectId, projectName, botId, 
   const displayName = projectName.trim() || projectId;
   // 步驟 3 的名稱與說明跟著 Bot 存：專屬 Bot 看自己那筆、共用的預設 Bot 看 default 那筆；沒存過就用預設值
   // （專屬 Bot 的名稱就是專案名稱，所以預設名稱用它）。
-  const storedBot = mode === "own" ? bots.find((b) => b.id === ownId) : mode === "shared" ? bots.find((b) => b.id === DEFAULT_BOT) : undefined;
+  const storedBot = mode === "own" ? bots.find((b) => b.id === ownId) : mode !== "fresh" ? bots.find((b) => b.id === DEFAULT_BOT) : undefined;
   const storedPkgName = storedBot?.pkg_name ?? "";
   const storedPkgDesc = storedBot?.pkg_desc ?? "";
   const defaultPkgName = mode === "own" ? (storedBot?.name || displayName) : mode === "fresh" ? displayName : t.intake_teams_pkg_default_name;
@@ -215,9 +233,9 @@ export function TeamsBotCard({ canEdit, onError, projectId, projectName, botId, 
     setBots(list);
     setSupported(ok);
     setLoaded(true);
-    const r = resolveMode({ ownId: ownIdRef.current, supported: ok, switching: switchingRef.current, loaded: true, defaultSt: d, bots: list });
+    const r = resolveMode({ platform, ownId: ownIdRef.current, supported: ok, switching: switchingRef.current, loaded: true, defaultSt: d, bots: list });
     apply(r.st, d);
-  }, [apply]);
+  }, [apply, platform]);
   const reload = async () => commit(await fetchAll());
 
   useEffect(() => {
@@ -230,11 +248,22 @@ export function TeamsBotCard({ canEdit, onError, projectId, projectName, botId, 
     };
   }, [fetchAll, commit, onError]);
 
+  // 訊息平台：打開設定後才開始收訊，要一點時間；只更新狀態，不動使用者正在填的欄位。
+  const waiting = platform && !!st?.configured && !st.listening && storedBot?.enabled !== false;
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = setInterval(() => {
+      fetchAll().then(({ d, list }) => { setDefaultSt(d); setBots(list); }).catch(() => {});
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [waiting, fetchAll]);
+
   const run = async (fn: () => Promise<unknown>) => {
     try {
       await fn();
       await reload();
       onError(null);
+      onChanged?.();
     } catch (e) {
       onError(errText(e));
     }
@@ -262,7 +291,7 @@ export function TeamsBotCard({ canEdit, onError, projectId, projectName, botId, 
           await intakeTeamsBotAdd(id, displayName);
           createdRef.current = id;
         }
-        await onBind(id);
+        await onBind?.(id);
         setBound(id);
         ownIdRef.current = id;
         await intakeTeamsSetCredentials({ bot: id, ...cred });
@@ -291,7 +320,23 @@ export function TeamsBotCard({ canEdit, onError, projectId, projectName, botId, 
   function cancelSwitching() {
     setSwitching(false);
     setSecret("");
-    if (defaultSt) apply(defaultSt, defaultSt);
+    if (defaultSt) apply(ownId ? (bots.find((b) => b.id === ownId) ?? null) : defaultSt, defaultSt);
+  }
+
+  // 專案可以改接別的已設定好的 Bot（包含在訊息平台建立的）。
+  const choices = platform || !supported ? [] : bots.filter((b) => b.id === (ownId ?? DEFAULT_BOT) ? mode !== "fresh" || switching : b.enabled && b.configured);
+  const canChoose = choices.some((b) => b.id !== (ownId ?? DEFAULT_BOT));
+  async function choose(id: string) {
+    if (id === NEW_BOT) return startSwitching();
+    if (id === (ownId ?? DEFAULT_BOT) && switching) return cancelSwitching();
+    await run(async () => {
+      await onBind?.(id === DEFAULT_BOT ? "" : id);
+      setBound(id);
+      ownIdRef.current = ownOf(id);
+      setSwitching(false);
+      setSecret("");
+      setTestResult(null);
+    });
   }
 
   async function test() {
@@ -356,24 +401,35 @@ export function TeamsBotCard({ canEdit, onError, projectId, projectName, botId, 
 
   const ownName = (ownId && bots.find((b) => b.id === ownId)?.name) || ownId || "";
   const banner =
-    !loaded || !supported ? null
+    !loaded || !supported || platform ? null
     : mode === "own" ? t.intake_teams_own_own.replace("{name}", ownName)
     : mode === "shared" ? t.intake_teams_own_shared
     : switching ? t.intake_teams_own_switching.replace("{name}", displayName)
     : t.intake_teams_own_fresh.replace("{name}", displayName);
   const statusSt = mode === "fresh" ? null : st;
+  const title = platform && projectName ? projectName : t.intake_teams_title;
 
   return (
-    <div className="intake__card intake__line-channel-card intake__teams-card" role="group" aria-label={t.intake_teams_title}>
-      <h5 className="intake__card-title">{t.intake_teams_title}</h5>
-      <p className="intake__meta intake__hint">{t.intake_teams_intro}</p>
+    <div className="intake__card intake__line-channel-card intake__teams-card" role="group" aria-label={title}>
+      <h5 className="intake__card-title">{title}</h5>
+      {!platform && <p className="intake__meta intake__hint">{t.intake_teams_intro}</p>}
       {!canEdit && <p className="intake__meta intake__readonly" role="note">{t.intake_teams_readonly}</p>}
       {banner && <p className="intake__meta intake__teams-own" role="note">{banner}</p>}
+      {loaded && canChoose && (
+        <label className="intake__field">
+          {t.intake_teams_pick}
+          <select aria-label={t.intake_teams_pick} disabled={!canEdit} value={mode === "fresh" ? NEW_BOT : (ownId ?? DEFAULT_BOT)} onChange={(e) => void choose(e.target.value)}>
+            <option value={NEW_BOT}>{t.intake_teams_pick_new}</option>
+            {choices.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
+          </select>
+          <span className="intake__meta intake__hint">{t.intake_teams_pick_hint}</span>
+        </label>
+      )}
       {loaded && mode === "own" && st && !st.configured && <p className="intake__error">{t.intake_set_teams_bot_need_creds}</p>}
       {loaded && supported && mode !== "fresh" && (
         <AutoSetup platform="teams" target={botArg[0] ?? DEFAULT_BOT} defaultPublicUrl={st?.public_url ?? ""} disabled={!canEdit} onFinished={() => void reload()} onError={onError} />
       )}
-      {loaded && supported && mode === "shared" && (
+      {loaded && supported && mode === "shared" && !canChoose && (
         <div className="intake__field intake__field--inline">
           <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" disabled={!canEdit} onClick={startSwitching}>
             {t.intake_teams_own_switch}
@@ -549,7 +605,7 @@ export function TeamsBotCard({ canEdit, onError, projectId, projectName, botId, 
         {statusSt && (
           <div role="group" aria-label={t.intake_teams_status_title} className="intake__meta">
             <strong>{t.intake_teams_status_title}</strong>
-            <p className={statusSt.listening ? "intake__meta" : "intake__meta intake__warn"}>{statusSt.listening ? t.intake_teams_listening : t.intake_teams_not_listening}</p>
+            <p className={statusSt.listening ? "intake__meta" : "intake__meta intake__warn"}>{statusSt.listening ? t.intake_teams_listening : platform ? t.itg_teams_not_listening : t.intake_teams_not_listening}</p>
             <p className="intake__meta">{statusSt.last_inbound_at ? t.intake_teams_last_inbound.replace("{time}", when(statusSt.last_inbound_at)) : t.intake_teams_no_inbound}</p>
             {/* 丟棄統計是全域一份，所以不管這個專案接哪個 Bot 都從 default 的狀態讀（Bot 清單的項目不帶這欄）。 */}
             {!!defaultSt?.ambiguous_dropped && defaultSt.ambiguous_dropped > 0 && (
@@ -566,12 +622,82 @@ export function TeamsBotCard({ canEdit, onError, projectId, projectName, botId, 
           </div>
         )}
       </div>
-      {supported && bots.length > 1 && (
+      {supported && !platform && bots.length > 1 && (
         <details className="intake__more">
           <summary>{t.intake_teams_bots_manage}</summary>
           <BotList bots={bots} highlight={ownId} canEdit={canEdit} onChanged={async () => { await reload(); onError(null); }} />
         </details>
       )}
+    </div>
+  );
+}
+
+/** 「設定 → 訊息平台」的 Teams 設定：所有 Bot 的清單、新增，以及就地展開的設定。這裡建立的 Bot 不屬於任何專案。 */
+export function TeamsBotsSection({ onError, onChanged }: { onError: (m: string | null) => void; onChanged: () => void }) {
+  const { t } = useLocale();
+  const [bots, setBots] = useState<IntakeTeamsBot[] | null>(null);
+  /** 舊版 server 沒有 Bot 清單，只能設定預設的那一個。 */
+  const [single, setSingle] = useState(false);
+  const [openId, setOpenId] = useState<string | null>(null);
+  const [name, setName] = useState<string | null>(null);
+
+  const load = useCallback(() => intakeTeamsBots().then(setBots), []);
+  useEffect(() => {
+    let live = true;
+    intakeTeamsBots()
+      .then((l) => {
+        if (!live) return;
+        setBots(l);
+        // 只有一個 Bot 就直接打開，不用多按一次。
+        if (l.length === 1) setOpenId(l[0].id);
+      })
+      .catch(() => live && setSingle(true));
+    return () => {
+      live = false;
+    };
+  }, []);
+  const changed = async () => {
+    await load().catch(() => {});
+    onChanged();
+  };
+
+  async function add() {
+    const label = name?.trim();
+    if (!label || !bots) return;
+    try {
+      const id = suggestChannelId(label, bots.map((b) => b.id));
+      await intakeTeamsBotAdd(id, label);
+      setName(null);
+      setOpenId(id);
+      onError(null);
+      await changed();
+    } catch (e) {
+      onError(errText(e));
+    }
+  }
+
+  const card = (id: string, label: string) => (
+    <TeamsBotCard key={id} platform canEdit onError={onError} projectId={id} projectName={label} botId={id} onChanged={() => void changed()} />
+  );
+  if (single) return card(DEFAULT_BOT, "");
+  if (!bots) return null;
+  const opened = bots.find((b) => b.id === openId);
+  return (
+    <div className="intake__itg-bot-setup">
+      <p className="intake__meta intake__hint">{t.itg_teams_intro}</p>
+      <BotList bots={bots} highlight={openId} canEdit onChanged={changed} onOpen={(id) => setOpenId(openId === id ? null : id)} />
+      <div className="intake__field intake__field--inline">
+        {name === null ? (
+          <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => setName("")}>{t.itg_teams_add}</button>
+        ) : (
+          <>
+            <input aria-label={t.itg_teams_add_name} placeholder={t.itg_teams_add_name} value={name} autoFocus onChange={(e) => setName(e.target.value)} />
+            <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" disabled={!name.trim()} onClick={() => void add()}>{t.intake_line_channel_create}</button>
+            <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => setName(null)}>{t.intake_line_channel_cancel}</button>
+          </>
+        )}
+      </div>
+      {opened && card(opened.id, opened.name)}
     </div>
   );
 }

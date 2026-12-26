@@ -375,6 +375,16 @@ impl Default for Settings {
 }
 
 const SETTINGS_KEY: &str = "integration_settings";
+const RECEIVING_KEY: &str = "integration_receiving";
+
+/// 管理者開始綁定人員或找群組之後就一直是 true。
+pub async fn receiving(pool: &SqlitePool) -> bool {
+    crate::store::get_setting(pool, RECEIVING_KEY).await.ok().flatten().is_some()
+}
+
+pub async fn start_receiving(pool: &SqlitePool) -> Res<()> {
+    Ok(crate::store::set_setting(pool, RECEIVING_KEY, "1").await?)
+}
 
 pub async fn settings(pool: &SqlitePool) -> Settings {
     crate::store::get_setting(pool, SETTINGS_KEY).await.ok().flatten().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()

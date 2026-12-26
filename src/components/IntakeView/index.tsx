@@ -15,17 +15,9 @@ import {
   intakeDeleteSender,
   intakeDropped,
   intakeGetConfig,
-  intakeLineChannelAdd,
-  intakeLineChannelRemove,
-  intakeLineChannelRename,
-  intakeLineChannelSetEnabled,
-  intakeLineClearCredentials,
-  intakeLineTestCredentials,
-  intakeLineImageTest,
   intakeLineForgetUnknown,
   intakeHeldCounts,
   intakeLineUnknown,
-  intakeLineSetCredentials,
   intakeLineStatus,
   intakeServerAiApply,
   intakeServerAiLoginComplete,
@@ -42,10 +34,6 @@ import {
   intakeServerAiModels,
   intakeServerAiTest,
   intakeServerAiStatus,
-  intakeServerTelegramApply,
-  intakeServerTelegramStatus,
-  intakeServerMailApply,
-  intakeServerMailStatus,
   intakeList,
   intakeCount,
   intakeItem,
@@ -72,9 +60,6 @@ import {
   type IntakeServerRoute,
   type IntakeLineStatus,
   type IntakeLineOutboxEntry,
-  type IntakeLineChannel,
-  type IntakeLineUsage,
-  type IntakeLineTopChat,
   type IntakeLineUnknown,
   type IntakeItem,
   type IntakeProject,
@@ -83,10 +68,9 @@ import {
   type Level,
 } from "../../ipc/intake";
 import { MailIcon } from "../Icons";
-import type { IntakeRemoteStatus, IntakeServerAi, IntakeServerAiTest, IntakeServerMail, IntakeServerRunner, IntakeServerTelegram, IntakeRetention } from "../../ipc/intake";
+import type { IntakeRemoteStatus, IntakeServerAi, IntakeServerAiTest, IntakeServerRunner, IntakeRetention } from "../../ipc/intake";
 import { MarkdownText } from "../../lib/markdown";
-import { useLocation, useNavigate } from "react-router-dom";
-import { suggestChannelId } from "./lineChannelId";
+import { useNavigate } from "react-router-dom";
 import { mailListAccounts, type MailAccount } from "../../ipc/mail";
 import { systemsList, type SystemConnection } from "../../ipc/systems";
 import { listServerSystems, type ServerSystem } from "../../ipc/serverSystems";
@@ -101,11 +85,12 @@ import { useIntakeRemote } from "../../hooks/useIntakeRemote";
 import { useLocale } from "../../contexts/LocaleContext";
 import { ServerProjectsCard } from "./ServerProjectsCard";
 import { ServerMembersCard } from "./ServerMembersCard";
-import { TelegramDetect } from "./TelegramDetect";
 import { TeamsApprovalSettings } from "./TeamsApprovalSettings";
 import { ReplyFiles } from "./ReplyFiles";
 import { TeamsBotCard } from "./TeamsBotCard";
-import { AutoSetup } from "./AutoSetup";
+import { channelsOf } from "./lineChannelId";
+import { LineChannelsSection } from "./LineChannels";
+import { ServerMailCard, ServerTelegramCard } from "./ServerChannelCards";
 import { TeamsSyncCard } from "./TeamsSyncCard";
 import { LineExportCard } from "./LineExportCard";
 import { QaExportCard } from "./QaExportCard";
@@ -173,17 +158,6 @@ export function IntakeView() {
     setError(null);
   }
   const navigate = useNavigate();
-  // 從「設定 → 訊息平台」跳過來設定機器人：打開設定頁的那個管道，然後清掉，免得下次開分頁又跳一次。
-  const location = useLocation();
-  const wanted = (location.state as { intakeChannel?: ChanTab } | null)?.intakeChannel;
-  const [jump, setJump] = useState<Jump | null>(null);
-  if (wanted && jump?.key !== location.key) {
-    setJump({ channel: wanted, key: location.key });
-    setShowSettings(true);
-  }
-  useEffect(() => {
-    if (wanted) navigate("/", { replace: true, state: null });
-  }, [wanted, navigate]);
 
   // 載入失敗留下的錯誤，等之後載入成功（例如重新配對後）就收掉；使用者操作的錯誤不受影響。
   const loadError = useRef<string | null>(null);
@@ -341,7 +315,7 @@ export function IntakeView() {
       {noProject ? (
         <p className="intake__empty">{t.intake_no_projects}</p>
       ) : showSettings && !inUnassigned ? (
-        <SettingsPanel key={projectId} jump={jump} reloadTick={reloadTick} projectId={projectId} projectName={current?.name ?? ""} legacySettings={legacySettings} remote={remote} onError={setError} onProjectsChanged={loadProjects} />
+        <SettingsPanel key={projectId} reloadTick={reloadTick} projectId={projectId} projectName={current?.name ?? ""} legacySettings={legacySettings} remote={remote} onError={setError} onProjectsChanged={loadProjects} />
       ) : (
         <>
           {inUnassigned && <AdoptBar projects={projects} run={run} />}
@@ -839,113 +813,6 @@ function Detail({ item, run, projects, remote, outbox }: { item: IntakeItem; run
   );
 }
 
-/** 連到 server 時：server 自己的寄信帳號（網頁表單寄驗證碼與回覆）；從 AITerm 的郵件帳號套用。 */
-function ServerMailCard({ accounts, canEdit, onError }: { accounts: MailAccount[]; canEdit: boolean; onError: (m: string | null) => void }) {
-  const { t } = useLocale();
-  const [mail, setMail] = useState<IntakeServerMail | null>(null);
-  const [pick, setPick] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [done, setDone] = useState(false);
-  const load = useCallback(() => {
-    intakeServerMailStatus().then(setMail).catch(() => {});
-  }, []);
-  useEffect(load, [load]);
-  async function apply() {
-    setBusy(true);
-    setDone(false);
-    try {
-      await intakeServerMailApply(pick);
-      setDone(true);
-      load();
-    } catch (e) {
-      onError(errText(e));
-    } finally {
-      setBusy(false);
-    }
-  }
-  // server 只存 SMTP 設定，比對「主機＋寄件地址（或帳號）」判斷哪個帳號正在使用。
-  const isApplied = (a: MailAccount) =>
-    !!mail?.configured && mail.settings.smtp_host === a.smtp_host && (mail.settings.from || mail.settings.username).toLowerCase() === a.email.toLowerCase();
-  const chosen = accounts.find((a) => a.id === pick);
-  return (
-    <fieldset className="intake__mailcard" disabled={!canEdit}>
-      <div className="intake__mailcard-head">
-        <strong>{t.intake_server_mail}</strong>
-        <span className={`intake__tab-chip ${mail?.configured ? "intake__tab-chip--on" : ""}`}>{mail?.configured ? t.intake_server_mail_on : t.intake_server_mail_off_short}</span>
-      </div>
-      {mail?.configured && <p className="intake__mailcard-now">{mail.settings.smtp_host}（{mail.settings.from || mail.settings.username}）{mail.settings.imap_host ? ` · ${t.intake_server_mail_receive}：${mail.settings.imap_host}` : ""}</p>}
-      <div className="intake__mailcard-row">
-        <select aria-label={t.intake_server_mail_pick} value={pick} onChange={(e) => { setPick(e.target.value); setDone(false); }}>
-          <option value="">{t.intake_server_mail_pick}</option>
-          {accounts.map((a) => (
-            <option key={a.id} value={a.id}>{isApplied(a) ? `${a.email}（${t.intake_server_mail_applied_tag}）` : a.email}</option>
-          ))}
-        </select>
-        <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" disabled={!pick || busy} onClick={() => void apply()}>
-          {t.intake_server_mail_apply}
-        </button>
-        {done && <span role="status" className="intake__mailcard-ok">{t.intake_server_mail_done}</span>}
-      </div>
-      {chosen && <p className={`intake__mailcard-state ${isApplied(chosen) ? "intake__mailcard-state--on" : ""}`}>{isApplied(chosen) ? t.intake_server_mail_this_applied : t.intake_server_mail_this_not}</p>}
-      <p className="intake__mailcard-hint">{mail?.configured ? t.intake_server_mail_hint : `${t.intake_server_mail_off} ${t.intake_server_mail_hint}`}</p>
-    </fieldset>
-  );
-}
-
-/** 連到 server 時：server 的 Telegram 機器人（機器人金鑰只寫入、不會被讀回）。 */
-function ServerTelegramCard({ canEdit, onError }: { canEdit: boolean; onError: (m: string | null) => void }) {
-  const { t } = useLocale();
-  const [tg, setTg] = useState<IntakeServerTelegram | null>(null);
-  const [owner, setOwner] = useState("");
-  const [token, setToken] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [done, setDone] = useState(false);
-  const load = useCallback(() => {
-    intakeServerTelegramStatus()
-      .then((v) => {
-        setTg(v);
-        setOwner(v.settings.owner_chat_id);
-      })
-      .catch(() => {});
-  }, []);
-  useEffect(load, [load]);
-  async function save() {
-    setBusy(true);
-    setDone(false);
-    try {
-      await intakeServerTelegramApply(owner.trim(), token);
-      setToken("");
-      setDone(true);
-      load();
-    } catch (e) {
-      onError(errText(e));
-    } finally {
-      setBusy(false);
-    }
-  }
-  const state = !tg ? "" : !tg.has_token ? t.intake_server_tg_no_token : tg.idle ? t.intake_server_tg_idle : tg.listening ? t.intake_server_tg_listening : t.intake_server_tg_waiting;
-  return (
-    <fieldset className="intake__mailcard" disabled={!canEdit}>
-      <div className="intake__mailcard-head">
-        <strong>{t.intake_server_tg}</strong>
-        {state && <span className={`intake__tab-chip ${tg?.listening ? "intake__tab-chip--on" : ""}`}>{state}</span>}
-      </div>
-      {tg?.error && <div className="intake__error" role="alert">{tg.error}</div>}
-      {tg?.idle && <p className="intake__mailcard-hint" role="status">{t.intake_server_tg_idle_hint}</p>}
-      <div className="intake__mailcard-row">
-        <input type="password" autoComplete="off" aria-label={t.intake_server_tg_token} placeholder={`${t.intake_server_tg_token}（${t.intake_server_ai_key_keep}）`} value={token} onChange={(e) => { setToken(e.target.value); setDone(false); }} />
-        <input aria-label={t.intake_server_tg_owner} placeholder={t.intake_server_tg_owner} value={owner} onChange={(e) => { setOwner(e.target.value); setDone(false); }} />
-        <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" disabled={busy || (token.trim() === "" && owner.trim() === (tg?.settings.owner_chat_id ?? ""))} onClick={() => void save()}>
-          {t.intake_server_tg_save}
-        </button>
-        {done && <span role="status" className="intake__mailcard-ok">{t.intake_server_tg_saved}</span>}
-      </div>
-      <TelegramDetect hasToken={tg?.has_token ?? false} onPick={(id) => { setOwner(id); setDone(false); }} onError={onError} />
-      <p className="intake__mailcard-hint">{t.intake_server_tg_hint}</p>
-    </fieldset>
-  );
-}
-
 const AI_PROVIDERS: [string, string][] = [
   ["openai", "OpenAI"],
   ["anthropic", "Anthropic"],
@@ -1373,322 +1240,22 @@ function ServerAiCard({ canEdit, onError }: { canEdit: boolean; onError: (m: str
   );
 }
 
-/** 舊 server 沒有 line_channels：用頂層欄位（對應 default）補出一張 default 頻道卡。 */
-function channelsOf(s: IntakeLineStatus | null, defaultName: string): IntakeLineChannel[] {
-  if (!s) return [];
-  const list = s.line_channels ?? [];
-  if (list.some((c) => c.id === "default")) return list;
-  const def: IntakeLineChannel = {
-    id: "default", name: defaultName, enabled: true, has_secret: s.has_secret, has_token: s.has_token,
-    path: "/line/webhook", listening: s.listening, usage: s.usage, outbox: s.outbox ?? [], top_chats: s.top_chats ?? [], projects: [],
-  };
-  return [def, ...list];
-}
-
-function LineUsage({ usage, top, t }: { usage: IntakeLineUsage | undefined; top: IntakeLineTopChat[]; t: ReturnType<typeof useLocale>["t"] }) {
-  return (
-    <>
-      {usage && (
-        <div role="group" aria-label={t.intake_line_usage_title}>
-          <p className="intake__meta">
-            {usage.used === null
-              ? t.intake_line_usage_unknown
-              : usage.limited && usage.limit !== null
-                ? t.intake_line_usage_limited.replace("{used}", String(usage.used)).replace("{limit}", String(usage.limit)).replace("{pct}", String(Math.round(usage.pct ?? 0)))
-                : t.intake_line_usage_unlimited.replace("{used}", String(usage.used))}
-          </p>
-          {usage.warn && <p className="intake__meta intake__warn">{t.intake_line_usage_warn.replace("{pct}", String(Math.round(usage.pct ?? 0)))}</p>}
-          {usage.stop_group_push && <p className="intake__meta intake__warn">{t.intake_line_usage_stop.replace("{pct}", String(Math.round(usage.pct ?? 0)))}</p>}
-        </div>
-      )}
-      {top.length > 0 && (
-        <div>
-          <h5 className="intake__meta">{t.intake_line_top_title}</h5>
-          <ol>
-            {top.slice(0, 5).map((c) => (
-              <li key={c.chat} className="intake__meta">
-                {t.intake_line_top_row.replace("{name}", c.name || c.chat).replace("{reply}", String(c.reply)).replace("{push}", String(c.push)).replace("{cost}", String(c.est_cost))}
-              </li>
-            ))}
-          </ol>
-        </div>
-      )}
-    </>
-  );
-}
-
-function StepMark({ done, t }: { done: boolean; t: { intake_line_channel_step_done: string; intake_line_channel_step_todo: string } }) {
-  return done
-    ? <span role="img" className="intake__lc-mark intake__lc-mark--done" aria-label={t.intake_line_channel_step_done}>✓</span>
-    : <span role="img" className="intake__lc-mark intake__lc-mark--todo" aria-label={t.intake_line_channel_step_todo}>○</span>;
-}
-
-function LineChannelCard({ ch, onChanged, onError, reveal }: { ch: IntakeLineChannel; onChanged: () => Promise<void>; onError: (m: string | null) => void; reveal?: boolean }) {
-  const { t } = useLocale();
-  const isDefault = ch.id === "default";
-  const [secret, setSecret] = useState("");
-  const [token, setToken] = useState("");
-  const [armed, setArmed] = useState(false);
-  const [renaming, setRenaming] = useState(false);
-  const [newName, setNewName] = useState(ch.name);
-  const [copied, setCopied] = useState(false);
-  const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
-  const [testing, setTesting] = useState(false);
-  const [imgResult, setImgResult] = useState<{ ok: boolean; message: string } | null>(null);
-  const [imgTesting, setImgTesting] = useState(false);
-  const rootRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (reveal) rootRef.current?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
-  }, [reveal]);
-  const run = async (fn: () => Promise<unknown>) => {
-    try {
-      await fn();
-      await onChanged();
-      onError(null);
-    } catch (e) {
-      onError(errText(e));
-    }
-  };
-  const channelArg = isDefault ? undefined : ch.id;
-  const credsDone = ch.has_secret && ch.has_token;
-  const hasProjects = (ch.projects?.length ?? 0) > 0;
-  const status = !ch.enabled
-    ? { cls: "off", text: t.intake_line_channel_st_disabled }
-    : !credsDone
-      ? { cls: "warn", text: t.intake_line_channel_st_need_creds }
-      : { cls: "ok", text: t.intake_line_channel_st_ready };
-  return (
-    <div ref={rootRef} className={`intake__card intake__line-channel-card${reveal ? " intake__lc-card--new" : ""}`} role="group" aria-label={ch.name}>
-      <h5 className="intake__card-title">
-        {renaming ? (
-          <>
-            <input aria-label={t.intake_line_channel_new_name} value={newName} onChange={(e) => setNewName(e.target.value)} />
-            <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" disabled={!newName.trim()}
-              onClick={() => void run(async () => { await intakeLineChannelRename(ch.id, newName.trim()); setRenaming(false); })}>
-              {t.intake_line_channel_rename_save}
-            </button>
-          </>
-        ) : (
-          <>
-            {ch.name}{" "}
-            <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => { setNewName(ch.name); setRenaming(true); }}>
-              {t.intake_line_channel_rename}
-            </button>
-          </>
-        )}
-        <span className={`intake__lc-status intake__lc-status--${status.cls}`}>{status.text}</span>
-        <span className="intake__lc-id">{isDefault ? t.intake_line_channel_default_tag : ch.id}</span>
-      </h5>
-      <label className="intake__field">
-        <input type="checkbox" aria-label={t.intake_line_channel_enabled} checked={ch.enabled} onChange={(e) => void run(() => intakeLineChannelSetEnabled(ch.id, e.target.checked))} />
-        {t.intake_line_channel_enabled}
-      </label>
-      <AutoSetup platform="line" target={ch.id} onFinished={() => void onChanged()} onError={onError} />
-      <ol className="intake__lc-steps">
-        <li className="intake__lc-step">
-          <StepMark done={credsDone} t={t} />
-          <div className="intake__lc-step-body">
-            <div className="intake__lc-step-head">
-              <strong>{t.intake_line_channel_step1_title}</strong>
-              <span className="intake__meta intake__hint">{t.intake_line_channel_step1_hint}</span>
-            </div>
-            <label className="intake__field">
-              {t.intake_line_secret}
-              <input type="password" autoComplete="off" value={secret} placeholder={ch.has_secret ? t.intake_line_saved : ""} onChange={(e) => setSecret(e.target.value)} />
-            </label>
-            <label className="intake__field">
-              {t.intake_line_token}
-              <input type="password" autoComplete="off" value={token} placeholder={ch.has_token ? t.intake_line_saved : ""} onChange={(e) => setToken(e.target.value)} />
-            </label>
-            <div className="intake__field intake__field--inline">
-              <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" disabled={!secret.trim() && !token.trim()}
-                onClick={() => void run(async () => {
-                  if (channelArg) await intakeLineSetCredentials(secret, token, channelArg);
-                  else await intakeLineSetCredentials(secret, token);
-                  setSecret("");
-                  setToken("");
-                })}>
-                {t.intake_line_save_creds}
-              </button>
-              {(ch.has_secret || ch.has_token) && (
-                <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm"
-                  onClick={() => void run(() => (channelArg ? intakeLineClearCredentials(channelArg) : intakeLineClearCredentials()))}>
-                  {t.intake_line_clear_creds}
-                </button>
-              )}
-              <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm"
-                disabled={testing}
-                onClick={() => {
-                  setTestResult(null);
-                  setTesting(true);
-                  intakeLineTestCredentials(channelArg).then(setTestResult).catch((e) => setTestResult({ ok: false, message: errText(e) })).finally(() => setTesting(false));
-                }}>
-                {testing ? t.intake_line_testing : t.intake_line_test_creds}
-              </button>
-            </div>
-            {testResult && (testResult.ok
-              ? <div role="status" className="intake__test-result intake__test-result--ok"><span aria-hidden="true">✓</span><span>{testResult.message}</span></div>
-              : <div role="alert" className="intake__test-result intake__test-result--fail"><span aria-hidden="true">✕</span><span>{testResult.message}</span></div>)}
-          </div>
-        </li>
-        <li className="intake__lc-step">
-          <span className="intake__lc-mark intake__lc-mark--arrow" aria-hidden="true">→</span>
-          <div className="intake__lc-step-body">
-            <div className="intake__lc-step-head"><strong>{t.intake_line_channel_step2_title}</strong></div>
-            <p className="intake__meta">
-              <code>{ch.path}</code>{" "}
-              <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm"
-                onClick={() => { void navigator.clipboard.writeText(ch.path).then(() => setCopied(true)).catch(() => {}); }}>
-                {copied ? t.intake_line_channel_copied : t.intake_line_channel_copy}
-              </button>
-            </p>
-            <p className="intake__meta intake__hint">{t.intake_line_channel_path_note}</p>
-            <p className="intake__meta intake__hint">{t.intake_line_channel_step2_extra}</p>
-            <p className="intake__meta intake__hint">{t.intake_line_image_test_hint}</p>
-            <div className="intake__field intake__field--inline">
-              <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" disabled={imgTesting}
-                onClick={() => {
-                  setImgResult(null);
-                  setImgTesting(true);
-                  intakeLineImageTest(channelArg).then(setImgResult).catch((e) => setImgResult({ ok: false, message: errText(e) })).finally(() => setImgTesting(false));
-                }}>
-                {imgTesting ? t.intake_line_testing : t.intake_line_image_test}
-              </button>
-            </div>
-            {imgResult && (imgResult.ok
-              ? <div role="status" className="intake__test-result intake__test-result--ok"><span aria-hidden="true">✓</span><span>{imgResult.message}</span></div>
-              : <div role="alert" className="intake__test-result intake__test-result--fail"><span aria-hidden="true">✕</span><span>{imgResult.message}</span></div>)}
-          </div>
-        </li>
-        <li className="intake__lc-step">
-          <StepMark done={hasProjects} t={t} />
-          <div className="intake__lc-step-body">
-            <div className="intake__lc-step-head"><strong>{t.intake_line_channel_step3_title}</strong></div>
-            <p className="intake__meta">
-              {hasProjects ? t.intake_line_channel_projects.replace("{names}", ch.projects.join("、")) : t.intake_line_channel_step3_empty}
-            </p>
-            {(ch.projects_off ?? []).length > 0 && (
-              <p role="alert" className="intake__error">{t.intake_line_channel_projects_off.replace("{names}", (ch.projects_off ?? []).join("、"))}</p>
-            )}
-          </div>
-        </li>
-      </ol>
-      <LineUsage usage={ch.usage} top={ch.top_chats ?? []} t={t} />
-      {!isDefault && (
-        <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm"
-          onClick={() => {
-            if (!armed) { setArmed(true); return; }
-            void run(() => intakeLineChannelRemove(ch.id));
-          }}>
-          {armed ? t.intake_action_delete_confirm : t.intake_line_channel_delete}
-        </button>
-      )}
-    </div>
-  );
-}
-
-// 同一次開啟面板內，預覽與實際建立用同一組隨機碼（純中文名稱的代號才不會預覽一個、建出另一個）
-function seededRand(seed: number): () => number {
-  let x = Math.floor(seed * 2147483646) + 1;
-  return () => {
-    x = (x * 48271) % 2147483647;
-    return x / 2147483647;
-  };
-}
-
-function LineChannelsSection({ channels, onChanged, onError }: { channels: IntakeLineChannel[]; onChanged: () => Promise<void>; onError: (m: string | null) => void }) {
-  const { t } = useLocale();
-  const [open, setOpen] = useState(false);
-  const [newId, setNewId] = useState("");
-  const [newName, setNewName] = useState("");
-  const [addError, setAddError] = useState<string | null>(null);
-  const [revealId, setRevealId] = useState<string | null>(null);
-  const [seed, setSeed] = useState(() => Math.random());
-  const existing = channels.map((c) => c.id);
-  const typedId = newId.trim();
-  // 預覽用的代號：沒填名稱時顯示佔位；自動產生的結果在按下建立時才定案（中文名稱含隨機碼）
-  const previewId = typedId || (newName.trim() ? suggestChannelId(newName, existing, seededRand(seed)) : "<代號>");
-  const close = () => { setSeed(Math.random()); setOpen(false); setNewId(""); setNewName(""); setAddError(null); };
-  async function add() {
-    const name = newName.trim();
-    const id = typedId || suggestChannelId(name, existing, seededRand(seed));
-    try {
-      await intakeLineChannelAdd(id, name);
-      await onChanged();
-      onError(null);
-      close();
-      setRevealId(id);
-    } catch (e) {
-      setAddError(errText(e));
-    }
-  }
-  return (
-    <div>
-      <h4 className="intake__group-title">{t.intake_line_channels_title}</h4>
-      <p className="intake__meta intake__hint intake__lc-intro">{t.intake_line_channels_intro}</p>
-      <div className="intake__lc-addrow">
-        <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" aria-expanded={open}
-          onClick={() => (open ? close() : setOpen(true))}>
-          {t.intake_line_channel_add_btn}
-        </button>
-      </div>
-      {open && (
-        <div className="intake__lc-panel intake__line-channel-card" role="group" aria-label={t.intake_line_channel_add_btn}>
-          <label className="intake__field">
-            {t.intake_line_channel_new_name}
-            <input value={newName} placeholder={t.intake_line_channel_name_ph} autoFocus onChange={(e) => { setNewName(e.target.value); setAddError(null); }} />
-          </label>
-          <p className="intake__meta intake__hint">{t.intake_line_channel_path_preview.replace("{path}", `/line/webhook/${previewId}`)}</p>
-          <details className="intake__lc-adv">
-            <summary>{t.intake_line_channel_advanced}</summary>
-            <label className="intake__field">
-              {t.intake_line_channel_new_id}
-              <input value={newId} maxLength={32} placeholder={t.intake_line_channel_id_ph} onChange={(e) => { setNewId(e.target.value); setAddError(null); }} />
-            </label>
-            <p className="intake__meta intake__hint">{t.intake_line_channel_hint_id}</p>
-          </details>
-          {addError && <p role="alert" className="intake__error">{addError}</p>}
-          <div className="intake__field intake__field--inline">
-            <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" disabled={!newName.trim()} onClick={() => void add()}>
-              {t.intake_line_channel_create}
-            </button>
-            <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={close}>
-              {t.intake_line_channel_cancel}
-            </button>
-          </div>
-        </div>
-      )}
-      {channels.map((c) => <LineChannelCard key={c.id} ch={c} onChanged={onChanged} onError={onError} reveal={c.id === revealId} />)}
-    </div>
-  );
-}
-
 /** 桌面版 aiterm-tools 可開放的類別（順序即儲存順序）；沒有任何勾選時視為預設資料庫＋知識庫。 */
 const MCP_SCOPES = ["database", "knowledge", "coordination", "computer", "canvas"] as const;
 const MCP_SCOPE_DEFAULT: readonly string[] = ["database", "knowledge"];
 
 type SettingsSec = "channels" | "flow" | "verify" | "db" | "mcp" | "refs" | "senders" | "s_projects" | "s_members" | "s_mcp" | "s_ai" | "s_runner" | "s_refs" | "s_retention";
-type ChanTab = "mail" | "telegram" | "line" | "teams" | "web";
-/** 從別的畫面指定要打開哪個接收路徑；key 每次都不同，同一個管道要第二次也有效。 */
-interface Jump { channel: ChanTab; key: string }
 type NavItem = { key: SettingsSec; label: string; status?: string; on?: boolean; warn?: boolean };
 
-function SettingsPanel({ jump, projectId, reloadTick, projectName, legacySettings, remote, onError, onProjectsChanged }: { jump: Jump | null; projectId: string; reloadTick: number; projectName: string; legacySettings: boolean; remote: IntakeRemoteStatus; onError: (m: string | null) => void; onProjectsChanged: () => void }) {
+function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, remote, onError, onProjectsChanged }: { projectId: string; reloadTick: number; projectName: string; legacySettings: boolean; remote: IntakeRemoteStatus; onError: (m: string | null) => void; onProjectsChanged: () => void }) {
   const { t } = useLocale();
   const navigate = useNavigate();
   // 連到 server 時：設定是 server 的，只有管理員能改；資料夾是 server 上的路徑，不能用本機的選擇器。
   const readOnly = remote.connected && remote.role !== "admin";
   const [cfg, setCfg] = useState<IntakeConfig | null>(null);
   const [hasOwn, setHasOwn] = useState(true);
-  const [chanTab, setChanTab] = useState<ChanTab>(jump?.channel ?? "mail");
+  const [chanTab, setChanTab] = useState<"mail" | "telegram" | "line" | "teams" | "web">("mail");
   const [sec, setSec] = useState<SettingsSec>("channels");
-  // 設定頁已經開著時只切換畫面，不重新掛載，還沒儲存的修改才不會不見。
-  const [seenJump, setSeenJump] = useState(jump?.key);
-  if (jump && jump.key !== seenJump) {
-    setSeenJump(jump.key);
-    setSec("channels");
-    setChanTab(jump.channel);
-  }
   // 狀態列：平常收合成一行；一打開設定頁就連不上 server 時先展開，讓原因看得到。
   const [sendersLoaded, setSendersLoaded] = useState(false);
   // server 模式下，自動處理要能動需要處理器（Claude Code）可用、AI 供應商設好；null＝還不知道或沒連線。
@@ -2471,7 +2038,7 @@ function SettingsPanel({ jump, projectId, reloadTick, projectName, legacySetting
       </label>
       {hint(t.intake_set_teams_attach_hint)}
       {cfg.teams_attach_mode === "auto" && <p className="intake__meta intake__warn">{t.intake_set_teams_attach_warn}</p>}
-      {group(t.intake_grp_connect, <TeamsBotCard canEdit={!readOnly} onError={onError} projectId={projectId} projectName={projectName} botId={cfg.teams_bot ?? ""} onBind={bindTeamsBot} />)}
+      {group(t.intake_grp_connect, <TeamsBotCard key={projectId} canEdit={!readOnly} onError={onError} projectId={projectId} projectName={projectName} botId={cfg.teams_bot ?? ""} onBind={bindTeamsBot} />)}
       <details className="intake__more">
         <summary>{t.intake_teams_advanced}</summary>
         <label className="intake__field">

@@ -158,7 +158,8 @@ pub async fn bots<R: Runtime>(app: &AppHandle<R>, rs: &super::remote::RemoteStat
     let server = app.try_state::<Arc<LineServer>>();
     let on = server.as_ref().is_some_and(|s| s.teams_listening());
     let stats = server.map(|s| s.teams_stats.snapshot()).unwrap_or_default();
-    Ok(aiterm_intake_core::teams_bots::list(&pool).await.iter().map(|b| teams_server::bot_status(b, &g, aiterm_intake_core::teams_bots::secret_of(secrets, &b.id).is_some(), on && teams_server::wanted(std::slice::from_ref(b), &cfgs), stats.clone())).collect())
+    let platform = aiterm_intake_core::integration::wants_teams(&pool).await;
+    Ok(aiterm_intake_core::teams_bots::list(&pool).await.iter().map(|b| teams_server::bot_status(b, &g, aiterm_intake_core::teams_bots::secret_of(secrets, &b.id).is_some(), teams_server::receives(b, &cfgs, on, platform), stats.clone())).collect())
 }
 
 pub async fn bot_add<R: Runtime>(app: &AppHandle<R>, rs: &super::remote::RemoteState, id: &str, name: &str) -> Result<(), String> {

@@ -803,6 +803,26 @@ fn the_desktop_api_port_does_not_clash_with_the_other_intake_ports() {
     assert!(s.desktop_port != g.line_port && s.desktop_port != g.web_port);
 }
 
+/// 要 @機器人 說過話才讀得到團隊成員，綁定代碼也要私訊才生效：都發生在新增整合系統之前，不能等到那時才開始收訊。
+#[tokio::test]
+async fn receiving_starts_when_the_admin_begins_linking_people_not_when_a_system_exists() {
+    for start in ["candidates", "person_code"] {
+        let (h, _) = hub_with_fake().await;
+        let mut g = crate::config::load_global(&h.pool).await;
+        g.teams_app_id = "app-1".into();
+        crate::config::save_global(&h.pool, &g).await.unwrap();
+        let p = save_person(&h.pool, None, "甲", "alice", "", NOW).await.unwrap();
+        h.admin("管理員", serde_json::from_value(json!({"op": "candidates"})).unwrap()).await.unwrap();
+        assert_eq!(wants_listeners(&h.pool).await, (false, false, false), "只是打開設定頁不開監聽");
+        assert!(!wants(&h.pool, TELEGRAM).await);
+
+        h.admin("管理員", serde_json::from_value(json!({"op": start, "refresh": true, "id": p.id})).unwrap()).await.unwrap();
+        assert_eq!(wants_listeners(&h.pool).await, (true, true, false), "{start}");
+        assert!(wants(&h.pool, TELEGRAM).await, "{start}");
+        assert!(!wants(&h.pool, EMAIL).await, "{start}：Email 靠確認連結，不必收信");
+    }
+}
+
 /// 管理者一個人就能設定：從沒跟 Bot 說過話的團隊成員，選了就綁定，也收得到私訊。
 #[tokio::test]
 async fn an_admin_can_link_a_team_member_who_never_talked_to_the_bot() {

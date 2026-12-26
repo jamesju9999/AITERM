@@ -554,6 +554,9 @@
 .intake__itg-import { max-height: 320px; overflow: auto; }
 .intake__itg-import .intake__srvlist-row > input { width: 160px; }
 .intake__itg-bot { width: 72px; flex: none; }
+.intake__itg-bot-setup { display: flex; flex-direction: column; gap: 10px; }
+.intake__settings .intake__itg-bot-setup > .intake__field { margin: 0; }
+.intake__itg-setup { flex: 1 1 100%; min-width: 0; padding: 14px 16px; border: 1px solid var(--border, #333); border-radius: 10px; }
 .intake__itg-form { display: flex; flex-direction: column; gap: 10px; margin-top: 8px; padding: 12px 14px; border: 1px solid var(--border, #2a2a2a); border-radius: 8px; }
 .intake__itg-group { display: flex; flex-direction: column; gap: 8px; }
 .intake__itg-area { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }

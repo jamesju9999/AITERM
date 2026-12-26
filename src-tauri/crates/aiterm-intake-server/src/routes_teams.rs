@@ -38,7 +38,7 @@ async fn ambiguous_dropped(st: &AppState) -> i64 {
 
 async fn bot_status(st: &AppState, g: &config::GlobalConfig, b: &TeamsBot, configs: &[(String, config::Config)]) -> BotStatus {
     let cfgs: Vec<&config::Config> = configs.iter().map(|(_, c)| c).collect();
-    let listening = crate::channels::teams_listening(st) && teams_server::wanted(std::slice::from_ref(b), &cfgs);
+    let listening = teams_server::receives(b, &cfgs, crate::channels::teams_listening(st), aiterm_intake_core::integration::wants_teams(&st.pools.intake).await);
     teams_server::bot_status(b, g, teams_bots::secret_of(st.secrets.as_ref(), &b.id).is_some(), listening, st.teams_stats.snapshot())
 }
 

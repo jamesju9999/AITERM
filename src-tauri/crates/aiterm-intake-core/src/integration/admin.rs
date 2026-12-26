@@ -103,7 +103,10 @@ impl Hub {
                 store::audit(&self.pool, now, "", actor, "person.remove", &id, &name).await?;
                 json!({})
             }
-            Op::PersonCode { id } => self.link_code(&self.active_person(&id).await?, "", actor).await?,
+            Op::PersonCode { id } => {
+                store::start_receiving(&self.pool).await?;
+                self.link_code(&self.active_person(&id).await?, "", actor).await?
+            }
             Op::PersonMail { id, email } => self.mail_link(&self.active_person(&id).await?, &email, "", actor).await?,
             Op::PersonTeams { id, bot, aad } => {
                 let p = self.active_person(&id).await?;
@@ -171,6 +174,7 @@ impl Hub {
         let bots = crate::teams_bots::active(&self.pool).await;
         let mut errors = Vec::new();
         if refresh {
+            store::start_receiving(&self.pool).await?;
             // 桌面版呼叫 server 最多等 30 秒，這裡要先結束；讀到一半的照樣列出來。
             let read = async {
                 for b in &bots {

@@ -229,9 +229,14 @@ pub async fn uses(pool: &SqlitePool, channel: &str) -> bool {
     store::systems(pool).await.unwrap_or_default().iter().any(|s| s.enabled && s.config.channels.iter().any(|c| c == channel))
 }
 
-/// 要為訊息平台開 Teams 的入站監聽：有系統用 Teams，而且有啟用、設好 App ID 的 Bot。
+/// 要不要為訊息平台收這個管道的訊息：有系統在用，或管理者已經開始綁定人員、找群組（那時通常還沒有系統）。
+pub async fn wants(pool: &SqlitePool, channel: &str) -> bool {
+    uses(pool, channel).await || (channel != EMAIL && store::receiving(pool).await)
+}
+
+/// 要為訊息平台開 Teams 的入站監聽：需要收 Teams，而且有啟用、設好 App ID 的 Bot。
 pub async fn wants_teams(pool: &SqlitePool) -> bool {
-    uses(pool, TEAMS).await && crate::teams_bots::list(pool).await.iter().any(|b| b.enabled && !b.app_id.trim().is_empty())
+    wants(pool, TEAMS).await && crate::teams_bots::list(pool).await.iter().any(|b| b.enabled && !b.app_id.trim().is_empty())
 }
 
 /// 只用 Email 時也要把確認頁開在公開網址指到的那個埠。
@@ -241,7 +246,7 @@ pub async fn wants_pages(pool: &SqlitePool) -> bool {
 
 /// 這個整合需要哪些入站監聽（LINE, Teams, 確認頁）；宿主比對前後有沒有變，決定要不要重開。
 pub async fn wants_listeners(pool: &SqlitePool) -> (bool, bool, bool) {
-    (uses(pool, LINE).await, wants_teams(pool).await, wants_pages(pool).await)
+    (wants(pool, LINE).await, wants_teams(pool).await, wants_pages(pool).await)
 }
 
 /// 32 bytes 系統亂數，URL 安全。
