@@ -692,7 +692,7 @@ export function TeamsBotsSection({ onError, onChanged }: { onError: (m: string |
         ) : (
           <>
             <input aria-label={t.itg_teams_add_name} placeholder={t.itg_teams_add_name} value={name} autoFocus onChange={(e) => setName(e.target.value)} />
-            <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" disabled={!name.trim()} onClick={() => void add()}>{t.intake_line_channel_create}</button>
+            <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" disabled={!name.trim()} onClick={() => void add()}>{t.itg_teams_create}</button>
             <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => setName(null)}>{t.intake_line_channel_cancel}</button>
           </>
         )}

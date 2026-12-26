@@ -789,7 +789,7 @@ describe("TeamsBotsSection (Settings → Messaging)", () => {
     expect(screen.queryByLabelText(t.intake_teams_app_id)).toBeNull();
     fireEvent.change(screen.getByLabelText(t.itg_teams_add_name), { target: { value: "Notices" } });
     vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([DEFAULT_BOT, SALES, bot("notices", "Notices")]);
-    fireEvent.click(screen.getByRole("button", { name: t.intake_line_channel_create }));
+    fireEvent.click(screen.getByRole("button", { name: t.itg_teams_create }));
     expect(await screen.findByLabelText(t.intake_teams_app_id)).toHaveValue("");
     expect(ipc.intakeTeamsBotAdd).toHaveBeenCalledWith("notices", "Notices");
     expect(bind).not.toHaveBeenCalled();
