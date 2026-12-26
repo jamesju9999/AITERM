@@ -8,6 +8,7 @@ import { VcsConnectionsPage } from "./VcsConnectionsPage";
 import { MailAccountsPage } from "./MailAccountsPage";
 import { EnterprisePage } from "./EnterprisePage";
 import { AboutPage } from "./AboutPage";
+import { MessagingPage } from "./MessagingPage";
 import { McpServersPage } from "./McpServersPage";
 import { ClaudeBridgePage } from "./ClaudeBridgePage";
 import { McpToolServerPage } from "./McpToolServerPage";
@@ -29,11 +30,12 @@ import {
   ClipboardListIcon,
   MonitorIcon,
   MailIcon,
+  MessageIcon,
 } from "../Icons";
 import type { Translations } from "../../lib/i18n";
 import "./SettingsView.css";
 
-type SettingsTab = "general" | "providers" | "databases" | "vcs" | "enterprise" | "about" | "mcp" | "mail" | "bridge" | "usage" | "mcpToolServer" | "openaiServer" | "computerUse" | "taskBoard" | "sharedServer";
+type SettingsTab = "general" | "providers" | "databases" | "vcs" | "enterprise" | "about" | "mcp" | "mail" | "bridge" | "usage" | "mcpToolServer" | "openaiServer" | "computerUse" | "taskBoard" | "sharedServer" | "messaging";
 
 type SidebarEntry =
   | { heading: string }
@@ -53,6 +55,7 @@ function SIDEBAR_ITEMS(t: Translations): SidebarEntry[] {
     item("databases", <DatabaseIcon size={16} />, t.db_connections),
     item("vcs", <BranchIcon size={16} />, t.vcs_connections),
     item("mail", <MailIcon size={16} />, t.mail_accounts_settings_title),
+    item("messaging", <MessageIcon size={16} />, t.itg_title),
     item("mcp", <WrenchIcon size={16} />, t.mcp_servers),
     item("mcpToolServer", <SparklesIcon size={16} />, t.mcp_tool_server_title),
     { heading: t.settings_group_automation },
@@ -136,6 +139,7 @@ export function SettingsView() {
         {tab === "databases" && <DatabaseConnectionsPage />}
         {tab === "vcs" && <VcsConnectionsPage />}
         {tab === "mail" && <MailAccountsPage />}
+        {tab === "messaging" && <MessagingPage onOpenTab={setTab} />}
         {tab === "mcp" && <McpServersPage />}
         {tab === "bridge" && <ClaudeBridgePage />}
         {tab === "mcpToolServer" && <McpToolServerPage />}

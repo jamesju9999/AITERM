@@ -521,6 +521,25 @@ export function MailIcon({ size = 16, ...props }: IconProps) {
   );
 }
 
+// 對話泡泡（訊息平台）
+export function MessageIcon({ size = 16, ...props }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2.2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      {...props}
+    >
+      <path d="M21 15a2 2 0 0 1-2 2H8l-5 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+    </svg>
+  );
+}
+
 // 31. Maximize / Minimize（AI 面板放大縮小）
 export function MaximizeIcon({ size = 16, ...props }: IconProps) {
   return (

@@ -12,3 +12,6 @@
 .shared-server-ask input:focus { outline: none; border-color: var(--accent, #a855f7); }
 .shared-server-ask button { align-self: flex-start; }
 .shared-server-ask .ac-bad-text { margin: 0; font-size: 13px; }
+/* 訊息平台：清單每列按鈕較多，給寬一點。 */
+.messaging-page { max-width: 860px; }
+.messaging-scope { align-self: flex-start; padding: 3px 10px; font-size: 12px; border: 1px solid var(--border, #333); border-radius: 999px; }

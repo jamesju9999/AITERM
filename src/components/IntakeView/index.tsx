@@ -85,7 +85,7 @@ import {
 import { MailIcon } from "../Icons";
 import type { IntakeRemoteStatus, IntakeServerAi, IntakeServerAiTest, IntakeServerMail, IntakeServerRunner, IntakeServerTelegram, IntakeRetention } from "../../ipc/intake";
 import { MarkdownText } from "../../lib/markdown";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { suggestChannelId } from "./lineChannelId";
 import { mailListAccounts, type MailAccount } from "../../ipc/mail";
 import { systemsList, type SystemConnection } from "../../ipc/systems";
@@ -95,7 +95,6 @@ import { ServerDbSharePanel } from "../ServerDbShare";
 import { SenderTransfer } from "./SenderTransfer";
 import { TeamsMemberPicker } from "./TeamsMemberPicker";
 import { ServerDbConns } from "./ServerDbConns";
-import { IntegrationCard } from "./IntegrationCard";
 import { McpServersCard } from "./McpServersCard";
 import { useIntakeChanged } from "../../hooks/useIntakeChanged";
 import { useIntakeRemote } from "../../hooks/useIntakeRemote";
@@ -174,6 +173,17 @@ export function IntakeView() {
     setError(null);
   }
   const navigate = useNavigate();
+  // 從「設定 → 訊息平台」跳過來設定機器人：打開設定頁的那個管道，然後清掉，免得下次開分頁又跳一次。
+  const location = useLocation();
+  const wanted = (location.state as { intakeChannel?: ChanTab } | null)?.intakeChannel;
+  const [jump, setJump] = useState<Jump | null>(null);
+  if (wanted && jump?.key !== location.key) {
+    setJump({ channel: wanted, key: location.key });
+    setShowSettings(true);
+  }
+  useEffect(() => {
+    if (wanted) navigate("/", { replace: true, state: null });
+  }, [wanted, navigate]);
 
   // 載入失敗留下的錯誤，等之後載入成功（例如重新配對後）就收掉；使用者操作的錯誤不受影響。
   const loadError = useRef<string | null>(null);
@@ -331,7 +341,7 @@ export function IntakeView() {
       {noProject ? (
         <p className="intake__empty">{t.intake_no_projects}</p>
       ) : showSettings && !inUnassigned ? (
-        <SettingsPanel key={projectId} reloadTick={reloadTick} projectId={projectId} projectName={current?.name ?? ""} legacySettings={legacySettings} remote={remote} onError={setError} onProjectsChanged={loadProjects} />
+        <SettingsPanel key={projectId} jump={jump} reloadTick={reloadTick} projectId={projectId} projectName={current?.name ?? ""} legacySettings={legacySettings} remote={remote} onError={setError} onProjectsChanged={loadProjects} />
       ) : (
         <>
           {inUnassigned && <AdoptBar projects={projects} run={run} />}
@@ -1657,18 +1667,28 @@ function LineChannelsSection({ channels, onChanged, onError }: { channels: Intak
 const MCP_SCOPES = ["database", "knowledge", "coordination", "computer", "canvas"] as const;
 const MCP_SCOPE_DEFAULT: readonly string[] = ["database", "knowledge"];
 
-type SettingsSec = "channels" | "flow" | "verify" | "db" | "mcp" | "refs" | "senders" | "s_projects" | "s_members" | "s_mcp" | "s_ai" | "s_runner" | "s_refs" | "s_retention" | "s_platform";
+type SettingsSec = "channels" | "flow" | "verify" | "db" | "mcp" | "refs" | "senders" | "s_projects" | "s_members" | "s_mcp" | "s_ai" | "s_runner" | "s_refs" | "s_retention";
+type ChanTab = "mail" | "telegram" | "line" | "teams" | "web";
+/** 從別的畫面指定要打開哪個接收路徑；key 每次都不同，同一個管道要第二次也有效。 */
+interface Jump { channel: ChanTab; key: string }
 type NavItem = { key: SettingsSec; label: string; status?: string; on?: boolean; warn?: boolean };
 
-function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, remote, onError, onProjectsChanged }: { projectId: string; reloadTick: number; projectName: string; legacySettings: boolean; remote: IntakeRemoteStatus; onError: (m: string | null) => void; onProjectsChanged: () => void }) {
+function SettingsPanel({ jump, projectId, reloadTick, projectName, legacySettings, remote, onError, onProjectsChanged }: { jump: Jump | null; projectId: string; reloadTick: number; projectName: string; legacySettings: boolean; remote: IntakeRemoteStatus; onError: (m: string | null) => void; onProjectsChanged: () => void }) {
   const { t } = useLocale();
   const navigate = useNavigate();
   // 連到 server 時：設定是 server 的，只有管理員能改；資料夾是 server 上的路徑，不能用本機的選擇器。
   const readOnly = remote.connected && remote.role !== "admin";
   const [cfg, setCfg] = useState<IntakeConfig | null>(null);
   const [hasOwn, setHasOwn] = useState(true);
-  const [chanTab, setChanTab] = useState<"mail" | "telegram" | "line" | "teams" | "web">("mail");
+  const [chanTab, setChanTab] = useState<ChanTab>(jump?.channel ?? "mail");
   const [sec, setSec] = useState<SettingsSec>("channels");
+  // 設定頁已經開著時只切換畫面，不重新掛載，還沒儲存的修改才不會不見。
+  const [seenJump, setSeenJump] = useState(jump?.key);
+  if (jump && jump.key !== seenJump) {
+    setSeenJump(jump.key);
+    setSec("channels");
+    setChanTab(jump.channel);
+  }
   // 狀態列：平常收合成一行；一打開設定頁就連不上 server 時先展開，讓原因看得到。
   const [sendersLoaded, setSendersLoaded] = useState(false);
   // server 模式下，自動處理要能動需要處理器（Claude Code）可用、AI 供應商設好；null＝還不知道或沒連線。
@@ -2052,9 +2072,8 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
         { key: "s_runner", label: t.intake_nav_s_runner, ...(needSrv && !srv!.runner ? { status: t.intake_nav_required, warn: true } : {}) },
         { key: "s_refs", label: t.intake_nav_s_refs },
         { key: "s_retention", label: t.intake_nav_s_retention },
-        ...(!readOnly ? [{ key: "s_platform" as const, label: t.itg_nav }] : []),
       ]
-    : [{ key: "s_platform", label: t.itg_nav }];
+    : [];
   // 「開始使用」：沒做完系統就收不到或處理不了的事。全部完成就不再顯示；唯讀成員改不了，也不顯示。
   const steps: { key: string; label: string; done: boolean; go?: SettingsSec }[] = [
     { key: "enabled", label: t.intake_guide_enable, done: cfg.enabled },
@@ -2120,8 +2139,16 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
       <nav className="intake__nav" aria-label={t.intake_nav_label}>
         <div className="intake__nav-group">{t.intake_nav_project}</div>
         {projectNav.map(navButton)}
-        {serverNav.length > 0 && <div className="intake__nav-group">{remote.connected ? t.intake_nav_server : t.itg_nav_group}</div>}
+        {serverNav.length > 0 && <div className="intake__nav-group">{t.intake_nav_server}</div>}
         {serverNav.map(navButton)}
+        {!readOnly && (
+          <>
+            <div className="intake__nav-group">{t.itg_nav_group}</div>
+            <button type="button" className="intake__nav-item" onClick={() => navigate("/settings", { state: { tab: "messaging" } })}>
+              <span className="intake__nav-label">{t.itg_nav_link}</span>
+            </button>
+          </>
+        )}
       </nav>
       <div className="intake__pane">
       {activeSec === "s_projects" && <ServerProjectsCard onError={onError} onChanged={onProjectsChanged} />}
@@ -2137,7 +2164,6 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
           }}
         />
       )}
-      {activeSec === "s_platform" && <IntegrationCard key={remote.connected ? remote.addr : "local"} remote={remote.connected} accounts={accounts} />}
       {activeSec === "s_ai" && <ServerAiCard canEdit={!readOnly} onError={onError} />}
       {activeSec === "s_runner" && <ServerRunnerCard canEdit={!readOnly} onError={onError} />}
       {activeSec === "s_refs" && <LocalRefsCard projectId={projectId} onError={onError} />}

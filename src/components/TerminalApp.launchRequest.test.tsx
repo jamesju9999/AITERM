@@ -430,3 +430,24 @@ describe("TerminalApp launch requests while the terminal is hidden behind anothe
     await waitFor(() => expect(screen.getByTestId("loc")).toHaveTextContent("/settings"));
   });
 });
+
+describe("TerminalApp opens the service desk from Settings", () => {
+  const Go = () => {
+    const navigate = useNavigate();
+    return <button data-testid="go" onClick={() => navigate("/", { state: { intakeChannel: "line" } })} />;
+  };
+  it("opens one service desk tab and reuses it the next time", async () => {
+    render(
+      <MemoryRouter initialEntries={["/settings"]}>
+        <Go />
+        <LocaleProvider><TerminalApp /></LocaleProvider>
+      </MemoryRouter>,
+    );
+    expect(document.querySelectorAll(".intake")).toHaveLength(0);
+    await userEvent.click(screen.getByTestId("go"));
+    await waitFor(() => expect(document.querySelectorAll(".intake")).toHaveLength(1));
+    await userEvent.click(screen.getByTestId("go"));
+    await act(async () => {});
+    expect(document.querySelectorAll(".intake")).toHaveLength(1);
+  });
+});

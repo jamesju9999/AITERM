@@ -476,6 +476,20 @@ export function TerminalApp({ hasUpdate = false, onClaudeDetected }: TerminalApp
     pathnameRef.current = pathname;
   }, [pathname]);
 
+  // 從「設定 → 訊息平台」跳到服務台設定機器人：把服務台分頁帶到前面，要開哪個管道由 IntakeView 讀同一個 state。
+  const { key: locationKey, state: locationState } = useLocation();
+  const wantsIntake = !!(locationState as { intakeChannel?: string } | null)?.intakeChannel;
+  const handledIntakeKey = useRef("");
+  useEffect(() => {
+    if (!wantsIntake || handledIntakeKey.current === locationKey) return;
+    handledIntakeKey.current = locationKey;
+    setHomeActive(false);
+    setBoardActive(false);
+    const open = tabsRef.current.find((x) => x.type === "intake");
+    if (open) selectTab(open.id);
+    else handlePickerSelect("intake");
+  }, [wantsIntake, locationKey, selectTab, handlePickerSelect]);
+
   const handleLaunchRequest = useCallback((req: LaunchRequest) => {
     if (pathnameRef.current !== "/") {
       // 同一批有好幾個請求時，導覽還沒 commit、ref 也還沒更新，先樂觀地標成 "/"，

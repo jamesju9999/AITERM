@@ -1822,6 +1822,45 @@ describe("IntakeView", () => {
     for (const bad of ["", "tg:", "tg:abc", "a@b", "a b@c.de", "@c.de"]) expect(validAddress(bad), bad).toBe(false);
   });
 
+  describe("messaging platform lives in Settings", () => {
+    const mountAt = (state?: unknown) => {
+      vi.mocked(ipc.intakeList).mockResolvedValue([]);
+      vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView());
+      render(<LocaleProvider><MemoryRouter initialEntries={[{ pathname: "/", state }]}><IntakeView /></MemoryRouter></LocaleProvider>);
+    };
+
+    it("links to it instead of showing it here", async () => {
+      mountAt();
+      fireEvent.click(await screen.findByText(t.intake_settings));
+      fireEvent.click(await screen.findByRole("button", { name: t.itg_nav_link }));
+      expect(navigateMock).toHaveBeenCalledWith("/settings", { state: { tab: "messaging" } });
+    });
+
+    it("opens the settings on the requested channel and forgets the request", async () => {
+      mountAt({ intakeChannel: "line" });
+      expect(await screen.findByLabelText(t.intake_set_line)).toBeInTheDocument();
+      expect(navigateMock).toHaveBeenCalledWith("/", { replace: true, state: null });
+    });
+
+    it("switches to the requested channel without dropping unsaved edits when settings are already open", async () => {
+      vi.mocked(ipc.intakeList).mockResolvedValue([]);
+      vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView());
+      const { useNavigate } = await vi.importActual<typeof import("react-router-dom")>("react-router-dom");
+      const Go = () => {
+        const nav = useNavigate();
+        return <button onClick={() => nav("/", { state: { intakeChannel: "teams" } })}>go</button>;
+      };
+      render(<LocaleProvider><MemoryRouter initialEntries={[{ pathname: "/", state: { intakeChannel: "line" } }]}><Go /><IntakeView /></MemoryRouter></LocaleProvider>);
+      const line = await screen.findByLabelText(t.intake_set_line);
+      const was = (line as HTMLInputElement).checked;
+      fireEvent.click(line);
+      fireEvent.click(screen.getByText("go"));
+      expect(await screen.findByLabelText(t.intake_set_teams)).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("tab", { name: /LINE/ }));
+      expect((screen.getByLabelText(t.intake_set_line) as HTMLInputElement).checked).toBe(!was);
+    });
+  });
+
   describe("connected to a server", () => {
     const remoteStatus = (role: "admin" | "member", over: Partial<ipc.IntakeRemoteStatus> = {}): ipc.IntakeRemoteStatus => ({
       connected: true, online: true, addr: "192.168.1.20:8443", name: "小華", role, error: null, ...over,

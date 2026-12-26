@@ -25,6 +25,11 @@ vi.mock("../../ipc/telegram", async () => {
   return { ...actual, getTelegramConfig: vi.fn().mockResolvedValue({}) };
 });
 
+// 訊息平台頁會訂閱連線狀態；這裡只驗頁面到得了。
+vi.mock("../../hooks/useIntakeRemote", () => ({
+  useIntakeRemote: () => ({ connected: true, online: true, addr: "a", name: "", role: "member", error: null }),
+}));
+
 describe("SettingsView 的用量分頁", () => {
   beforeEach(() => {
     mockQuotaAll.mockReset();
@@ -45,5 +50,14 @@ describe("SettingsView 的用量分頁", () => {
 
     await waitFor(() => expect(mockQuotaAll).toHaveBeenCalled());
     expect(screen.getByTestId("quota-refresh")).toBeInTheDocument();
+  });
+
+  it("可以直接打開訊息平台（服務台的連結走這條路）", async () => {
+    render(
+      <MemoryRouter initialEntries={[{ pathname: "/settings", state: { tab: "messaging" } }]}>
+        <SettingsView />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByRole("heading", { name: /訊息平台|Messaging/ })).toBeInTheDocument();
   });
 });

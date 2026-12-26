@@ -13,6 +13,7 @@ import {
   type PlatformSettings,
   type PlatformSystem,
 } from "../../ipc/integration";
+import "./index.css";
 
 const errText = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : JSON.stringify(e));
 const CHANNEL_NAME: Record<PlatformChannel, string> = { teams: "Teams", line: "LINE", telegram: "Telegram", email: "Email" };
@@ -23,6 +24,9 @@ const emptyConfig = (): PlatformConfig => ({
 
 type Run = (fn: () => Promise<void>) => Promise<void>;
 interface Secret { label: string; value: string }
+/** 各管道的機器人能不能用；undefined＝還在讀，"unknown"＝讀不到。 */
+export type BotState = "on" | "off" | "unknown" | undefined;
+
 interface Shared {
   data: PlatformOverview;
   busy: boolean;
@@ -390,6 +394,46 @@ function TargetsCard({ data, busy, run, reload, candidates, refresh }: Shared & 
   );
 }
 
+// ───────── 設定步驟 ─────────
+
+function StepsCard({ data, remote, accounts, bots, onSetup }: { data: PlatformOverview; remote: boolean; accounts: { id: string }[]; bots: Partial<Record<PlatformChannel, BotState>>; onSetup: (c: PlatformChannel) => void }) {
+  const { t } = useLocale();
+  const state = (c: PlatformChannel): BotState => (c === "email" ? (data.mail_ready ? "on" : "off") : bots[c]);
+  const steps = [
+    { label: t.itg_step_bot, done: PLATFORM_CHANNELS.some((c) => state(c) === "on") },
+    { label: t.itg_step_people, done: data.people.some((p) => p.active && p.bindings.length > 0) },
+    { label: t.itg_step_system, done: data.systems.some((s) => s.enabled) },
+    ...(remote ? [] : [{ label: t.itg_step_api, done: !!data.desktop?.listening }]),
+  ];
+  return (
+    <fieldset className="intake__mailcard">
+      <div className="intake__mailcard-head"><strong>{t.itg_steps}</strong></div>
+      <ol className="intake__itg-steps">
+        {steps.map((s) => (
+          <li key={s.label} className={s.done ? "intake__guide-step intake__guide-step--done" : "intake__guide-step"} aria-label={`${s.label}：${s.done ? t.itg_step_done : t.itg_step_todo}`}>
+            <span aria-hidden="true">{s.done ? "✓" : "○"}</span> {s.label}
+          </li>
+        ))}
+      </ol>
+      <div className="intake__itg-bots">
+        {PLATFORM_CHANNELS.map((c) => {
+          const v = state(c);
+          // 有郵件帳號、只是還沒選：就在下面的「共用設定」選，不必跳走。
+          const pickBelow = c === "email" && !remote && accounts.length > 0;
+          return (
+            <div key={c} role="group" aria-label={CHANNEL_NAME[c]} className="intake__srvlist-row">
+              <span className="intake__itg-bot">{CHANNEL_NAME[c]}</span>
+              {v && <span className={`intake__tab-chip${v === "on" ? " intake__tab-chip--on" : ""}`}>{v === "on" ? t.itg_bot_on : v === "off" ? t.itg_bot_off : t.itg_bot_unknown}</span>}
+              {v === "off" && (pickBelow ? <span className="intake__mailcard-hint">{t.itg_bot_mail_pick}</span> : <Btn aria-label={`${t.itg_bot_setup} ${CHANNEL_NAME[c]}`} onClick={() => onSetup(c)}>{t.itg_bot_setup}</Btn>)}
+            </div>
+          );
+        })}
+      </div>
+      <p className="intake__mailcard-hint">{t.itg_bot_where}</p>
+    </fieldset>
+  );
+}
+
 // ───────── 共用設定 ─────────
 
 function SettingsCard({ data, busy, run, reload, remote, accounts }: Shared & { remote: boolean; accounts: { id: string; email: string }[] }) {
@@ -502,7 +546,7 @@ function EventsCard({ data, busy, run, reload, setError }: Shared & { setError: 
 }
 
 /** 訊息平台的設定：整合系統、人員、群組、共用設定、未送達事件。本機與 server 共用同一個畫面。 */
-export function IntegrationCard({ remote, accounts }: { remote: boolean; accounts: { id: string; email: string }[] }) {
+export function IntegrationCard({ remote, accounts, bots, onSetup }: { remote: boolean; accounts: { id: string; email: string }[]; bots: Partial<Record<PlatformChannel, BotState>>; onSetup: (c: PlatformChannel) => void }) {
   const { t } = useLocale();
   const [data, setData] = useState<PlatformOverview | null>(null);
   const [candidates, setCandidates] = useState<PlatformCandidates | null>(null);
@@ -533,15 +577,14 @@ export function IntegrationCard({ remote, accounts }: { remote: boolean; account
   const shared = data && { data, busy, run, reload };
   return (
     <div className="intake__itg">
-      <h3 className="intake__itg-title">{t.itg_title}</h3>
-      <p className="intake__mailcard-hint">{t.itg_intro}</p>
       {error && <p className="intake__error intake__itg-error" role="alert">{error}</p>}
       {!shared && !error && <p className="intake__mailcard-hint">{t.itg_loading}</p>}
       {shared && (
         <>
-          <SystemsCard {...shared} />
+          <StepsCard data={shared.data} remote={remote} accounts={accounts} bots={bots} onSetup={onSetup} />
           <PeopleCard {...shared} candidates={candidates} />
           <TargetsCard {...shared} candidates={candidates} refresh={refresh} />
+          <SystemsCard {...shared} />
           <SettingsCard {...shared} remote={remote} accounts={accounts} />
           <EventsCard {...shared} setError={setError} />
         </>
