@@ -214,17 +214,110 @@ function SystemsCard({ data, busy, run, reload }: Shared) {
 
 // ───────── 人員 ─────────
 
+type TeamsPerson = PlatformCandidates["teams_people"][number];
+const teamsLabel = (x: TeamsPerson) => (x.email ? `${x.name || x.aad}（${x.email}）` : x.name || x.aad);
+/** 還沒綁定給任何人的 Teams 帳號；同一個人出現在多個 Bot 時只留一筆。 */
+function freeTeamsPeople(data: PlatformOverview, candidates: PlatformCandidates | null): TeamsPerson[] {
+  const seen = new Set(data.people.flatMap((p) => p.bindings.filter((b) => b.channel === "teams").map((b) => b.address)));
+  return (candidates?.teams_people ?? []).filter((x) => !seen.has(x.aad) && !!seen.add(x.aad));
+}
+
+function TeamsReadState({ reading, candidates, empty }: { reading: boolean; candidates: PlatformCandidates | null; empty: boolean }) {
+  const { t } = useLocale();
+  if (reading) return <p className="intake__mailcard-hint" role="status">{t.itg_teams_reading}</p>;
+  return (
+    <>
+      {empty && <p className="intake__mailcard-hint">{t.itg_teams_none}</p>}
+      {(candidates?.teams_errors ?? []).map((e) => <p key={e} className="intake__mailcard-state">{t.itg_teams_error} {e}</p>)}
+    </>
+  );
+}
+
+const SHOWN = 200;
+
+/** 從 Teams 團隊一次加入多人：建立人員並直接綁定，對方不必做任何事。 */
+function ImportPanel({ data, busy, run, reload, candidates, reading, onClose }: Shared & { candidates: PlatformCandidates | null; reading: boolean; onClose: () => void }) {
+  const { t } = useLocale();
+  const [refs, setRefs] = useState<Record<string, string>>({});
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [search, setSearch] = useState("");
+  const [done, setDone] = useState(0);
+  const free = freeTeamsPeople(data, candidates);
+  const q = search.trim().toLowerCase();
+  const found = free.filter((x) => teamsLabel(x).toLowerCase().includes(q));
+  const picked = free.filter((x) => x.aad in refs);
+  const without = <V,>(o: Record<string, V>, k: string) => Object.fromEntries(Object.entries(o).filter(([x]) => x !== k)) as Record<string, V>;
+
+  const add = () => run(async () => {
+    let ok = 0;
+    setErrors({});
+    for (const x of picked) {
+      let id = "";
+      try {
+        id = (await platformOp<{ person: { id: string } }>("person_save", { id: null, display_name: x.name || x.aad, external_ref: refs[x.aad].trim(), preferred: "" })).person.id;
+        await platformOp("person_teams", { id, bot: x.bot, aad: x.aad });
+        ok += 1;
+        setRefs((r) => without(r, x.aad));
+      } catch (e) {
+        // 綁定不成就不留下只有名字的人，改好後可以直接再加一次。
+        if (id) await platformOp("person_remove", { id }).catch(() => {});
+        setErrors((m) => ({ ...m, [x.aad]: errText(e) }));
+      }
+    }
+    setDone(ok);
+    await reload();
+  });
+
+  return (
+    <div className="intake__itg-form">
+      <strong>{t.itg_import}</strong>
+      <p className="intake__mailcard-hint">{t.itg_import_hint}</p>
+      <TeamsReadState reading={reading} candidates={candidates} empty={free.length === 0} />
+      {free.length > 0 && (
+        <>
+          <div className="intake__mailcard-row"><input type="search" aria-label={t.itg_import_search} placeholder={t.itg_import_search} value={search} onChange={(e) => setSearch(e.target.value)} /></div>
+          <ul className="intake__srvlist intake__itg-import">
+            {found.slice(0, SHOWN).map((x) => {
+              const label = teamsLabel(x);
+              const on = x.aad in refs;
+              return (
+                <li key={x.aad} className="intake__srvlist-row">
+                  <label className="intake__check intake__srvlist-name">
+                    <input type="checkbox" checked={on} disabled={busy} onChange={() => setRefs((r) => (on ? without(r, x.aad) : { ...r, [x.aad]: "" }))} />
+                    {label}
+                  </label>
+                  {on && <input aria-label={`${t.itg_person_ref} ${label}`} placeholder={t.itg_person_ref} value={refs[x.aad]} disabled={busy} onChange={(e) => setRefs((r) => ({ ...r, [x.aad]: e.target.value }))} />}
+                  {errors[x.aad] && <span className="intake__mailcard-state" role="alert">{errors[x.aad]}</span>}
+                </li>
+              );
+            })}
+          </ul>
+          {found.length > SHOWN && <p className="intake__mailcard-hint">{t.itg_import_more(SHOWN, found.length)}</p>}
+        </>
+      )}
+      <div className="intake__mailcard-row">
+        <Btn kind="primary" disabled={busy || picked.length === 0 || picked.some((x) => !refs[x.aad].trim())} onClick={() => void add()}>{t.itg_import_add(picked.length)}</Btn>
+        <Btn disabled={busy} onClick={onClose}>{t.itg_close}</Btn>
+        {done > 0 && <span className="intake__saved" role="status">{t.itg_import_done(done)}</span>}
+      </div>
+    </div>
+  );
+}
+
 interface PersonForm { id: string | null; display_name: string; external_ref: string; preferred: string }
 
-function PeopleCard({ data, busy, run, reload, candidates }: Shared & { candidates: PlatformCandidates | null }) {
+function PeopleCard({ data, busy, run, reload, candidates, reading, refresh }: Shared & { candidates: PlatformCandidates | null; reading: boolean; refresh: () => void }) {
   const { t } = useLocale();
   const [form, setForm] = useState<PersonForm | null>(null);
   const [linking, setLinking] = useState<string | null>(null);
+  const [importing, setImporting] = useState(false);
+  const free = freeTeamsPeople(data, candidates);
   const [code, setCode] = useState("");
   const [mail, setMail] = useState("");
   const [sent, setSent] = useState(false);
   const openLink = (id: string | null) => {
     setLinking(id);
+    if (id) refresh();
     setCode("");
     setMail("");
     setSent(false);
@@ -249,14 +342,15 @@ function PeopleCard({ data, busy, run, reload, candidates }: Shared & { candidat
         })}>{t.itg_bind_mail}</Btn>
       </div>
       {sent && <p className="intake__mailcard-ok" role="status">{t.itg_bind_mail_sent}</p>}
-      {!!candidates?.teams_people.length && (
+      <TeamsReadState reading={reading} candidates={candidates} empty={free.length === 0} />
+      {free.length > 0 && (
         <div className="intake__mailcard-row">
           <select aria-label={t.itg_bind_teams} value="" disabled={busy} onChange={(e) => {
-            const x = candidates.teams_people[Number(e.target.value)];
+            const x = free.find((y) => y.aad === e.target.value);
             if (x) void act("person_teams", { id: p.id, bot: x.bot, aad: x.aad });
           }}>
             <option value="">{t.itg_bind_teams_pick}</option>
-            {candidates.teams_people.map((x, i) => <option key={`${x.bot}|${x.aad}`} value={i}>{x.name || x.aad}</option>)}
+            {free.map((x) => <option key={x.aad} value={x.aad}>{teamsLabel(x)}</option>)}
           </select>
         </div>
       )}
@@ -290,8 +384,12 @@ function PeopleCard({ data, busy, run, reload, candidates }: Shared & { candidat
           </li>
         ))}
       </ul>
-      {!form ? (
-        <div className="intake__mailcard-row"><Btn onClick={() => setForm({ id: null, display_name: "", external_ref: "", preferred: "" })}>{t.itg_person_add}</Btn></div>
+      {importing && <ImportPanel data={data} busy={busy} run={run} reload={reload} candidates={candidates} reading={reading} onClose={() => setImporting(false)} />}
+      {importing ? null : !form ? (
+        <div className="intake__mailcard-row">
+          <Btn onClick={() => setForm({ id: null, display_name: "", external_ref: "", preferred: "" })}>{t.itg_person_add}</Btn>
+          <Btn onClick={() => { refresh(); setImporting(true); }}>{t.itg_import}</Btn>
+        </div>
       ) : (
         <div className="intake__itg-form">
           <Text label={t.itg_person_name} value={form.display_name} onChange={(display_name) => setForm({ ...form, display_name })} />
@@ -554,13 +652,16 @@ export function IntegrationCard({ remote, accounts, bots, onSetup }: { remote: b
   const [error, setError] = useState<string | null>(null);
 
   const reload = useCallback(() => platformOp<PlatformOverview>("overview").then(setData), []);
+  const [reading, setReading] = useState(false);
+  /** 先向 Teams 讀最新的團隊成員與頻道；可能要幾秒，期間沿用原本的清單。 */
   const refresh = useCallback(() => {
-    platformOp<PlatformCandidates>("candidates").then(setCandidates).catch((e) => setError(errText(e)));
+    setReading(true);
+    platformOp<PlatformCandidates>("candidates", { refresh: true }).then(setCandidates).catch((e) => setError(errText(e))).finally(() => setReading(false));
   }, []);
   useEffect(() => {
     reload().catch((e) => setError(errText(e)));
-    refresh();
-  }, [reload, refresh]);
+    platformOp<PlatformCandidates>("candidates").then(setCandidates).catch((e) => setError(errText(e)));
+  }, [reload]);
 
   const run: Run = async (fn) => {
     setBusy(true);
@@ -582,7 +683,7 @@ export function IntegrationCard({ remote, accounts, bots, onSetup }: { remote: b
       {shared && (
         <>
           <StepsCard data={shared.data} remote={remote} accounts={accounts} bots={bots} onSetup={onSetup} />
-          <PeopleCard {...shared} candidates={candidates} />
+          <PeopleCard {...shared} candidates={candidates} reading={reading} refresh={refresh} />
           <TargetsCard {...shared} candidates={candidates} refresh={refresh} />
           <SystemsCard {...shared} />
           <SettingsCard {...shared} remote={remote} accounts={accounts} />

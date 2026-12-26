@@ -185,6 +185,8 @@ pub struct TeamMember {
     /// Entra object id（小寫）。
     pub aad: String,
     pub name: String,
+    /// 公司信箱；用來分辨同名的人，Teams 沒給就是空的。
+    pub email: String,
     /// 來賓（Teams 標示 `userRole` 為 `guest`）。
     pub guest: bool,
 }
@@ -797,7 +799,8 @@ impl TeamsApi for HttpTeamsApi {
                 if user_id.is_empty() || aad.is_empty() {
                     continue;
                 }
-                out.push(TeamMember { user_id, aad, name: s("name"), guest: s("userRole").eq_ignore_ascii_case("guest") });
+                let email = Some(s("email")).filter(|e| !e.is_empty()).unwrap_or_else(|| s("userPrincipalName"));
+                out.push(TeamMember { user_id, aad, name: s("name"), email, guest: s("userRole").eq_ignore_ascii_case("guest") });
             }
             token = v.get("continuationToken").and_then(Value::as_str).filter(|t| !t.is_empty()).map(str::to_string);
             if token.is_none() || out.len() >= MAX_TEAM_MEMBERS {

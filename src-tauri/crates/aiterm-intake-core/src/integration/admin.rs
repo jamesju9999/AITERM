@@ -24,8 +24,11 @@ pub enum Op {
     PersonUnbind { id: String, channel: String, bot: String },
     TargetSave { alias: String, label: String, channel: String, bot: String, address: String },
     TargetRemove { alias: String },
-    /// 可以選的 Teams 頻道與人、LINE 群組。
-    Candidates,
+    /// 可以選的 Teams 頻道與人、LINE 群組。`refresh`：先向 Teams 讀 Bot 所在團隊的頻道與成員。
+    Candidates {
+        #[serde(default)]
+        refresh: bool,
+    },
     SettingsSave { settings: Settings },
     EventResend { id: String },
     Audit { limit: Option<i64> },
@@ -37,7 +40,7 @@ impl Hub {
         let log = |action: &'static str, system: String, target: String| async move { store::audit(&self.pool, now, &system, actor, action, &target, "").await };
         let out = match op {
             Op::Overview => return self.overview().await,
-            Op::Candidates => return self.candidates().await,
+            Op::Candidates { refresh } => return self.candidates(refresh).await,
             Op::Audit { limit } => return Ok(json!(store::audit_recent(&self.pool, limit.unwrap_or(100)).await?)),
             Op::SystemAdd { name, config } => {
                 let (s, key) = store::add_system(&self.pool, &name, config, now).await?;
@@ -163,14 +166,29 @@ impl Hub {
         Ok(json!({"systems": systems, "people": people, "targets": store::targets(&self.pool).await?, "settings": store::settings(&self.pool).await, "undelivered": self.undelivered().await?, "mail_ready": self.gw.mail_ready().await}))
     }
 
-    async fn candidates(&self) -> Res<Value> {
+    async fn candidates(&self, refresh: bool) -> Res<Value> {
         let (mut channels, mut people) = (Vec::new(), Vec::new());
-        for b in crate::teams_bots::active(&self.pool).await {
+        let bots = crate::teams_bots::active(&self.pool).await;
+        let mut errors = Vec::new();
+        if refresh {
+            // 桌面版呼叫 server 最多等 30 秒，這裡要先結束；讀到一半的照樣列出來。
+            let read = async {
+                for b in &bots {
+                    errors.extend(crate::teams_directory::refresh(&self.pool, &b.id, self.gw.teams(&b.id).await.as_ref()).await?);
+                }
+                Ok::<_, sqlx::Error>(())
+            };
+            match tokio::time::timeout(std::time::Duration::from_secs(20), read).await {
+                Ok(r) => r?,
+                Err(_) => errors.push("向 Teams 讀取逾時，只列出已經讀到的人".into()),
+            }
+        }
+        for b in &bots {
             channels.extend(crate::teams_directory::channels(&self.pool, &b.id).await?.into_iter().map(|c| json!({"bot": c.bot, "id": c.channel_id, "name": ([c.team_name, c.channel_name].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" / ")), "last_text": c.last_text})));
-            people.extend(crate::teams_directory::people(&self.pool, &b.id).await?.into_iter().map(|p| json!({"bot": p.bot, "aad": p.aad, "name": p.name})));
+            people.extend(crate::teams_directory::people(&self.pool, &b.id).await?.into_iter().map(|p| json!({"bot": p.bot, "aad": p.aad, "name": p.name, "email": p.email})));
         }
         let line: Vec<Value> = crate::line_store::list_unknown(&self.pool).await?.into_iter().filter(|u| u.kind == "group").map(|u| json!({"id": u.id, "name": u.name})).collect();
         let bots: Vec<Value> = crate::line_channels::list(&self.pool).await.into_iter().map(|c| json!({"id": c.id, "name": c.name})).collect();
-        Ok(json!({"teams_channels": channels, "teams_people": people, "line_groups": line, "line_channels": bots}))
+        Ok(json!({"teams_channels": channels, "teams_people": people, "teams_errors": errors, "line_groups": line, "line_channels": bots}))
     }
 }

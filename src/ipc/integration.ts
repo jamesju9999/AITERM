@@ -84,7 +84,9 @@ export interface PlatformOverview {
 
 export interface PlatformCandidates {
   teams_channels: { bot: string; id: string; name: string; last_text: string }[];
-  teams_people: { bot: string; aad: string; name: string }[];
+  /** email 與 teams_errors 舊版 server 不會帶。 */
+  teams_people: { bot: string; aad: string; name: string; email?: string }[];
+  teams_errors?: string[];
   line_groups: { id: string; name: string }[];
   line_channels: { id: string; name: string }[];
 }

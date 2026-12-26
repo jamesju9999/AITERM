@@ -27,7 +27,7 @@ let replies: Record<string, unknown>;
 
 beforeEach(() => {
   data = base();
-  replies = { candidates: { teams_channels: [{ bot: "default", id: "19:x", name: "資訊部 / 一般", last_text: "" }], teams_people: [{ bot: "default", aad: "aad-1", name: "甲" }], line_groups: [], line_channels: [{ id: "default", name: "預設" }] } };
+  replies = { candidates: { teams_channels: [{ bot: "default", id: "19:x", name: "資訊部 / 一般", last_text: "" }], teams_people: [{ bot: "default", aad: "aad-1", name: "甲", email: "a@x.example" }, { bot: "default", aad: "aad-2", name: "乙" }, { bot: "b2", aad: "aad-2", name: "乙" }], line_groups: [], line_channels: [{ id: "default", name: "預設" }] } };
   op.mockReset();
   op.mockImplementation((name: string) => (replies[name] instanceof Error ? Promise.reject((replies[name] as Error).message) : Promise.resolve(name === "overview" ? data : (replies[name] ?? {}))));
 });
@@ -83,8 +83,70 @@ describe("IntegrationCard", () => {
     fill(t.itg_bind_mail_ph, "a@example.com");
     click(t.itg_bind_mail);
     expect(await screen.findByText(t.itg_bind_mail_sent)).toBeInTheDocument();
-    fireEvent.change(await screen.findByLabelText(t.itg_bind_teams), { target: { value: "0" } });
+    fireEvent.change(await screen.findByLabelText(t.itg_bind_teams), { target: { value: "aad-1" } });
     await waitFor(() => expect(op).toHaveBeenCalledWith("person_teams", { id: "p1", bot: "default", aad: "aad-1" }));
+  });
+
+  it("reads the team members when linking, and leaves out accounts that are already linked", async () => {
+    data.people.push({ id: "p2", display_name: "乙", external_ref: "bob", preferred: "", active: true, bindings: [{ person_id: "p2", channel: "teams", bot: "default", address: "aad-2", verified_at: 1, method: "admin" }] });
+    await mount();
+    expect(op).not.toHaveBeenCalledWith("candidates", { refresh: true });
+    click(`${t.itg_bind} 甲`);
+    expect(await screen.findByRole("option", { name: "甲（a@x.example）" })).toBeInTheDocument();
+    expect(op).toHaveBeenCalledWith("candidates", { refresh: true });
+    expect(screen.queryByRole("option", { name: "乙" })).toBeNull();
+  });
+
+  it("adds several people from Teams at once, each with an employee ID", async () => {
+    replies.person_save = { person: { id: "new" } };
+    await mount();
+    click(t.itg_import);
+    fireEvent.click(await screen.findByRole("checkbox", { name: "甲（a@x.example）" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "乙" })); // 兩個 Bot 都看得到的人只列一次
+    fill(`${t.itg_person_ref} 甲（a@x.example）`, "alice2");
+    expect(screen.getByRole("button", { name: t.itg_import_add(2) })).toBeDisabled();
+    fill(`${t.itg_person_ref} 乙`, " bob ");
+    click(t.itg_import_add(2));
+    expect(await screen.findByText(t.itg_import_done(2))).toBeInTheDocument();
+    expect(op).toHaveBeenCalledWith("person_save", { id: null, display_name: "甲", external_ref: "alice2", preferred: "" });
+    expect(op).toHaveBeenCalledWith("person_teams", { id: "new", bot: "default", aad: "aad-1" });
+    expect(op).toHaveBeenCalledWith("person_save", { id: null, display_name: "乙", external_ref: "bob", preferred: "" });
+    expect(op).toHaveBeenCalledWith("person_teams", { id: "new", bot: "default", aad: "aad-2" });
+  });
+
+  it("keeps going when one person fails, and does not leave that person half added", async () => {
+    replies.person_save = { person: { id: "new" } };
+    await mount();
+    click(t.itg_import);
+    fireEvent.click(await screen.findByRole("checkbox", { name: "甲（a@x.example）" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "乙" }));
+    fill(`${t.itg_person_ref} 甲（a@x.example）`, "x");
+    fill(`${t.itg_person_ref} 乙`, "y");
+    const normal = op.getMockImplementation()!;
+    op.mockImplementation((name: string, args: { aad?: string }) => (name === "person_teams" && args.aad === "aad-1" ? Promise.reject("這個帳號已經綁定其他人") : normal(name, args)));
+    click(t.itg_import_add(2));
+    expect(await screen.findByText("這個帳號已經綁定其他人")).toBeInTheDocument();
+    expect(screen.getByText(t.itg_import_done(1))).toBeInTheDocument();
+    expect(op).toHaveBeenCalledWith("person_remove", { id: "new" });
+    expect(screen.getByRole("checkbox", { name: "甲（a@x.example）" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "乙" })).not.toBeChecked();
+  });
+
+  it("says why nobody is listed", async () => {
+    replies.candidates = { teams_channels: [], teams_people: [], line_groups: [], line_channels: [], teams_errors: ["資訊部：403"] };
+    await mount();
+    click(t.itg_import);
+    expect(await screen.findByText(t.itg_teams_none)).toBeInTheDocument();
+    expect(screen.getByText(/資訊部：403/)).toBeInTheDocument();
+  });
+
+  it("finds a person by name or email", async () => {
+    await mount();
+    click(t.itg_import);
+    await screen.findByRole("checkbox", { name: "乙" });
+    fill(t.itg_import_search, "A@X");
+    expect(screen.getByRole("checkbox", { name: "甲（a@x.example）" })).toBeInTheDocument();
+    expect(screen.queryByRole("checkbox", { name: "乙" })).toBeNull();
   });
 
   it("registers a Teams channel from the list with its bot", async () => {

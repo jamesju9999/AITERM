@@ -32,6 +32,7 @@ pub struct Rec {
     pub cards: parking_lot::Mutex<Vec<(CardTarget, Value)>>,
     pub updates: parking_lot::Mutex<Vec<Value>>,
     pub texts: parking_lot::Mutex<Vec<String>>,
+    pub members: parking_lot::Mutex<Vec<crate::teams_api::TeamMember>>,
     pub teams_fail: parking_lot::Mutex<Option<TeamsSendError>>,
     pub pushes: parking_lot::Mutex<Vec<(String, Vec<OutMessage>, String)>>,
     pub replies: parking_lot::Mutex<Vec<Vec<OutMessage>>>,
@@ -63,6 +64,12 @@ impl TeamsApi for FakeTeams {
     }
     async fn test_credentials(&self) -> Result<(), TeamsSendError> {
         Ok(())
+    }
+    async fn team_members(&self, _: &str, _: &str) -> Result<Vec<crate::teams_api::TeamMember>, TeamsSendError> {
+        match self.0.teams_fail.lock().clone() {
+            Some(e) => Err(e),
+            None => Ok(self.0.members.lock().clone()),
+        }
     }
     async fn post_card(&self, t: &CardTarget, c: &Value) -> Result<CardRef, TeamsSendError> {
         if let Some(e) = self.0.teams_fail.lock().clone() {

@@ -802,3 +802,32 @@ fn the_desktop_api_port_does_not_clash_with_the_other_intake_ports() {
     let (s, g) = (Settings::default(), crate::config::GlobalConfig::default());
     assert!(s.desktop_port != g.line_port && s.desktop_port != g.web_port);
 }
+
+/// 管理者一個人就能設定：從沒跟 Bot 說過話的團隊成員，選了就綁定，也收得到私訊。
+#[tokio::test]
+async fn an_admin_can_link_a_team_member_who_never_talked_to_the_bot() {
+    let w = world().await;
+    let op = |v: Value| serde_json::from_value::<admin::Op>(v).unwrap();
+    let mut g = crate::config::load_global(&w.h.pool).await;
+    g.teams_app_id = "app-1".into();
+    crate::config::save_global(&w.h.pool, &g).await.unwrap();
+    crate::teams_directory::record(&w.h.pool, "default", &json!({"serviceUrl": "https://smba.example/", "channelData": {"tenant": {"id": "t"}, "team": {"id": "19:team", "name": "資訊部"}, "channel": {"id": "19:c"}}, "from": {"id": "29:admin", "aadObjectId": "aad-admin", "name": "管理者"}}), NOW).await.unwrap();
+    *w.g.rec.members.lock() = vec![crate::teams_api::TeamMember { user_id: "29:new".into(), aad: "aad-new".into(), name: "新同事".into(), email: "new@x.example".into(), guest: false }];
+
+    let quick = w.h.admin("管理員", op(json!({"op": "candidates"}))).await.unwrap();
+    assert_eq!(quick["teams_people"].as_array().unwrap().len(), 1, "沒要求就不向 Teams 讀");
+    let all = w.h.admin("管理員", op(json!({"op": "candidates", "refresh": true}))).await.unwrap();
+    assert!(all["teams_people"].as_array().unwrap().contains(&json!({"bot": "default", "aad": "aad-new", "name": "新同事", "email": "new@x.example"})), "{all}");
+    assert_eq!(all["teams_errors"], json!([]));
+
+    w.h.admin("管理員", op(json!({"op": "person_teams", "id": w.a.id, "bot": "default", "aad": "aad-new"}))).await.unwrap();
+    let sent = w.notify("person:alice", "k1").await.unwrap();
+    w.h.tick().await.unwrap();
+    assert_eq!(w.status(&sent).await, "sent");
+    assert!(matches!(&w.g.rec.cards.lock()[0].0, crate::teams_api::CardTarget::Person { user_id, conv: None, .. } if user_id == "29:new"));
+
+    *w.g.rec.teams_fail.lock() = Some(TeamsSendError::Http { status: 403, detail: "not in team".into() });
+    let bad = w.h.admin("管理員", op(json!({"op": "candidates", "refresh": true}))).await.unwrap();
+    assert!(bad["teams_errors"].to_string().contains("資訊部"), "讀不到要說得出來：{bad}");
+    assert_eq!(bad["teams_people"].as_array().unwrap().len(), 2, "之前讀到的還在");
+}

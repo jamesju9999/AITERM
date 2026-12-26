@@ -107,7 +107,7 @@ mod tests {
         }
         async fn team_members(&self, url: &str, team: &str) -> Result<Vec<TeamMember>, TeamsSendError> {
             assert_eq!(url, "https://smba/");
-            let m = |a: &str, n: &str, guest| TeamMember { user_id: format!("29:{a}"), aad: a.into(), name: n.into(), guest };
+            let m = |a: &str, n: &str, guest| TeamMember { user_id: format!("29:{a}"), aad: a.into(), name: n.into(), email: String::new(), guest };
             match team {
                 "ok" => Ok(vec![m("new", "C 新人", false), m("mine", "A 已加入", false), m("theirs", "B 別專案", true)]),
                 _ => Err(TeamsSendError::Http { status: 403, detail: "not in team".into() }),

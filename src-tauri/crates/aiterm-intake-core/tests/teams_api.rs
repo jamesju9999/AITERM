@@ -503,7 +503,7 @@ async fn team_members_follows_the_continuation_token_and_skips_members_without_i
         .and(path("/amer/v3/conversations/19%3Ateam%40thread.tacv2/pagedmembers"))
         .and(query_param("continuationToken", "next/1"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"members": [
-            {"id": "29:u-2", "aadObjectId": "AAD-2", "name": "李副理", "userRole": "guest"}
+            {"id": "29:u-2", "aadObjectId": "AAD-2", "name": "李副理", "userRole": "guest", "userPrincipalName": "li@x.example"}
         ]})))
         .expect(1)
         .mount(&f.s)
@@ -512,7 +512,7 @@ async fn team_members_follows_the_continuation_token_and_skips_members_without_i
         .and(path("/amer/v3/conversations/19%3Ateam%40thread.tacv2/pagedmembers"))
         .and(query_param("pageSize", "500"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"continuationToken": "next/1", "members": [
-            {"id": "29:u-1", "aadObjectId": "aad-1", "name": "張經理"},
+            {"id": "29:u-1", "aadObjectId": "aad-1", "name": "張經理", "email": "Chang@x.example", "userPrincipalName": "other@x.example"},
             {"id": "29:guest", "name": "沒有 Entra id"}
         ]})))
         .up_to_n_times(1)
@@ -520,8 +520,8 @@ async fn team_members_follows_the_continuation_token_and_skips_members_without_i
         .await;
     let list = f.api.team_members(&format!("{}/amer/", f.s.uri()), "19:team@thread.tacv2").await.unwrap();
     assert_eq!(list, vec![
-        TeamMember { user_id: "29:u-1".into(), aad: "aad-1".into(), name: "張經理".into(), guest: false },
-        TeamMember { user_id: "29:u-2".into(), aad: "aad-2".into(), name: "李副理".into(), guest: true },
+        TeamMember { user_id: "29:u-1".into(), aad: "aad-1".into(), name: "張經理".into(), email: "Chang@x.example".into(), guest: false },
+        TeamMember { user_id: "29:u-2".into(), aad: "aad-2".into(), name: "李副理".into(), email: "li@x.example".into(), guest: true },
     ]);
     let _ = (&f.sleeps, &f.now);
 }
