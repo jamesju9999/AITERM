@@ -3,6 +3,13 @@
 `aiterm-intake-server` 的更新項目，發版時由 `.github/workflows/release-intake-server.yml`
 放進 GitHub Release。寫給使用者看，只寫實際驗證過的行為。
 
+## v0.25.0
+
+- 新增：公司內部的系統可以透過 server，用 Teams、LINE、Telegram 或 Email 通知同事、請他們核准或回答，也能與他們對話。要用 v1.86.0 以上的桌面版連上 server，到「服務台 → 設定 → 內部系統整合」設定。
+- 每個系統有自己的金鑰，能用哪些管道、可以傳給誰，都由管理員決定；沒有登記和綁定的人收不到。
+- 給開發人員的 API 說明：https://github.com/jamesju9999/AITERM/blob/master/docs/integration-messaging.md
+- **驗證狀況：** server 版只有自動化測試，還沒用真實帳號確認。同樣的功能已在 macOS 桌面版用真實帳號確認過主要流程。
+
 ## v0.24.0
 
 - 新增：AI 處理服務台題目時有固定的保密規則：不論誰問都不提供密碼、連線字串和 token；負責人、客戶名稱等聯絡資訊只提供給內部人員；在群組和 Teams 頻道裡只談這一題的客戶。
