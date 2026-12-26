@@ -132,13 +132,11 @@ impl Hub {
     /// 按下確認：綁定信箱。
     pub(crate) async fn confirm_mail_link(&self, code: &str) -> Res<bool> {
         let now = self.now();
-        if self.mail_link_info(code).await?.is_none() {
-            return Ok(false);
-        }
+        let Some((name, _)) = self.mail_link_info(code).await? else { return Ok(false) };
         let hit: Option<(String, String, String)> = sqlx::query_as("UPDATE link_codes SET used_at = ?1 WHERE hash = ?2 AND kind = 'mail' AND used_at IS NULL AND expires_at > ?1 RETURNING person_id, address, integration_id").bind(now).bind(hash(code)).fetch_optional(&self.pool).await?;
         let Some((person, address, system)) = hit else { return Ok(false) };
         store::bind_with(&self.pool, &person, EMAIL, "", &address, "email_link", now, system.is_empty()).await?;
-        store::audit(&self.pool, now, &system, &person, "link.bound", &person, EMAIL).await?;
+        store::audit(&self.pool, now, &system, &name, "link.bound", &person, EMAIL).await?;
         self.gw.changed();
         Ok(true)
     }
@@ -197,6 +195,9 @@ mod tests {
         assert!(store::bindings(&h.pool, &p.id).await.unwrap().is_empty(), "只開連結不會綁定");
         assert!(h.confirm_mail_link(&code).await.unwrap());
         assert!(!h.confirm_mail_link(&code).await.unwrap(), "連結只能用一次");
+        let log = store::audit_recent(&h.pool, 10).await.unwrap();
+        let bound = log.iter().find(|r| r.action == "link.bound").unwrap();
+        assert_eq!((bound.actor.as_str(), bound.target.as_str()), (p.display_name.as_str(), p.id.as_str()), "紀錄要看得出是誰");
         assert_eq!(store::bindings(&h.pool, &p.id).await.unwrap()[0].address, "a@example.com");
     }
 
