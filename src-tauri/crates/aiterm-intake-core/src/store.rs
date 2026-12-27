@@ -369,9 +369,9 @@ pub async fn get_item(pool: &SqlitePool, id: &str) -> Result<Option<IntakeItem>,
     sqlx::query_as("SELECT * FROM intake_items WHERE id = ?").bind(id).fetch_optional(pool).await
 }
 
-/// 這張卡是哪個等級的人問的；不是服務台的卡（或已收回）就是 `None`。
-pub async fn sender_level_of_card(pool: &SqlitePool, card_id: &str) -> Option<String> {
-    sqlx::query_scalar("SELECT sender_level FROM intake_items WHERE board_task_id = ? LIMIT 1").bind(card_id).fetch_optional(pool).await.ok().flatten()
+/// 這張卡是從哪一題建出來的；不是服務台的卡（或已收回）就是 `None`。
+pub async fn item_of_card(pool: &SqlitePool, card_id: &str) -> Option<IntakeItem> {
+    sqlx::query_as("SELECT * FROM intake_items WHERE board_task_id = ? LIMIT 1").bind(card_id).fetch_optional(pool).await.ok().flatten()
 }
 
 /// 某專案的題目（新的在前）。`project_id` 為空字串＝未歸屬。

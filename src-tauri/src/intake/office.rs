@@ -10,6 +10,9 @@ use tauri::AppHandle;
 use super::store::AttachmentRow;
 use crate::python_env::{self, profiles::Profile};
 
+/// 派送時其他分頁與 LINE 都在等，不能像 server 那樣等一分鐘；沒轉完的在背景繼續，下一題就有。
+const WAIT: Duration = Duration::from_secs(15);
+
 static FALLBACK: OnceLock<Arc<dyn Fallback>> = OnceLock::new();
 
 /// 副本的位置，與附件資料夾同一層。測試用暫存目錄，不碰使用者的資料。
@@ -41,7 +44,7 @@ pub fn install(app: &AppHandle) {
 
 /// 接在參考資料夾提示後面的說明；沒有 Office 檔就是空字串。
 pub async fn note(refs: &[RefDir], base: Option<&Path>, files: &[AttachmentRow]) -> String {
-    oc::prepare(&root(), oc::sources(refs, base, files), FALLBACK.get().cloned(), oc::WAIT).await.note
+    oc::prepare(&root(), oc::sources(refs, base, files), FALLBACK.get().cloned(), WAIT).await.note
 }
 
 /// 儲存設定後先在背景轉一次，第一題就不用等。
@@ -52,6 +55,6 @@ pub fn warm(refs: Vec<RefDir>, base: Option<PathBuf>) {
 }
 
 /// 題目刪除時一併刪掉附件的副本。要在刪附件資料夾**之前**呼叫。
-pub fn forget_item(attach_root: &Path, id: &str) {
-    oc::forget(&Source { folder: attach_root.join(id), area: Area::Item }, &root());
+pub async fn forget_item(attach_root: PathBuf, id: String) {
+    let _ = tauri::async_runtime::spawn_blocking(move || oc::forget(&Source { folder: attach_root.join(id), area: Area::Item }, &root())).await;
 }

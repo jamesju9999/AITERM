@@ -139,6 +139,8 @@ pub fn default_dir() -> PathBuf {
 
 pub async fn run(cli: Cli) -> anyhow::Result<()> {
     let dir = cli.data_dir.unwrap_or_else(default_dir);
+    // 權限規則要用絕對路徑。
+    let dir = std::path::absolute(&dir).unwrap_or(dir);
     match cli.cmd {
         Cmd::Init { sans } => init(&dir, sans).await,
         Cmd::Run { bind, channel_bind, tls_cert, tls_key } => serve(&dir, bind, channel_bind, tls_cert, tls_key).await,

@@ -347,14 +347,12 @@ async fn attach_for(st: &AppState, card: &BoardCard, skills: &crate::skills::Ski
     };
     if from_intake(card) || module.as_ref().is_some_and(from_intake) {
         attach.disallow.extend(aiterm_intake_core::confidential::deny_read_rules());
-        // 審查與修正卡掛在模組卡底下，題目記的是模組卡。查不到提問者時當成外部。
-        let mut level = store::sender_level_of_card(pool, &card.id).await;
-        if let (None, Some(m)) = (&level, card.module_id.as_deref()) {
-            level = store::sender_level_of_card(pool, m).await;
+        // 審查與修正卡掛在模組卡底下，題目記的是模組卡。
+        let mut item = store::item_of_card(pool, &card.id).await;
+        if let (None, Some(m)) = (&item, card.module_id.as_deref()) {
+            item = store::item_of_card(pool, m).await;
         }
-        if level.as_deref() != Some("internal") {
-            attach.disallow.extend(aiterm_intake_core::office_copies::deny_internal(&st.office_root()).unwrap_or_default());
-        }
+        attach.disallow.extend(runner::office_deny_for_card(st, item.as_ref()).await);
     }
     attach
 }

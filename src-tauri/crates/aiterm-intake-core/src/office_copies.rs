@@ -29,6 +29,7 @@ const MAX_STUCK: usize = 2;
 const MAX_LISTED: usize = 10;
 /// 副本的完整路徑超過這個長度就改用雜湊檔名（Windows 路徑限制）。
 const MAX_PATH_CHARS: usize = 240;
+const MAX_NAME_BYTES: usize = 240;
 /// 轉換規則改變時加一，舊副本會全部重轉。
 const INDEX_VERSION: u32 = 1;
 
@@ -162,7 +163,9 @@ fn save_index(dir: &Path, index: &Index) -> std::io::Result<()> {
 
 fn copy_name(dir: &Path, rel: &str) -> String {
     let name = format!("{rel}.md");
-    if dir.join(&name).to_string_lossy().chars().count() > MAX_PATH_CHARS {
+    // Linux 的檔名上限是 255 位元組，中文一字三位元組，加上 `.md` 就可能超過。
+    let long_part = name.split('/').any(|p| p.len() > MAX_NAME_BYTES);
+    if long_part || dir.join(&name).to_string_lossy().chars().count() > MAX_PATH_CHARS {
         format!("long/{}.md", hash(rel))
     } else {
         name
@@ -177,6 +180,22 @@ fn is_current(e: &Entry, f: &Found, dir: &Path) -> bool {
 fn lock_for(dir: &Path) -> Arc<Mutex<()>> {
     static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(Default::default);
     LOCKS.lock().entry(dir.to_path_buf()).or_default().clone()
+}
+
+/// 正在轉哪個檔案。留到下次還在，表示上次轉到一半整個程式就沒了。
+const MARKER: &str = ".converting";
+
+/// 開始轉一個檔案前記下來。回 `false`＝這個檔案已經兩度讓程式中斷。
+/// 一次不算：使用者可能剛好在這時關掉程式。
+fn begin(dir: &Path, f: &Found) -> bool {
+    let path = dir.join(MARKER);
+    let id = format!("{}|{}|{}", hash(&f.rel), f.size, f.mtime);
+    let before = std::fs::read_to_string(&path).ok().and_then(|t| t.strip_prefix(&id).map(|n| n.trim().parse::<u32>().unwrap_or(1))).unwrap_or(0);
+    if before >= 2 {
+        return false;
+    }
+    let _ = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&path, format!("{id} {}", before + 1)));
+    true
 }
 
 /// 只轉有變動的檔案，並刪掉原檔已不在的副本。會讀寫磁碟、可能很久：放在背景執行緒上跑。
@@ -204,11 +223,25 @@ pub fn sync(src: &Source, root: &Path, fallback: Option<&dyn Fallback>) -> std::
         if index.files.get(&f.rel).is_some_and(|e| is_current(e, f, &dir)) {
             continue;
         }
-        let Some(result) = convert_file(&f.path, f.size, src.area == Area::Shared, fallback) else { break };
+        let result = if begin(&dir, f) {
+            let r = convert_file(&f.path, f.size, src.area, fallback);
+            let _ = std::fs::remove_file(dir.join(MARKER));
+            let Some(r) = r else { break };
+            r
+        } else {
+            let _ = std::fs::remove_file(dir.join(MARKER));
+            Err("轉換這個檔案時程式兩度中斷，不再嘗試".into())
+        };
         let name = copy_name(&dir, &f.rel);
         let entry = match result {
             Ok(md) => {
-                write_atomic(&dir.join(&name), format!("> 原檔：{}（AITerm 自動轉出的文字）\n\n{md}", f.path.display()).as_bytes())?;
+                if let Err(e) = write_atomic(&dir.join(&name), format!("> 原檔：{}（AITerm 自動轉出的文字）\n\n{md}", f.path.display()).as_bytes()) {
+                    // 只影響這個檔案：不記錄，下一題再試；舊副本不能留著。
+                    log::warn!("寫不出 {} 的文字版：{e}", f.path.display());
+                    let _ = std::fs::remove_file(dir.join(&name));
+                    index.files.remove(&f.rel);
+                    continue;
+                }
                 Entry { size: f.size, mtime: f.mtime, out: Some(name), error: None }
             }
             Err(reason) => {
@@ -275,7 +308,7 @@ static CONVERTING: Mutex<()> = Mutex::new(());
 static STUCK: AtomicUsize = AtomicUsize::new(0);
 
 /// 轉一個檔案。`None`＝有太多停不下來的轉檔，這次先不轉（不算失敗，下次再試）。
-fn convert_file(path: &Path, size: u64, strip_hidden: bool, fallback: Option<&dyn Fallback>) -> Option<Result<String, String>> {
+fn convert_file(path: &Path, size: u64, area: Area, fallback: Option<&dyn Fallback>) -> Option<Result<String, String>> {
     if size > MAX_FILE_BYTES {
         return Some(Err(format!("檔案超過 {} MB", MAX_FILE_BYTES / 1024 / 1024)));
     }
@@ -292,7 +325,8 @@ fn convert_file(path: &Path, size: u64, strip_hidden: bool, fallback: Option<&dy
     let filtered = for_fallback.clone();
     let r = with_timeout(FILE_TIMEOUT, move || {
         let format = anydoc::Format::from_bytes(&bytes).or_else(|| anydoc::Format::from_extension(&engine_ext)).ok_or_else(|| Fail::Engine("看不出是什麼格式".into()))?;
-        let bytes = if strip_hidden { crate::office_hidden::strip(&bytes, format).map_err(Fail::Refused)? } else { bytes };
+        crate::office_guard::check(&bytes, format, area == Area::Item).map_err(Fail::Refused)?;
+        let bytes = if area == Area::Shared { crate::office_hidden::strip(&bytes, format).map_err(Fail::Refused)? } else { bytes };
         anydoc::to_markdown_bytes(&bytes, format).map_err(|e| {
             let why = if matches!(e, anydoc::ConvertError::Encrypted) { "檔案有密碼保護".to_string() } else { format!("無法轉換：{e}") };
             *filtered.lock() = Some(bytes);
@@ -368,27 +402,60 @@ pub struct Prepared {
 
 /// 這一題要轉的來源：找得到的參考資料夾，加上附件所在的資料夾。`base`＝相對路徑的起點（專案資料夾）。
 pub fn sources(refs: &[crate::config::RefDir], base: Option<&Path>, files: &[crate::store::AttachmentRow]) -> Vec<Source> {
-    let mut out: Vec<Source> = refs
-        .iter()
-        .map(|r| Source { folder: refs::expand(&r.path, base), area: if r.shared { Area::Shared } else { Area::Internal } })
-        .filter(|s| s.folder.is_dir())
-        .collect();
-    out.extend(files.first().and_then(|f| Path::new(&f.path).parent()).map(|p| Source { folder: p.to_path_buf(), area: Area::Item }));
+    // 附件排第一個：通常很小，又跟問題最有關，不要排在大資料夾後面等到逾時。
+    let mut out: Vec<Source> = files.first().and_then(|f| Path::new(&f.path).parent()).map(|p| Source { folder: p.to_path_buf(), area: Area::Item }).into_iter().collect();
+    out.extend(refs.iter().map(|r| Source { folder: refs::expand(&r.path, base), area: if r.shared { Area::Shared } else { Area::Internal } }).filter(|s| s.folder.is_dir()));
     out
 }
 
-/// 外部題目用的 `--disallowedTools` 規則：不能讀「僅內部」的副本（副本放在一起，猜得到位置）。
-/// 2026-12-27 以 claude 2.1.357 實測，對 Read、Grep、Glob 都有效。組不出規則回 `None`，呼叫端就不要使用副本。
-pub fn deny_internal(root: &Path) -> Option<Vec<String>> {
+/// 比對副本目錄名稱的前幾個字；再長規則會太多（Windows 的命令列有長度上限）。
+const DENY_DEPTH: usize = 6;
+
+/// 服務台題目用的 `--disallowedTools` 規則：除了這一題自己的副本（`allowed`），其他都不能讀。
+/// 所有題目與專案的副本放在一起，不擋的話 Grep 往上一層就搜得到別人的。
+///
+/// 目錄名稱是十六進位雜湊，所以把「不是這一題」的字元逐位列出來擋，之後才出現的目錄也擋得到。
+/// 2026-12-27 以 claude 2.1.357 實測，對 Read、Grep、Glob 都有效；`[!a]`／`[^a]` 的寫法會被反過來解讀，不可用。
+/// 組不出規則回 `None`，呼叫端就不要使用副本（見 `usable_root`）。
+pub fn deny_others(root: &Path, allowed: &[PathBuf]) -> Option<Vec<String>> {
     let mut roots = vec![root.to_path_buf()];
     roots.extend(root.canonicalize().ok().filter(|c| c != root));
-    roots.iter().map(|r| crate::reply_attach::rule_path(&area_dir(r, Area::Internal)).map(|p| format!("Read({p}/**)"))).collect()
+    let mut rules = Vec::new();
+    for r in &roots {
+        for area in [Area::Shared, Area::Internal, Area::Item] {
+            let base = crate::reply_attach::rule_path(&area_dir(r, area))?;
+            let mine: Vec<String> = allowed.iter().filter(|d| d.parent() == Some(area_dir(root, area).as_path())).filter_map(|d| d.file_name()).map(|n| n.to_string_lossy().chars().take(DENY_DEPTH).collect()).collect();
+            if mine.is_empty() {
+                rules.push(format!("Read({base}/**)"));
+                continue;
+            }
+            for depth in 0..DENY_DEPTH {
+                let prefixes: std::collections::BTreeSet<&str> = mine.iter().map(|m| &m[..depth]).collect();
+                for p in prefixes {
+                    let other: String = "0123456789abcdef".chars().filter(|c| !mine.iter().any(|m| m.starts_with(p) && m[depth..].starts_with(*c))).collect();
+                    if !other.is_empty() {
+                        rules.push(format!("Read({base}/{p}[{other}]*/**)"));
+                    }
+                }
+            }
+        }
+    }
+    Some(rules)
+}
+
+/// 這個位置能不能放副本：擋不住別人來讀就不要放。
+pub fn usable_root(root: PathBuf) -> Option<PathBuf> {
+    if deny_others(&root, &[]).is_none() {
+        log::warn!("資料目錄的路徑含特殊字元，Office 檔不轉成文字：{}", root.display());
+        return None;
+    }
+    Some(root)
 }
 
 /// 設定頁的資料夾檢查：檔案計數加上轉換狀況。只讀，不觸發轉換。
-pub fn folder_check(path: &str, base: Option<&Path>, shared: bool, root: &Path) -> refs::FolderCheck {
+pub fn folder_check(path: &str, base: Option<&Path>, shared: bool, root: Option<&Path>) -> refs::FolderCheck {
     let mut c = refs::check(path, base);
-    if c.is_dir {
+    if let Some(root) = root.filter(|_| c.is_dir) {
         let s = status(&Source { folder: refs::expand(path, base), area: if shared { Area::Shared } else { Area::Internal } }, root);
         c.converted = Some(s.converted);
         c.failed = s.failed;
@@ -413,6 +480,38 @@ pub async fn prepare(root: &Path, sources: Vec<Source>, fallback: Option<Arc<dyn
     let _ = tokio::time::timeout(wait, job).await;
     let r = root.to_path_buf();
     tokio::task::spawn_blocking(move || describe(&r, &sources)).await.unwrap_or_default()
+}
+
+/// 給不能等的派送迴圈用：第一次呼叫在背景開始轉，還沒好就回 `None`，下一輪再問；最多讓一題等 `WAIT`。
+pub async fn poll(key: &str, root: &Path, sources: Vec<Source>) -> Option<Prepared> {
+    type Job = (Instant, tokio::sync::watch::Receiver<bool>);
+    static JOBS: LazyLock<Mutex<HashMap<String, Job>>> = LazyLock::new(Default::default);
+    if sources.is_empty() {
+        return Some(Prepared::default());
+    }
+    let (started, mut done) = {
+        let mut jobs = JOBS.lock();
+        jobs.retain(|_, (t, _)| t.elapsed() < Duration::from_secs(3600));
+        jobs.entry(key.to_string())
+            .or_insert_with(|| {
+                let (tx, rx) = tokio::sync::watch::channel(false);
+                let (r, s) = (root.to_path_buf(), sources.clone());
+                tokio::spawn(async move {
+                    prepare(&r, s, None, WAIT).await;
+                    let _ = tx.send(true);
+                });
+                (Instant::now(), rx)
+            })
+            .clone()
+    };
+    // 平常沒有變動，一下就好：不必拖到下一輪。
+    let ready = tokio::time::timeout(Duration::from_secs(1), done.wait_for(|d| *d)).await.is_ok();
+    if !ready && started.elapsed() < WAIT {
+        return None;
+    }
+    JOBS.lock().remove(key);
+    let r = root.to_path_buf();
+    Some(tokio::task::spawn_blocking(move || describe(&r, &sources)).await.unwrap_or_default())
 }
 
 fn describe(root: &Path, sources: &[Source]) -> Prepared {
@@ -680,18 +779,112 @@ mod tests {
         let file = crate::store::AttachmentRow { id: "1".into(), item_id: "i".into(), filename: "a.docx".into(), path: r.folder.join("a.docx").to_string_lossy().into(), mime: String::new(), size: 1 };
         let s = sources(&[d("refs", true), d("refs/子", false), d("/沒有這個", true)], r.folder.parent(), &[file]);
         assert_eq!(s, vec![
+            Source { folder: r.folder.clone(), area: Area::Item },
             Source { folder: r.folder.clone(), area: Area::Shared },
             Source { folder: r.folder.join("子"), area: Area::Internal },
-            Source { folder: r.folder.clone(), area: Area::Item },
         ]);
     }
 
+    /// 規則裡只有 `*`、`**` 與 `[列舉]`，用最小的比對器確認擋到誰。
+    fn denied(rules: &[String], file: &Path) -> bool {
+        let f = file.to_string_lossy().replace('\\', "/");
+        rules.iter().any(|r| {
+            let pat = r.strip_prefix("Read(/").and_then(|r| r.strip_suffix("/**)")).unwrap();
+            let Some((head, rest)) = pat.split_once('[') else { return f.starts_with(&format!("{pat}/")) };
+            let set = rest.strip_suffix("]*").unwrap();
+            f.strip_prefix(head).and_then(|t| t.chars().next()).is_some_and(|c| set.contains(c))
+        })
+    }
+
     #[test]
-    fn the_rule_that_hides_internal_copies_covers_only_the_internal_area() {
+    fn a_question_can_only_read_its_own_copies_even_ones_created_later_are_hidden() {
         let r = rig();
-        let rules = deny_internal(&r.root).unwrap();
-        assert!(rules.iter().all(|x| x.starts_with("Read(//") && x.ends_with("/office/internal/**)")), "{rules:?}");
-        assert_eq!(deny_internal(Path::new("/data/a,b")), None, "路徑含規則語法的字元時組不出規則");
+        let at = |area, name: &str| area_dir(&r.root, area).join(name);
+        let mine = vec![at(Area::Item, "ab12cd34ef56ab78"), at(Area::Shared, "0011223344556677"), at(Area::Shared, "ab12000000000000")];
+        let rules = deny_others(&r.root, &mine).unwrap();
+        for m in &mine {
+            assert!(!denied(&rules, &m.join("子/a.md")), "自己的要讀得到：{}", m.display());
+        }
+        for (area, name) in [(Area::Item, "ab12ce34ef56ab78"), (Area::Item, "ffffffffffffffff"), (Area::Item, "0011223344556677"), (Area::Shared, "0011224444556677"), (Area::Shared, "ab12cd34ef56ab78"), (Area::Internal, "ab12cd34ef56ab78")] {
+            assert!(denied(&rules, &at(area, name).join("a.md")), "{area:?} {name}");
+        }
+        assert!(rules.iter().all(|x| !x.contains('!') && !x.contains('^')), "Claude Code 會把否定寫法反過來解讀");
+        assert_eq!(deny_others(Path::new("/data/a,b"), &[]), None, "路徑含規則語法的字元時組不出規則");
+        assert_eq!(usable_root("data/office".into()), None, "相對路徑也組不出來");
+    }
+
+    #[test]
+    fn a_file_that_killed_the_program_twice_is_not_tried_again() {
+        let r = rig();
+        r.put("a.docx", &docx("x"));
+        let (src, found) = (r.src(Area::Item), walk(&r.src(Area::Item)));
+        let dir = src.dir(&r.root);
+        assert!(begin(&dir, &found[0]) && begin(&dir, &found[0]), "中斷一次可能只是使用者關掉程式");
+        sync(&src, &r.root, None).unwrap();
+        let s = status(&src, &r.root);
+        assert!(s.failed[0].reason.contains("中斷"), "{s:?}");
+        r.put("b.docx", &docx("y"));
+        sync(&src, &r.root, None).unwrap();
+        assert_eq!(status(&src, &r.root).converted, 1, "其他檔案照轉");
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_written_only_affects_that_file() {
+        let r = rig();
+        r.put("a.docx", &docx("x"));
+        r.put("b.docx", &docx("y"));
+        let src = r.src(Area::Shared);
+        // 同名的資料夾擋在那裡，寫不進去。
+        fs::create_dir_all(src.dir(&r.root).join("a.docx.md")).unwrap();
+        sync(&src, &r.root, None).unwrap();
+        let s = status(&src, &r.root);
+        assert_eq!((s.converted, s.pending), (1, vec!["a.docx".to_string()]));
+    }
+
+    #[test]
+    fn long_chinese_file_names_use_a_short_copy_name() {
+        assert!(copy_name(Path::new("/r"), &format!("{}.docx", "規".repeat(80))).starts_with("long/"));
+        assert!(!copy_name(Path::new("/r"), &format!("{}.docx", "規".repeat(20))).starts_with("long/"));
+    }
+
+    #[test]
+    fn an_attachment_that_would_exhaust_memory_is_refused_and_never_reaches_the_fallback() {
+        struct Never;
+        impl Fallback for Never {
+            fn convert(&self, _: &Path) -> Option<Result<String, String>> {
+                panic!("不可以交給備用引擎")
+            }
+        }
+        let r = rig();
+        let ok = xlsx(&[("一", "", "x")]);
+        let mut from = zip::ZipArchive::new(std::io::Cursor::new(&ok)).unwrap();
+        let mut to = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for i in 0..from.len() {
+            use std::io::{Read, Write};
+            let mut f = from.by_index(i).unwrap();
+            let mut x = String::new();
+            f.read_to_string(&mut x).unwrap();
+            to.start_file(f.name(), zip::write::SimpleFileOptions::default()).unwrap();
+            to.write_all(x.replace("</sheetData>", r#"<row r="1048576"><c r="XFD1048576"><v>1</v></c></row></sheetData>"#).as_bytes()).unwrap();
+        }
+        r.put("a.xlsx", &to.finish().unwrap().into_inner());
+        for area in [Area::Item, Area::Shared, Area::Internal] {
+            sync(&r.src(area), &r.root, Some(&Never)).unwrap();
+            assert!(status(&r.src(area), &r.root).failed[0].reason.contains("太大"));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_dispatch_loop_gets_the_result_without_blocking() {
+        let r = rig();
+        r.put("a.docx", &docx("x"));
+        for _ in 0..60 {
+            if let Some(p) = poll("k", &r.root, vec![r.src(Area::Shared)]).await {
+                assert_eq!(p.dirs.len(), 1);
+                return;
+            }
+        }
+        panic!("一直沒好");
     }
 
     #[test]
@@ -700,11 +893,11 @@ mod tests {
         r.put("a.docx", &docx("x"));
         r.put("b.docx", b"junk");
         let p = r.folder.to_string_lossy().to_string();
-        let before = folder_check(&p, None, true, &r.root);
+        let before = folder_check(&p, None, true, Some(&r.root));
         assert_eq!((before.office, before.converted, before.failed.len()), (2, Some(0), 0), "還沒轉");
         sync(&r.src(Area::Shared), &r.root, None).unwrap();
-        let after = folder_check(&p, None, true, &r.root);
+        let after = folder_check(&p, None, true, Some(&r.root));
         assert_eq!((after.converted, after.failed[0].file.as_str()), (Some(1), "b.docx"));
-        assert_eq!(folder_check(&p, None, false, &r.root).converted, Some(0), "共用與僅內部各自計算");
+        assert_eq!(folder_check(&p, None, false, Some(&r.root)).converted, Some(0), "共用與僅內部各自計算");
     }
 }

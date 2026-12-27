@@ -242,10 +242,10 @@ async fn a_module_is_built_in_the_coders_own_worktree_reviewed_read_only_and_wai
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cards_from_the_service_desk_and_their_reviews_cannot_read_secret_files_but_ordinary_cards_can() {
     use aiterm_intake_core::{intake_route::WORK_LABEL, rules::Level, store};
-    // （標籤, 提問者等級, 不能讀機密檔, 不能讀「僅內部」的 Office 副本）；查不到提問者時當成外部。
+    // （標籤, 提問者等級, 不能讀機密檔, 不能讀別題的 Office 副本）；查不到是哪一題時全部不能讀。
     for (label, level, denied, no_internal) in [
         (Some(WORK_LABEL), Some(Level::External), true, true),
-        (Some(WORK_LABEL), Some(Level::Internal), true, false),
+        (Some(WORK_LABEL), Some(Level::Internal), true, true),
         (Some(WORK_LABEL), None, true, true),
         (None, None, false, false),
     ] {

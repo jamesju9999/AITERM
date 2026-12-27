@@ -286,10 +286,14 @@ pub async fn intake_reject(app: AppHandle, db: State<'_, IntakeDb>, id: String, 
 
 #[tauri::command]
 pub async fn intake_delete(app: AppHandle, db: State<'_, IntakeDb>, id: String, rs: State<'_, Arc<RemoteState>>) -> Result<bool, String> {
+    if rs.active().is_some() {
+        // 領到這台電腦處理過的題目，附件的文字副本也留在這裡。
+        super::office::forget_item(rs.attach_root(), id.clone()).await;
+    }
     remote_or!(rs, api => super::remote::item_action(&api, &id, "delete"));
     let r = store::delete_item(&db.pool, &id).await.map_err(e)?;
     if r {
-        super::office::forget_item(&super::attach::root(), &id);
+        super::office::forget_item(super::attach::root(), id.clone()).await;
         super::attach::remove_dir(&super::attach::root(), &id);
     }
     changed(&app);
@@ -636,7 +640,7 @@ pub async fn intake_check_folders(app: AppHandle, db: State<'_, IntakeDb>, proje
     let shared = config::load(&db.pool, &project_id).await.ref_dirs_for(false);
     tauri::async_runtime::spawn_blocking(move || {
         let is_shared = |p: &String| shared.iter().any(|s| s.path == *p);
-        paths.iter().map(|p| aiterm_intake_core::office_copies::folder_check(p, base.as_deref(), is_shared(p), &super::office::root())).collect()
+        paths.iter().map(|p| aiterm_intake_core::office_copies::folder_check(p, base.as_deref(), is_shared(p), Some(&super::office::root()))).collect()
     })
         .await
         .map_err(|e| e.to_string())

@@ -172,11 +172,12 @@ async fn set_config(State(st): St, Admin(me): Admin, Path(pid): Path<String>, Js
     crate::channels::reload(&st).await;
     // 先在背景把 Office 檔轉好，第一題就不用等。
     let base = crate::runner::project_work_dir(&st, &pid).await;
-    let root = st.office_root();
-    tokio::spawn(async move {
-        let base = Some(std::path::PathBuf::from(base)).filter(|b| !b.as_os_str().is_empty());
-        office_copies::prepare(&root, office_copies::sources(&refs, base.as_deref(), &[]), None, office_copies::WAIT).await;
-    });
+    if let Some(root) = st.office_root() {
+        tokio::spawn(async move {
+            let base = Some(std::path::PathBuf::from(base)).filter(|b| !b.as_os_str().is_empty());
+            office_copies::prepare(&root, office_copies::sources(&refs, base.as_deref(), &[]), None, office_copies::WAIT).await;
+        });
+    }
     st.events.changed();
     StatusCode::NO_CONTENT.into_response()
 }
@@ -344,7 +345,7 @@ async fn check_folders(State(st): St, Path(pid): Path<String>, Json(b): Json<Pat
     let base = base.map(std::path::PathBuf::from);
     let shared = config::load(&st.pools.intake, &pid).await.ref_dirs_for(false);
     let root = st.office_root();
-    let job = tokio::task::spawn_blocking(move || b.paths.iter().map(|p| office_copies::folder_check(p, base.as_deref(), shared.iter().any(|s| s.path == *p), &root)).collect::<Vec<_>>());
+    let job = tokio::task::spawn_blocking(move || b.paths.iter().map(|p| office_copies::folder_check(p, base.as_deref(), shared.iter().any(|s| s.path == *p), root.as_deref())).collect::<Vec<_>>());
     match job.await {
         Ok(v) => Json(v).into_response(),
         Err(e) => internal(e),
@@ -433,8 +434,15 @@ async fn reject(State(st): St, Extension(me): Extension<Me>, Path(id): Path<Stri
 async fn delete_item(State(st): St, Extension(me): Extension<Me>, Path(id): Path<String>) -> Response {
     let r = act(&st, &me, &id, "item.delete", store::delete_item(&st.pools.intake, &id)).await;
     // 要在刪附件資料夾之前：副本目錄的名稱是從還存在的資料夾算出來的。
-    office_copies::forget(&office_copies::Source { folder: st.data_dir.join("attachments").join(&id), area: office_copies::Area::Item }, &st.office_root());
-    attach::remove_dir(&st.data_dir.join("attachments"), &id);
+    // 可能要等正在轉的檔案，放到背景執行緒。
+    let (dir, office) = (st.data_dir.join("attachments"), st.office_root());
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Some(office) = office {
+            office_copies::forget(&office_copies::Source { folder: dir.join(&id), area: office_copies::Area::Item }, &office);
+        }
+        attach::remove_dir(&dir, &id);
+    })
+    .await;
     r
 }
 

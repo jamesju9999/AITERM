@@ -111,9 +111,9 @@ impl AppState {
         Arc::new(me)
     }
 
-    /// Office 檔文字副本的位置。
-    pub fn office_root(&self) -> PathBuf {
-        self.data_dir.join("office")
+    /// Office 檔文字副本的位置；`None`＝這個資料目錄擋不住別的題目來讀，不使用副本。
+    pub fn office_root(&self) -> Option<PathBuf> {
+        aiterm_intake_core::office_copies::usable_root(self.data_dir.join("office"))
     }
 
     pub fn new(pools: Pools, secrets: Arc<FileSecrets>, fingerprint: String, data_dir: PathBuf) -> Arc<Self> {

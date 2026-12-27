@@ -46,8 +46,9 @@ pub async fn start(bind: SocketAddr, state: Arc<AppState>, identity: Identity) -
     // 驗收被強制結束時留下的伺服器（佔著驗收用的埠）也收掉。
     crate::verifier::cleanup_stale(&state).await;
     crate::skills::cleanup_stale(&state.data_dir);
-    let office = state.office_root();
-    tokio::task::spawn_blocking(move || aiterm_intake_core::office_copies::sweep(&office, std::time::SystemTime::now()));
+    if let Some(office) = state.office_root() {
+        tokio::task::spawn_blocking(move || aiterm_intake_core::office_copies::sweep(&office, std::time::SystemTime::now()));
+    }
     // 上一個行程留下的資料庫查詢：等核准的沒執行過，記成拒絕；其餘標成中斷。
     aiterm_intake_core::board_store::close_dangling_db_queries(&state.pools.intake).await.ok();
     // 上一個行程留下的問題：沒有行程在等答案了。

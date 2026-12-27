@@ -607,15 +607,22 @@ fn take_files(item: &IntakeItem, cwd: &Path, refs: &[String], read_only: bool, t
     (aiterm_intake_core::filter::redact(&text), files)
 }
 
-/// 這題用得到的 Office 檔文字副本。組不出「禁止外部題目讀僅內部副本」的規則時整個不用。
-pub(crate) async fn office_for(st: &AppState, item: &IntakeItem, cfg: &config::Config, work_dir: &Path, files: &[store::AttachmentRow]) -> office_copies::Prepared {
-    let root = st.office_root();
-    if office_copies::deny_internal(&root).is_none() {
-        log::warn!("資料目錄的路徑含特殊字元，Office 檔不轉成文字：{}", root.display());
-        return Default::default();
+/// 這題要轉成文字的 Office 檔來源。
+pub(crate) fn office_sources(item: &IntakeItem, cfg: &config::Config, work_dir: &Path, files: &[store::AttachmentRow]) -> Vec<office_copies::Source> {
+    office_copies::sources(&cfg.ref_dirs_for(item.sender_level == "internal"), Some(work_dir), files)
+}
+
+/// 從服務台來的卡片：只准讀這一題自己的 Office 副本。查不到是哪一題就全部不准。
+pub(crate) async fn office_deny_for_card(st: &AppState, item: Option<&IntakeItem>) -> Vec<String> {
+    let Some(root) = st.office_root() else { return Vec::new() };
+    let mut dirs = Vec::new();
+    if let Some(it) = item {
+        let cfg = config::load(&st.pools.intake, &it.project_id).await;
+        let wd = project_work_dir(st, &it.project_id).await;
+        let files = store::list_attachments(&st.pools.intake, &it.id).await.unwrap_or_default();
+        dirs = office_sources(it, &cfg, Path::new(wd.trim()), &files).iter().map(|s| s.dir(&root)).collect();
     }
-    let src = office_copies::sources(&cfg.ref_dirs_for(item.sender_level == "internal"), Some(work_dir), files);
-    office_copies::prepare(&root, src, None, office_copies::WAIT).await
+    office_copies::deny_others(&root, &dirs).unwrap_or_default()
 }
 
 async fn process_inner(st: &Arc<AppState>, item: &IntakeItem) -> Result<Done, String> {
@@ -637,7 +644,10 @@ async fn process_inner(st: &Arc<AppState>, item: &IntakeItem) -> Result<Done, St
     if let Some(dir) = attachments.first().and_then(|a| Path::new(&a.path).parent()) {
         extra.push(dir.to_string_lossy().to_string());
     }
-    let office = office_for(st, item, &cfg, &work_dir, &attachments).await;
+    let office = match st.office_root() {
+        Some(root) => office_copies::prepare(&root, office_sources(item, &cfg, &work_dir, &attachments), None, office_copies::WAIT).await,
+        None => Default::default(),
+    };
     extra.extend(office.dirs.iter().map(|d| d.to_string_lossy().into_owned()));
     let history = aiterm_intake_core::thread_ctx::build(&st.pools.intake, item, &cfg).await;
     // 專案預設的資料庫連線（沒設就是沒有）；題目處理完這個值被丟掉，MCP token 跟著作廢。
@@ -645,8 +655,8 @@ async fn process_inner(st: &Arc<AppState>, item: &IntakeItem) -> Result<Done, St
     let mut attach = skills.attach();
     attach.dirs.extend(extra.iter().cloned());
     attach.disallow.extend(aiterm_intake_core::confidential::deny_read_rules());
-    if !internal {
-        attach.disallow.extend(office_copies::deny_internal(&st.office_root()).unwrap_or_default());
+    if let Some(root) = st.office_root() {
+        attach.disallow.extend(office_copies::deny_others(&root, &office.dirs).unwrap_or_default());
     }
     let prompt = format!("{}{}{}{history}{}", dispatcher::build_prompt(item, &attachments, cfg.handling(&item.source).run_note(internal, matches!(mode, Mode::ReadOnly))), dispatcher::refs_note(&refs), office.note, skills.note());
 

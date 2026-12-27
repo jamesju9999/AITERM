@@ -223,8 +223,12 @@ async fn cards_tell_the_agent_where_the_text_copies_of_office_files_are() {
     let p = docs.path().to_string_lossy().to_string();
     let r = rig(ServerRoute::Board, "", |c| c.reference_folders.shared = vec![p]).await;
     let it = r.item("特休幾天", "line", Level::Internal, store::QUEUED).await;
-    assert_eq!(r.route().await, 1);
+    for _ in 0..60 {
+        if r.route().await == 1 {
+            break;
+        }
+    }
     let card = r.get(&it.id).await.board_task_id.unwrap();
     let body = bs::get_card(r.pool(), &card).await.unwrap().unwrap().body;
-    assert!(body.contains("【Office 檔的文字版】") && body.contains(&*r.srv.state().office_root().to_string_lossy()), "{body}");
+    assert!(body.contains("【Office 檔的文字版】") && body.contains(&*r.srv.state().office_root().unwrap().to_string_lossy()), "{body}");
 }

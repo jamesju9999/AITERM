@@ -8,7 +8,7 @@ use aiterm_intake_core::classify::{self, Kind};
 use aiterm_intake_core::config::{self, Config, Handling, ServerRoute};
 use aiterm_intake_core::host::Notifier;
 use aiterm_intake_core::intake_route::{self as ir, Plan, Settled};
-use aiterm_intake_core::{dispatcher, store};
+use aiterm_intake_core::{dispatcher, office_copies, store};
 
 /// 這位 Agent 的系統連線清單（JSON 陣列）裡有沒有 `sys`。
 pub fn agent_has_system(a: &bs::BoardAgent, sys: &str) -> bool {
@@ -45,25 +45,35 @@ pub async fn route_project(st: &AppState, pid: &str, cfg: &Config) -> usize {
     let agents = bs::list_agents(pool, pid).await.unwrap_or_default();
     let mut loads = ir::agent_loads(pool, pid).await.unwrap_or_default();
     let mut made = 0;
+    let work_dir = crate::runner::project_work_dir(st, pid).await;
     for item in items {
         let diagnose = cfg.handling(&item.source).note_for(item.sender_level == "internal");
         let files = store::list_attachments(pool, &item.id).await.unwrap_or_default();
-        let work_dir = crate::runner::project_work_dir(st, pid).await;
-        let office = crate::runner::office_for(st, &item, cfg, std::path::Path::new(work_dir.trim()), &files).await;
-        let refs = format!("{}{}", dispatcher::refs_note(&cfg.refs_for(item.sender_level == "internal")), office.note);
         let history = aiterm_intake_core::thread_ctx::build(pool, &item, cfg).await;
         let coder = |a: &bs::BoardAgent| a.kind == "coder" && !a.produces_spec;
+        // 派不出去的題目不要每一輪都去掃資料夾。
+        if cfg.server_route == ServerRoute::System {
+            let sys = cfg.server_system_id.trim();
+            if sys.is_empty() {
+                note(st, &item.id, "派送目標是系統連線，但還沒選要用哪個系統").await;
+                continue;
+            }
+            if ir::pick_agent(&agents, &loads, |a| coder(a) && agent_has_system(a, sys)).is_none() {
+                note(st, &item.id, "沒有任何 Coder 裝了這個系統連線，請在 Agent 協作桌布上替一位 Coder 加上它").await;
+                continue;
+            }
+        }
+        let office = match st.office_root() {
+            Some(root) => office_copies::poll(&item.id, &root, crate::runner::office_sources(&item, cfg, std::path::Path::new(work_dir.trim()), &files)).await,
+            None => Some(Default::default()),
+        };
+        // 還在轉：這個專案下一輪再派，不要擋住其他專案。
+        let Some(office) = office else { break };
+        let refs = format!("{}{}", dispatcher::refs_note(&cfg.refs_for(item.sender_level == "internal")), office.note);
         let (agent, label, body, route_kind) = match cfg.server_route {
             ServerRoute::System => {
                 let sys = cfg.server_system_id.trim();
-                if sys.is_empty() {
-                    note(st, &item.id, "派送目標是系統連線，但還沒選要用哪個系統").await;
-                    continue;
-                }
-                let Some(a) = ir::pick_agent(&agents, &loads, |a| coder(a) && agent_has_system(a, sys)) else {
-                    note(st, &item.id, "沒有任何 Coder 裝了這個系統連線，請在 Agent 協作桌布上替一位 Coder 加上它").await;
-                    continue;
-                };
+                let Some(a) = ir::pick_agent(&agents, &loads, |a| coder(a) && agent_has_system(a, sys)) else { continue };
                 store::set_kind(pool, &item.id, "question", None).await.ok();
                 (Some(a), ir::ASK_LABEL, format!("{}{refs}", ir::system_goal(&item)), "system")
             }
