@@ -9,6 +9,7 @@ use crate::state::AppState;
 use aiterm_intake_core::classify::{self, Kind};
 use aiterm_intake_core::config::{self, Handling};
 use aiterm_intake_core::dispatcher;
+use aiterm_intake_core::office_copies;
 use aiterm_intake_core::reply_attach::{self, Gathered};
 use aiterm_intake_core::store::{self, IntakeItem};
 use aiterm_intake_core::verify;
@@ -482,7 +483,7 @@ pub async fn merge(st: &AppState, work_dir: &Path, item_id: &str, branch: &str, 
     Ok(())
 }
 
-async fn project_work_dir(st: &AppState, project_id: &str) -> String {
+pub(crate) async fn project_work_dir(st: &AppState, project_id: &str) -> String {
     sqlx::query_scalar::<_, String>("SELECT work_dir FROM projects WHERE id = ?").bind(project_id).fetch_optional(&st.pools.server).await.ok().flatten().unwrap_or_default()
 }
 
@@ -606,6 +607,17 @@ fn take_files(item: &IntakeItem, cwd: &Path, refs: &[String], read_only: bool, t
     (aiterm_intake_core::filter::redact(&text), files)
 }
 
+/// 這題用得到的 Office 檔文字副本。組不出「禁止外部題目讀僅內部副本」的規則時整個不用。
+pub(crate) async fn office_for(st: &AppState, item: &IntakeItem, cfg: &config::Config, work_dir: &Path, files: &[store::AttachmentRow]) -> office_copies::Prepared {
+    let root = st.office_root();
+    if office_copies::deny_internal(&root).is_none() {
+        log::warn!("資料目錄的路徑含特殊字元，Office 檔不轉成文字：{}", root.display());
+        return Default::default();
+    }
+    let src = office_copies::sources(&cfg.ref_dirs_for(item.sender_level == "internal"), Some(work_dir), files);
+    office_copies::prepare(&root, src, None, office_copies::WAIT).await
+}
+
 async fn process_inner(st: &Arc<AppState>, item: &IntakeItem) -> Result<Done, String> {
     let settings = load(&st.pools.intake).await;
     let cfg = config::load(&st.pools.intake, &item.project_id).await;
@@ -620,18 +632,23 @@ async fn process_inner(st: &Arc<AppState>, item: &IntakeItem) -> Result<Done, St
     let internal = item.sender_level == "internal";
     let mode = decide_mode(st, item, &cfg).await;
     let attachments = store::list_attachments(&st.pools.intake, &item.id).await.unwrap_or_default();
-    let refs: Vec<String> = cfg.refs_for(internal).into_iter().filter(|p| Path::new(p).is_dir()).collect();
+    let refs: Vec<String> = cfg.refs_for(internal).iter().map(|p| aiterm_intake_core::refs::expand(p, Some(&work_dir))).filter(|p| p.is_dir()).map(|p| p.to_string_lossy().into_owned()).collect();
     let mut extra: Vec<String> = refs.clone();
     if let Some(dir) = attachments.first().and_then(|a| Path::new(&a.path).parent()) {
         extra.push(dir.to_string_lossy().to_string());
     }
+    let office = office_for(st, item, &cfg, &work_dir, &attachments).await;
+    extra.extend(office.dirs.iter().map(|d| d.to_string_lossy().into_owned()));
     let history = aiterm_intake_core::thread_ctx::build(&st.pools.intake, item, &cfg).await;
     // 專案預設的資料庫連線（沒設就是沒有）；題目處理完這個值被丟掉，MCP token 跟著作廢。
     let skills = crate::skills::SkillCtx::for_intake(st, item, &cfg).await;
     let mut attach = skills.attach();
     attach.dirs.extend(extra.iter().cloned());
     attach.disallow.extend(aiterm_intake_core::confidential::deny_read_rules());
-    let prompt = format!("{}{}{history}{}", dispatcher::build_prompt(item, &attachments, cfg.handling(&item.source).run_note(internal, matches!(mode, Mode::ReadOnly))), dispatcher::refs_note(&refs), skills.note());
+    if !internal {
+        attach.disallow.extend(office_copies::deny_internal(&st.office_root()).unwrap_or_default());
+    }
+    let prompt = format!("{}{}{}{history}{}", dispatcher::build_prompt(item, &attachments, cfg.handling(&item.source).run_note(internal, matches!(mode, Mode::ReadOnly))), dispatcher::refs_note(&refs), office.note, skills.note());
 
     let files_on = reply_attach::can_attach(item, &refs);
 

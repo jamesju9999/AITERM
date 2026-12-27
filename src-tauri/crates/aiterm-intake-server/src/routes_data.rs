@@ -5,7 +5,7 @@ use crate::routes::{api_error, Admin};
 use crate::state::AppState;
 use aiterm_intake_core::host::{Notifier, Secrets};
 use aiterm_intake_core::ops::{self, ConfigView, SenderDto};
-use aiterm_intake_core::{attach, config, line_store, refs, store};
+use aiterm_intake_core::{attach, config, line_store, office_copies, store};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -160,6 +160,7 @@ async fn set_config(State(st): St, Admin(me): Admin, Path(pid): Path<String>, Js
         return bad(&e);
     }
     let after = b.config.mcp_servers.clone();
+    let refs = b.config.ref_dirs_for(true);
     let projects: Vec<(String, String)> = project_list(&st).await.into_iter().map(|p| (p.id, p.name)).collect();
     if let Err(e) = ops::set_config(&st.pools.intake, &pid, b.config, b.telegram_default, &projects).await {
         return bad(&e);
@@ -169,6 +170,13 @@ async fn set_config(State(st): St, Admin(me): Admin, Path(pid): Path<String>, Js
         crate::audit::record(&st.pools.server, &me.name, "mcp.project.select", &format!("{pid} [{}]", after.join(","))).await;
     }
     crate::channels::reload(&st).await;
+    // 先在背景把 Office 檔轉好，第一題就不用等。
+    let base = crate::runner::project_work_dir(&st, &pid).await;
+    let root = st.office_root();
+    tokio::spawn(async move {
+        let base = Some(std::path::PathBuf::from(base)).filter(|b| !b.as_os_str().is_empty());
+        office_copies::prepare(&root, office_copies::sources(&refs, base.as_deref(), &[]), None, office_copies::WAIT).await;
+    });
     st.events.changed();
     StatusCode::NO_CONTENT.into_response()
 }
@@ -334,7 +342,13 @@ pub struct Paths {
 async fn check_folders(State(st): St, Path(pid): Path<String>, Json(b): Json<Paths>) -> Response {
     let base = project_list(&st).await.into_iter().find(|p| p.id == pid).map(|p| p.work_dir).filter(|d| !d.is_empty());
     let base = base.map(std::path::PathBuf::from);
-    Json(b.paths.iter().map(|p| refs::check(p, base.as_deref())).collect::<Vec<_>>()).into_response()
+    let shared = config::load(&st.pools.intake, &pid).await.ref_dirs_for(false);
+    let root = st.office_root();
+    let job = tokio::task::spawn_blocking(move || b.paths.iter().map(|p| office_copies::folder_check(p, base.as_deref(), shared.iter().any(|s| s.path == *p), &root)).collect::<Vec<_>>());
+    match job.await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => internal(e),
+    }
 }
 
 async fn line_unknown(State(st): St) -> Response {
@@ -418,6 +432,8 @@ async fn reject(State(st): St, Extension(me): Extension<Me>, Path(id): Path<Stri
 
 async fn delete_item(State(st): St, Extension(me): Extension<Me>, Path(id): Path<String>) -> Response {
     let r = act(&st, &me, &id, "item.delete", store::delete_item(&st.pools.intake, &id)).await;
+    // 要在刪附件資料夾之前：副本目錄的名稱是從還存在的資料夾算出來的。
+    office_copies::forget(&office_copies::Source { folder: st.data_dir.join("attachments").join(&id), area: office_copies::Area::Item }, &st.office_root());
     attach::remove_dir(&st.data_dir.join("attachments"), &id);
     r
 }

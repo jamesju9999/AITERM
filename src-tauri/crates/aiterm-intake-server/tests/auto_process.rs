@@ -4,6 +4,7 @@
 use aiterm_intake_client::api::Api;
 use aiterm_intake_core::api::Role;
 use aiterm_intake_core::config::Config;
+use aiterm_intake_core::office_hidden::samples::xlsx;
 use aiterm_intake_core::rules::Level;
 use aiterm_intake_core::store::{self, IntakeItem, NewItem};
 use aiterm_intake_server::runner;
@@ -829,4 +830,68 @@ async fn secret_files_are_denied_to_claude_whether_it_answers_or_edits() {
         assert_eq!(fake.arg_after("--allowedTools").contains("Edit"), kind == "code_change");
         assert!(fake.read("prompt.txt").contains("【保密規則】"));
     }
+}
+
+/// 參考資料夾裡的 Office 檔：提示詞帶副本位置；外部題目看不到隱藏內容與「僅內部」的副本；工具權限不變。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn office_files_in_reference_folders_are_readable_as_text_copies_without_extra_permissions() {
+    let docs = tempfile::tempdir().unwrap();
+    let (shared, internal) = (docs.path().join("shared"), docs.path().join("internal"));
+    for d in [&shared, &internal] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(shared.join("價目.xlsx"), xlsx(&[("公開", "", "售價三百"), ("成本", "hidden", "底價一百")])).unwrap();
+    std::fs::write(internal.join("成本.xlsx"), xlsx(&[("成本", "", "內部成本")])).unwrap();
+    let fake = Fake::new("", "好");
+    let (s, i) = (shared.to_string_lossy().to_string(), internal.to_string_lossy().to_string());
+    let r = rig_with(&fake, true, "", |c| {
+        c.reference_folders.shared = vec![s];
+        c.reference_folders.internal = vec![i];
+    })
+    .await;
+    let root = r.srv.state().office_root();
+    let copies = |prompt: &str| -> Vec<String> {
+        prompt.lines().filter_map(|l| l.strip_prefix("- ")).filter(|l| l.starts_with(&*root.to_string_lossy())).map(|l| l.split('（').next().unwrap().to_string()).collect()
+    };
+    let read_all = |dirs: &[String]| -> String {
+        dirs.iter().flat_map(|d| std::fs::read_dir(d).unwrap()).map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "md")).map(|p| std::fs::read_to_string(p).unwrap()).collect()
+    };
+
+    let it = r.item("外部問", "line", Level::External).await;
+    assert_eq!(runner::tick_once(r.srv.state()).await, 1);
+    r.settle(&it.id).await;
+    let dirs = copies(&fake.read("prompt.txt"));
+    assert_eq!(dirs.len(), 1, "外部題目只拿到共用的副本：{dirs:?}");
+    let text = read_all(&dirs);
+    assert!(text.contains("售價三百") && !text.contains("底價"), "{text}");
+    assert_eq!(fake.arg_after("--allowedTools"), "Read,Grep,Glob", "不增加工具");
+    let denied = fake.arg_after("--disallowedTools");
+    assert!(denied.contains("/office/internal/**)") && denied.contains("Bash"), "{denied}");
+
+    let it = r.item("內部問", "line", Level::Internal).await;
+    for _ in 0..40 {
+        if r.srv.state().runner.running() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(runner::tick_once(r.srv.state()).await, 1);
+    r.settle(&it.id).await;
+    let dirs = copies(&fake.read("prompt.txt"));
+    assert_eq!(dirs.len(), 2);
+    assert!(read_all(&dirs).contains("內部成本"));
+    assert!(!fake.arg_after("--disallowedTools").contains("/office/internal/"));
+    assert!(dirs.iter().all(|d| fake.args().contains(d)), "副本目錄要用 --add-dir 開放");
+}
+
+/// `~` 與相對路徑的參考資料夾，畫面上允許填，server 也要認得。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relative_reference_folders_are_resolved_against_the_work_folder() {
+    let fake = Fake::new("", "好");
+    let r = rig_with(&fake, true, "", |c| c.reference_folders.shared = vec!["docs".into()]).await;
+    std::fs::create_dir_all(r.work_path().join("docs")).unwrap();
+    let it = r.item("問", "line", Level::Internal).await;
+    assert_eq!(runner::tick_once(r.srv.state()).await, 1);
+    r.settle(&it.id).await;
+    assert!(fake.read("prompt.txt").contains(&format!("- {}", r.work_path().join("docs").display())), "{}", fake.read("prompt.txt"));
 }

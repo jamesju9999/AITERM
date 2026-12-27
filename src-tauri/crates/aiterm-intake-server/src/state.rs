@@ -111,6 +111,11 @@ impl AppState {
         Arc::new(me)
     }
 
+    /// Office 檔文字副本的位置。
+    pub fn office_root(&self) -> PathBuf {
+        self.data_dir.join("office")
+    }
+
     pub fn new(pools: Pools, secrets: Arc<FileSecrets>, fingerprint: String, data_dir: PathBuf) -> Arc<Self> {
         let ai = Arc::new(crate::ai::ServerAi::new(pools.intake.clone(), secrets.clone()));
         Arc::new(Self { pools, secrets, ai, channels: Default::default(), channel_bind: std::net::Ipv4Addr::LOCALHOST.into(), events: Broadcast::new(), revocations: Default::default(), fingerprint, data_dir: data_dir.clone(), backoff: AuthBackoff::new(), version: env!("CARGO_PKG_VERSION").to_string(), line_api_base: parking_lot::Mutex::new(aiterm_intake_core::line_server::API_BASE.to_string()), telegram_api_base: parking_lot::Mutex::new(crate::telegram::API_BASE.to_string()), teams_stats: Default::default(), teams_keys: parking_lot::Mutex::new(Arc::new(aiterm_intake_core::teams_auth::HttpKeySource::new(aiterm_intake_core::teams_auth::OPENID_METADATA_URL, aiterm_intake_core::teams_auth::system_clock()))), teams_login_base: parking_lot::Mutex::new(aiterm_intake_core::teams_api::LOGIN_BASE.to_string()), mail_tap: parking_lot::Mutex::new(None), runner: Default::default(), orchestrator_task: parking_lot::Mutex::new(None), scheduler_task: parking_lot::Mutex::new(None), mcp: Default::default(), progress: Default::default(), sys: Default::default(), db_pools: Default::default(), db2: Arc::new(aiterm_db::db2_sidecar::Db2SidecarState::new(db2_sidecar_dir(&data_dir))), teams_sync: Default::default(), teams_sync_task: parking_lot::Mutex::new(None), integration: Default::default(), integration_tasks: Default::default() })
