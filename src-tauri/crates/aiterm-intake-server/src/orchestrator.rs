@@ -301,7 +301,7 @@ async fn run_inner(st: &Arc<AppState>, card_id: &str) -> Result<String, String> 
     // Agent 裝了技能：給一份一次性的副本（結束就刪），提示詞附清單。
     let skills = crate::skills::SkillCtx::prepare(st, &agent, card_id).await;
     let prompt = format!("{}{}{}", orch::work_prompt(&agent, &card), if ask { String::new() } else { orch::verify_note(&cfg.verify_command) }, skills.note());
-    let attach = attach_for(pool, &card, &skills).await;
+    let attach = attach_for(st, &card, &skills).await;
     let before = if prior.is_some() { Some(start.clone()) } else { verify::snapshot(&wt).await };
     let mut resumed: Option<Result<String, String>> = None;
     if let Some(p) = &prior {
@@ -335,8 +335,10 @@ async fn run_inner(st: &Arc<AppState>, card_id: &str) -> Result<String, String> 
 }
 
 /// 技能的附掛；從服務台來的卡（含它的審查、修正卡）結果會寄回給提問的人，另外禁止讀取機密檔。
-async fn attach_for(pool: &sqlx::SqlitePool, card: &BoardCard, skills: &crate::skills::SkillCtx) -> runner::Attach {
+async fn attach_for(st: &AppState, card: &BoardCard, skills: &crate::skills::SkillCtx) -> runner::Attach {
+    let pool = &st.pools.intake;
     use aiterm_intake_core::intake_route::{ASK_LABEL, WORK_LABEL};
+    use aiterm_intake_core::store;
     let from_intake = |c: &BoardCard| matches!(c.label.as_deref(), Some(ASK_LABEL | WORK_LABEL));
     let mut attach = skills.attach();
     let module = match card.module_id.as_deref() {
@@ -345,6 +347,14 @@ async fn attach_for(pool: &sqlx::SqlitePool, card: &BoardCard, skills: &crate::s
     };
     if from_intake(card) || module.as_ref().is_some_and(from_intake) {
         attach.disallow.extend(aiterm_intake_core::confidential::deny_read_rules());
+        // 審查與修正卡掛在模組卡底下，題目記的是模組卡。查不到提問者時當成外部。
+        let mut level = store::sender_level_of_card(pool, &card.id).await;
+        if let (None, Some(m)) = (&level, card.module_id.as_deref()) {
+            level = store::sender_level_of_card(pool, m).await;
+        }
+        if level.as_deref() != Some("internal") {
+            attach.disallow.extend(aiterm_intake_core::office_copies::deny_internal(&st.office_root()).unwrap_or_default());
+        }
     }
     attach
 }
@@ -383,7 +393,7 @@ async fn run_review(st: &Arc<AppState>, settings: &runner::RunnerSettings, work_
     let wt = review_worktree(st, &card.id);
     std::fs::create_dir_all(wt.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
     runner::git(work_dir, &["worktree", "add", "--detach", &wt.to_string_lossy(), &end]).await?;
-    let out = runner::exec_claude_attached(settings, &wt, &Mode::ReadOnly, &attach_for(pool, card, &skills).await, &prompt, agent.model.as_deref(), &runner::SessionUse::None).await.map(|r| r.text);
+    let out = runner::exec_claude_attached(settings, &wt, &Mode::ReadOnly, &attach_for(st, card, &skills).await, &prompt, agent.model.as_deref(), &runner::SessionUse::None).await.map(|r| r.text);
     let _ = runner::git(work_dir, &["worktree", "remove", "--force", &wt.to_string_lossy()]).await;
     let _ = std::fs::remove_dir_all(&wt);
     let verdict = orch::parse_review(&out?)?;
@@ -472,7 +482,7 @@ async fn run_plan(st: &Arc<AppState>, settings: &runner::RunnerSettings, work_di
     let wt = review_worktree(st, &card.id);
     std::fs::create_dir_all(wt.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
     runner::git(work_dir, &["worktree", "add", "--detach", &wt.to_string_lossy(), &end]).await?;
-    let out = runner::exec_claude_attached(settings, &wt, &Mode::ReadOnly, &attach_for(pool, card, &skills).await, &prompt, agent.model.as_deref(), &runner::SessionUse::None).await.map(|r| r.text);
+    let out = runner::exec_claude_attached(settings, &wt, &Mode::ReadOnly, &attach_for(st, card, &skills).await, &prompt, agent.model.as_deref(), &runner::SessionUse::None).await.map(|r| r.text);
     let _ = runner::git(work_dir, &["worktree", "remove", "--force", &wt.to_string_lossy()]).await;
     let _ = std::fs::remove_dir_all(&wt);
     let plan = orch::parse_plan(&out?)?;

@@ -48,7 +48,9 @@ pub async fn route_project(st: &AppState, pid: &str, cfg: &Config) -> usize {
     for item in items {
         let diagnose = cfg.handling(&item.source).note_for(item.sender_level == "internal");
         let files = store::list_attachments(pool, &item.id).await.unwrap_or_default();
-        let refs = dispatcher::refs_note(&cfg.refs_for(item.sender_level == "internal"));
+        let work_dir = crate::runner::project_work_dir(st, pid).await;
+        let office = crate::runner::office_for(st, &item, cfg, std::path::Path::new(work_dir.trim()), &files).await;
+        let refs = format!("{}{}", dispatcher::refs_note(&cfg.refs_for(item.sender_level == "internal")), office.note);
         let history = aiterm_intake_core::thread_ctx::build(pool, &item, cfg).await;
         let coder = |a: &bs::BoardAgent| a.kind == "coder" && !a.produces_spec;
         let (agent, label, body, route_kind) = match cfg.server_route {
