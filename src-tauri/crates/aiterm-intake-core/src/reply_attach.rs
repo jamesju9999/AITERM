@@ -74,9 +74,9 @@ fn plain(p: &Path) -> String {
     }
 }
 
-/// 只放行寫入這個資料夾的 `--allowedTools` 規則（`Edit(...)` 也管 Write 工具；寫成 `Write(...)` 無效，2026-12-16 實測）。
-/// 路徑含有規則語法的字元時回 `None`：寧可不能產生新檔，也不能讓規則被解讀成別的範圍。
-pub fn outbox_rule(dir: &Path) -> Option<String> {
+/// 權限規則裡的絕對路徑寫法（`//Users/…`、`//c/Users/…`）。
+/// 路徑含有規則語法的字元時回 `None`：不能讓規則被解讀成別的範圍。
+pub fn rule_path(dir: &Path) -> Option<String> {
     let s = plain(dir).replace('\\', "/");
     if s.contains([',', '(', ')', '*', '?', '[', ']', '{', '}', '!', '\n', '\r']) {
         return None;
@@ -89,7 +89,13 @@ pub fn outbox_rule(dir: &Path) -> Option<String> {
     } else {
         return None;
     };
-    Some(format!("Edit(/{abs}/**)"))
+    Some(format!("/{abs}"))
+}
+
+/// 只放行寫入這個資料夾的 `--allowedTools` 規則（`Edit(...)` 也管 Write 工具；寫成 `Write(...)` 無效，2026-12-16 實測）。
+/// 組不出來時回 `None`：寧可不能產生新檔。
+pub fn outbox_rule(dir: &Path) -> Option<String> {
+    rule_path(dir).map(|p| format!("Edit({p}/**)"))
 }
 
 /// 一個管道的回覆能帶什麼附件。

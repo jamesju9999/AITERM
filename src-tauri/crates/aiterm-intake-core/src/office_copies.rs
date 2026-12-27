@@ -366,6 +366,36 @@ pub struct Prepared {
     pub note: String,
 }
 
+/// 這一題要轉的來源：找得到的參考資料夾，加上附件所在的資料夾。`base`＝相對路徑的起點（專案資料夾）。
+pub fn sources(refs: &[crate::config::RefDir], base: Option<&Path>, files: &[crate::store::AttachmentRow]) -> Vec<Source> {
+    let mut out: Vec<Source> = refs
+        .iter()
+        .map(|r| Source { folder: refs::expand(&r.path, base), area: if r.shared { Area::Shared } else { Area::Internal } })
+        .filter(|s| s.folder.is_dir())
+        .collect();
+    out.extend(files.first().and_then(|f| Path::new(&f.path).parent()).map(|p| Source { folder: p.to_path_buf(), area: Area::Item }));
+    out
+}
+
+/// 外部題目用的 `--disallowedTools` 規則：不能讀「僅內部」的副本（副本放在一起，猜得到位置）。
+/// 2026-12-27 以 claude 2.1.357 實測，對 Read、Grep、Glob 都有效。組不出規則回 `None`，呼叫端就不要使用副本。
+pub fn deny_internal(root: &Path) -> Option<Vec<String>> {
+    let mut roots = vec![root.to_path_buf()];
+    roots.extend(root.canonicalize().ok().filter(|c| c != root));
+    roots.iter().map(|r| crate::reply_attach::rule_path(&area_dir(r, Area::Internal)).map(|p| format!("Read({p}/**)"))).collect()
+}
+
+/// 設定頁的資料夾檢查：檔案計數加上轉換狀況。只讀，不觸發轉換。
+pub fn folder_check(path: &str, base: Option<&Path>, shared: bool, root: &Path) -> refs::FolderCheck {
+    let mut c = refs::check(path, base);
+    if c.is_dir {
+        let s = status(&Source { folder: refs::expand(path, base), area: if shared { Area::Shared } else { Area::Internal } }, root);
+        c.converted = Some(s.converted);
+        c.failed = s.failed;
+    }
+    c
+}
+
 /// 處理一題之前呼叫：同步所有來源（最多等 `wait`），回傳提示詞說明。任何失敗都不擋題目。
 pub async fn prepare(root: &Path, sources: Vec<Source>, fallback: Option<Arc<dyn Fallback>>, wait: Duration) -> Prepared {
     if sources.is_empty() {
@@ -641,5 +671,40 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("背景應該要把它轉完");
+    }
+
+    #[test]
+    fn sources_expand_paths_skip_missing_folders_and_add_the_attachment_folder() {
+        let r = rig();
+        let d = |path: &str, shared| crate::config::RefDir { path: path.into(), shared };
+        let file = crate::store::AttachmentRow { id: "1".into(), item_id: "i".into(), filename: "a.docx".into(), path: r.folder.join("a.docx").to_string_lossy().into(), mime: String::new(), size: 1 };
+        let s = sources(&[d("refs", true), d("refs/子", false), d("/沒有這個", true)], r.folder.parent(), &[file]);
+        assert_eq!(s, vec![
+            Source { folder: r.folder.clone(), area: Area::Shared },
+            Source { folder: r.folder.join("子"), area: Area::Internal },
+            Source { folder: r.folder.clone(), area: Area::Item },
+        ]);
+    }
+
+    #[test]
+    fn the_rule_that_hides_internal_copies_covers_only_the_internal_area() {
+        let r = rig();
+        let rules = deny_internal(&r.root).unwrap();
+        assert!(rules.iter().all(|x| x.starts_with("Read(//") && x.ends_with("/office/internal/**)")), "{rules:?}");
+        assert_eq!(deny_internal(Path::new("/data/a,b")), None, "路徑含規則語法的字元時組不出規則");
+    }
+
+    #[test]
+    fn the_folder_check_reports_converted_and_failed_files() {
+        let r = rig();
+        r.put("a.docx", &docx("x"));
+        r.put("b.docx", b"junk");
+        let p = r.folder.to_string_lossy().to_string();
+        let before = folder_check(&p, None, true, &r.root);
+        assert_eq!((before.office, before.converted, before.failed.len()), (2, Some(0), 0), "還沒轉");
+        sync(&r.src(Area::Shared), &r.root, None).unwrap();
+        let after = folder_check(&p, None, true, &r.root);
+        assert_eq!((after.converted, after.failed[0].file.as_str()), (Some(1), "b.docx"));
+        assert_eq!(folder_check(&p, None, false, &r.root).converted, Some(0), "共用與僅內部各自計算");
     }
 }

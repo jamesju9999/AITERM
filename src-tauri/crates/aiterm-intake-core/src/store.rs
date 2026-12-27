@@ -369,6 +369,11 @@ pub async fn get_item(pool: &SqlitePool, id: &str) -> Result<Option<IntakeItem>,
     sqlx::query_as("SELECT * FROM intake_items WHERE id = ?").bind(id).fetch_optional(pool).await
 }
 
+/// 這張卡是哪個等級的人問的；不是服務台的卡（或已收回）就是 `None`。
+pub async fn sender_level_of_card(pool: &SqlitePool, card_id: &str) -> Option<String> {
+    sqlx::query_scalar("SELECT sender_level FROM intake_items WHERE board_task_id = ? LIMIT 1").bind(card_id).fetch_optional(pool).await.ok().flatten()
+}
+
 /// 某專案的題目（新的在前）。`project_id` 為空字串＝未歸屬。
 /// 這個專案裡，這個寄件者（LINE 群組）是否還有沒結束的題目（待派送／排隊／處理中／在看板上／待寄出）。
 pub async fn has_open_for_sender(pool: &SqlitePool, project_id: &str, sender: &str) -> Result<bool, sqlx::Error> {

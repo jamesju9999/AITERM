@@ -26,6 +26,12 @@ pub struct FolderCheck {
     pub office: usize,
     /// 項目太多，只看了前面一部分。
     pub truncated: bool,
+    /// 已轉成文字、Claude 查得到的 Office 檔數；`None`＝舊版 server，沒有這個功能。
+    #[serde(default)]
+    pub converted: Option<usize>,
+    /// 轉不了的 Office 檔與原因。
+    #[serde(default)]
+    pub failed: Vec<crate::office_copies::Failed>,
 }
 
 /// `~` 展開成家目錄；相對路徑接在 `base`（專案資料夾）後面；其餘原樣。
@@ -46,7 +52,7 @@ pub fn expand(path: &str, base: Option<&Path>) -> PathBuf {
 /// 檢查一個參考資料夾：存不存在、是不是資料夾、遞迴數有多少讀得到／讀不了的檔案（略過 `.` 開頭的項目，不跟著符號連結走）。
 pub fn check(path: &str, base: Option<&Path>) -> FolderCheck {
     let full = expand(path, base);
-    let mut r = FolderCheck { path: path.to_string(), exists: full.exists(), is_dir: full.is_dir(), readable: 0, office: 0, truncated: false };
+    let mut r = FolderCheck { path: path.to_string(), exists: full.exists(), is_dir: full.is_dir(), readable: 0, office: 0, truncated: false, converted: None, failed: Vec::new() };
     if !r.is_dir {
         return r;
     }
@@ -134,5 +140,11 @@ mod tests {
         }
         let c = check(tmp.path().to_str().unwrap(), None);
         assert!(c.truncated && c.readable <= MAX_ENTRIES && c.readable > 0, "{c:?}");
+    }
+
+    #[test]
+    fn an_older_server_without_the_new_fields_is_still_understood() {
+        let c: FolderCheck = serde_json::from_str(r#"{"path":"/a","exists":true,"is_dir":true,"readable":1,"office":2,"truncated":false}"#).unwrap();
+        assert_eq!((c.converted, c.failed.len()), (None, 0));
     }
 }

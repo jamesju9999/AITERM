@@ -173,6 +173,14 @@ pub struct RefFolders {
     pub internal: Vec<String>,
 }
 
+/// 一個參考資料夾與它的分組。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefDir {
+    pub path: String,
+    /// 「共用」：內容會用來回答外部客戶。
+    pub shared: bool,
+}
+
 /// 去頭尾空白、略過空白項、去重（保留第一次出現的順序）。
 pub fn clean_paths(paths: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -440,6 +448,12 @@ impl Config {
         let r = &self.reference_folders;
         let extra: &[String] = if internal { &r.internal } else { &[] };
         clean_paths(&[r.shared.as_slice(), extra].concat())
+    }
+
+    /// 同 `refs_for`，另外標明是不是「共用」；兩邊都有設的以「共用」為準。
+    pub fn ref_dirs_for(&self, internal: bool) -> Vec<RefDir> {
+        let shared = clean_paths(&self.reference_folders.shared);
+        self.refs_for(internal).into_iter().map(|path| RefDir { shared: shared.contains(&path), path }).collect()
     }
 
     /// 依題目來源（`email`／`telegram`／`line`／`web`）取處理方式；不認得的來源保守沿用原行為（可改檔案）。
@@ -804,6 +818,10 @@ mod tests {
         c.reference_folders.internal = vec!["/docs/faq".into(), "/docs/notes".into()];
         assert_eq!(c.refs_for(false), vec!["/docs/public", "/docs/faq"], "外部題目只拿到共用的");
         assert_eq!(c.refs_for(true), vec!["/docs/public", "/docs/faq", "/docs/notes"], "內部題目再加上僅內部的（去重）");
+        // 兩邊都有設的以「共用」為準。
+        let d: Vec<(String, bool)> = c.ref_dirs_for(true).into_iter().map(|r| (r.path, r.shared)).collect();
+        assert_eq!(d, vec![("/docs/public".into(), true), ("/docs/faq".into(), true), ("/docs/notes".into(), false)]);
+        assert!(c.ref_dirs_for(false).iter().all(|r| r.shared));
         let dirty = RefFolders { shared: vec!["  /a ".into(), "".into(), "/a".into(), "   ".into(), "b".into()], internal: vec![" /i ".into()] };
         assert_eq!((dirty.cleaned().shared, dirty.cleaned().internal), (vec!["/a".to_string(), "b".to_string()], vec!["/i".to_string()]));
     }
