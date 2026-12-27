@@ -6,6 +6,7 @@ pub mod confidential;
 pub mod filter;
 pub mod rules;
 pub mod refs;
+pub mod office_hidden;
 pub mod line_text;
 pub mod config;
 pub mod mcp_servers;

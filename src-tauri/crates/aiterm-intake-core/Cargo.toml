@@ -34,8 +34,11 @@ pulldown-cmark = { version = "0.12", default-features = false, features = ["html
 parking_lot = "0.12"
 
 axum = { version = "0.8", features = ["ws"] }
-# Teams 應用程式安裝包（manifest.json＋兩個圖示的 zip）。兩者都已在相依樹裡；zip 只用不壓縮（stored），不必開壓縮功能。
-zip = { version = "8", default-features = false }
+# Teams 應用程式安裝包，以及轉檔前改寫 Office 檔（後者要解壓縮）。都已在相依樹裡。
+zip = { version = "8", default-features = false, features = ["deflate"] }
+# Office 檔轉成文字給 Claude 查；與桌面版同一個版本。
+anydoc = "0.1.9"
+quick-xml = "0.41"
 png = "0.17"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 

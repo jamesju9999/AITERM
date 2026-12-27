@@ -180,6 +180,7 @@ name = "aiterm-intake-core"
 version = "0.1.0"
 dependencies = [
  "aiterm-teams",
+ "anydoc",
  "anyhow",
  "async-trait",
  "axum",
@@ -196,6 +197,7 @@ dependencies = [
  "parking_lot",
  "png 0.17.16",
  "pulldown-cmark",
+ "quick-xml 0.41.0",
  "regex",
  "reqwest 0.12.28",
  "ring",

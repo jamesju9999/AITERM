@@ -10,6 +10,11 @@ pub const OFFICE: &[&str] = &["doc", "docx", "docm", "odt", "ppt", "pptx", "pps"
 /// 最多看這麼多個項目（檔案與資料夾），超過就停並標示已截斷。
 pub const MAX_ENTRIES: usize = 5000;
 
+/// 是不是 Claude Code 讀不了的 Office 類檔案（看副檔名）。
+pub fn is_office(p: &Path) -> bool {
+    p.extension().is_some_and(|x| OFFICE.contains(&x.to_string_lossy().to_lowercase().as_str()))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct FolderCheck {
     pub path: String,
