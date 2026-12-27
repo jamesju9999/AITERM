@@ -805,7 +805,7 @@ mod tests {
         for m in &mine {
             assert!(!denied(&rules, &m.join("子/a.md")), "自己的要讀得到：{}", m.display());
         }
-        for (area, name) in [(Area::Item, "ab12ce34ef56ab78"), (Area::Item, "ffffffffffffffff"), (Area::Item, "0011223344556677"), (Area::Shared, "0011224444556677"), (Area::Shared, "ab12cd34ef56ab78"), (Area::Internal, "ab12cd34ef56ab78")] {
+        for (area, name) in [(Area::Item, "ab12ce34ef56ab78"), (Area::Item, "ffffffffffffffff"), (Area::Item, "0011223344556677"), (Area::Shared, "0011234444556677"), (Area::Shared, "ab12cd34ef56ab78"), (Area::Internal, "ab12cd34ef56ab78")] {
             assert!(denied(&rules, &at(area, name).join("a.md")), "{area:?} {name}");
         }
         assert!(rules.iter().all(|x| !x.contains('!') && !x.contains('^')), "Claude Code 會把否定寫法反過來解讀");
