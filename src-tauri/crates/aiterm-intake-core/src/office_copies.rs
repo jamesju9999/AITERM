@@ -328,7 +328,14 @@ fn convert_file(path: &Path, size: u64, area: Area, fallback: Option<&dyn Fallba
         crate::office_guard::check(&bytes, format, area == Area::Item).map_err(Fail::Refused)?;
         let bytes = if area == Area::Shared { crate::office_hidden::strip(&bytes, format).map_err(Fail::Refused)? } else { bytes };
         anydoc::to_markdown_bytes(&bytes, format).map_err(|e| {
-            let why = if matches!(e, anydoc::ConvertError::Encrypted) { "檔案有密碼保護".to_string() } else { format!("無法轉換：{e}") };
+            log::info!("Office 檔轉換失敗：{e}");
+            let why = match e {
+                anydoc::ConvertError::Encrypted => "檔案有密碼保護",
+                anydoc::ConvertError::ResourceLimit { .. } => "檔案內容太大或太複雜",
+                anydoc::ConvertError::Unsupported(_) => "不支援這種格式",
+                _ => "檔案損壞，打不開",
+            }
+            .to_string();
             *filtered.lock() = Some(bytes);
             Fail::Engine(why)
         })
@@ -898,6 +905,7 @@ mod tests {
         sync(&r.src(Area::Shared), &r.root, None).unwrap();
         let after = folder_check(&p, None, true, Some(&r.root));
         assert_eq!((after.converted, after.failed[0].file.as_str()), (Some(1), "b.docx"));
+        assert_eq!(after.failed[0].reason, "檔案損壞，打不開", "設定頁會顯示，不要放英文的技術訊息");
         assert_eq!(folder_check(&p, None, false, Some(&r.root)).converted, Some(0), "共用與僅內部各自計算");
     }
 }
