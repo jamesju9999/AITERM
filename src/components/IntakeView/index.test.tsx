@@ -585,6 +585,24 @@ describe("IntakeView", () => {
     expect(add).toBeDisabled();
   });
 
+  it("shows how many Office files were converted, why others were not, and keeps the old wording for an older server", async () => {
+    vi.mocked(ipc.intakeList).mockResolvedValue([]);
+    vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ enabled: true, reference_folders: { shared: ["/new", "/old"], internal: [] } }));
+    const base = { exists: true, is_dir: true, readable: 1, office: 3, truncated: false };
+    vi.mocked(ipc.intakeCheckFolders).mockImplementation((_p, paths) =>
+      Promise.resolve(paths.map((path) => (path === "/new" ? { ...base, path, converted: 1, failed: [{ file: "舊.ppt", reason: "請另存成 pptx" }] } : { ...base, path }))),
+    );
+    wrap();
+    fireEvent.click(await screen.findByText(t.intake_settings));
+    await goSec(t.intake_refs);
+    const list = screen.getByRole("list", { name: `${t.intake_refs_shared_label} ${t.intake_refs}` });
+    expect(await within(list).findByText(new RegExp(t.intake_refs_converted(1)))).toBeInTheDocument();
+    expect(within(list).getByText(new RegExp(t.intake_refs_pending(1)))).toBeInTheDocument();
+    fireEvent.click(within(list).getByText(t.intake_refs_failed(1)));
+    expect(within(list).getByText("舊.ppt：請另存成 pptx")).toBeInTheDocument();
+    expect(within(list).getByText(new RegExp(t.intake_refs_office(3)))).toBeInTheDocument();
+  });
+
   it("reference folders have two lists, shared and internal-only: add, pick, remove, see whether they are usable, and save", async () => {
     vi.mocked(ipc.intakeList).mockResolvedValue([]);
     vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ enabled: true, reference_folders: { shared: ["/docs/public"], internal: [] } }));

@@ -1343,11 +1343,20 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
     const paths = JSON.parse(refKey) as string[];
     if (paths.length === 0) return;
     let live = true;
-    intakeCheckFolders(projectId, paths)
-      .then((r) => live && setRefChecks(Object.fromEntries(r.map((c) => [c.path, c]))))
-      .catch(() => {});
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const check = (left: number) =>
+      intakeCheckFolders(projectId, paths)
+        .then((r) => {
+          if (!live) return;
+          setRefChecks(Object.fromEntries(r.map((c) => [c.path, c])));
+          const waiting = r.some((c) => c.converted != null && c.office > c.converted + (c.failed?.length ?? 0));
+          if (waiting && left > 0) timer = setTimeout(() => void check(left - 1), 3000);
+        })
+        .catch(() => {});
+    void check(20);
     return () => {
       live = false;
+      clearTimeout(timer);
     };
   }, [projectId, refKey]);
 
@@ -1556,10 +1565,17 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
     if (!c) return { ok: true, text: t.intake_refs_checking };
     if (!c.exists) return { ok: false, text: t.intake_refs_missing };
     if (!c.is_dir) return { ok: false, text: t.intake_refs_not_dir };
-    const parts = [c.readable > 0 ? t.intake_refs_ok(c.readable) : t.intake_refs_empty];
-    if (c.office > 0) parts.push(t.intake_refs_office(c.office));
+    const failed = c.failed?.length ?? 0;
+    const known = c.converted != null;
+    const pending = known ? Math.max(0, c.office - (c.converted ?? 0) - failed) : 0;
+    const parts: string[] = [];
+    if (c.readable > 0) parts.push(t.intake_refs_ok(c.readable));
+    else if (!c.converted) parts.push(t.intake_refs_empty);
+    if (known && c.converted) parts.push(t.intake_refs_converted(c.converted));
+    if (pending > 0) parts.push(t.intake_refs_pending(pending));
+    if (!known && c.office > 0) parts.push(t.intake_refs_office(c.office));
     if (c.truncated) parts.push(t.intake_refs_truncated);
-    return { ok: c.readable > 0 && c.office === 0, text: parts.join("；") };
+    return { ok: c.readable + (c.converted ?? 0) > 0 && failed === 0 && pending === 0 && (known || c.office === 0), text: parts.join("；") };
   };
   const refList = (ch: keyof IntakeRefFolders, title: string, label: string, note: string) => (
     <div className="intake__refs">
@@ -1575,6 +1591,16 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
                 <span className={st.ok ? "intake__refs-ok" : "intake__refs-warn"}>
                   <span aria-hidden="true">{st.ok ? "✓" : "⚠"}</span> {st.text}
                 </span>
+                {(refChecks[p]?.failed?.length ?? 0) > 0 && (
+                  <details className="intake__meta">
+                    <summary>{t.intake_refs_failed(refChecks[p].failed!.length)}</summary>
+                    <ul>
+                      {refChecks[p].failed!.map((f) => (
+                        <li key={f.file}>{`${f.file}：${f.reason}`}</li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
               </span>
               <button className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" aria-label={`${t.intake_remove} ${p}`} onClick={() => removeRef(ch, p)}>
                 {t.intake_remove}

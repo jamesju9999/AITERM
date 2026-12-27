@@ -23,6 +23,10 @@ export interface IntakeFolderCheck {
   office: number;
   /** 資料夾很大，只統計了前面一部分。 */
   truncated: boolean;
+  /** 已轉成文字、Claude 查得到的 Office 檔數；舊版 server 沒有這個欄位。 */
+  converted?: number | null;
+  /** 轉不了的 Office 檔與原因。 */
+  failed?: { file: string; reason: string }[];
 }
 export interface IntakeChannelHandling {
   email: IntakeHandling;
