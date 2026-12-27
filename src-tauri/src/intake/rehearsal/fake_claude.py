@@ -46,7 +46,7 @@ while True:
     hook("UserPromptSubmit", {"prompt": prompt})
     if "HANG" in prompt:
         note("HANGING"); time.sleep(3600)
-    paths = [l[2:].strip() for l in prompt.splitlines() if l.startswith("- /")]
+    paths = [l[2:].split("（")[0].strip() for l in prompt.splitlines() if l.startswith("- /")]
     for p in paths:
         note("IMG", "ok" if os.path.exists(p) else "MISSING", os.path.getsize(p) if os.path.exists(p) else 0, p)
     if "BUGFIX" in prompt:

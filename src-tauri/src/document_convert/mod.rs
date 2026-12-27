@@ -196,7 +196,9 @@ async fn convert_with_markitdown(
         .current_dir(script_dir)
         .env("PYTHONIOENCODING", "utf-8")
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        // 呼叫端逾時放棄時，子行程要跟著結束。
+        .kill_on_drop(true);
     // An AppImage's AppRun exports PYTHONHOME into every child; without this the
     // interpreter can't find its own standard library.
     crate::appimage_env::strip_appimage_env(cmd.as_std_mut());
@@ -263,6 +265,12 @@ async fn convert_with_markitdown(
     }
 
     result.ok_or_else(|| "converter.py did not emit markdown".to_string())
+}
+
+/// 只用 MarkItDown 轉一個檔案（服務台在 anydoc 失敗時的備用；呼叫前先用 `python_env::ready` 確認裝好了）。
+pub async fn markitdown_only(app: AppHandle, path: &Path) -> Result<String, String> {
+    let (config, secrets) = (app.state::<Arc<ConfigStore>>(), app.state::<Arc<SecretStore>>());
+    convert_with_markitdown(app.clone(), path.to_string_lossy().to_string(), None, config, secrets).await
 }
 
 /// Runs anydoc's synchronous conversion on the blocking thread pool.

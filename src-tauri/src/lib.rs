@@ -399,6 +399,7 @@ pub fn run() {
                 app.manage(activity.clone());
                 app.manage(intake::approvals::question_bridge(app.handle().clone()));
                 intake::runtime::install(app.handle(), &activity);
+                intake::office::install(app.handle());
             }
             // macOS：Cmd+Q 換成會先問前端的自訂選單項目（見 quit.rs）。
             #[cfg(target_os = "macos")]

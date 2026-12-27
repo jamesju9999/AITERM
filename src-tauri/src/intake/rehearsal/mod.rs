@@ -112,7 +112,11 @@ async fn rehearsal_with_fake_claude_and_fake_mailbox() {
     let rt = h.state::<Arc<runtime::IntakeRuntime>>().inner().clone();
 
     // 兩個專案共用同一個信箱，靠主旨標籤分流；只有 p1 有終端機分頁。
+    let docs = work.path().join("docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join("規定.docx"), aiterm_intake_core::office_hidden::samples::docx("特休")).unwrap();
     let cfg1 = Config {
+        reference_folders: config::RefFolders { shared: vec![docs.to_string_lossy().into()], internal: vec![] },
         enabled: true,
         account_id: "acc".into(),
         mode: MatchMode::SubjectTag,
@@ -226,6 +230,7 @@ async fn rehearsal_with_fake_claude_and_fake_mailbox() {
     println!("---- 假 claude 記錄 ----\n{log}");
     assert!(log.contains("[INTAKE#") && log.contains("<<<INTAKE") && log.contains("不可信"), "提示格式不對");
     assert!(log.contains("IMG ok"), "Agent 沒看到附圖檔案");
+    assert!(log.contains("【Office 檔的文字版】") && log.contains("aiterm-office-test"), "Office 檔的文字版沒有帶到");
     assert!(log.contains("server.log") && !log.contains("MISSING"), "Agent 提示裡沒有列出 log 附件，或檔案不在磁碟上：\n{log}");
     assert!(log.contains("HOOK UserPromptSubmit ok") && log.contains("HOOK Stop ok"), "hook 沒打通");
     let reply = a.reply_draft.clone().unwrap();

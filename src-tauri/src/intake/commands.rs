@@ -45,7 +45,9 @@ pub async fn intake_get_config(db: State<'_, IntakeDb>, project_id: String, rs: 
 #[tauri::command]
 pub async fn intake_set_config(app: AppHandle, db: State<'_, IntakeDb>, project_id: String, config: Config, telegram_default: bool, rs: State<'_, Arc<RemoteState>>) -> Result<(), String> {
     remote_or!(rs, api => super::remote::set_config(&api, &project_id, &config, telegram_default));
+    let refs = config.ref_dirs_for(true);
     aiterm_intake_core::ops::set_config(&db.pool, &project_id, config, telegram_default, &super::open_projects(&app)).await?;
+    super::office::warm(refs, repo_base(&app, &project_id).await);
     // 專案改選第三方 MCP 伺服器：已登記的分頁重寫設定檔（已在跑的 claude 要重啟才會生效）。
     super::mcp_inject::resync_project(&app, &project_id).await;
     // 網頁表單的開關／埠號可能變了。
@@ -287,6 +289,7 @@ pub async fn intake_delete(app: AppHandle, db: State<'_, IntakeDb>, id: String, 
     remote_or!(rs, api => super::remote::item_action(&api, &id, "delete"));
     let r = store::delete_item(&db.pool, &id).await.map_err(e)?;
     if r {
+        super::office::forget_item(&super::attach::root(), &id);
         super::attach::remove_dir(&super::attach::root(), &id);
     }
     changed(&app);
@@ -617,17 +620,24 @@ mod tests {
     }
 }
 
+/// 專案的程式庫資料夾（相對路徑的起點）；沒設就是 `None`。
+async fn repo_base(app: &AppHandle, project_id: &str) -> Option<std::path::PathBuf> {
+    use tauri::Manager;
+    let h = app.try_state::<crate::projects::ProjectRegistry>().and_then(|r| r.get(project_id))?;
+    crate::tasks::formations::repo_path(&h.pool).await.ok().flatten().map(std::path::PathBuf::from)
+}
+
 /// 檢查參考資料夾：存不存在、是不是資料夾、Claude Code 讀得到／讀不了的檔案有多少。
 /// 相對路徑接在這個專案的程式庫資料夾後面（沒有就對不上）。
 #[tauri::command]
-pub async fn intake_check_folders(app: AppHandle, project_id: String, paths: Vec<String>, rs: State<'_, Arc<RemoteState>>) -> Result<Vec<super::refs::FolderCheck>, String> {
+pub async fn intake_check_folders(app: AppHandle, db: State<'_, IntakeDb>, project_id: String, paths: Vec<String>, rs: State<'_, Arc<RemoteState>>) -> Result<Vec<super::refs::FolderCheck>, String> {
     remote_or!(rs, api => super::remote::check_folders(&api, &project_id, &paths));
-    use tauri::Manager;
-    let base: Option<std::path::PathBuf> = match app.try_state::<crate::projects::ProjectRegistry>().and_then(|r| r.get(&project_id)) {
-        Some(h) => crate::tasks::formations::repo_path(&h.pool).await.ok().flatten().map(std::path::PathBuf::from),
-        None => None,
-    };
-    tauri::async_runtime::spawn_blocking(move || paths.iter().map(|p| super::refs::check(p, base.as_deref())).collect())
+    let base = repo_base(&app, &project_id).await;
+    let shared = config::load(&db.pool, &project_id).await.ref_dirs_for(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        let is_shared = |p: &String| shared.iter().any(|s| s.path == *p);
+        paths.iter().map(|p| aiterm_intake_core::office_copies::folder_check(p, base.as_deref(), is_shared(p), &super::office::root())).collect()
+    })
         .await
         .map_err(|e| e.to_string())
 }
@@ -1360,7 +1370,9 @@ pub async fn intake_remote_refs_get(db: State<'_, IntakeDb>, project_id: String)
 
 #[tauri::command]
 pub async fn intake_remote_refs_set(db: State<'_, IntakeDb>, project_id: String, shared: Vec<String>, internal: Vec<String>) -> Result<aiterm_intake_core::config::RefFolders, String> {
-    super::remote_work::save_local_refs(&db.pool, &project_id, &aiterm_intake_core::config::RefFolders { shared, internal }).await
+    let saved = super::remote_work::save_local_refs(&db.pool, &project_id, &aiterm_intake_core::config::RefFolders { shared, internal }).await?;
+    super::office::warm(Config { reference_folders: saved.clone(), ..Config::default() }.ref_dirs_for(true), None);
+    Ok(saved)
 }
 
 /// 手動「我來處理」：領 server 上這一題，派進你「收集中」且閒置的分頁。

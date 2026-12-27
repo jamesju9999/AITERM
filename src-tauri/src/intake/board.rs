@@ -20,9 +20,12 @@ pub use aiterm_intake_core::intake_route::{ask_question, bug_body, card_body, ca
 /// `queued` 的項目（自動派送）→ 卡片進排隊欄；`pending`（手動）→ 留在規劃欄。
 ///
 /// `question`＝提問：卡片內文要求唯讀回答，不改任何檔案。
-/// 該題管道設定的「參考資料夾」提示（沒設就是空字串）。
-async fn refs_text(intake: &SqlitePool, item: &IntakeItem) -> String {
-    super::dispatcher::refs_note(&super::config::load(intake, &item.project_id).await.refs_for(item.sender_level == "internal"))
+/// 該題管道設定的「參考資料夾」提示與 Office 檔文字版的位置（都沒有就是空字串）。`repo_dir`＝相對路徑的起點。
+async fn refs_text(intake: &SqlitePool, item: &IntakeItem, repo_dir: &str) -> String {
+    let (cfg, internal) = (super::config::load(intake, &item.project_id).await, item.sender_level == "internal");
+    let files = store::list_attachments(intake, &item.id).await.unwrap_or_default();
+    let office = super::office::note(&cfg.ref_dirs_for(internal), Some(Path::new(repo_dir)), &files).await;
+    format!("{}{office}", super::dispatcher::refs_note(&cfg.refs_for(internal)))
 }
 
 /// 先前往來（對話串記憶）；沒有就是空字串。
@@ -33,7 +36,7 @@ async fn history_text(intake: &SqlitePool, item: &IntakeItem) -> String {
 pub async fn route_item(intake: &SqlitePool, handle: &ProjectHandle, item: &IntakeItem, repo_dir: &str, question: bool, note: impl Into<Note>) -> Result<String, String> {
     let files = store::list_attachments(intake, &item.id).await.map_err(|e| e.to_string())?;
     let body = if question { question_body(item, &files, note) } else { card_body(item, &files) };
-    let body = format!("{body}{}{}", refs_text(intake, item).await, history_text(intake, item).await);
+    let body = format!("{body}{}{}", refs_text(intake, item, repo_dir).await, history_text(intake, item).await);
     let id = tasks::create_task(&handle.pool, &card_title(item), &body, repo_dir, true, false)
         .await
         .map_err(|e| e.to_string())?;
@@ -144,7 +147,7 @@ pub async fn pick_bug_assignee(pool: &SqlitePool) -> Result<Option<AgentRow>, sq
 /// `pending`（手動）→ 留在規劃欄不指派，使用者在桌布上自己指派。
 pub async fn route_canvas_bug(intake: &SqlitePool, handle: &ProjectHandle, item: &IntakeItem, agent: &AgentRow) -> Result<String, String> {
     let files = store::list_attachments(intake, &item.id).await.map_err(|e| e.to_string())?;
-    let body = format!("{}{}{}", bug_body(item, &files), refs_text(intake, item).await, history_text(intake, item).await);
+    let body = format!("{}{}{}", bug_body(item, &files), refs_text(intake, item, &agent.project_dir).await, history_text(intake, item).await);
     let id = tasks::create_task(&handle.pool, &card_title(item), &body, &agent.project_dir, true, false)
         .await
         .map_err(|e| e.to_string())?;
@@ -162,7 +165,7 @@ pub async fn route_canvas_bug(intake: &SqlitePool, handle: &ProjectHandle, item:
 
 /// 建問答卡交給最閒的 Agent 讀程式庫回答，並認領為 `on_board`（`canvas_ask`）。
 pub async fn route_canvas_ask(intake: &SqlitePool, handle: &ProjectHandle, item: &IntakeItem, agent: &AgentRow, note: impl Into<Note>) -> Result<String, String> {
-    let question = format!("{}{}{}", ask_question(item, note), refs_text(intake, item).await, history_text(intake, item).await);
+    let question = format!("{}{}{}", ask_question(item, note), refs_text(intake, item, &agent.project_dir).await, history_text(intake, item).await);
     let id = workflow::create_ask_card(&handle.pool, &handle.path, agent, &question).await.map_err(|e| e.to_string())?;
     let built = async {
         sqlx::query("UPDATE tasks SET title = ? WHERE id = ?")
@@ -377,6 +380,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn board_cards_point_at_the_text_copies_and_outsiders_never_see_internal_ones() {
+        use crate::intake::config::{self, Config};
+        use aiterm_intake_core::office_hidden::samples::docx;
+        let (intake, h, d) = setup().await;
+        let (shared, internal) = (d.path().join("shared-docs"), d.path().join("internal-docs"));
+        for f in [&shared, &internal] {
+            std::fs::create_dir_all(f).unwrap();
+            std::fs::write(f.join("規定.docx"), docx("特休")).unwrap();
+        }
+        let mut cfg = Config::default();
+        // 相對路徑以程式庫資料夾為起點。
+        cfg.reference_folders.shared = vec!["shared-docs".into()];
+        cfg.reference_folders.internal = vec![internal.to_string_lossy().into()];
+        config::save(&intake, "p", &cfg).await.unwrap();
+        let repo = d.path().to_string_lossy().to_string();
+        let area = |a: &str| super::super::office::root().join(a).to_string_lossy().to_string();
+        let item = add(&intake, "o1", store::QUEUED, "內部問").await;
+        let id = route_item(&intake, &h, &item, &repo, true, false).await.unwrap();
+        let body = tasks::get_task(&h.pool, &id).await.unwrap().unwrap().body;
+        assert!(body.contains(&area("shared")) && body.contains(&area("internal")), "{body}");
+        let mut ext = add(&intake, "o2", store::QUEUED, "外部問").await;
+        ext.sender_level = "external".into();
+        let id = route_item(&intake, &h, &ext, &repo, true, false).await.unwrap();
+        let body = tasks::get_task(&h.pool, &id).await.unwrap().unwrap().body;
+        assert!(body.contains(&area("shared")) && !body.contains(&area("internal")), "{body}");
+    }
+
+    #[tokio::test]
     async fn diagnose_only_questions_tell_the_agent_to_announce_diagnose_mode_when_asked_to_implement() {
         use crate::intake::dispatcher::DIAGNOSE_NOTICE;
         let (intake, h, _d) = setup().await;
@@ -558,9 +589,10 @@ mod tests {
     #[tokio::test]
     async fn canvas_ask_and_bug_cards_carry_the_reference_folders() {
         use crate::intake::config::{self, Config};
-        let (intake, h, _d) = setup().await;
+        let (intake, h, d) = setup().await;
+        std::fs::write(d.path().join("規定.docx"), aiterm_intake_core::office_hidden::samples::docx("特休")).unwrap();
         let mut cfg = Config::default();
-        cfg.reference_folders.shared = vec!["/docs/faq".into()];
+        cfg.reference_folders.shared = vec!["/docs/faq".into(), d.path().to_string_lossy().into()];
         cfg.reference_folders.internal = vec!["/docs/notes".into()];
         config::save(&intake, "p", &cfg).await.unwrap();
         let a = agent(&h, "coder", "甲").await;
@@ -568,10 +600,11 @@ mod tests {
         let id = route_canvas_ask(&intake, &h, &ask, &a, false).await.unwrap();
         let body = tasks::get_task(&h.pool, &id).await.unwrap().unwrap().body;
         assert!(body.contains("- /docs/faq") && body.contains("- /docs/notes"), "內部題兩份都帶：{body}");
+        assert!(body.contains("【Office 檔的文字版】"), "{body}");
         let bug = add(&intake, "m2", store::QUEUED, "修登入").await;
         let id = route_canvas_bug(&intake, &h, &bug, &a).await.unwrap();
         let body = tasks::get_task(&h.pool, &id).await.unwrap().unwrap().body;
-        assert!(body.contains("【參考資料夾】") && body.contains("- /docs/faq"), "{body}");
+        assert!(body.contains("【參考資料夾】") && body.contains("- /docs/faq") && body.contains("【Office 檔的文字版】"), "{body}");
         // 沒設清單時，原本的卡片內文不變。
         config::save(&intake, "p", &Config::default()).await.unwrap();
         let plain = add(&intake, "m3", store::QUEUED, "另一題").await;

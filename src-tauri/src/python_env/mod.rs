@@ -215,6 +215,12 @@ pub async fn ensure(app: &AppHandle, profile: Profile) -> Result<PathBuf, Python
     Ok(python)
 }
 
+/// 這組套件是不是已經裝好、可以馬上用。只看檔案，不安裝任何東西。
+pub fn ready(app: &AppHandle, profile: Profile) -> bool {
+    let venv = paths::venv_dir(app);
+    paths::venv_interpreter(&venv).exists() && !marker::needs_install(&venv, profile, &requirements_path(app, profile)).unwrap_or(true)
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvStatus {

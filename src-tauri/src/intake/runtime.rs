@@ -206,9 +206,14 @@ pub async fn tick<R: Runtime>(app: &AppHandle<R>) {
             let cfg = config::load(&db.pool, &item.project_id).await;
             let note = cfg.handling(&item.source).note_for(item.sender_level == "internal");
             let history = aiterm_intake_core::thread_ctx::build(&db.pool, &item, &cfg).await;
-            let prompt = format!("{}{}{history}", dispatcher::build_prompt(&item, &images, note), dispatcher::refs_note(&cfg.refs_for(item.sender_level == "internal")));
+            let office = super::office::note(&cfg.ref_dirs_for(item.sender_level == "internal"), pty.get_cwd(&tab).as_deref(), &images).await;
+            let prompt = format!("{}{}{office}{history}", dispatcher::build_prompt(&item, &images, note), dispatcher::refs_note(&cfg.refs_for(item.sender_level == "internal")));
             let prompt = format!("{prompt}{}", reply_attach::begin(&item, pty.get_cwd(&tab).as_deref(), &cfg.refs_for(item.sender_level == "internal")));
-            crate::tasks::dispatch::write_then_submit(&pty, &tab, &prompt).await
+            // 轉 Office 檔可能花了幾十秒：打字前再確認一次分頁還能收。
+            match can_type_prompt(&rt.registry, &pty, &tab) {
+                Ok(()) => crate::tasks::dispatch::write_then_submit(&pty, &tab, &prompt).await,
+                Err(why) => Err(format!("分頁已不能接收提問：{why}")),
+            }
         } {
             rt.registry.release(&tab);
             store::fail(&db.pool, &item.id, &format!("無法送進終端機：{e}")).await.ok();

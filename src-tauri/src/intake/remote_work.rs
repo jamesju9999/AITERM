@@ -58,10 +58,13 @@ async fn build_prompt(api: &Api, rs: &RemoteState, pool: Option<&sqlx::SqlitePoo
     let images = remote::download_attachments(api, &item.id, &rs.attach_root()).await;
     let cfg = remote::get_config(api, &item.project_id).await.ok().map(|v| v.config);
     let note = cfg.as_ref().map(|c| c.handling(&item.source).note_for(item.sender_level == "internal")).unwrap_or(Note::Diagnose);
-    let refs = match pool {
-        Some(p) => usable_refs(&load_local_refs(p, &item.project_id).await, item.sender_level == "internal"),
-        None => Vec::new(),
+    let internal = item.sender_level == "internal";
+    let local = match pool {
+        Some(p) => load_local_refs(p, &item.project_id).await,
+        None => RefFolders::default(),
     };
+    let refs = usable_refs(&local, internal);
+    let office = super::office::note(&Config { reference_folders: local, ..Config::default() }.ref_dirs_for(internal), None, &images).await;
     let history = remote::get_history(api, &item.id).await;
     // 舊版 server 收不了附件：不告訴 Claude Code 可以附檔，免得標記混進回覆。
     let files = if reply_attach::can_attach(item, &refs) && remote::reply_files(api, &item.id).await.is_ok_and(|v| v.supported) {
@@ -70,7 +73,7 @@ async fn build_prompt(api: &Api, rs: &RemoteState, pool: Option<&sqlx::SqlitePoo
     } else {
         String::new()
     };
-    (format!("{}{}{history}{files}", dispatcher::build_prompt(item, &images, note), dispatcher::refs_note(&refs)), cfg)
+    (format!("{}{}{office}{history}{files}", dispatcher::build_prompt(item, &images, note), dispatcher::refs_note(&refs)), cfg)
 }
 
 /// 這題做完後要不要驗證：只有「要改程式」的才驗證——server 標了是提問、或這個管道設成只診斷，就不驗證；
@@ -458,6 +461,7 @@ mod tests {
         std::fs::create_dir_all(&shared).unwrap();
         std::fs::create_dir_all(&internal).unwrap();
         save_local_refs(&pool, &r.pid, &RefFolders { shared: vec![shared.to_string_lossy().into()], internal: vec![internal.to_string_lossy().into()] }).await.unwrap();
+        std::fs::write(shared.join("a.docx"), aiterm_intake_core::office_hidden::samples::docx("x")).unwrap();
         // server 設定裡的路徑是 server 上的，不能被帶出去。
         let mut cfg = aiterm_intake_core::config::load(&r.srv.state().pools.intake, &r.pid).await;
         cfg.reference_folders = RefFolders { shared: vec!["/srv/only-on-the-server".into()], internal: vec![] };
@@ -469,6 +473,7 @@ mod tests {
         // 參考資料夾的提示在提示詞最後面：標記出現時還沒打完，要等它出現再看。
         assert!(r.wait_for("internal-notes-xyz").await && r.wait_for("shared-notes-xyz").await, "內部題目帶本機設定的兩組");
         assert!(!r.saw("only-on-the-server"), "server 上的路徑不帶");
+        assert!(r.wait_for("office-test").await, "Office 檔的文字版也要帶到");
         runtime::complete(r.app.handle(), &r.tab, &item.id, Some("好".into())).await;
         // 內部題目的提示詞（回顯與 cat 輸出兩份）要完全打完，才能記下「外部題目之前」的位置。
         r.settle(500).await;
