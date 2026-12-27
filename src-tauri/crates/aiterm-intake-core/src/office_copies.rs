@@ -794,7 +794,8 @@ mod tests {
 
     /// 規則裡只有 `*`、`**` 與 `[列舉]`，用最小的比對器確認擋到誰。
     fn denied(rules: &[String], file: &Path) -> bool {
-        let f = file.to_string_lossy().replace('\\', "/");
+        // 規則開頭是 `//`（Windows 是 `//c/…`），下面去掉一個斜線來比。
+        let f = crate::reply_attach::rule_path(file).unwrap()[1..].to_string();
         rules.iter().any(|r| {
             let pat = r.strip_prefix("Read(/").and_then(|r| r.strip_suffix("/**)")).unwrap();
             let Some((head, rest)) = pat.split_once('[') else { return f.starts_with(&format!("{pat}/")) };
