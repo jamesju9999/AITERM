@@ -1,6 +1,6 @@
 # AI 工廠第 1 階段：工單核心 設計
 
-日期：2026-12-29　狀態：設計已口頭確認，待使用者審閱全文；尚未實作
+日期：2026-12-29　狀態：使用者已同意並要求實作
 
 ## 目標
 
@@ -59,9 +59,11 @@ server 編排（`aiterm-intake-server/src/orchestrator.rs`、`verifier.rs`，純
 | `target_branch`、`base_sha` | 開工時的主線分支與版本 |
 | `integrated_sha`、`integrated_main_sha` | 最新的整合版本，以及它併入的主線版本 |
 | `merged_sha` | 實際進主線的版本 |
-| `created_by`、`created_at`、`started_at`、`finished_at`、`version` | `version` 用於多人編輯衝突 |
+| `fix_rounds` | 整合後自動修正的次數；人退回或重試時歸零 |
+| `attention` | 工單層級的錯誤原因（例如開不了分支） |
+| `created_by`、`created_by_id`、`created_at`、`started_at`、`finished_at` | 建立者與時間 |
 
-**`board_order_decisions`**：`order_id`、`gate`（`spec`｜`merge`）、`sha`、`decision`（`approve`｜`reject`）、`reason`、`decided_by`、`decided_at`。只新增、不修改。核准只在 `sha` 等於目前待審版本時有效。
+**`board_order_decisions`**：`order_id`、`gate`（`spec`｜`merge`）、`sha`、`decision`（`approve`｜`reject`）、`reason`、`decided_by`、`decided_at`。內容不修改，只標記是否已處理。核准只在 `sha` 等於目前待審版本時有效。
 
 **`board_cards.order_id`**：可為空。由工單衍生的所有卡片都繼承它。空值代表一般卡片，行為與現在完全相同。
 
@@ -90,8 +92,8 @@ server 編排（`aiterm-intake-server/src/orchestrator.rs`、`verifier.rs`，純
 
 | 用途 | 分支 | 工作資料夾 |
 |---|---|---|
-| 工單整合 | `order/<工單12碼>` | `worktrees/order-<工單id>` |
-| 工程師在該工單的改動 | `agent-order/<工單12碼>/<Agent 12碼>` | `worktrees/order-<工單id>-agent-<Agent id>` |
+| 工單整合 | `order/<工單12碼>` | `worktrees/order-<工單12碼>` |
+| 工程師在該工單的改動 | `agent-order/<工單12碼>/<Agent 12碼>` | `worktrees/order-<工單12碼>-<Agent12碼>` |
 
 工程師的分支從 `base_sha` 拉出。同一位 AI 工程師一次仍只做一張卡（沿用 `agent_busy`），所以同時執行的 AI 工作數由工程師人數與 server 的 `max_concurrent`（1–8，預設 1）決定，不是工單份數。設定畫面要說明這一點。
 
@@ -112,14 +114,15 @@ AI 審查通過後，`spec_gate` 開啟的工單停在「等待規格審核」�
 
 **整合之後的所有修改都直接在工單分支上進行**，同一張工單一次只做一張。否則工程師的舊分支看不到整合後的修正，會反覆產生衝突。
 
+整合與測試是一張 `integrate` 卡，由最閒的實作工程師領取，沿用現有的續約、額度等待與重啟機制。沒有衝突時不會呼叫 Claude。
+
 發生衝突時：
 
-1. 還原該次合併，建 `integrate` 卡給衝突分支的工程師；與主線衝突時給最閒的實作工程師。
-2. 執行時由 server 重做合併並留下衝突標記，Claude 只負責改檔案。
-3. server 確認沒有殘留衝突標記後 commit。
-4. AI 審查只看解衝突的部分（`git diff-tree --cc`），不把主線的改動算進來。
+1. server 保留衝突標記，Claude 只負責改檔案。
+2. server 確認沒有殘留衝突標記後 commit。
+3. AI 審查只看解衝突的部分（`git show --cc`），不把主線的改動算進來。
 
-同一張工單最多自動解衝突 2 次，仍失敗就標「需要人處理」。
+同一個衝突最多嘗試 2 次，仍失敗就標「需要人處理」。
 
 ### 測試與驗收
 
@@ -128,7 +131,7 @@ AI 審查通過後，`spec_gate` 開啟的工單停在「等待規格審核」�
 1. 專案設了 `verify_command` 就執行。
 2. 專案啟用驗收而且團隊有驗收者，就由驗收者驗收。
 
-任一項不通過，就在工單分支上建修正卡，修完經 AI 審查後重新測試與驗收。自動修正沿用現有的 2 輪上限；人退回合併後重新計算。
+任一項不通過，就在工單分支上建修正卡（`ofix`），修完經 AI 審查後重新測試與驗收。自動修正沿用現有的 2 輪上限；人退回合併後重新計算。
 
 工單的驗收版本以 `integrated_sha` 識別。驗收者改為直接驗這個 commit，不再另外合併一次。
 
@@ -143,7 +146,7 @@ AI 審查通過後，`spec_gate` 開啟的工單停在「等待規格審核」�
 3. 在 `work_dir` 執行 `git merge --ff-only <integrated_sha>`，因此進主線的就是驗收過的那一版。
 4. 寫入 `merged_sha`、標成 `done`，清掉這張工單的分支與 worktree。
 
-**退回**必填理由，在工單分支上建 `hfix` 卡給最閒的實作工程師，之後重新審查、測試、驗收與送審。
+**退回**必填理由，在工單分支上建 `ofix` 卡給最閒的實作工程師，之後重新審查、測試、驗收與送審。
 
 **主線變動**：每個 tick 檢查等待合併審核的工單，主線不同就重新整合、測試、驗收，並重新送審。先前的核准不沿用。這會多花 Claude 額度，設定平行份數時要說明。
 
@@ -180,7 +183,7 @@ AI 審查通過後，`spec_gate` 開啟的工單停在「等待規格審核」�
 
 ## 錯誤處理
 
-「需要人處理」由卡片狀態算出，並顯示原因：
+「需要人處理」由卡片狀態與工單的 `attention` 算出，並顯示原因：
 
 | 情況 | 處理 |
 |---|---|
