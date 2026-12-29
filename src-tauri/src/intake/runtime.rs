@@ -1045,6 +1045,13 @@ mod board_wiring_tests {
         assert!(draft.contains("今天有 12 筆訂單") && !draft.contains("結果："), "給寄件者的回覆不能帶程式用的結果行：{draft}");
         let prompt = std::fs::read_to_string(env.dir.path().join("stdin.txt")).unwrap();
         assert!(prompt.contains("查單") && prompt.contains("請查詢今天的訂單數") && prompt.contains("訂單系統"), "{prompt}");
+        // 草稿先存、鎖隨後才放：機器忙的時候要等一下，不能立刻斷言。
+        for _ in 0..40 {
+            if !env.jobs.is_running(&crate::systems::jobs::system_key("t")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         assert!(!env.jobs.is_running(&crate::systems::jobs::system_key("t")), "做完要放掉系統的鎖");
     }
 

@@ -20,7 +20,11 @@ fn order_path(id: &str, tail: &str) -> String {
 
 /// 舊版 server 沒有工單的路由（404）：回 `None`，畫面就不顯示工單，不當成錯誤。
 pub(crate) async fn settings(api: &Api, pid: &str) -> Result<Option<Value>, ClientError> {
-    match api.request(Method::GET, &project_path(pid, "/settings"), None).await {
+    supported(api.request(Method::GET, &project_path(pid, "/settings"), None).await)
+}
+
+fn supported(r: Result<Value, ClientError>) -> Result<Option<Value>, ClientError> {
+    match r {
         Ok(v) => Ok(Some(v)),
         Err(ClientError::Server(m)) if m.starts_with("HTTP 404") => Ok(None),
         Err(e) => Err(e),
@@ -101,7 +105,9 @@ mod tests {
         let admin = srv.paired("管理員", Role::Admin).await;
         let v = settings(&admin, &pid).await.unwrap().unwrap();
         assert_eq!((v["enabled"].as_bool(), v["is_admin"].as_bool()), (Some(false), Some(true)));
-        assert_eq!(settings(&admin, "沒有這個專案").await.unwrap(), None);
+        // 沒有這個路由（舊版 server 的樣子）＝不支援；專案不存在則是真的錯誤。
+        assert_eq!(supported(admin.request(Method::GET, "/v1/board/no-such-route", None).await).unwrap(), None);
+        assert!(settings(&admin, "沒有這個專案").await.is_err());
         let e = admin.request(Method::POST, &project_path(&pid, ""), Some(json!({"title": "a", "requirement": "b"}))).await.unwrap_err();
         assert!(e.to_string().contains("還沒啟用"), "server 的原因要原樣回來：{e}");
     }
