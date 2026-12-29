@@ -63,6 +63,7 @@ export function OrderSettingsDialog({ projectId, settings, onClose, onSaved }: {
             {t.ord_max_active}
             <input className="task-field-input ac-order-number" type="number" min={1} max={8} value={max} onChange={(e) => setMax(e.target.value)} />
           </label>
+          <span className="ac-order-hint">{t.ord_max_active_hint}</span>
           <div className="task-field">
             <span className="task-field-label">{t.ord_reviewers}</span>
             <span className="ac-order-hint">{t.ord_reviewers_hint}</span>

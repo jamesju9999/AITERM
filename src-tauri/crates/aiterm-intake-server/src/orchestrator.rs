@@ -356,6 +356,13 @@ async fn run_inner(st: &Arc<AppState>, card_id: &str) -> Result<String, String> 
         let report = verify::verify(&wt, before.as_deref(), &cfg.verify_command, Duration::from_secs(cfg.verify_timeout_secs.clamp(1, 600))).await;
         bs::set_verification(pool, card_id, &aiterm_intake_core::filter::redact(&report.text()), report.passed()).await.map_err(|e| e.to_string())?;
     }
+    if let Some(o) = order.as_ref().filter(|_| card.is_spec) {
+        // 專案可能把 docs/ 設成忽略；規格一定要進版本，才能審查與交給工程師。
+        let spec = aiterm_intake_core::orders::spec_path(&o.id);
+        if wt.join(&spec).is_file() {
+            runner::git(&wt, &["add", "-f", "--", &spec]).await?;
+        }
+    }
     if !ask && !runner::git(&wt, &["status", "--porcelain"]).await?.trim().is_empty() {
         runner::git(&wt, &["add", "-A"]).await?;
         runner::git(&wt, &["commit", "-q", "-m", &format!("{}：{}", agent.name, card.title.chars().take(60).collect::<String>())]).await?;
@@ -417,7 +424,12 @@ async fn run_review(st: &Arc<AppState>, settings: &runner::RunnerSettings, work_
     let full = if reviewed.card_kind == "integrate" { crate::order_git::conflict_diff(work_dir, &start, &end).await? } else { runner::git(work_dir, &["diff", &format!("{start}..{end}")]).await? };
     let diff: String = full.chars().take(MAX_DIFF_CHARS).collect();
     // 上一輪的理由：被審的是修正卡時，它指向上一張審查卡。
-    let previous = if reviewed.card_kind == "fix" { bs::get_card(pool, reviewed.review_of.as_deref().unwrap_or("")).await.ok().flatten().map(|r| reasons_of(&r)).unwrap_or_default() } else { vec![] };
+    let previous = match reviewed.card_kind.as_str() {
+        "fix" => bs::get_card(pool, reviewed.review_of.as_deref().unwrap_or("")).await.ok().flatten().map(|r| reasons_of(&r)).unwrap_or_default(),
+        // 人退回的：意見寫在修改卡上。
+        "hfix" => vec![aiterm_intake_core::orders::revise_reason(&reviewed.body)],
+        _ => vec![],
+    };
     let verification = bs::get_verification(pool, &reviewed.id).await.ok().flatten();
     let skills = crate::skills::SkillCtx::prepare(st, agent, &card.id).await;
     let prompt = format!("{}{}", orch::review_prompt(agent, &module, &reviewed, &diff, &previous, verification.as_ref().map(|(r, p)| (r.as_str(), *p))), skills.note());

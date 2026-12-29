@@ -391,13 +391,23 @@ pub fn short(id: &str) -> String {
     id.chars().filter(|c| c.is_ascii_alphanumeric()).take(12).collect()
 }
 
+/// 規格檔在專案裡的位置。
+pub fn spec_path(order_id: &str) -> String {
+    format!("docs/specs/order-{}.md", short(order_id))
+}
+
+/// 退回修改卡裡的意見（不含後面附的原始需求），給下一次審查的 AI 對照。
+pub fn revise_reason(body: &str) -> String {
+    body.split("\n## 原本的需求").next().unwrap_or_default().trim().to_string()
+}
+
 pub fn spec_body(o: &Order) -> String {
     format!(
         "請把下面的需求整理成一份規格。先讀專案現有的程式，規格要對得上現況。\n\n\
-         - 寫成一個 Markdown 檔：`docs/specs/order-{}.md`。只寫規格，不要改任何程式。\n\
+         - 寫成一個 Markdown 檔：`{}`。只寫規格，不要改任何程式。\n\
          - 內容要有：目標、範圍與不做的事、行為細節、受影響的檔案或模組、逐條可以驗證的驗收條件。\n\
          - 需求沒說清楚的地方，寫出你採用的假設，讓審核的人看得到。\n\n## 需求：{}\n\n{}\n",
-        short(&o.id), o.title, o.requirement
+        spec_path(&o.id), o.title, o.requirement
     )
 }
 

@@ -21,6 +21,8 @@ type St = State<Arc<AppState>>;
 
 /// 需求全文的上限（字元）：會整份放進提示詞。
 const MAX_REQUIREMENT: usize = 100_000;
+/// 列表最多附幾張已結束的工單（最近的）。
+const MAX_ENDED: usize = 50;
 /// 差異最多回傳多少字元。
 const MAX_DIFF: usize = 200_000;
 
@@ -160,8 +162,11 @@ async fn list(State(st): St, Extension(me): Extension<Me>, Path(pid): Path<Strin
         Ok(r) => r,
         Err(e) => return internal(e),
     };
+    let mut ended: Vec<i64> = rows.iter().filter_map(|o| o.finished_at).collect();
+    ended.sort_unstable_by(|a, b| b.cmp(a));
+    let oldest = ended.get(MAX_ENDED - 1).copied().unwrap_or(0);
     let mut out = Vec::new();
-    for o in &rows {
+    for o in rows.iter().filter(|o| o.finished_at.is_none_or(|t| t >= oldest)) {
         match summary(&st, &me, o).await {
             Ok((s, _)) => out.push(s),
             Err(e) => log::warn!("讀不到工單「{}」的狀態：{e}", o.title),

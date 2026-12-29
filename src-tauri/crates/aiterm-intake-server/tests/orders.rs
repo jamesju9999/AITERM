@@ -46,7 +46,7 @@ case "$ALLOWED" in
       fi
     elif grep -q '把下面的需求整理成一份規格' "$P" || grep -q '退回修改：規格' "$P"; then
       echo "spec $(pwd)" >> "$D/log.txt"
-      mkdir -p docs/specs; echo "規格第 $n 次" >> "docs/specs/$(basename "$(pwd)").md"
+      mkdir -p docs/specs; echo "規格第 $n 次" >> "$(grep -o 'docs/specs/order-[0-9a-f]*\.md' "$P" | head -1)"
     else
       echo "coder $(pwd)" >> "$D/log.txt"
       cmd=$(grep -m1 '^DO: ' "$P" | sed 's/^DO: //')
@@ -131,7 +131,7 @@ async fn bare(fake: &Fake) -> Rig {
     let admin = srv.paired("小華", Role::Admin).await;
     let pid = srv.project("範例科技").await;
     let work = tempfile::tempdir().unwrap();
-    sh(work.path(), "git init -q -b main && git config user.email a@b.c && git config user.name t && echo v1 > app.txt && git add -A && git commit -qm init");
+    sh(work.path(), "git init -q -b main && git config user.email a@b.c && git config user.name t && echo v1 > app.txt && echo docs/ > .gitignore && git add -A && git commit -qm init");
     sqlx::query("UPDATE projects SET work_dir = ? WHERE id = ?").bind(work.path().to_string_lossy().to_string()).bind(&pid).execute(&srv.state().pools.server).await.unwrap();
     admin.request(Method::PUT, "/v1/runner", Some(json!({"claude_path": fake.0.path().join("claude"), "max_concurrent": 4, "timeout_secs": 60, "max_turns": 7}))).await.unwrap();
     Rig { srv, admin, pid, work }
@@ -248,6 +248,7 @@ flow!(an_order_goes_from_requirement_to_main_and_exactly_the_reviewed_version_la
     assert_eq!((v["stage"].as_str(), v["merged_sha"].as_str()), (Some("done"), Some(sha.as_str())));
     assert!(r.cleaned(&id));
     assert!(fake.calls("有衝突，請解決").is_empty(), "沒有衝突就不呼叫 AI");
+    assert!(r.exists("docs/specs"), "專案忽略 docs/ 也要留下規格");
     // 沒有建出一般流程的「合併待核准」卡。
     assert!(!bs::project_cards(r.pool(), &r.pid).await.unwrap().iter().any(|c| c.card_kind == "merge"));
 });
@@ -337,7 +338,9 @@ flow!(a_rejected_spec_is_rewritten_with_the_reason_and_a_rejected_merge_is_fixed
     assert!(r.decide(&a, false, "  ").await.is_err(), "退回要寫理由");
     r.decide(&a, false, "少了錯誤處理").await.unwrap();
     let v = r.pump(&a, "新版規格", |v| v["awaiting"]["gate"] == "spec" && v["awaiting"]["sha"] != first).await;
-    assert_eq!(fake.calls("少了錯誤處理").iter().filter(|t| t.contains("退回修改：規格")).count(), 1);
+    let told = fake.calls("少了錯誤處理");
+    assert_eq!(told.len(), 2, "寫規格的與審查的都要看到退回理由");
+    assert!(told[1].contains("你要審查模組"));
     assert_eq!(v["spec"].as_str().unwrap().matches("規格第").count(), 2, "看到的是改過的那版");
     r.decide(&a, true, "").await.unwrap();
 
