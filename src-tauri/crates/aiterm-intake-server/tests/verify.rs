@@ -422,7 +422,7 @@ async fn startup_cleanup_stops_leftover_verification_servers_on_the_recorded_por
     };
     let ports = aiterm_intake_server::verify_env::pick_free_ports(2);
     let (mut recorded, mut other) = (listen(ports[0]), listen(ports[1]));
-    let c = bs::create_workflow_card(r.pool(), bs::NewWorkflowCard { project_id: &r.pid, title: "驗收", body: "", kind: "verify", agent_id: None, module_id: None, review_of: None, status: "running", depends_on: None, from_spec: None }).await.unwrap();
+    let c = bs::create_workflow_card(r.pool(), bs::NewWorkflowCard { project_id: &r.pid, title: "驗收", body: "", kind: "verify", agent_id: None, module_id: None, review_of: None, status: "running", depends_on: None, from_spec: None, order_id: None }).await.unwrap();
     bs::set_verify_meta(r.pool(), &c.id, "s#0", &[ports[0]]).await.unwrap();
     tokio::time::sleep(Duration::from_millis(800)).await;
     aiterm_intake_server::verifier::cleanup_stale(r.srv.state()).await;

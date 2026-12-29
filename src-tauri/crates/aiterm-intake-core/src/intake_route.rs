@@ -226,7 +226,7 @@ pub async fn settle(pool: &SqlitePool, item: &store::IntakeItem) -> Result<Settl
         let cards = bs::project_cards(pool, &card.project_id).await.map_err(|e| e.to_string())?;
         let chain: Vec<bs::BoardCard> = cards
             .iter()
-            .filter(|c| c.module_id.as_deref() == Some(card.id.as_str()) && matches!(c.card_kind.as_str(), "review" | "fix" | "vfix" | "plan"))
+            .filter(|c| c.module_id.as_deref() == Some(card.id.as_str()) && orch::in_chain(&c.card_kind))
             .cloned()
             .collect();
         let state = orch::module_status(&card, &chain, agents.iter().any(|a| a.kind == "reviewer"), agents.iter().any(|a| a.kind == "orchestrator"));

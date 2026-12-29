@@ -28,7 +28,7 @@ fn integration_worktree(st: &AppState, card_id: &str) -> PathBuf {
 }
 
 fn chain_of(cards: &[BoardCard], module_id: &str) -> Vec<BoardCard> {
-    cards.iter().filter(|c| c.module_id.as_deref() == Some(module_id) && matches!(c.card_kind.as_str(), "review" | "fix" | "vfix" | "plan")).cloned().collect()
+    cards.iter().filter(|c| c.module_id.as_deref() == Some(module_id) && orch::in_chain(&c.card_kind)).cloned().collect()
 }
 
 /// 各模組目前通過的版本（`(模組 id, sha)`）。
@@ -52,7 +52,7 @@ async fn verify_views(pool: &sqlx::SqlitePool, project_id: &str) -> Result<Vec<V
 }
 
 /// 建一張驗收卡（排進待派送，指派給驗收者），並記下簽章與這次要用的 3 個埠。
-pub async fn create_verify_card(pool: &sqlx::SqlitePool, project_id: &str, verifier: &BoardAgent, full_signature: &str) -> Result<BoardCard, sqlx::Error> {
+pub async fn create_verify_card(pool: &sqlx::SqlitePool, project_id: &str, verifier: &BoardAgent, full_signature: &str, order_id: Option<&str>) -> Result<BoardCard, sqlx::Error> {
     let card = bs::create_workflow_card(
         pool,
         NewWorkflowCard {
@@ -66,6 +66,7 @@ pub async fn create_verify_card(pool: &sqlx::SqlitePool, project_id: &str, verif
             status: QUEUED,
             depends_on: None,
             from_spec: None,
+            order_id,
         },
     )
     .await?;
@@ -99,7 +100,7 @@ pub async fn advance_verification(st: &AppState, pid: &str, verifier: &BoardAgen
     let current = current_signature(&views, &base);
     match vcore::gate(&views, &current) {
         Gate::NeedsVerify => {
-            create_verify_card(pool, pid, verifier, &current).await?;
+            create_verify_card(pool, pid, verifier, &current, None).await?;
             Ok(1)
         }
         Gate::Passed => {
@@ -159,6 +160,7 @@ async fn open_fix_cards(st: &AppState, pid: &str, verify_card_id: &str, round: u
                 status: QUEUED,
                 depends_on: None,
                 from_spec: None,
+                order_id: None,
             },
         )
         .await?;
@@ -212,13 +214,17 @@ async fn run_in_worktree(st: &std::sync::Arc<AppState>, settings: &RunnerSetting
     let pool = &st.pools.intake;
     let agents = bs::list_agents(pool, &card.project_id).await.map_err(|e| e.to_string())?;
     let cards = bs::project_cards(pool, &card.project_id).await.map_err(|e| e.to_string())?;
-    let mods = orch::modules(&cards, &agents);
+    let mods: Vec<&BoardCard> = match card.order_id.as_deref() {
+        Some(o) => cards.iter().filter(|c| c.order_id.as_deref() == Some(o) && c.card_kind == "work").collect(),
+        None => orch::modules(&cards, &agents),
+    };
 
     // 1. 整合 worktree：專案目前的版本，依序併入各工程師的分支。衝突就整個驗收失敗（合併核准時也一樣會衝突）。
     runner::git(work_dir, &["rev-parse", "--verify", "HEAD"]).await.map_err(|_| "工作資料夾不是有提交紀錄的 git 專案，無法驗收".to_string())?;
     std::fs::create_dir_all(wt.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
-    runner::git(work_dir, &["worktree", "add", "--detach", &wt.to_string_lossy(), "HEAD"]).await?;
-    for a in agents.iter().filter(|a| a.kind == "coder") {
+    runner::git(work_dir, &["worktree", "add", "--detach", &wt.to_string_lossy(), card.order_id.as_ref().and(card.end_sha.as_deref()).unwrap_or("HEAD")]).await?;
+    // 工單的驗收對象就是整合好的那一版，不再另外合併。
+    for a in agents.iter().filter(|a| a.kind == "coder" && card.order_id.is_none()) {
         let branch = agent_branch(&a.id);
         if runner::git(work_dir, &["rev-parse", "--verify", &format!("refs/heads/{branch}")]).await.is_err() {
             continue;

@@ -1,0 +1,348 @@
+//! 工單的端點：專案設定、建立與列表、詳情與差異、審核、重試、排序、取消。
+//! 成員都能看與建立；審核與重試要是該專案的審核人或管理員，權限一律在這裡檢查。
+use crate::members::{self, Me, Role};
+use crate::order_flow;
+use crate::routes::{api_error, Admin};
+use crate::routes_data::{bad, conflict, internal, not_found};
+use crate::state::AppState;
+use aiterm_intake_core::board_store as bs;
+use aiterm_intake_core::host::Notifier;
+use aiterm_intake_core::order_store::{self, NewOrder};
+use aiterm_intake_core::orders::{self, Decision, Order, OrderSettings, Readiness, Stage};
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Extension, Json, Router};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+type St = State<Arc<AppState>>;
+
+/// 需求全文的上限（字元）：會整份放進提示詞。
+const MAX_REQUIREMENT: usize = 100_000;
+/// 差異最多回傳多少字元。
+const MAX_DIFF: usize = 200_000;
+
+fn forbidden(msg: &str) -> Response {
+    api_error(StatusCode::FORBIDDEN, msg)
+}
+
+async fn project_exists(st: &AppState, pid: &str) -> bool {
+    crate::routes_data::project_list(st).await.iter().any(|p| p.id == pid)
+}
+
+async fn can_review(st: &AppState, me: &Me, pid: &str) -> bool {
+    order_store::settings(&st.pools.intake, pid).await.can_review(&me.id, me.role == Role::Admin)
+}
+
+/// 建立者本人、審核人或管理員。
+async fn can_manage(st: &AppState, me: &Me, o: &Order) -> bool {
+    o.created_by_id == me.id || can_review(st, me, &o.project_id).await
+}
+
+async fn done(st: &AppState, me: &Me, action: &str, id: &str) {
+    crate::audit::record(&st.pools.server, &me.name, action, id).await;
+    st.events.changed();
+}
+
+// ---- 設定 ----
+
+#[derive(Serialize)]
+struct Person {
+    id: String,
+    name: String,
+}
+
+#[derive(Serialize)]
+struct SettingsView {
+    #[serde(flatten)]
+    settings: OrderSettings,
+    readiness: Readiness,
+    /// 可以選為審核人的成員。
+    members: Vec<Person>,
+    is_admin: bool,
+    can_review: bool,
+}
+
+async fn settings_view(st: &AppState, me: &Me, pid: &str) -> Result<SettingsView, sqlx::Error> {
+    let agents = bs::list_agents(&st.pools.intake, pid).await?;
+    let settings = order_store::settings(&st.pools.intake, pid).await;
+    let members = members::list(&st.pools.server).await.into_iter().filter(|m| m.revoked_at.is_none()).map(|m| Person { id: m.id, name: m.name }).collect();
+    let is_admin = me.role == Role::Admin;
+    Ok(SettingsView { can_review: settings.can_review(&me.id, is_admin), settings, readiness: order_flow::readiness(st, pid, &agents).await, members, is_admin })
+}
+
+async fn get_settings(State(st): St, Extension(me): Extension<Me>, Path(pid): Path<String>) -> Response {
+    if !project_exists(&st, &pid).await {
+        return not_found();
+    }
+    match settings_view(&st, &me, &pid).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+async fn put_settings(State(st): St, Admin(me): Admin, Path(pid): Path<String>, Json(b): Json<OrderSettings>) -> Response {
+    if !project_exists(&st, &pid).await {
+        return not_found();
+    }
+    if let Err(e) = b.validate() {
+        return bad(&e);
+    }
+    let known = members::list(&st.pools.server).await;
+    if b.reviewers.iter().any(|r| !known.iter().any(|m| m.id == *r && m.revoked_at.is_none())) {
+        return bad("審核人名單裡有不存在或已被移除的成員");
+    }
+    // 只在「打開」時檢查條件：開著之後條件不見了，仍要能改其他設定或關掉。
+    if b.enabled && !order_store::settings(&st.pools.intake, &pid).await.enabled {
+        let agents = match bs::list_agents(&st.pools.intake, &pid).await {
+            Ok(a) => a,
+            Err(e) => return internal(e),
+        };
+        if !order_flow::readiness(&st, &pid, &agents).await.missing.is_empty() {
+            return bad("還不能啟用工單：請先補齊畫面上列出的條件");
+        }
+    }
+    if let Err(e) = order_store::save_settings(&st.pools.intake, &pid, &b).await {
+        return internal(e);
+    }
+    done(&st, &me, "order.settings", &pid).await;
+    match settings_view(&st, &me, &pid).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+// ---- 列表與詳情 ----
+
+#[derive(Serialize)]
+struct Awaiting {
+    gate: String,
+    sha: String,
+}
+
+#[derive(Serialize)]
+struct Summary {
+    id: String,
+    title: String,
+    status: String,
+    stage: Stage,
+    awaiting: Option<Awaiting>,
+    /// 需要人處理的原因；空的＝沒有卡住。
+    problems: Vec<String>,
+    passed: usize,
+    total: usize,
+    created_by: String,
+    created_at: i64,
+    finished_at: Option<i64>,
+    can_review: bool,
+    can_manage: bool,
+}
+
+async fn summary(st: &AppState, me: &Me, o: &Order) -> Result<(Summary, Vec<bs::BoardCard>), String> {
+    let (v, cards) = order_flow::view(st, o, false).await?;
+    let mut problems: Vec<String> = v.stuck.iter().map(|s| s.reason.clone()).collect();
+    problems.extend(o.attention.clone());
+    let s = Summary {
+        id: o.id.clone(), title: o.title.clone(), status: o.status.clone(), stage: v.stage, awaiting: v.awaiting.map(|(g, sha)| Awaiting { gate: g.into(), sha }), problems,
+        passed: v.progress.0, total: v.progress.1, created_by: o.created_by.clone(), created_at: o.created_at, finished_at: o.finished_at,
+        can_review: can_review(st, me, &o.project_id).await, can_manage: can_manage(st, me, o).await,
+    };
+    Ok((s, cards))
+}
+
+async fn list(State(st): St, Extension(me): Extension<Me>, Path(pid): Path<String>) -> Response {
+    if !project_exists(&st, &pid).await {
+        return not_found();
+    }
+    let rows = match order_store::list(&st.pools.intake, &pid).await {
+        Ok(r) => r,
+        Err(e) => return internal(e),
+    };
+    let mut out = Vec::new();
+    for o in &rows {
+        match summary(&st, &me, o).await {
+            Ok((s, _)) => out.push(s),
+            Err(e) => log::warn!("讀不到工單「{}」的狀態：{e}", o.title),
+        }
+    }
+    Json(out).into_response()
+}
+
+#[derive(Deserialize)]
+struct NewBody {
+    title: String,
+    requirement: String,
+}
+
+async fn create(State(st): St, Extension(me): Extension<Me>, Path(pid): Path<String>, Json(b): Json<NewBody>) -> Response {
+    if !project_exists(&st, &pid).await {
+        return not_found();
+    }
+    if b.title.trim().is_empty() || b.requirement.trim().is_empty() {
+        return bad("標題與需求內容都要填");
+    }
+    if b.requirement.chars().count() > MAX_REQUIREMENT {
+        return bad("需求內容太長（上限 10 萬字），請拆成多張工單");
+    }
+    let s = order_store::settings(&st.pools.intake, &pid).await;
+    if !s.enabled {
+        return conflict("這個專案還沒啟用工單");
+    }
+    match order_store::create(&st.pools.intake, NewOrder { project_id: &pid, title: &b.title, requirement: &b.requirement, spec_gate: s.spec_gate, created_by: &me.name, created_by_id: &me.id }).await {
+        Ok(o) => {
+            done(&st, &me, "order.create", &o.id).await;
+            match summary(&st, &me, &o).await {
+                Ok((s, _)) => (StatusCode::CREATED, Json(s)).into_response(),
+                Err(e) => internal(e),
+            }
+        }
+        Err(e) => internal(e),
+    }
+}
+
+#[derive(Serialize)]
+struct Detail {
+    #[serde(flatten)]
+    summary: Summary,
+    requirement: String,
+    /// 目前這一版的規格全文；還沒寫出來就是空字串。
+    spec: String,
+    /// 最近一次整合與測試的結果。
+    test_report: Option<String>,
+    /// 最近一次驗收卡（報告從驗收的端點讀）。
+    verify_card_id: Option<String>,
+    decisions: Vec<Decision>,
+    cards: Vec<bs::BoardCard>,
+    merged_sha: Option<String>,
+}
+
+async fn detail(State(st): St, Extension(me): Extension<Me>, Path(id): Path<String>) -> Response {
+    let Ok(Some(o)) = order_store::get(&st.pools.intake, &id).await else { return not_found() };
+    let (summary, cards) = match summary(&st, &me, &o).await {
+        Ok(x) => x,
+        Err(e) => return internal(e),
+    };
+    let test_report = cards.iter().rev().find(|c| c.card_kind == orders::KIND_INTEGRATE && c.status == bs::DONE).and_then(|c| c.ai_summary.clone());
+    let verify_card_id = cards.iter().rev().find(|c| c.card_kind == "verify").map(|c| c.id.clone());
+    Json(Detail {
+        summary, requirement: o.requirement.clone(), spec: order_flow::spec_of(&st, &o, &cards).await, test_report, verify_card_id,
+        decisions: order_store::decisions(&st.pools.intake, &id).await.unwrap_or_default(), cards, merged_sha: o.merged_sha.clone(),
+    })
+    .into_response()
+}
+
+#[derive(Serialize)]
+struct DiffView {
+    /// `git diff --name-status` 的每一行。
+    files: Vec<String>,
+    patch: String,
+    truncated: bool,
+}
+
+/// 整合版本相對主線的差異；還沒整合或已經結束時回 409。
+async fn diff(State(st): St, Path(id): Path<String>) -> Response {
+    let Ok(Some(o)) = order_store::get(&st.pools.intake, &id).await else { return not_found() };
+    // 進主線之後主線已經包含這一版，要拿整合當時的主線來比。
+    let (Some(sha), Some(main)) = (o.integrated_sha.as_deref(), o.integrated_main_sha.as_deref()) else { return conflict("這張工單還沒有整合好的版本") };
+    let wd = match crate::orchestrator::work_dir_of(&st, &o.project_id).await {
+        Ok(w) => w,
+        Err(e) => return conflict(&e),
+    };
+    match crate::order_git::diff(&wd, main, sha, MAX_DIFF).await {
+        Ok((files, patch, truncated)) => Json(DiffView { files, patch, truncated }).into_response(),
+        Err(e) => conflict(&e),
+    }
+}
+
+// ---- 操作 ----
+
+#[derive(Deserialize)]
+struct DecisionBody {
+    gate: String,
+    sha: String,
+    approve: bool,
+    #[serde(default)]
+    reason: String,
+}
+
+async fn decision(State(st): St, Extension(me): Extension<Me>, Path(id): Path<String>, Json(b): Json<DecisionBody>) -> Response {
+    let Ok(Some(o)) = order_store::get(&st.pools.intake, &id).await else { return not_found() };
+    if !can_review(&st, &me, &o.project_id).await {
+        return forbidden("只有這個專案的審核人或管理員可以審核");
+    }
+    if !order_flow::valid_gate(&b.gate) {
+        return bad("不認得的審核關卡");
+    }
+    if !b.approve && b.reason.trim().is_empty() {
+        return bad("退回時請寫下理由，AI 會照著修改");
+    }
+    match order_flow::decide(&st, &id, &b.gate, &b.sha, b.approve, &b.reason, &me.name).await {
+        Ok(()) => {
+            done(&st, &me, &format!("order.{}.{}", b.gate, if b.approve { "approve" } else { "reject" }), &id).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => conflict(&e),
+    }
+}
+
+async fn retry(State(st): St, Extension(me): Extension<Me>, Path(id): Path<String>) -> Response {
+    let Ok(Some(o)) = order_store::get(&st.pools.intake, &id).await else { return not_found() };
+    if !can_review(&st, &me, &o.project_id).await {
+        return forbidden("只有這個專案的審核人或管理員可以重試");
+    }
+    match order_flow::retry(&st, &id).await {
+        Ok(()) => {
+            done(&st, &me, "order.retry", &id).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => conflict(&e),
+    }
+}
+
+#[derive(Deserialize)]
+struct MoveBody {
+    up: bool,
+}
+
+async fn shift(State(st): St, Extension(me): Extension<Me>, Path(id): Path<String>, Json(b): Json<MoveBody>) -> Response {
+    let Ok(Some(o)) = order_store::get(&st.pools.intake, &id).await else { return not_found() };
+    if !can_manage(&st, &me, &o).await {
+        return forbidden("只有建立者、審核人或管理員可以調整順序");
+    }
+    match order_store::shift(&st.pools.intake, &o, b.up).await {
+        Ok(true) => {
+            done(&st, &me, "order.move", &id).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(false) => conflict("只有排隊中的工單可以調整順序，而且已經在最前面或最後面時不能再移"),
+        Err(e) => internal(e),
+    }
+}
+
+async fn cancel(State(st): St, Extension(me): Extension<Me>, Path(id): Path<String>) -> Response {
+    let Ok(Some(o)) = order_store::get(&st.pools.intake, &id).await else { return not_found() };
+    if !can_manage(&st, &me, &o).await {
+        return forbidden("只有建立者、審核人或管理員可以取消");
+    }
+    match order_flow::cancel(&st, &id).await {
+        Ok(()) => {
+            done(&st, &me, "order.cancel", &id).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => conflict(&e),
+    }
+}
+
+pub fn routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/v1/board/projects/{pid}/orders/settings", get(get_settings).put(put_settings))
+        .route("/v1/board/projects/{pid}/orders", get(list).post(create))
+        .route("/v1/board/orders/{id}", get(detail))
+        .route("/v1/board/orders/{id}/diff", get(diff))
+        .route("/v1/board/orders/{id}/decision", post(decision))
+        .route("/v1/board/orders/{id}/retry", post(retry))
+        .route("/v1/board/orders/{id}/move", post(shift))
+        .route("/v1/board/orders/{id}/cancel", post(cancel))
+}

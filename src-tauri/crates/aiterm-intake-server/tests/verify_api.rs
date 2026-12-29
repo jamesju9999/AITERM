@@ -30,7 +30,7 @@ impl R {
     }
     /// 直接建一張驗收卡並結案成指定狀態。
     async fn verify_card(&self, sig: &str, outcome: &str, verdict: Option<&str>) -> BoardCard {
-        let c = bs::create_workflow_card(self.pool(), NewWorkflowCard { project_id: &self.pid, title: "驗收", body: "", kind: "verify", agent_id: None, module_id: None, review_of: None, status: "queued", depends_on: None, from_spec: None }).await.unwrap();
+        let c = bs::create_workflow_card(self.pool(), NewWorkflowCard { project_id: &self.pid, title: "驗收", body: "", kind: "verify", agent_id: None, module_id: None, review_of: None, status: "queued", depends_on: None, from_spec: None, order_id: None }).await.unwrap();
         bs::set_verify_meta(self.pool(), &c.id, sig, &[4001, 4002, 4003]).await.unwrap();
         bs::complete_card(self.pool(), &c.id, outcome, "x").await.unwrap();
         if let Some(v) = verdict {

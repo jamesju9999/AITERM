@@ -30,6 +30,11 @@ pub enum ModuleState {
     Stuck(String),
 }
 
+/// 模組鏈裡會出現的卡種（模組本身以外）。
+pub fn in_chain(kind: &str) -> bool {
+    matches!(kind, "review" | "fix" | "vfix" | "hfix" | "plan")
+}
+
 fn next_of<'a>(of: &BoardCard, chain: &'a [BoardCard]) -> Option<&'a BoardCard> {
     chain.iter().find(|c| c.review_of.as_deref() == Some(of.id.as_str()))
 }
@@ -60,6 +65,10 @@ pub fn module_state(module: &BoardCard, chain: &[BoardCard], has_reviewer: bool)
                 if n.card_kind == "fix" {
                     fixes += 1;
                 }
+                // 人退回（或要求重試）之後，AI 的修正次數重新計算。
+                if n.card_kind == "hfix" {
+                    fixes = 0;
+                }
                 tail = n;
             }
             None => break,
@@ -86,12 +95,12 @@ pub fn module_state(module: &BoardCard, chain: &[BoardCard], has_reviewer: bool)
     }
 }
 
-/// 專案裡要走編排的模組：指派給 Coder、而且是 work 卡（不含已封存）。
+/// 專案裡要走編排的模組：指派給 Coder、而且是 work 卡（不含已封存）。工單的卡走自己的流程（`orders`），不在這裡。
 pub fn modules<'a>(cards: &'a [BoardCard], agents: &[BoardAgent]) -> Vec<&'a BoardCard> {
     cards
         .iter()
         // 問題收集的唯讀卡（提問、系統連線、看板卡）不是「模組」：不審查、也不進合併。
-        .filter(|c| c.card_kind == "work" && c.archived_at.is_none() && c.label.as_deref() != Some(crate::intake_route::ASK_LABEL) && c.agent_id.as_deref().is_some_and(|a| agents.iter().any(|g| g.id == a && g.kind == "coder")))
+        .filter(|c| c.card_kind == "work" && c.order_id.is_none() && c.archived_at.is_none() && c.label.as_deref() != Some(crate::intake_route::ASK_LABEL) && c.agent_id.as_deref().is_some_and(|a| agents.iter().any(|g| g.id == a && g.kind == "coder")))
         .collect()
 }
 
@@ -265,7 +274,7 @@ pub fn merge_status(cards: &[BoardCard], agents: &[BoardAgent]) -> MergeStatus {
         return MergeStatus::NothingToMerge;
     }
     let all_passed = mods.iter().all(|m| {
-        let chain: Vec<BoardCard> = cards.iter().filter(|c| c.module_id.as_deref() == Some(m.id.as_str()) && matches!(c.card_kind.as_str(), "review" | "fix" | "vfix" | "plan")).cloned().collect();
+        let chain: Vec<BoardCard> = cards.iter().filter(|c| c.module_id.as_deref() == Some(m.id.as_str()) && in_chain(&c.card_kind)).cloned().collect();
         matches!(module_status(m, &chain, has_reviewer, has_orchestrator), ModuleState::Passed { .. })
     });
     if all_passed {
@@ -403,7 +412,7 @@ mod tests {
             created_at: 0, updated_at: 0, dispatched_at: None, finished_at: None, archived_at: None, claimed_by: None, claimed_at: None,
             claim_expires_at: None, version: 1, agent_id: Some("c1".into()), card_kind: kind.into(), module_id: Some("m".into()),
             review_of: review_of.map(str::to_string), verdict: None, review_reasons: None, depends_on: None, start_sha: None, end_sha: Some(format!("sha-{id}")),
-            module_override: false, is_spec: false, from_spec: None,
+            module_override: false, is_spec: false, from_spec: None, order_id: None,
         }
     }
     fn module() -> BoardCard {

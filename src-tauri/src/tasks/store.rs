@@ -92,6 +92,9 @@ pub struct TaskRow {
     pub is_spec: bool,
     /// 實作卡：由哪一份規格模組拆出來的。
     pub from_spec: Option<String>,
+    /// 共用看板的卡：屬於哪張工單。本機資料庫沒有這個欄位。
+    #[sqlx(default)]
+    pub order_id: Option<String>,
     /// 派出去的 claude 撞到用量上限、正在等額度的起始時間（unix 秒）。見
     /// docs/superpowers/specs/2026-10-16-agent-quota-resume-design.md。
     pub quota_wait_at: Option<i64>,

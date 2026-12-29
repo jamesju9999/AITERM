@@ -245,6 +245,9 @@ pub async fn switch_to(pool: &SqlitePool, pid: &str, target: &str, by: &str) -> 
         set_state(pool, pid, PENDING_KEY, None).await?;
         return Ok(Ok(SwitchOutcome::Switched));
     }
+    if crate::order_store::has_active(pool, pid).await? {
+        return Ok(Err("有進行中的工單，請等工單完成或取消後再切換編制".into()));
+    }
     let busy = busy_agents(pool, pid).await?;
     if !busy.is_empty() {
         return Ok(Ok(SwitchOutcome::Busy { names: busy }));

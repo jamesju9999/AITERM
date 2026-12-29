@@ -81,6 +81,9 @@ pub struct BoardCard {
     /// 實作卡：由哪一份規格拆出來的。
     #[sqlx(default)]
     pub from_spec: Option<String>,
+    /// 屬於哪張工單（`board_orders.id`）；一般卡片為 `None`。
+    #[sqlx(default)]
+    pub order_id: Option<String>,
 }
 
 /// Agent 協作的 Agent（Coder／Reviewer／Orchestrator）。只放「共用」欄位；
@@ -207,6 +210,7 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         "module_override INTEGER NOT NULL DEFAULT 0",
         "is_spec INTEGER NOT NULL DEFAULT 0",
         "from_spec TEXT",
+        "order_id TEXT",
     ] {
         let _ = sqlx::query(&format!("ALTER TABLE board_cards ADD COLUMN {col}")).execute(pool).await;
     }
@@ -266,6 +270,7 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         sqlx::query(sql).execute(pool).await?;
     }
     crate::board_formations::init_schema(pool).await?;
+    crate::order_store::init_schema(pool).await?;
     // 舊資料庫的 Agent 表沒有技能欄位（新建的已經有；已存在就略過）。之後的資料庫、系統連線技能也加在這裡。
     let _ = sqlx::query("ALTER TABLE board_agents ADD COLUMN custom_skills TEXT").execute(pool).await;
     let _ = sqlx::query("ALTER TABLE board_agents ADD COLUMN db_skill TEXT").execute(pool).await;
@@ -326,6 +331,9 @@ pub async fn update_card(pool: &SqlitePool, id: &str, version: i64, e: Edit<'_>)
     if cur.status == RUNNING {
         return Ok(Change::Refused("處理中的卡片不能編輯".into()));
     }
+    if crate::order_store::locked(pool, &cur).await? {
+        return Ok(Change::Refused(crate::order_store::LOCKED.into()));
+    }
     if e.title.trim().is_empty() {
         return Ok(Change::Refused("標題不能是空的".into()));
     }
@@ -371,6 +379,9 @@ pub async fn move_card(pool: &SqlitePool, id: &str, version: i64, to_status: &st
 /// 同 `move_card`；`sort_order` 有值時直接用它（AITerm 依畫面上看到的鄰居算好的值），否則依鄰居算。
 pub async fn move_card_at(pool: &SqlitePool, id: &str, version: i64, to_status: &str, after_id: Option<&str>, before_id: Option<&str>, sort_order: Option<f64>) -> Result<Change, sqlx::Error> {
     let Some(cur) = get_card(pool, id).await? else { return Ok(Change::NotFound) };
+    if crate::order_store::locked(pool, &cur).await? {
+        return Ok(Change::Refused(crate::order_store::LOCKED.into()));
+    }
     if !transition_ok(&cur.status, to_status) {
         return Ok(Change::Refused(format!("不能從 {} 移到 {}", cur.status, to_status)));
     }
@@ -389,7 +400,7 @@ pub async fn move_card_at(pool: &SqlitePool, id: &str, version: i64, to_status: 
 /// 封存只限已完成的卡片（把進行中的藏起來等於讓工作憑空消失）。
 pub async fn set_archived(pool: &SqlitePool, id: &str, archived: bool) -> Result<bool, sqlx::Error> {
     let r = if archived {
-        sqlx::query("UPDATE board_cards SET archived_at = ?, updated_at = ?, version = version + 1 WHERE id = ? AND status = ? AND archived_at IS NULL").bind(now()).bind(now()).bind(id).bind(DONE).execute(pool).await?
+        sqlx::query("UPDATE board_cards SET archived_at = ?, updated_at = ?, version = version + 1 WHERE id = ? AND status = ? AND archived_at IS NULL AND (order_id IS NULL OR order_id NOT IN (SELECT id FROM board_orders WHERE status = 'active'))").bind(now()).bind(now()).bind(id).bind(DONE).execute(pool).await?
     } else {
         sqlx::query("UPDATE board_cards SET archived_at = NULL, updated_at = ?, version = version + 1 WHERE id = ? AND archived_at IS NOT NULL").bind(now()).bind(id).execute(pool).await?
     };
@@ -398,13 +409,13 @@ pub async fn set_archived(pool: &SqlitePool, id: &str, archived: bool) -> Result
 
 /// 把專案裡所有已完成、還沒封存的卡片封存，回傳張數。
 pub async fn archive_all_done(pool: &SqlitePool, project_id: &str) -> Result<u64, sqlx::Error> {
-    let r = sqlx::query("UPDATE board_cards SET archived_at = ?, updated_at = ?, version = version + 1 WHERE project_id = ? AND status = ? AND archived_at IS NULL").bind(now()).bind(now()).bind(project_id).bind(DONE).execute(pool).await?;
+    let r = sqlx::query("UPDATE board_cards SET archived_at = ?, updated_at = ?, version = version + 1 WHERE project_id = ? AND status = ? AND archived_at IS NULL AND (order_id IS NULL OR order_id NOT IN (SELECT id FROM board_orders WHERE status = 'active'))").bind(now()).bind(now()).bind(project_id).bind(DONE).execute(pool).await?;
     Ok(r.rows_affected())
 }
 
 /// 刪除卡片與它的附件紀錄、留言（處理中的不能刪）。回傳附件檔案路徑讓呼叫端清掉檔案；`None`＝沒刪成。
 pub async fn delete_card(pool: &SqlitePool, id: &str) -> Result<Option<Vec<String>>, sqlx::Error> {
-    let r = sqlx::query("DELETE FROM board_cards WHERE id = ? AND status != ?").bind(id).bind(RUNNING).execute(pool).await?;
+    let r = sqlx::query("DELETE FROM board_cards WHERE id = ? AND status != ? AND (order_id IS NULL OR order_id NOT IN (SELECT id FROM board_orders WHERE status = 'active'))").bind(id).bind(RUNNING).execute(pool).await?;
     if r.rows_affected() == 0 {
         return Ok(None);
     }
@@ -431,6 +442,8 @@ pub struct NewWorkflowCard<'a> {
     /// 實作卡（`work`）：依賴的前置卡 id（JSON 陣列字串）與來源規格。
     pub depends_on: Option<&'a str>,
     pub from_spec: Option<&'a str>,
+    /// 工單衍生的卡片都要帶著它。
+    pub order_id: Option<&'a str>,
 }
 
 pub async fn create_workflow_card(pool: &SqlitePool, c: NewWorkflowCard<'_>) -> Result<BoardCard, sqlx::Error> {
@@ -438,10 +451,10 @@ pub async fn create_workflow_card(pool: &SqlitePool, c: NewWorkflowCard<'_>) -> 
     let t = now();
     let order = next_order(pool, c.project_id, c.status).await?;
     sqlx::query(
-        "INSERT INTO board_cards (id, project_id, title, body, status, sort_order, created_by, created_at, updated_at, version, agent_id, card_kind, module_id, review_of, depends_on, from_spec)
-         VALUES (?,?,?,?,?,?,?,?,?,1,?,?,?,?,?,?)",
+        "INSERT INTO board_cards (id, project_id, title, body, status, sort_order, created_by, created_at, updated_at, version, agent_id, card_kind, module_id, review_of, depends_on, from_spec, order_id)
+         VALUES (?,?,?,?,?,?,?,?,?,1,?,?,?,?,?,?,?)",
     )
-    .bind(&id).bind(c.project_id).bind(c.title).bind(c.body).bind(c.status).bind(order).bind("server").bind(t).bind(t).bind(c.agent_id).bind(c.kind).bind(c.module_id).bind(c.review_of).bind(c.depends_on).bind(c.from_spec)
+    .bind(&id).bind(c.project_id).bind(c.title).bind(c.body).bind(c.status).bind(order).bind("server").bind(t).bind(t).bind(c.agent_id).bind(c.kind).bind(c.module_id).bind(c.review_of).bind(c.depends_on).bind(c.from_spec).bind(c.order_id)
     .execute(pool).await?;
     Ok(get_card(pool, &id).await?.expect("剛建立的卡片"))
 }
@@ -453,7 +466,7 @@ pub async fn project_cards(pool: &SqlitePool, project_id: &str) -> Result<Vec<Bo
 
 /// 專案的驗收卡，依建立順序（舊→新）。用 rowid 排序而不是 created_at：同一秒建的卡順序要對。
 pub async fn verify_cards(pool: &SqlitePool, project_id: &str) -> Result<Vec<BoardCard>, sqlx::Error> {
-    sqlx::query_as::<_, BoardCard>("SELECT * FROM board_cards WHERE project_id = ? AND card_kind = 'verify' AND archived_at IS NULL ORDER BY rowid").bind(project_id).fetch_all(pool).await
+    sqlx::query_as::<_, BoardCard>("SELECT * FROM board_cards WHERE project_id = ? AND card_kind = 'verify' AND order_id IS NULL AND archived_at IS NULL ORDER BY rowid").bind(project_id).fetch_all(pool).await
 }
 
 /// 這個 Agent 現在有沒有處理中的卡片（一個 Agent 一次只做一張）。
@@ -1029,6 +1042,10 @@ pub async fn delete_agent(pool: &SqlitePool, id: &str) -> Result<Result<bool, St
     if running > 0 {
         return Ok(Err("這個 Agent 還有處理中的卡片，請等它做完或先放回".into()));
     }
+    let in_order: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM board_cards c JOIN board_orders o ON o.id = c.order_id WHERE c.agent_id = ? AND o.status = 'active'").bind(id).fetch_one(pool).await?;
+    if in_order > 0 {
+        return Ok(Err("這個 Agent 正在參與進行中的工單，請等工單完成或取消".into()));
+    }
     sqlx::query("UPDATE board_cards SET agent_id = NULL, status = ?, updated_at = ?, version = version + 1 WHERE agent_id = ? AND status != ?").bind(PLANNING).bind(now()).bind(id).bind(DONE).execute(pool).await?;
     sqlx::query("UPDATE board_cards SET agent_id = NULL WHERE agent_id = ?").bind(id).execute(pool).await?;
     let r = sqlx::query("DELETE FROM board_agents WHERE id = ?").bind(id).execute(pool).await?;
@@ -1038,6 +1055,9 @@ pub async fn delete_agent(pool: &SqlitePool, id: &str) -> Result<Result<bool, St
 /// 指派卡片給 Agent（排進它的佇列＝待派送），或取消指派（`None`，退回計畫中）。只有計畫中與待派送的卡片能改。
 pub async fn assign_card(pool: &SqlitePool, card_id: &str, version: i64, agent_id: Option<&str>) -> Result<Change, sqlx::Error> {
     let Some(cur) = get_card(pool, card_id).await? else { return Ok(Change::NotFound) };
+    if crate::order_store::locked(pool, &cur).await? {
+        return Ok(Change::Refused(crate::order_store::LOCKED.into()));
+    }
     if cur.status != PLANNING && cur.status != QUEUED {
         return Ok(Change::Refused("只有計畫中與待派送的卡片可以改指派".into()));
     }
@@ -1679,7 +1699,7 @@ mod tests {
     #[tokio::test]
     async fn workflow_cards_keep_their_dependencies_and_the_spec_they_came_from() {
         let p = pool().await;
-        let w = create_workflow_card(&p, NewWorkflowCard { project_id: "p1", title: "資料層", body: "b", kind: "work", agent_id: None, module_id: None, review_of: None, status: QUEUED, depends_on: Some("[\"x\"]"), from_spec: Some("spec1") }).await.unwrap();
+        let w = create_workflow_card(&p, NewWorkflowCard { project_id: "p1", title: "資料層", body: "b", kind: "work", agent_id: None, module_id: None, review_of: None, status: QUEUED, depends_on: Some("[\"x\"]"), from_spec: Some("spec1"), order_id: None }).await.unwrap();
         let got = get_card(&p, &w.id).await.unwrap().unwrap();
         assert_eq!((got.card_kind.as_str(), got.depends_on.as_deref(), got.from_spec.as_deref(), got.status.as_str()), ("work", Some("[\"x\"]"), Some("spec1"), QUEUED));
     }

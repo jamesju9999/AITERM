@@ -132,6 +132,9 @@ import { WorkflowIcon } from "../Icons";
 import { computeEdges, diffPulses, edgeActivity, type Pulse } from "./edges";
 import { idList } from "./prerequisites";
 import { QuestionInbox } from "./QuestionInbox";
+import { OrdersBar } from "./Orders/OrdersBar";
+import { filterByOrder, ordersVisible, type OrderFilter } from "./Orders/orderView";
+import { useOrders } from "./Orders/useOrders";
 import { VerifyReportDialog } from "./VerifyReportDialog";
 import { TeamTemplateDialog } from "./TeamTemplateDialog";
 import { toCreate, toFormationAgents } from "./teamTemplates";
@@ -298,6 +301,7 @@ export function AgentCanvasView({
   const [connNames, setConnNames] = useState<Record<string, { name: string; sub: string }>>({});
   /** 資源區的右緣與底端（桌布座標）；桌布大小要把它算進去。 */
   const [railExtent, setRailExtent] = useState({ right: 0, bottom: 0 });
+  const isShared = !!projectId?.startsWith("remote:");
   /** 專案的參考資料夾；記著是哪個專案的。 */
   const [refsOf, setRefsOf] = useState<{ projectId: string; list: Reference[] } | null>(null);
   const [refsOpen, setRefsOpen] = useState(false);
@@ -328,7 +332,6 @@ export function AgentCanvasView({
   // 檔案系統的事不會推送過來，所以在技能清單（或儲存後的畫面）變動時重查一次。
   const allSkillPathsKey = agents.flatMap((a) => parseSkillPaths(a.custom_skills)).join("\n");
   // 共用專案的 custom_skills 存的是 server 技能 id，不是本機路徑：不做本機路徑檢查，名稱改用 server 技能庫對照。
-  const isShared = !!projectId?.startsWith("remote:");
   const [serverSkills, setServerSkills] = useState<ServerSkill[]>([]);
   const agentSkillsKey = agents.map((a) => a.custom_skills ?? "").join("|");
   useEffect(() => {
@@ -372,7 +375,14 @@ export function AgentCanvasView({
   const [systemsSkillFor, setSystemsSkillFor] = useState<AgentRow | null>(null);
   const [systemNames, setSystemNames] = useState<Record<string, string>>({});
   const [toolsBusy, setToolsBusy] = useState(false);
-  const [tasks, setTasks] = useState<TaskWithAttachments[]>([]);
+  const [allTasks, setTasks] = useState<TaskWithAttachments[]>([]);
+  /** 共用專案的工單，以及畫布要顯示哪些卡（記著是哪個專案選的）。 */
+  const { settings: orderSettings, orders, reload: reloadOrders } = useOrders(projectId, isShared);
+  const [orderFilterOf, setOrderFilterOf] = useState<{ projectId: string; filter: OrderFilter } | null>(null);
+  const orderFilter = orderFilterOf?.projectId === projectId ? orderFilterOf.filter : "all";
+  const tasks = useMemo(() => filterByOrder(allTasks, orderFilter), [allTasks, orderFilter]);
+  /** 不屬於工單的卡：整個專案的完成摘要只看這些，工單的進度在工單列。 */
+  const plainTasks = useMemo(() => allTasks.filter((c) => !c.order_id), [allTasks]);
   /** 每張卡的 token 用量；記著是哪個專案的，切專案時舊的不會被拿來用。 */
   const [usageOf, setUsageOf] = useState<{ projectId: string; map: Record<string, TokenUsage> } | null>(null);
   /** 專案的 token 上限；同樣記著是哪個專案的。 */
@@ -630,7 +640,7 @@ export function AgentCanvasView({
     (dbQueriesOf?.rows ?? []).some((q) => q.finished_at === null || nowSecs - q.finished_at <= SKILL_LINGER_SECS) ||
     (skillUsesOf?.rows ?? []).some((u) => nowSecs - u.at <= SKILL_LINGER_SECS) ||
     refReads.some((r) => nowSecs - r.last_at <= SKILL_LINGER_SECS);
-  const anyRunning = tasks.some((x) => x.status === "running" && x.agent_id) || dbRecent;
+  const anyRunning = allTasks.some((x) => x.status === "running" && x.agent_id) || dbRecent;
   // 經過時間每秒更新——只在看得到、而且真的有東西在跑的時候。
   useEffect(() => {
     if (!isActive || !anyRunning) return;
@@ -671,7 +681,7 @@ export function AgentCanvasView({
   }, [isActive]);
   const missing = tools ? missingTools(tools, agents) : [];
   // server 編排跑完、等管理員核准的合併卡（只有共用專案會有）。
-  const mergeCards = useMemo(() => tasks.filter((c) => c.card_kind === "merge" && c.status === "planning").map((c) => ({ id: c.id, title: c.title })), [tasks]);
+  const mergeCards = useMemo(() => allTasks.filter((c) => c.card_kind === "merge" && c.status === "planning").map((c) => ({ id: c.id, title: c.title })), [allTasks]);
 
   // 技能標籤要顯示連線名稱；設定框關掉後再讀一次（可能剛在資料庫頁改過名稱）。
   useEffect(() => {
@@ -712,7 +722,7 @@ export function AgentCanvasView({
   );
   const links = useMemo(() => [...accessLinks(dbQueries, nowSecs), ...folderLinks(refReads, nowSecs)], [dbQueries, refReads, nowSecs]);
   const usage = useMemo(() => (usageOf && usageOf.projectId === projectId ? usageOf.map : {}), [usageOf, projectId]);
-  const projectUsage = useMemo(() => sumUsage(tasks, usage), [tasks, usage]);
+  const projectUsage = useMemo(() => sumUsage(allTasks, usage), [allTasks, usage]);
 
   useEffect(() => {
     if (!toast) return;
@@ -1147,7 +1157,7 @@ export function AgentCanvasView({
   };
 
   // 有卡片、而且全部都已結束（沒有計畫中、排隊或執行中的）：沒有東西可暫停，「全部暫停」不顯示。
-  const allFinished = tasks.length > 0 && tasks.every((x) => x.status === "done");
+  const allFinished = allTasks.length > 0 && allTasks.every((x) => x.status === "done");
   const ghostCard = ghost?.kind === "module" ? tasks.find((x) => x.id === ghost.id) : undefined;
   const coderIds = useMemo(() => new Set(agents.filter((a) => a.kind === "coder").map((a) => a.id)), [agents]);
   const hasReviewer = agents.some((a) => a.kind === "reviewer");
@@ -1157,8 +1167,8 @@ export function AgentCanvasView({
   const placed = (k: AgentKind) => agents.some((a) => a.kind === k);
   const poolLabel = (k: AgentKind) =>
     ({ coder: t.ac_coder, reviewer: t.ac_reviewer, orchestrator: t.ac_orchestrator, verifier: t.ac_verifier })[k];
-  const transcriptCard = transcriptFor ? tasks.find((x) => x.id === transcriptFor) : undefined;
-  const verifyCard = verifyFor ? tasks.find((x) => x.id === verifyFor) : undefined;
+  const transcriptCard = transcriptFor ? allTasks.find((x) => x.id === transcriptFor) : undefined;
+  const verifyCard = verifyFor ? allTasks.find((x) => x.id === verifyFor) : undefined;
   const defaultName = (k: AgentKind) =>
     k === "coder" ? `${t.ac_coder}${agents.filter((a) => a.kind === "coder").length + 1}` : poolLabel(k);
 
@@ -1397,18 +1407,18 @@ export function AgentCanvasView({
       setToast(errText(e));
     }
   };
-  const summary = useMemo(() => projectSummary(agents, tasks), [agents, tasks]);
+  const summary = useMemo(() => projectSummary(agents, plainTasks), [agents, plainTasks]);
   // 收尾卡：全部完成才有。以最後一張卡的結束時間當 key，之後又有新工作完成會再出現一次。
   const [doneDismissed, setDoneDismissed] = useState<string | null>(null);
   const doneInfo = useMemo(() => {
     if (summary.kind !== "in_repo" && summary.kind !== "integrated" && summary.kind !== "all_passed") return null;
-    const key = `${projectId}:${tasks.reduce((m, c) => Math.max(m, c.finished_at ?? 0), 0)}`;
-    const outputs = tasks.filter((c) => c.card_kind === "work" && c.status === "done" && c.provides).slice(0, 5);
-    const verify = tasks
+    const key = `${projectId}:${plainTasks.reduce((m, c) => Math.max(m, c.finished_at ?? 0), 0)}`;
+    const outputs = plainTasks.filter((c) => c.card_kind === "work" && c.status === "done" && c.provides).slice(0, 5);
+    const verify = plainTasks
       .filter((c) => c.card_kind === "verify" && c.status === "done" && c.verdict === "pass")
       .sort((a, b) => (b.finished_at ?? 0) - (a.finished_at ?? 0))[0];
     return { key, outputs, verify };
-  }, [summary, tasks, projectId]);
+  }, [summary, plainTasks, projectId]);
   const hasOrchestrator = agents.some((a) => a.kind === "orchestrator");
   const hasVerifier = agents.some((a) => a.kind === "verifier");
 
@@ -1467,11 +1477,13 @@ export function AgentCanvasView({
     }
   };
   // 在等你的 Agent：停下來等回覆的、與執行中的互動卡（要你手動完成）。
-  const waitingYou = tasks.filter((c) => c.status === "running" && c.agent_id && (c.reply_wait_at || c.interactive)).length;
+  const waitingYou = allTasks.filter((c) => c.status === "running" && c.agent_id && (c.reply_wait_at || c.interactive)).length;
   const baseLine = summaryLine(summary);
   const sumLine = waitingYou
     ? { text: [baseLine?.text, t.ac_sum_waiting_you(waitingYou)].filter(Boolean).join(" · "), tone: "bad" as const }
     : baseLine;
+
+  const showOrders = ordersVisible(orderSettings, orders);
 
   // ── 畫面 ───────────────────────────────────────────────────────────────
 
@@ -1529,7 +1541,7 @@ export function AgentCanvasView({
     <div
       className="task-board agent-canvas"
       style={{
-        gridTemplateRows: `auto ${mergeCards.length ? "auto " : ""}${missing.length ? "auto " : ""}${movedDirs.length ? "auto " : ""}${fixChoices.length ? "auto " : ""}auto minmax(0, 1fr) ${layout.logCollapsed ? "auto" : `${layout.logHeight}px`}`,
+        gridTemplateRows: `auto ${mergeCards.length ? "auto " : ""}${showOrders ? "auto " : ""}${missing.length ? "auto " : ""}${movedDirs.length ? "auto " : ""}${fixChoices.length ? "auto " : ""}auto minmax(0, 1fr) ${layout.logCollapsed ? "auto" : `${layout.logHeight}px`}`,
       }}
     >
       <div className="ac-top">
@@ -1685,6 +1697,19 @@ export function AgentCanvasView({
         onError={(e) => setToast(errText(e))}
         onNotice={(m) => setToast(m)}
       />
+
+      {showOrders && projectId && orderSettings && (
+        <OrdersBar
+          key={projectId}
+          projectId={projectId}
+          settings={orderSettings}
+          orders={orders}
+          filter={orderFilter}
+          onFilter={(filter) => setOrderFilterOf({ projectId, filter })}
+          onChanged={reloadOrders}
+          onOpenVerify={setVerifyFor}
+        />
+      )}
 
       {tools && missing.length > 0 && (
         <ToolsBanner check={tools} missing={missing} busy={toolsBusy} onRecheck={() => void recheckTools()} />
@@ -2444,7 +2469,8 @@ export function AgentCanvasView({
             void run(() => acceptVerification(projectId, verifyCard.id));
           }}
           onRetry={
-            projectId.startsWith("remote:") && verifyCard.status === "done" && !(verifyCard.outcome === "success" && verifyCard.verdict === "pass")
+            // 工單的驗收卡要在工單上重試。
+            projectId.startsWith("remote:") && !verifyCard.order_id && verifyCard.status === "done" && !(verifyCard.outcome === "success" && verifyCard.verdict === "pass")
               ? () => {
                   setVerifyFor(null);
                   void run(() => retryVerification(verifyCard.id));

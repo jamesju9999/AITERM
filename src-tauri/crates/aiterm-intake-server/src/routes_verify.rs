@@ -175,6 +175,9 @@ async fn retry(State(st): St, Admin(me): Admin, Path(id): Path<String>) -> Respo
     if card.status != bs::DONE || (card.outcome.as_deref() == Some("success") && card.verdict.as_deref() == Some("pass")) {
         return conflict("只有結案而且沒通過的驗收卡能重新驗收");
     }
+    if card.order_id.is_some() {
+        return conflict("這張驗收卡屬於工單，請在工單上按「重試」");
+    }
     let pool = &st.pools.intake;
     let Ok(agents) = bs::list_agents(pool, &card.project_id).await else { return bad("讀不到專案的 Agent") };
     let Some(verifier) = agents.iter().find(|a| a.kind == "verifier") else { return bad("這個專案的畫布上沒有驗收者") };
@@ -193,7 +196,7 @@ async fn retry(State(st): St, Admin(me): Admin, Path(id): Path<String>) -> Respo
         out
     };
     let next = crate::verifier::next_signature(&views, &base);
-    match crate::verifier::create_verify_card(pool, &card.project_id, verifier, &next).await {
+    match crate::verifier::create_verify_card(pool, &card.project_id, verifier, &next, None).await {
         Ok(new) => {
             crate::audit::record(&st.pools.server, &me.name, "board.verify_retry", &id).await;
             st.events.changed();

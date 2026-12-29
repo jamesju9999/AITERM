@@ -171,6 +171,7 @@ vi.mock("../../ipc/serverDb", () => ({
   testServerDbConn: vi.fn(),
   decideServerDb: vi.fn(),
 }));
+vi.mock("../../ipc/orders", () => ({ getOrderSettings: vi.fn().mockResolvedValue(null), listOrders: vi.fn().mockResolvedValue([]) }));
 vi.mock("../../ipc/serverSkills", () => ({
   listServerSkills: vi.fn().mockResolvedValue([]),
   uploadServerSkill: vi.fn(),
@@ -183,6 +184,7 @@ vi.mock("../../hooks/useIntakeRemote", () => ({
   useIntakeRemote: () => ({ connected: serverConn.connected, online: serverConn.connected, addr: "srv:8443", name: "我", role: "admin", error: null }),
 }));
 
+import { getOrderSettings, listOrders } from "../../ipc/orders";
 import {
   acceptVerification,
   assignAgent,
@@ -1430,6 +1432,38 @@ describe("AgentCanvasView", () => {
     expect(await screen.findByTestId("ac-server-run")).toHaveAttribute("aria-pressed", "true");
     expect(await screen.findAllByTestId("ac-merge-approve")).toHaveLength(1);
     expect(getOrchestration).toHaveBeenCalledWith("remote:srv");
+  });
+
+  it("工單：共用專案才有工單列；篩選後畫布只顯示那張工單的卡，工單的卡不算進專案完成摘要", async () => {
+    const proj = (id: string, name: string) => ({
+      id, name, description: "", path: `/${id}`, status: "ok" as const, counts: { planning: 0, queued: 0, running: 0, done: 0 }, error: null,
+    });
+    const o = {
+      id: "o1", title: "登入", status: "active" as const, stage: "building" as const, awaiting: null, problems: [], passed: 0, total: 1, created_by: "小華", created_at: 0, finished_at: null, can_review: true, can_manage: true,
+    };
+    vi.mocked(getOrderSettings).mockImplementation(async (id) =>
+      id.startsWith("remote:") ? { enabled: true, max_active: 2, spec_gate: true, reviewers: [], readiness: { missing: [], warnings: [] }, members: [], is_admin: true, can_review: true } : null,
+    );
+    vi.mocked(listOrders).mockResolvedValue([o]);
+    vi.mocked(listProjects).mockResolvedValue([proj("remote:srv", "🌐 範例科技"), proj("p1", "HTBKTW")]);
+    vi.mocked(listAgents).mockResolvedValue([agent({ id: "a1" })]);
+    vi.mocked(listTasks).mockResolvedValue([
+      card({ id: "w1", title: "一般的模組", agent_id: "a1", status: "done", outcome: "success" }),
+      card({ id: "w2", title: "工單的模組", agent_id: "a1", status: "queued", order_id: "o1" }),
+    ]);
+    render(
+      <LocaleProvider>
+        <AgentCanvasView isActive initialProjectId="remote:srv" />
+      </LocaleProvider>,
+    );
+    expect(await screen.findByTestId("order-o1")).toHaveTextContent("登入");
+    const node = await screen.findByTestId("agent-a1");
+    expect(await within(node).findByText(/工單的模組/)).toBeTruthy();
+    expect(screen.getByTestId("ac-summary")).toHaveTextContent("✓");
+    fireEvent.change(screen.getByTestId("order-filter"), { target: { value: "plain" } });
+    await waitFor(() => expect(within(screen.getByTestId("agent-a1")).queryByText(/工單的模組/)).toBeNull());
+    fireEvent.change(screen.getByDisplayValue("🌐 範例科技"), { target: { value: "p1" } });
+    await waitFor(() => expect(screen.queryByTestId("ac-orders")).toBeNull());
   });
 
   it("共用專案的技能：自訂、資料庫、系統連線都可拖、Agent 節點顯示 server 技能名稱，且不做本機路徑檢查", async () => {

@@ -28,7 +28,7 @@ const MAX_DIFF_CHARS: usize = 60_000;
 const SPEC_TEXT_LIMIT: usize = 30_000;
 
 /// 同一時間只讓一個 tick 在跑：迴圈與測試／手動觸發重疊時，不會重複建審查卡。
-static TICK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static TICK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn key(pid: &str) -> String {
     format!("orchestrate:{pid}")
@@ -67,11 +67,31 @@ fn review_worktree(st: &AppState, card_id: &str) -> PathBuf {
     st.data_dir.join("worktrees").join(format!("review-{card_id}"))
 }
 
-fn reasons_of(card: &BoardCard) -> Vec<String> {
+pub(crate) fn reasons_of(card: &BoardCard) -> Vec<String> {
     card.review_reasons.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default()
 }
 
 // ---- 推進：依卡片狀態建出下一步的卡 ----
+
+/// 審查卡：`m` 是模組，`reviewed` 是被審的那張（模組本身或修正卡）。工單的卡會帶著同一張工單。
+pub(crate) async fn create_review(pool: &sqlx::SqlitePool, m: &BoardCard, reviewed: &BoardCard, reviewer_id: &str) -> Result<BoardCard, sqlx::Error> {
+    let title = format!("審查：{}", m.title);
+    bs::create_workflow_card(pool, NewWorkflowCard { project_id: &m.project_id, title: &title, body: &orch::review_card_body(m, reviewed), kind: "review", agent_id: Some(reviewer_id), module_id: Some(&m.id), review_of: Some(&reviewed.id), status: QUEUED, depends_on: None, from_spec: None, order_id: m.order_id.as_deref() }).await
+}
+
+/// 審查退回的修正卡，交給原本做這個模組的工程師。
+pub(crate) async fn create_fix(pool: &sqlx::SqlitePool, m: &BoardCard, review: &BoardCard, round: usize) -> Result<BoardCard, sqlx::Error> {
+    let title = format!("修正（第 {round} 次）：{}", m.title);
+    bs::create_workflow_card(pool, NewWorkflowCard { project_id: &m.project_id, title: &title, body: &orch::fix_body(m, &reasons_of(review), round), kind: "fix", agent_id: m.agent_id.as_deref(), module_id: Some(&m.id), review_of: Some(&review.id), status: QUEUED, depends_on: None, from_spec: None, order_id: m.order_id.as_deref() }).await
+}
+
+/// 拆解卡：把通過的那版規格（`sha`）交給協調者。
+pub(crate) async fn create_plan(pool: &sqlx::SqlitePool, m: &BoardCard, orchestrator_id: &str, sha: Option<&str>) -> Result<(), sqlx::Error> {
+    let title = format!("拆解規格：{}", m.title);
+    let body = format!("把通過審查的規格「{}」拆成可以分頭實作的任務，依相依順序派給工程師。", m.title);
+    let plan = bs::create_workflow_card(pool, NewWorkflowCard { project_id: &m.project_id, title: &title, body: &body, kind: "plan", agent_id: Some(orchestrator_id), module_id: Some(&m.id), review_of: None, status: QUEUED, depends_on: None, from_spec: None, order_id: m.order_id.as_deref() }).await?;
+    bs::set_shas(pool, &plan.id, m.start_sha.as_deref(), sha).await
+}
 
 /// 對一個專案：依每個模組的狀態建審查卡、修正卡，全部通過就建合併卡。回傳新建的卡數。
 pub async fn advance(st: &AppState, pid: &str) -> Result<usize, sqlx::Error> {
@@ -83,27 +103,23 @@ pub async fn advance(st: &AppState, pid: &str) -> Result<usize, sqlx::Error> {
     let mods = orch::modules(&cards, &agents);
     let mut created = 0;
     for m in &mods {
-        let chain: Vec<BoardCard> = cards.iter().filter(|c| c.module_id.as_deref() == Some(m.id.as_str()) && matches!(c.card_kind.as_str(), "review" | "fix" | "vfix" | "plan")).cloned().collect();
+        let chain: Vec<BoardCard> = cards.iter().filter(|c| c.module_id.as_deref() == Some(m.id.as_str()) && orch::in_chain(&c.card_kind)).cloned().collect();
         let state = orch::module_status(m, &chain, reviewer.is_some(), orchestrator.is_some());
         match state {
             ModuleState::NeedsReview { target } => {
-                let reviewed = cards.iter().find(|c| c.id == target).unwrap_or(m);
-                let title = format!("審查：{}", m.title);
-                bs::create_workflow_card(pool, NewWorkflowCard { project_id: pid, title: &title, body: &orch::review_card_body(m, reviewed), kind: "review", agent_id: reviewer.map(|a| a.id.as_str()), module_id: Some(&m.id), review_of: Some(&target), status: QUEUED, depends_on: None, from_spec: None }).await?;
+                let Some(r) = reviewer else { continue };
+                create_review(pool, m, cards.iter().find(|c| c.id == target).unwrap_or(m), &r.id).await?;
                 created += 1;
             }
             ModuleState::NeedsFix { review, round } => {
-                let reasons = cards.iter().find(|c| c.id == review).map(reasons_of).unwrap_or_default();
-                let title = format!("修正（第 {round} 次）：{}", m.title);
-                bs::create_workflow_card(pool, NewWorkflowCard { project_id: pid, title: &title, body: &orch::fix_body(m, &reasons, round), kind: "fix", agent_id: m.agent_id.as_deref(), module_id: Some(&m.id), review_of: Some(&review), status: QUEUED, depends_on: None, from_spec: None }).await?;
+                let Some(r) = cards.iter().find(|c| c.id == review) else { continue };
+                create_fix(pool, m, r, round).await?;
                 created += 1;
             }
             ModuleState::NeedsPlan { sha } => {
                 // 規格審查通過：交給 Orchestrator 拆解（沒有 Orchestrator 時 module_status 不會走到這裡）。
                 let Some(orc) = orchestrator else { continue };
-                let title = format!("拆解規格：{}", m.title);
-                let plan = bs::create_workflow_card(pool, NewWorkflowCard { project_id: pid, title: &title, body: &format!("把通過審查的規格「{}」拆成可以分頭實作的任務，依相依順序派給工程師。", m.title), kind: "plan", agent_id: Some(&orc.id), module_id: Some(&m.id), review_of: None, status: QUEUED, depends_on: None, from_spec: None }).await?;
-                bs::set_shas(pool, &plan.id, m.start_sha.as_deref(), sha.as_deref()).await?;
+                create_plan(pool, m, &orc.id, sha.as_deref()).await?;
                 created += 1;
             }
             _ => {}
@@ -134,7 +150,7 @@ pub(crate) async fn create_merge_card(pool: &sqlx::SqlitePool, pid: &str, agents
     let list: String = coders.iter().map(|a| format!("- {}（分支 {}）\n", a.name, agent_branch(&a.id))).collect();
     let lead = if note.is_empty() { "所有模組都審查通過。".to_string() } else { format!("所有模組都審查通過，{note}。") };
     let body = format!("{lead}核准後會把下列分支合併進專案資料夾目前的分支（不會自動合併，要管理員在 AITerm 核准）：\n\n{list}");
-    bs::create_workflow_card(pool, NewWorkflowCard { project_id: pid, title: "合併待核准", body: &body, kind: "merge", agent_id: None, module_id: None, review_of: None, status: bs::PLANNING, depends_on: None, from_spec: None }).await?;
+    bs::create_workflow_card(pool, NewWorkflowCard { project_id: pid, title: "合併待核准", body: &body, kind: "merge", agent_id: None, module_id: None, review_of: None, status: bs::PLANNING, depends_on: None, from_spec: None, order_id: None }).await?;
     Ok(())
 }
 
@@ -162,6 +178,11 @@ pub async fn tick_once(st: &Arc<AppState>) -> usize {
         if matches!(advance(st, &p.id).await, Ok(n) if n > 0) {
             st.events.changed();
         }
+        match crate::order_flow::advance(st, &p.id).await {
+            Ok(n) if n > 0 => st.events.changed(),
+            Ok(_) => {}
+            Err(e) => log::warn!("推進工單失敗：{e}"),
+        }
         if !checked {
             checked = true;
             if !runner::availability(st, false).await.available {
@@ -170,7 +191,7 @@ pub async fn tick_once(st: &Arc<AppState>) -> usize {
         }
         let Ok(agents) = bs::list_agents(&st.pools.intake, &p.id).await else { continue };
         let Ok(cards) = bs::project_cards(&st.pools.intake, &p.id).await else { continue };
-        for card in cards.iter().filter(|c| c.status == QUEUED && matches!(c.card_kind.as_str(), "work" | "fix" | "vfix" | "review" | "plan" | "verify")) {
+        for card in cards.iter().filter(|c| c.status == QUEUED && matches!(c.card_kind.as_str(), "work" | "fix" | "vfix" | "hfix" | "ofix" | "review" | "plan" | "verify" | "integrate")) {
             if st.runner.running() >= settings.max_concurrent {
                 return started;
             }
@@ -282,8 +303,18 @@ async fn run_inner(st: &Arc<AppState>, card_id: &str) -> Result<String, String> 
     if card.card_kind == "verify" {
         return crate::verifier::run_verify(st, &settings, &work_dir, &agent, &card).await;
     }
-    // work／fix：在這個 Coder 專屬的 worktree 裡改。
-    let wt = ensure_agent_worktree(st, &work_dir, &agent).await?;
+    let order = match card.order_id.as_deref() {
+        Some(o) => Some(aiterm_intake_core::order_store::get(pool, o).await.map_err(|e| e.to_string())?.ok_or("這張卡的工單不見了")?),
+        None => None,
+    };
+    if let (Some(o), "integrate") = (&order, card.card_kind.as_str()) {
+        return crate::order_git::run_integrate(st, &settings, &cfg, &work_dir, o, &agent, &card).await;
+    }
+    // work／fix：在這個 Coder 專屬的 worktree 裡改；工單的卡用該工單自己的。
+    let wt = match &order {
+        Some(o) => crate::order_git::worktree_for(st, &work_dir, o, &card, &agent).await?,
+        None => ensure_worktree(&work_dir, &agent_worktree(st, &agent.id), &agent_branch(&agent.id), "HEAD").await?,
+    };
     // 上次被打斷（server 重啟、額度用完）留下的對話：接得回去就接著做，不重頭開始。
     let prior = bs::get_session(pool, card_id).await.ok().flatten().filter(|p| runner::valid_session_id(&p.session_id) && p.start_sha.is_some());
     let start = match prior.as_ref().and_then(|p| p.start_sha.clone()) {
@@ -330,6 +361,9 @@ async fn run_inner(st: &Arc<AppState>, card_id: &str) -> Result<String, String> 
         runner::git(&wt, &["commit", "-q", "-m", &format!("{}：{}", agent.name, card.title.chars().take(60).collect::<String>())]).await?;
     }
     let end = runner::git(&wt, &["rev-parse", "HEAD"]).await?.trim().to_string();
+    if order.is_some() && card.is_spec && start == end {
+        return Err("沒有寫出規格檔案，無法送審".into());
+    }
     bs::set_shas(pool, card_id, Some(&start), Some(&end)).await.map_err(|e| e.to_string())?;
     Ok(aiterm_intake_core::filter::redact(&text).chars().take(4000).collect())
 }
@@ -357,21 +391,20 @@ async fn attach_for(st: &AppState, card: &BoardCard, skills: &crate::skills::Ski
     attach
 }
 
-/// Coder 的專屬 worktree：不存在就從專案目前的版本開一個；分支已存在（重啟後）就沿用。
-async fn ensure_agent_worktree(st: &AppState, work_dir: &Path, agent: &BoardAgent) -> Result<PathBuf, String> {
-    let wt = agent_worktree(st, &agent.id);
+/// 專屬的 worktree：不存在就從 `base` 開一條新分支；分支已存在（重啟後）就沿用。
+pub(crate) async fn ensure_worktree(work_dir: &Path, wt: &Path, branch: &str, base: &str) -> Result<PathBuf, String> {
+    let wt = wt.to_path_buf();
     if wt.join(".git").exists() {
         return Ok(wt);
     }
     runner::git(work_dir, &["rev-parse", "--verify", "HEAD"]).await.map_err(|_| "工作資料夾不是有提交紀錄的 git 專案，無法開隔離的 worktree".to_string())?;
     std::fs::create_dir_all(wt.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
     let _ = runner::git(work_dir, &["worktree", "prune"]).await;
-    let branch = agent_branch(&agent.id);
     let wt_s = wt.to_string_lossy().to_string();
     if runner::git(work_dir, &["rev-parse", "--verify", &format!("refs/heads/{branch}")]).await.is_ok() {
-        runner::git(work_dir, &["worktree", "add", &wt_s, &branch]).await?;
+        runner::git(work_dir, &["worktree", "add", &wt_s, branch]).await?;
     } else {
-        runner::git(work_dir, &["worktree", "add", "-b", &branch, &wt_s, "HEAD"]).await?;
+        runner::git(work_dir, &["worktree", "add", "-b", branch, &wt_s, base]).await?;
     }
     Ok(wt)
 }
@@ -381,7 +414,8 @@ async fn run_review(st: &Arc<AppState>, settings: &runner::RunnerSettings, work_
     let module = bs::get_card(pool, card.module_id.as_deref().unwrap_or("")).await.map_err(|e| e.to_string())?.ok_or("找不到這張審查卡的模組")?;
     let reviewed = bs::get_card(pool, card.review_of.as_deref().unwrap_or("")).await.map_err(|e| e.to_string())?.ok_or("找不到被審的卡片")?;
     let (start, end) = (reviewed.start_sha.clone().ok_or("被審的卡片沒有記下起始版本")?, reviewed.end_sha.clone().ok_or("被審的卡片沒有記下完成版本")?);
-    let diff: String = runner::git(work_dir, &["diff", &format!("{start}..{end}")]).await?.chars().take(MAX_DIFF_CHARS).collect();
+    let full = if reviewed.card_kind == "integrate" { crate::order_git::conflict_diff(work_dir, &start, &end).await? } else { runner::git(work_dir, &["diff", &format!("{start}..{end}")]).await? };
+    let diff: String = full.chars().take(MAX_DIFF_CHARS).collect();
     // 上一輪的理由：被審的是修正卡時，它指向上一張審查卡。
     let previous = if reviewed.card_kind == "fix" { bs::get_card(pool, reviewed.review_of.as_deref().unwrap_or("")).await.ok().flatten().map(|r| reasons_of(&r)).unwrap_or_default() } else { vec![] };
     let verification = bs::get_verification(pool, &reviewed.id).await.ok().flatten();
@@ -428,7 +462,7 @@ fn deps_ready(card: &BoardCard, cards: &[BoardCard], agents: &[BoardAgent]) -> b
         if dep.agent_id == card.agent_id {
             return true;
         }
-        let chain: Vec<BoardCard> = cards.iter().filter(|c| c.module_id.as_deref() == Some(dep.id.as_str()) && matches!(c.card_kind.as_str(), "review" | "fix" | "vfix" | "plan")).cloned().collect();
+        let chain: Vec<BoardCard> = cards.iter().filter(|c| c.module_id.as_deref() == Some(dep.id.as_str()) && orch::in_chain(&c.card_kind)).cloned().collect();
         matches!(orch::module_status(dep, &chain, has_reviewer, has_orch), ModuleState::Passed { .. })
     })
 }
@@ -436,7 +470,7 @@ fn deps_ready(card: &BoardCard, cards: &[BoardCard], agents: &[BoardAgent]) -> b
 /// 開工前把別位工程師「已通過審查的版本」合併進這位的 worktree（已經在裡面就略過）。衝突就中止並讓這張卡失敗。
 async fn premerge_dependencies(st: &AppState, wt: &Path, card: &BoardCard) -> Result<(), String> {
     let pool = &st.pools.intake;
-    let module = if matches!(card.card_kind.as_str(), "fix" | "vfix") { bs::get_card(pool, card.module_id.as_deref().unwrap_or("")).await.map_err(|e| e.to_string())?.unwrap_or_else(|| card.clone()) } else { card.clone() };
+    let module = if matches!(card.card_kind.as_str(), "fix" | "vfix" | "hfix") { bs::get_card(pool, card.module_id.as_deref().unwrap_or("")).await.map_err(|e| e.to_string())?.unwrap_or_else(|| card.clone()) } else { card.clone() };
     let deps = orch::deps_of(&module);
     if deps.is_empty() {
         return Ok(());
@@ -445,7 +479,7 @@ async fn premerge_dependencies(st: &AppState, wt: &Path, card: &BoardCard) -> Re
     let cards = bs::project_cards(pool, &card.project_id).await.map_err(|e| e.to_string())?;
     let (has_reviewer, has_orch) = (agents.iter().any(|a| a.kind == "reviewer"), agents.iter().any(|a| a.kind == "orchestrator"));
     for dep in deps.iter().filter_map(|d| cards.iter().find(|c| c.id == *d)).filter(|d| d.agent_id != module.agent_id) {
-        let chain: Vec<BoardCard> = cards.iter().filter(|c| c.module_id.as_deref() == Some(dep.id.as_str()) && matches!(c.card_kind.as_str(), "review" | "fix" | "vfix" | "plan")).cloned().collect();
+        let chain: Vec<BoardCard> = cards.iter().filter(|c| c.module_id.as_deref() == Some(dep.id.as_str()) && orch::in_chain(&c.card_kind)).cloned().collect();
         let ModuleState::Passed { sha: Some(sha) } = orch::module_status(dep, &chain, has_reviewer, has_orch) else { return Err(format!("前置「{}」還沒有通過審查的版本", dep.title)) };
         if runner::git(wt, &["merge-base", "--is-ancestor", &sha, "HEAD"]).await.is_ok() {
             continue;
@@ -499,7 +533,7 @@ async fn run_plan(st: &Arc<AppState>, settings: &runner::RunnerSettings, work_di
         let deps: Vec<&String> = t.depends_on.iter().filter_map(|&i| created.get(i)).collect();
         let deps_json = (!deps.is_empty()).then(|| serde_json::to_string(&deps).unwrap_or_default());
         let body = orch::impl_body(t, plan.interfaces.as_deref(), &module.title, &spec);
-        let c = bs::create_workflow_card(pool, NewWorkflowCard { project_id: &card.project_id, title: &t.title, body: &body, kind: "work", agent_id: Some(&coder.id), module_id: None, review_of: None, status: QUEUED, depends_on: deps_json.as_deref(), from_spec: Some(&module.id) }).await.map_err(|e| e.to_string())?;
+        let c = bs::create_workflow_card(pool, NewWorkflowCard { project_id: &card.project_id, title: &t.title, body: &body, kind: "work", agent_id: Some(&coder.id), module_id: None, review_of: None, status: QUEUED, depends_on: deps_json.as_deref(), from_spec: Some(&module.id), order_id: card.order_id.as_deref() }).await.map_err(|e| e.to_string())?;
         let e = load.entry(coder.id.clone()).or_insert((0, 0));
         e.0 += 1;
         e.1 += 1;
@@ -516,6 +550,8 @@ pub async fn merge_approved(st: &AppState, card: &BoardCard) -> Result<String, S
     if card.card_kind != "merge" || card.status == bs::DONE {
         return Err("這不是待核准的合併卡".into());
     }
+    // 工單進主線也會動同一個資料夾，一次只做一件。
+    let _one = crate::order_flow::MERGE.lock().await;
     let pool = &st.pools.intake;
     let work_dir = work_dir_of(st, &card.project_id).await?;
     let agents = bs::list_agents(pool, &card.project_id).await.map_err(|e| e.to_string())?;

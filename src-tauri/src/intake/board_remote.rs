@@ -26,7 +26,7 @@ pub fn project_id(server_project_id: &str) -> String {
 }
 
 /// 百分比編碼（逐個 UTF-8 位元組）。中文不能只取低位元組，不然伺服器收到的是亂碼。
-fn enc(s: &str) -> String {
+pub(crate) fn enc(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
@@ -68,7 +68,9 @@ pub fn to_task(c: &BoardCard, project_dir: &str) -> TaskRow {
         // server 的 `vfix`（驗收退回的修正卡）在畫面上就是一張接在通過的審查後面的修正卡（桌面版驗收退回也是這種 `fix`）。
         card_kind: match c.card_kind.as_str() {
             "" => "work".into(),
-            "vfix" => "fix".into(),
+            // 工單：退回修改（`hfix`）也是修正卡；整合與整合後的修正自成一張工作卡。
+            "vfix" | "hfix" => "fix".into(),
+            "integrate" | "ofix" => "work".into(),
             other => other.to_string(),
         },
         module_id: c.module_id.clone(),
@@ -78,6 +80,7 @@ pub fn to_task(c: &BoardCard, project_dir: &str) -> TaskRow {
         module_override: c.module_override,
         is_spec: c.is_spec,
         from_spec: c.from_spec.clone(),
+        order_id: c.order_id.clone(),
         quota_wait_at: None,
         depends_on: c.depends_on.clone(),
         assigned_from: None,
@@ -922,7 +925,7 @@ mod tests {
     async fn server_verify_card(r: &Rig, outcome: &str, verdict: Option<&str>) -> aiterm_intake_core::board_store::BoardCard {
         use aiterm_intake_core::board_store as bs;
         let pool = &r.srv.state().pools.intake;
-        let c = bs::create_workflow_card(pool, bs::NewWorkflowCard { project_id: &r.pid, title: "驗收", body: "", kind: "verify", agent_id: None, module_id: None, review_of: None, status: "queued", depends_on: None, from_spec: None }).await.unwrap();
+        let c = bs::create_workflow_card(pool, bs::NewWorkflowCard { project_id: &r.pid, title: "驗收", body: "", kind: "verify", agent_id: None, module_id: None, review_of: None, status: "queued", depends_on: None, from_spec: None, order_id: None }).await.unwrap();
         bs::set_verify_meta(pool, &c.id, "base#0", &[4001, 4002, 4003]).await.unwrap();
         bs::complete_card(pool, &c.id, outcome, "x").await.unwrap();
         if let Some(v) = verdict {
@@ -960,7 +963,7 @@ mod tests {
         use aiterm_intake_core::board_store as bs;
         let r = rig().await;
         let pool = &r.srv.state().pools.intake;
-        bs::create_workflow_card(pool, bs::NewWorkflowCard { project_id: &r.pid, title: "驗收退回（第 1 輪）：計時器", body: "", kind: "vfix", agent_id: None, module_id: None, review_of: None, status: "queued", depends_on: None, from_spec: None }).await.unwrap();
+        bs::create_workflow_card(pool, bs::NewWorkflowCard { project_id: &r.pid, title: "驗收退回（第 1 輪）：計時器", body: "", kind: "vfix", agent_id: None, module_id: None, review_of: None, status: "queued", depends_on: None, from_spec: None, order_id: None }).await.unwrap();
         let cards = list(&r.api, &RemoteState::default(), &r.pid, false).await.unwrap();
         assert!(cards.iter().any(|c| c.task.card_kind == "fix" && c.task.title.contains("驗收退回")), "vfix 在畫面上是 fix：{:?}", cards.iter().map(|c| &c.task.card_kind).collect::<Vec<_>>());
 

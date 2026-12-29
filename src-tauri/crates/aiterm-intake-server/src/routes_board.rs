@@ -152,7 +152,7 @@ async fn archive(State(st): St, Extension(me): Extension<Me>, Path(id): Path<Str
             st.events.changed();
             StatusCode::NO_CONTENT.into_response()
         }
-        Ok(false) => conflict(if b.archived { "只有已完成、還沒封存的卡片可以封存" } else { "這張卡片沒有被封存" }),
+        Ok(false) => conflict(if b.archived { "只有已完成、還沒封存、而且不屬於進行中工單的卡片可以封存" } else { "這張卡片沒有被封存" }),
         Err(e) => internal(e),
     }
 }
@@ -185,7 +185,7 @@ async fn remove(State(st): St, Extension(me): Extension<Me>, Path(id): Path<Stri
             st.events.changed();
             StatusCode::NO_CONTENT.into_response()
         }
-        Ok(None) => conflict("處理中的卡片不能刪除"),
+        Ok(None) => conflict("處理中的卡片，或進行中工單的卡片，不能刪除"),
         Err(e) => internal(e),
     }
 }
@@ -276,6 +276,9 @@ async fn add_comment(State(st): St, Extension(me): Extension<Me>, Path(id): Path
 async fn claim(State(st): St, Extension(me): Extension<Me>, Path(id): Path<String>) -> Response {
     // 這個專案開了「由 server 執行」：有指派 Agent 的卡由 server 的編排處理，成員不能搶。
     if let Ok(Some(c)) = bs::get_card(&st.pools.intake, &id).await {
+        if c.order_id.is_some() {
+            return conflict("這張卡屬於工單，由 server 處理，不能手動領取");
+        }
         if c.agent_id.is_some() && crate::orchestrator::enabled(&st.pools.intake, &c.project_id).await {
             return conflict("這張卡由 server 的編排執行，不能手動領取");
         }
@@ -305,6 +308,11 @@ async fn heartbeat(State(st): St, Extension(me): Extension<Me>, Path(id): Path<S
 }
 
 async fn release(State(st): St, Extension(me): Extension<Me>, Path(id): Path<String>) -> Response {
+    if let Ok(Some(c)) = bs::get_card(&st.pools.intake, &id).await {
+        if c.order_id.is_some() {
+            return conflict("這張卡屬於工單，請在工單上操作");
+        }
+    }
     let only_by = if me.role == Role::Admin { None } else { Some(me.name.as_str()) };
     match bs::release_claim(&st.pools.intake, &id, only_by, crate::db::now()).await {
         Ok(true) => {
