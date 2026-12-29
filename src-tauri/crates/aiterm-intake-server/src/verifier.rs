@@ -203,7 +203,7 @@ pub async fn run_verify(st: &std::sync::Arc<AppState>, settings: &RunnerSettings
     result
 }
 
-async fn cleanup_worktree(work_dir: &Path, wt: &Path) {
+pub(crate) async fn cleanup_worktree(work_dir: &Path, wt: &Path) {
     let _ = runner::git(work_dir, &["worktree", "remove", "--force", &wt.to_string_lossy()]).await;
     let _ = std::fs::remove_dir_all(wt);
     let _ = runner::git(work_dir, &["worktree", "prune"]).await;
@@ -244,7 +244,9 @@ async fn run_in_worktree(st: &std::sync::Arc<AppState>, settings: &RunnerSetting
     let module_list: Vec<(String, String, String)> = mods.iter().map(|m| (m.id.clone(), m.title.clone(), m.body.clone())).collect();
     let mut spec = String::new();
     for m in mods.iter().filter(|m| m.is_spec) {
-        if let Some(end) = m.end_sha.as_deref() {
+        // 以拿去拆工的那一版為準：規格被退回修改過的話，規格卡自己的版本已經過時。
+        let planned = cards.iter().filter(|c| c.card_kind == "plan" && c.module_id.as_deref() == Some(m.id.as_str())).max_by_key(|c| c.created_at).and_then(|c| c.end_sha.as_deref());
+        if let Some(end) = planned.or(m.end_sha.as_deref()) {
             spec.push_str(&crate::orchestrator::spec_text(work_dir, m.start_sha.as_deref(), end).await);
         }
     }

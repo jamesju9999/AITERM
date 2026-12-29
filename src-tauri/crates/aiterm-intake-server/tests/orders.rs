@@ -41,7 +41,9 @@ case "$ALLOWED" in
   *Edit*)
     if grep -q '有衝突，請解決' "$P"; then
       echo "conflict $(pwd)" >> "$D/log.txt"
-      if [ ! -e "$D/keepmarks" ]; then
+      if [ -e "$D/dropother" ]; then
+        for f in $(git diff --name-only --diff-filter=U); do git show "HEAD:$f" > "$f"; done
+      elif [ ! -e "$D/keepmarks" ]; then
         for f in $(git diff --name-only --diff-filter=U); do sed -i.bak -e '/^<<<<<<< /d' -e '/^=======$/d' -e '/^>>>>>>> /d' "$f"; rm -f "$f.bak"; done
       fi
     elif grep -q '把下面的需求整理成一份規格' "$P" || grep -q '退回修改：規格' "$P"; then
@@ -494,6 +496,61 @@ flow!(ordinary_cards_keep_their_own_merge_and_do_not_mix_with_orders, {
     r.pump(&a, "併入新主線再送審", |v| v["awaiting"]["sha"].as_str().is_some_and(|s| r.git(&format!("git ls-tree --name-only {s}")).contains("plain.txt"))).await;
     r.decide(&a, true, "").await.unwrap();
     assert!(r.exists("a.txt") && r.exists("plain.txt"));
+});
+
+flow!(a_conflict_solved_by_dropping_the_other_side_is_shown_to_the_reviewer, {
+    let fake = Fake::new();
+    let r = rig(&fake, Opts::default()).await;
+    fake.plan("甲", &["echo 一 > app.txt"]);
+    let a = r.order("甲").await;
+    let old = r.until_review(&a, "merge").await["awaiting"]["sha"].clone();
+    r.git("echo 主線的重要修正 > app.txt && git commit -qam 別人");
+    fake.set("dropother", "1");
+    r.pump(&a, "解完衝突", |v| v["awaiting"]["gate"] == "merge" && v["awaiting"]["sha"] != old).await;
+    let seen = fake.calls("你要審查模組「整合與測試").remove(0);
+    assert!(seen.contains("主線的重要修正"), "被丟掉的那一邊要讓審查看到：{seen}");
+});
+
+flow!(a_rejection_is_not_lost_when_main_moves_before_it_is_handled, {
+    let fake = Fake::new();
+    let r = rig(&fake, Opts::default()).await;
+    let a = r.order("甲").await;
+    r.until_review(&a, "merge").await;
+    r.decide(&a, false, "按鈕顏色不對").await.unwrap();
+    r.git("echo 新 > new.txt && git add -A && git commit -qm 新的");
+    r.pump(&a, "修好再送審", |v| v["awaiting"]["gate"] == "merge").await;
+    assert!(fake.calls("按鈕顏色不對").iter().any(|t| t.contains("審核人看過整合後的成果")), "退回一定要有人修");
+});
+
+flow!(a_leftover_review_folder_from_a_crash_does_not_block_the_retry, {
+    let fake = Fake::new();
+    let r = rig(&fake, Opts::default()).await;
+    for (what, kind) in [("你要審查模組", "review"), ("拆解成可以分頭實作", "plan")] {
+        fake.set(&format!("fail-{what}"), "1");
+        let a = r.order("甲").await;
+        r.pump(&a, "卡住", |v| v["problems"].as_array().is_some_and(|p| !p.is_empty())).await;
+        let c = r.cards(&a).await.into_iter().rev().find(|c| c.card_kind == kind).unwrap();
+        let wt = orchestrator::review_worktree(r.srv.state(), &c.id);
+        r.git(&format!("git worktree add -q --detach '{}' HEAD", wt.display()));
+        fake.unset(&format!("fail-{what}"));
+        r.post(&r.admin, &a, "retry", None).await.unwrap();
+        r.until_review(&a, "merge").await;
+        r.post(&r.admin, &a, "cancel", None).await.unwrap();
+    }
+});
+
+flow!(the_verifier_gets_the_approved_spec_not_the_rejected_one, {
+    let fake = Fake::new();
+    let r = rig(&fake, Opts { spec_gate: true, verifier: true, ..Default::default() }).await;
+    let a = r.order("甲").await;
+    let first = r.until_review(&a, "spec").await["awaiting"]["sha"].clone();
+    r.decide(&a, false, "重寫").await.unwrap();
+    r.pump(&a, "新版規格", |v| v["awaiting"]["gate"] == "spec" && v["awaiting"]["sha"] != first).await;
+    r.decide(&a, true, "").await.unwrap();
+    r.until_review(&a, "merge").await;
+    let asked = fake.calls("伺服器只能用這些埠").remove(0);
+    let spec = asked.split("規格全文").nth(1).unwrap();
+    assert_eq!(spec.matches("規格第").count(), 2, "核准的是改過的那版：{asked}");
 });
 
 // ---- API 與權限 ----

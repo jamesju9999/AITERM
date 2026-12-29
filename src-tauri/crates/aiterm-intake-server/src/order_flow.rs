@@ -96,6 +96,10 @@ async fn clean(st: &AppState, o: &Order) -> bool {
     if order_store::has_running_card(pool, &o.id).await.unwrap_or(true) {
         return false;
     }
+    // 拆解卡可能就在上面兩步之間做完並建出新卡；確定沒有卡在跑之後再關一次才乾淨。
+    if o.status == orders::CANCELLED {
+        order_store::close_waiting_cards(pool, &o.id).await.ok();
+    }
     // 還沒開工就取消的沒有分支可清；專案資料夾不見了也沒得清。
     if o.base_sha.is_some() {
         if let Ok(wd) = work_dir_of(st, &o.project_id).await {
@@ -170,7 +174,7 @@ async fn apply(st: &AppState, o: &Order, cards: &[BoardCard], team: &Team<'_>, a
             order_store::consume(pool, decision).await.map_err(db)?;
         }
         Action::Integrate => {
-            let body = "把這張工單各工程師的成果與最新的主線合併，然後執行專案的測試指令。沒有衝突時不需要 AI。";
+            let body = "把這張工單各工程師的成果與最新的主線合併，然後執行專案的測試指令。有衝突時由 AI 解決：兩邊的用意都要保留，不能把任何一邊的改動丟掉。審查時看到的差異，是從衝突標記改成最後結果的部分。";
             new(&format!("整合與測試：{}", o.title), body, KIND_INTEGRATE, &team.coder(false)?.id, None, None).await?;
         }
         Action::Repair { from, reason, decision } => {

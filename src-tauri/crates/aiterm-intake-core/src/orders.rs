@@ -350,6 +350,12 @@ fn deliver(o: &Order, cards: &[BoardCard], has_reviewer: bool, decisions: &[Deci
         v.actions.push(Action::Finalize { sha, decision: d.id });
         return;
     }
+    // 退回要先處理：主線若剛好在這時變了而先去重新整合，退回理由就會跟著舊版本被丟掉。
+    if let Some(d) = decision {
+        v.stage = Stage::Fixing;
+        v.actions.push(Action::Repair { from: last.id.clone(), reason: d.reason.clone(), decision: Some(d.id) });
+        return;
+    }
     let verify = cards.iter().rev().find(|c| c.card_kind == "verify" && c.end_sha.as_deref() == Some(sha.as_str()));
     if verify.is_some_and(|c| c.status != CARD_DONE) {
         v.stage = Stage::Verifying;
@@ -379,10 +385,7 @@ fn deliver(o: &Order, cards: &[BoardCard], has_reviewer: bool, decisions: &[Deci
         }
     }
     v.stage = Stage::MergeReview;
-    match decision {
-        Some(d) => v.actions.push(Action::Repair { from: last.id.clone(), reason: d.reason.clone(), decision: Some(d.id) }),
-        None => v.awaiting = Some((GATE_MERGE, sha)),
-    }
+    v.awaiting = Some((GATE_MERGE, sha));
 }
 
 // ---- 卡片內容 ----
@@ -572,6 +575,8 @@ mod tests {
         assert_eq!(go(&o, &cards, &[dec(3, GATE_MERGE, "sha-i", "reject")]).actions, vec![Action::Repair { from: "i".into(), reason: "不對".into(), decision: Some(3) }]);
         let moved = evaluate(&o, &cards, &team(), &[], &Ctx { main_sha: Some("main2".into()), verify: false });
         assert_eq!((moved.actions, moved.awaiting), (vec![Action::Integrate], None), "主線變了要重新整合");
+        let both = evaluate(&o, &cards, &team(), &[dec(3, GATE_MERGE, "sha-i", "reject")], &Ctx { main_sha: Some("main2".into()), verify: false });
+        assert!(matches!(&both.actions[..], [Action::Repair { decision: Some(3), .. }]), "主線同時變了，退回也不能丟掉");
     }
 
     #[test]

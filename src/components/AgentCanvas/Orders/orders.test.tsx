@@ -128,6 +128,22 @@ describe("審核", () => {
     expect(decideOrder).toHaveBeenCalledWith("a", "merge", "sha2", true, "");
   });
 
+  it("按了第一下核准後版本換了：要重新確認，不會一下就核准沒看過的版本", async () => {
+    vi.mocked(getOrder).mockResolvedValue(detail({ ...waiting }));
+    const { update } = mount([waiting]);
+    fireEvent.click(screen.getByTestId("order-a"));
+    await screen.findByTestId("order-diff");
+    fireEvent.click(await button("核准並合併"));
+    await button("確定合併到主線？");
+    const next = { ...waiting, awaiting: { gate: "merge" as const, sha: "sha2" } };
+    vi.mocked(getOrder).mockResolvedValue(detail({ ...next }));
+    vi.mocked(getOrderDiff).mockResolvedValue({ files: [], patch: "+第二版", truncated: false });
+    update([next]);
+    await waitFor(() => expect(screen.getByTestId("order-diff")).toHaveTextContent("第二版"));
+    expect(screen.queryByRole("button", { name: "確定合併到主線？" })).toBeNull();
+    expect(decideOrder).not.toHaveBeenCalled();
+  });
+
   it("退回一定要寫理由", async () => {
     vi.mocked(getOrder).mockResolvedValue(detail({ stage: "spec_review", awaiting: { gate: "spec", sha: "s" }, spec: "# 規格內容" }));
     mount([order("a")]);

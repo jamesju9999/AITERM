@@ -188,11 +188,17 @@ impl Merge<'_> {
 }
 
 /// 審查「解衝突」用的差異：只含合併時人為（AI）決定的部分，不含主線與工程師原本的改動。
+/// 用 `--remerge-diff`（從衝突標記到解完的結果）；`--cc` 會省略「直接採用其中一邊」的地方，
+/// 正好漏掉最該抓的錯——把另一邊的修改丟掉。git 2.35 以前沒有這個選項，改給相對兩邊的完整差異。
 pub async fn conflict_diff(work_dir: &Path, start: &str, end: &str) -> Result<String, String> {
     let merges = git(work_dir, &["rev-list", "--merges", "--first-parent", "--reverse", &format!("{start}..{end}")]).await?;
     let mut out = String::new();
     for m in merges.lines() {
-        out.push_str(&git(work_dir, &["show", "--cc", "--format=### %s", m]).await?);
+        let shown = match git(work_dir, &["show", "--remerge-diff", "--format=### %s", m]).await {
+            Ok(d) => d,
+            Err(_) => git(work_dir, &["show", "-m", "--format=### %s", m]).await?,
+        };
+        out.push_str(&shown);
         out.push('\n');
     }
     Ok(out)

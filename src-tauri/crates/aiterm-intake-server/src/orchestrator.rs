@@ -63,7 +63,7 @@ pub fn agent_worktree(st: &AppState, agent_id: &str) -> PathBuf {
     st.data_dir.join("worktrees").join(format!("agent-{agent_id}"))
 }
 
-fn review_worktree(st: &AppState, card_id: &str) -> PathBuf {
+pub fn review_worktree(st: &AppState, card_id: &str) -> PathBuf {
     st.data_dir.join("worktrees").join(format!("review-{card_id}"))
 }
 
@@ -436,6 +436,8 @@ async fn run_review(st: &Arc<AppState>, settings: &runner::RunnerSettings, work_
     // 在被審那版的一次性 worktree 裡唯讀審查。
     let wt = review_worktree(st, &card.id);
     std::fs::create_dir_all(wt.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
+    // 上次做到一半 server 就中斷的話，資料夾還在；不先清掉，這張卡怎麼重試都會失敗。
+    crate::verifier::cleanup_worktree(work_dir, &wt).await;
     runner::git(work_dir, &["worktree", "add", "--detach", &wt.to_string_lossy(), &end]).await?;
     let out = runner::exec_claude_attached(settings, &wt, &Mode::ReadOnly, &attach_for(st, card, &skills).await, &prompt, agent.model.as_deref(), &runner::SessionUse::None).await.map(|r| r.text);
     let _ = runner::git(work_dir, &["worktree", "remove", "--force", &wt.to_string_lossy()]).await;
@@ -525,6 +527,8 @@ async fn run_plan(st: &Arc<AppState>, settings: &runner::RunnerSettings, work_di
     // 在規格那一版的一次性 worktree 裡唯讀拆解（它可以自己讀專案裡的其他檔案）。
     let wt = review_worktree(st, &card.id);
     std::fs::create_dir_all(wt.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
+    // 上次做到一半 server 就中斷的話，資料夾還在；不先清掉，這張卡怎麼重試都會失敗。
+    crate::verifier::cleanup_worktree(work_dir, &wt).await;
     runner::git(work_dir, &["worktree", "add", "--detach", &wt.to_string_lossy(), &end]).await?;
     let out = runner::exec_claude_attached(settings, &wt, &Mode::ReadOnly, &attach_for(st, card, &skills).await, &prompt, agent.model.as_deref(), &runner::SessionUse::None).await.map(|r| r.text);
     let _ = runner::git(work_dir, &["worktree", "remove", "--force", &wt.to_string_lossy()]).await;

@@ -29,9 +29,11 @@ export function OrderDetailDialog({
   const [diff, setDiff] = useState<{ sha: string; view: OrderDiff } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [rejecting, setRejecting] = useState(false);
+  /** 正在填退回理由的版本；換了版本就收起來（已寫的字留著），不會退回沒看過的那一版。 */
+  const [rejectingFor, setRejectingFor] = useState<string | null>(null);
   const [reason, setReason] = useState("");
-  const [confirming, setConfirming] = useState<"approve" | "cancel" | null>(null);
+  /** 按過第一下、等第二下確認的動作；同樣只對當時的版本有效。 */
+  const [confirmingFor, setConfirmingFor] = useState<{ what: "approve" | "cancel"; version: string } | null>(null);
 
   const revision = JSON.stringify(summary);
   useEffect(() => {
@@ -45,6 +47,9 @@ export function OrderDetailDialog({
   }, [orderId, revision]);
 
   const awaiting = detail?.awaiting ?? null;
+  const version = awaiting ? `${awaiting.gate}:${awaiting.sha}` : "";
+  const rejecting = !!awaiting && rejectingFor === version;
+  const confirming = confirmingFor?.version === version ? confirmingFor.what : null;
   // 有整合好的版本才有差異可看：等合併審核時，以及完成之後。
   const diffSha = awaiting?.gate === "merge" ? awaiting.sha : (detail?.merged_sha ?? null);
   useEffect(() => {
@@ -62,10 +67,10 @@ export function OrderDetailDialog({
   const act = async (f: () => Promise<void>) => {
     setBusy(true);
     setError(null);
-    setConfirming(null);
+    setConfirmingFor(null);
     try {
       await f();
-      setRejecting(false);
+      setRejectingFor(null);
       setReason("");
     } catch (e) {
       setError(String(e));
@@ -76,7 +81,7 @@ export function OrderDetailDialog({
       await getOrder(orderId).then(setDetail).catch(() => {});
     }
   };
-  const twice = (what: "approve" | "cancel", f: () => Promise<void>) => (confirming === what ? void act(f) : setConfirming(what));
+  const twice = (what: "approve" | "cancel", f: () => Promise<void>) => (confirming === what ? void act(f) : setConfirmingFor({ what, version }));
   const when = (s: number) => new Date(s * 1000).toLocaleString(locale);
   // 合併審核一定要先看得到差異才能核准。
   const canApprove = awaiting && (awaiting.gate === "spec" || shownDiff);
@@ -190,7 +195,7 @@ export function OrderDetailDialog({
                 type="button"
                 className="aiterm-btn aiterm-btn--secondary"
                 disabled={busy || (rejecting && !reason.trim())}
-                onClick={() => (rejecting ? void act(() => decideOrder(orderId, awaiting.gate, awaiting.sha, false, reason.trim())) : setRejecting(true))}
+                onClick={() => (rejecting ? void act(() => decideOrder(orderId, awaiting.gate, awaiting.sha, false, reason.trim())) : setRejectingFor(version))}
               >
                 {rejecting ? t.ord_reject_send : t.ord_reject}
               </button>
@@ -201,7 +206,7 @@ export function OrderDetailDialog({
               )}
             </>
           )}
-          <button type="button" className="aiterm-btn aiterm-btn--secondary" onClick={() => (rejecting ? setRejecting(false) : onClose())}>
+          <button type="button" className="aiterm-btn aiterm-btn--secondary" onClick={() => (rejecting ? setRejectingFor(null) : onClose())}>
             {rejecting ? t.cancel : t.ord_close}
           </button>
         </div>
