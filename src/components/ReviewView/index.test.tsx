@@ -7,10 +7,12 @@ import type { OrderDetail, OrderReview, ReviewOrder, ReviewQuestion } from "../.
 const env = vi.hoisted(() => ({ remote: { id: "s1", connected: true, online: true, addr: "a:1", name: "", role: "admin" as string | null, error: null }, changed: null as null | (() => void) }));
 vi.mock("../../hooks/useIntakeRemote", () => ({ useIntakeRemote: () => env.remote }));
 vi.mock("../../ipc/tasks", () => ({ onTasksUpdated: (cb: () => void) => { env.changed = cb; return Promise.resolve(() => {}); } }));
-vi.mock("../../ipc/orders", () => ({ getOrderReview: vi.fn(), getOrder: vi.fn(), getOrderDiff: vi.fn(), decideOrder: vi.fn(), retryOrder: vi.fn(), moveOrder: vi.fn(), cancelOrder: vi.fn(), openOrderFile: vi.fn() }));
+vi.mock("../../ipc/orders", () => ({ getOrderReview: vi.fn(), getOrder: vi.fn(), getOrderDiff: vi.fn(), decideOrder: vi.fn(), retryOrder: vi.fn(), moveOrder: vi.fn(), cancelOrder: vi.fn(), openOrderFile: vi.fn(), createOrder: vi.fn(), createNewSystem: vi.fn(), getNewSystems: vi.fn(), setNewSystems: vi.fn() }));
+vi.mock("@tauri-apps/api/webview", () => ({ getCurrentWebview: () => ({ onDragDropEvent: () => Promise.resolve(() => {}) }) }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
 vi.mock("../../ipc/serverQuestions", async (orig) => ({ ...(await orig<object>()), answerServerQuestion: vi.fn(), cancelServerQuestion: vi.fn() }));
 
-import { decideOrder, getOrder, getOrderReview } from "../../ipc/orders";
+import { createNewSystem, decideOrder, getNewSystems, getOrder, getOrderReview, setNewSystems } from "../../ipc/orders";
 import { answerServerQuestion } from "../../ipc/serverQuestions";
 import { ReviewView } from ".";
 
@@ -25,7 +27,7 @@ const review = (o: Partial<OrderReview> = {}): OrderReview => ({ projects: [{ id
 const mount = async (v: OrderReview | null) => {
   vi.mocked(getOrderReview).mockResolvedValue(v);
   const [onCount, onOpenProject] = [vi.fn(), vi.fn()];
-  const ui = () => <LocaleProvider><ReviewView onCount={onCount} onOpenProject={onOpenProject} /></LocaleProvider>;
+  const ui = () => <LocaleProvider><ReviewView isActive onCount={onCount} onOpenProject={onOpenProject} /></LocaleProvider>;
   const r = render(ui());
   await act(async () => {});
   return { onCount, onOpenProject, again: () => r.rerender(ui()) };
@@ -138,5 +140,66 @@ describe("審核台", () => {
     await act(async () => late(review({ orders: [waiting("舊台", NOW)] })));
     expect(await screen.findByText("工單新台")).toBeTruthy();
     expect(screen.queryByText("工單舊台")).toBeNull();
+  });
+
+  it("全新系統的按鈕依權限出現；還沒有任何專案時也能建立", async () => {
+    await mount(review({ projects: [], new_systems: { can_create: true, is_admin: false } }));
+    expect(screen.queryByRole("button", { name: "全新系統設定" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "＋ 全新系統" }));
+    vi.mocked(createNewSystem).mockResolvedValue({ project_id: "p", order_id: "o" });
+    const before = vi.mocked(getOrderReview).mock.calls.length;
+    fireEvent.change(screen.getByLabelText("系統名稱"), { target: { value: " 請假系統 " } });
+    fireEvent.change(screen.getByLabelText("需求內容"), { target: { value: "線上請假" } });
+    fireEvent.click(screen.getByRole("button", { name: "建立系統" }));
+    await waitFor(() => expect(createNewSystem).toHaveBeenCalledWith("請假系統", "線上請假", []));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(vi.mocked(getOrderReview).mock.calls.length).toBeGreaterThan(before);
+  });
+
+  it("較舊的 server 不顯示全新系統的按鈕", async () => {
+    await mount(review());
+    expect(screen.queryByRole("button", { name: /全新系統/ })).toBeNull();
+  });
+
+  it("管理員改全新系統設定：已移除的審核人一併拿掉，失敗時留在視窗", async () => {
+    await mount(review({ new_systems: { can_create: false, is_admin: true } }));
+    vi.mocked(getNewSystems).mockResolvedValue({ repo_root: "", drop_dir: "", reviewers: ["gone"], members: [{ id: "m1", name: "小明" }], problem: "磁碟沒有回應" });
+    vi.mocked(setNewSystems).mockRejectedValueOnce("找不到新程式庫的位置");
+    fireEvent.click(screen.getByRole("button", { name: "全新系統設定" }));
+    fireEvent.change(await screen.findByLabelText(/新程式庫放在哪裡/), { target: { value: " /srv/repos " } });
+    expect(screen.getByText("磁碟沒有回應")).toBeTruthy();
+    fireEvent.click(screen.getByLabelText("小明"));
+    fireEvent.click(screen.getByRole("button", { name: "儲存" }));
+    expect(await screen.findByText("找不到新程式庫的位置")).toBeTruthy();
+    expect(setNewSystems).toHaveBeenCalledWith({ repo_root: "/srv/repos", drop_dir: "", reviewers: ["m1"] });
+    vi.mocked(setNewSystems).mockResolvedValueOnce({} as never);
+    fireEvent.click(screen.getByRole("button", { name: "儲存" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("新專案投件資料夾的問題不屬於任何專案，沒有專案時也看得到", async () => {
+    const { onCount } = await mount(review({ projects: [], drops: [{ project_id: "", problem: "已經有 5 個新系統" }] }));
+    expect(screen.getByTestId("rv-drop").textContent).toBe("全新系統的投件或建立有問題已經有 5 個新系統");
+    expect(onCount).toHaveBeenLastCalledWith(1);
+  });
+
+  it("審新系統的規格時列出核准後會執行的測試指令；沒寫也說清楚", async () => {
+    const o = waiting("甲", NOW);
+    const detail: OrderDetail = { ...o, requirement: "r", files: [], spec: "規格內容", test_command: "npm run verify", test_report: null, verify_card_id: null, decisions: [], cards: [], merged_sha: null };
+    vi.mocked(getOrder).mockResolvedValue(detail);
+    await mount(review({ orders: [o] }));
+    fireEvent.click(screen.getByRole("button", { name: "工單甲" }));
+    expect((await screen.findByTestId("order-test-command")).textContent).toContain("npm run verify");
+    cleanup();
+    vi.mocked(getOrder).mockResolvedValue({ ...detail, test_command: "" });
+    await mount(review({ orders: [o] }));
+    fireEvent.click(screen.getByRole("button", { name: "工單甲" }));
+    expect((await screen.findByTestId("order-test-command")).textContent).toContain("沒有寫出可以使用的測試指令");
+    cleanup();
+    vi.mocked(getOrder).mockResolvedValue({ ...detail, test_command: null });
+    await mount(review({ orders: [o] }));
+    fireEvent.click(screen.getByRole("button", { name: "工單甲" }));
+    await screen.findByText("規格內容");
+    expect(screen.queryByTestId("order-test-command")).toBeNull();
   });
 });

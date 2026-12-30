@@ -58,7 +58,7 @@
 
 - `GET/PUT /v1/board/new-projects/settings`
 - `POST /v1/board/new-projects`（`title`、`requirement`、`files`，同建立工單）
-- `GET /v1/board/review` 多回 `new_systems: {ready, can_create, is_admin}`；投件問題放進 `drops`，`project_id` 為空字串。
+- `GET /v1/board/review` 多回 `new_systems: {can_create, is_admin}`；投件問題放進 `drops`，`project_id` 為空字串。
 - 工單詳情多回 `test_command`：`null`＝不適用，空字串＝規格沒寫。
 
 ## 畫面

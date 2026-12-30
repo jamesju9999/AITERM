@@ -5,10 +5,12 @@ import { useIntakeRemote } from "../../hooks/useIntakeRemote";
 import { acceptVerification } from "../../ipc/agents";
 import { getOrder, type OrderCard, type ReviewOrder } from "../../ipc/orders";
 import { answerServerQuestion, cancelServerQuestion } from "../../ipc/serverQuestions";
+import { NewOrderDialog } from "../AgentCanvas/Orders/NewOrderDialog";
 import { OrderDetailDialog } from "../AgentCanvas/Orders/OrderDetailDialog";
 import { isEnded, orderTone } from "../AgentCanvas/Orders/orderView";
 import { ServerQuestionRow } from "../AgentCanvas/ServerQuestionRow";
 import { VerifyReportDialog } from "../AgentCanvas/VerifyReportDialog";
+import { NewSystemsDialog } from "./NewSystemsDialog";
 import { reviewList } from "./reviewList";
 import { useReview } from "./useReview";
 import "../TaskBoard/index.css";
@@ -17,7 +19,7 @@ import "../AgentCanvas/Orders/index.css";
 import "./index.css";
 
 /** 審核台：所有共用專案的工單進度，等你處理的排最上面。 */
-export function ReviewView({ onCount, onOpenProject }: { onCount: (n: number) => void; onOpenProject: (id: string, name: string) => void }) {
+export function ReviewView({ isActive, onCount, onOpenProject }: { isActive: boolean; onCount: (n: number) => void; onOpenProject: (id: string, name: string) => void }) {
   const { t, locale } = useLocale();
   const remote = useIntakeRemote();
   const { view, error, at, reload } = useReview(remote.connected ? remote.id || remote.addr : "");
@@ -25,6 +27,8 @@ export function ReviewView({ onCount, onOpenProject }: { onCount: (n: number) =>
   const [showEnded, setShowEnded] = useState(false);
   const [openId, setOpenId] = useState<string | null>(null);
   const [verify, setVerify] = useState<{ projectId: string; card: OrderCard } | null>(null);
+  /** 全新系統：正在填需求，或正在改設定。 */
+  const [newSystem, setNewSystem] = useState<"create" | "settings" | null>(null);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
   const [drafts, setDrafts] = useState<Record<number, string>>({});
@@ -81,7 +85,7 @@ export function ReviewView({ onCount, onOpenProject }: { onCount: (n: number) =>
     if (!remote.connected) return <p className="rv-empty">{t.rv_no_server}</p>;
     if (view === undefined) return <p className="rv-empty">{t.ord_loading}</p>;
     if (view === null) return error ? null : <p className="rv-empty">{t.rv_old_server}</p>;
-    if (view.projects.length === 0) return <p className="rv-empty">{t.rv_no_orders}</p>;
+    if (view.projects.length === 0 && view.drops.length === 0) return <p className="rv-empty">{t.rv_no_orders}</p>;
     // 篩選中的專案可能已經不在清單裡了。
     const { todo, going, ended } = reviewList(view, view.projects.some((p) => p.id === project) ? project : null);
     return (
@@ -112,9 +116,9 @@ export function ReviewView({ onCount, onOpenProject }: { onCount: (n: number) =>
             ) : (
               <div key={`d${x.project_id}`} className="rv-row ac-order--bad" data-testid="rv-drop">
                 <div className="rv-main">
-                  <div className="rv-title">{t.rv_drop_problem}</div>
+                  <div className="rv-title">{x.project_id ? t.rv_drop_problem : t.rv_new_system_problem}</div>
                   <div className="rv-why">{x.problem}</div>
-                  <div className="rv-meta">{projectLink(x.project_id)}</div>
+                  {x.project_id && <div className="rv-meta">{projectLink(x.project_id)}</div>}
                 </div>
               </div>
             ),
@@ -143,6 +147,17 @@ export function ReviewView({ onCount, onOpenProject }: { onCount: (n: number) =>
       <div className="rv-inner">
         <div className="rv-head">
           <h2>{t.review_tab}</h2>
+          <span className="rv-grow" />
+          {view?.new_systems?.is_admin && (
+            <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={() => setNewSystem("settings")}>
+              {t.rv_new_system_settings}
+            </button>
+          )}
+          {view?.new_systems?.can_create && (
+            <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => setNewSystem("create")}>
+              {t.rv_new_system}
+            </button>
+          )}
           {view && view.projects.length > 1 && (
             <select className="rv-filter" aria-label={t.rv_filter} value={project ?? ""} onChange={(e) => setProject(e.target.value || null)}>
               <option value="">{t.rv_all_projects}</option>
@@ -184,6 +199,8 @@ export function ReviewView({ onCount, onOpenProject }: { onCount: (n: number) =>
           }
         />
       )}
+      {newSystem === "create" && <NewOrderDialog projectId={null} acceptsDrop={isActive} onClose={() => setNewSystem(null)} onCreated={reload} />}
+      {newSystem === "settings" && <NewSystemsDialog onClose={() => setNewSystem(null)} onSaved={reload} />}
       {verify && (
         <VerifyReportDialog
           projectId={verify.projectId}

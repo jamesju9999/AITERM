@@ -55,7 +55,8 @@ export function roleIcon(kind: AgentKind, role: string): RoleIconName | AgentKin
   if (kind !== "coder") return null;
   const name = role.trim();
   if (!name) return null;
-  for (const t of Object.values(translations) as Translations[]) {
+  // 經過 unknown：直接轉型會逐一比對所有字串，字串一多 tsc 就會堆疊溢位。
+  for (const t of Object.values(translations) as unknown as Translations[]) {
     const hit = builtinRoles(kind, t).find((r) => r.name === name);
     if (hit) return hit.icon;
   }

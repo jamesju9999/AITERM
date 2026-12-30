@@ -1,6 +1,7 @@
 .rv { height: 100%; overflow: auto; background: var(--bg-primary); color: var(--text-primary); text-align: left; font-size: 13px; }
 .rv-inner { max-width: 960px; margin: 0 auto; padding: 20px 24px 40px; display: flex; flex-direction: column; gap: 20px; }
 .rv-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.rv-grow { flex: 1; }
 .rv h2 { margin: 0; font-size: 18px; }
 .rv h3 { margin: 0; font-size: 13px; color: var(--text-secondary); }
 .rv section { display: flex; flex-direction: column; gap: 8px; align-items: stretch; }

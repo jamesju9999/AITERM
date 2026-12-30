@@ -1013,7 +1013,7 @@ export function TerminalApp({ hasUpdate = false, onClaudeDetected }: TerminalApp
               ) : tab.type === "intake" ? (
                 <IntakeView />
               ) : tab.type === "review" ? (
-                <ReviewView onCount={setReviewCount} onOpenProject={openAgentCanvas} />
+                <ReviewView isActive={isActive} onCount={setReviewCount} onOpenProject={openAgentCanvas} />
               ) : tab.type === "systems" ? (
                 <SystemsView />
               ) : tab.type === "mail" ? (

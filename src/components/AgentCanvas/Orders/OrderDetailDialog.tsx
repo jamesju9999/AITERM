@@ -129,6 +129,12 @@ export function OrderDetailDialog({
                 <div className="ac-order-spec"><MarkdownText text={detail.spec} /></div>
               </details>
             )}
+            {detail.test_command != null && awaiting?.gate === "spec" && (
+              <div className="ac-order-note" data-testid="order-test-command">
+                <b>{detail.test_command ? t.ord_test_command : t.ord_test_command_none}</b>
+                {detail.test_command && <pre>{detail.test_command}</pre>}
+              </div>
+            )}
             {diffSha && (
               <details className="ac-order-section" open>
                 <summary>{t.ord_diff}{shownDiff && ` (${shownDiff.files.length})`}</summary>

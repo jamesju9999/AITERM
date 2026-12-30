@@ -3,15 +3,16 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { useEffect, useState } from "react";
 
 import { useLocale } from "../../../contexts/LocaleContext";
-import { createOrder } from "../../../ipc/orders";
+import { createNewSystem, createOrder } from "../../../ipc/orders";
 import { unlistenOnCleanup } from "../../../lib/eventSubscription";
 import { ORDER_FILE_TYPES } from "./orderView";
 
 const baseName = (p: string) => p.split(/[\\/]/).pop() || p;
 
-/** 新增工單：寫下需求，或附上需求文件（拖進視窗或選擇檔案）。建立後 server 依序開工。 */
-export function NewOrderDialog({ projectId, acceptsDrop, onClose, onCreated }: { projectId: string; acceptsDrop: boolean; onClose: () => void; onCreated: () => Promise<void> }) {
+/** 新增工單：寫下需求，或附上需求文件（拖進視窗或選擇檔案）。建立後 server 依序開工。`projectId` 是 null 時建立全新系統。 */
+export function NewOrderDialog({ projectId, acceptsDrop, onClose, onCreated }: { projectId: string | null; acceptsDrop: boolean; onClose: () => void; onCreated: () => Promise<void> }) {
   const { t } = useLocale();
+  const heading = projectId === null ? t.rv_new_system : t.ord_new;
   const [title, setTitle] = useState("");
   const [requirement, setRequirement] = useState("");
   /** 這台電腦上要附的檔案（完整路徑）；內容由後端讀取與檢查。 */
@@ -50,7 +51,7 @@ export function NewOrderDialog({ projectId, acceptsDrop, onClose, onCreated }: {
     setBusy(true);
     setError(null);
     try {
-      await createOrder(projectId, title.trim(), requirement.trim(), paths);
+      await (projectId === null ? createNewSystem(title.trim(), requirement.trim(), paths) : createOrder(projectId, title.trim(), requirement.trim(), paths));
       onClose();
       await onCreated();
     } catch (e) {
@@ -61,11 +62,11 @@ export function NewOrderDialog({ projectId, acceptsDrop, onClose, onCreated }: {
 
   return (
     <div className="task-dialog-backdrop">
-      <div className={`task-dialog ac-order-dialog${over ? " ac-order-dialog--over" : ""}`} role="dialog" aria-label={t.ord_new}>
-        <h3 className="task-dialog-title">{t.ord_new}</h3>
-        <p className="ac-dialog-desc">{t.ord_new_desc}</p>
+      <div className={`task-dialog ac-order-dialog${over ? " ac-order-dialog--over" : ""}`} role="dialog" aria-label={heading}>
+        <h3 className="task-dialog-title">{heading}</h3>
+        <p className="ac-dialog-desc">{projectId === null ? t.rv_new_system_desc : t.ord_new_desc}</p>
         <label className="task-field">
-          <span className="task-field-label">{t.ord_field_title}</span>
+          <span className="task-field-label">{projectId === null ? t.rv_system_name : t.ord_field_title}</span>
           <input className="task-field-input" autoFocus value={title} placeholder={paths[0] && baseName(paths[0]).replace(/\.[^.]+$/, "")} onChange={(e) => setTitle(e.target.value)} />
         </label>
         <label className="task-field">
@@ -96,7 +97,7 @@ export function NewOrderDialog({ projectId, acceptsDrop, onClose, onCreated }: {
             {t.cancel}
           </button>
           <button type="button" className="aiterm-btn aiterm-btn--primary" disabled={busy || (paths.length === 0 && (!title.trim() || !requirement.trim()))} onClick={() => void submit()}>
-            {busy && paths.length > 0 ? t.ord_uploading : t.ord_create}
+            {busy && paths.length > 0 ? t.ord_uploading : projectId === null ? t.rv_system_create : t.ord_create}
           </button>
         </div>
       </div>

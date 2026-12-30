@@ -72,19 +72,41 @@ async fn review(api: &Api) -> Result<Option<Value>, ClientError> {
     // 畫面上的共用專案都用 `remote:` 開頭的 id。
     for (list, key) in [("projects", "id"), ("orders", "project_id"), ("questions", "project_id"), ("drops", "project_id")] {
         for row in v.as_mut().and_then(|v| v[list].as_array_mut()).into_iter().flatten() {
-            row[key] = br::project_id(row[key].as_str().unwrap_or_default()).into();
+            // 空的是新專案投件資料夾，不屬於任何專案。
+            if let Some(id) = row[key].as_str().filter(|id| !id.is_empty()) {
+                row[key] = br::project_id(id).into();
+            }
         }
     }
     Ok(v)
 }
 
 #[tauri::command]
+pub async fn orders_new_systems_get(rs: Rs<'_>) -> Result<Value, String> {
+    send(&rs, Method::GET, "/v1/board/new-projects/settings", None).await
+}
+
+#[tauri::command]
+pub async fn orders_new_systems_set(settings: Value, rs: Rs<'_>) -> Result<Value, String> {
+    send(&rs, Method::PUT, "/v1/board/new-projects/settings", Some(settings)).await
+}
+
+/// 建立全新系統：專案、程式庫、團隊與第一張工單都由 server 準備。
+#[tauri::command]
+pub async fn orders_new_system_create(title: String, requirement: String, paths: Vec<String>, rs: Rs<'_>) -> Result<Value, String> {
+    upload(&rs, "/v1/board/new-projects", title, requirement, paths).await
+}
+
+#[tauri::command]
 pub async fn orders_create(project_id: String, title: String, requirement: String, paths: Vec<String>, rs: Rs<'_>) -> Result<Value, String> {
-    let path = project_path(shared(&project_id)?, "");
+    upload(&rs, &project_path(shared(&project_id)?, ""), title, requirement, paths).await
+}
+
+async fn upload(rs: &RemoteState, path: &str, title: String, requirement: String, paths: Vec<String>) -> Result<Value, String> {
     let files = tokio::task::spawn_blocking(move || read_files(&paths)).await.map_err(|e| e.to_string())??;
     let body = json!({"title": title, "requirement": requirement, "files": files});
     // 附檔要上傳，Office 檔還要等 server 讀完內容才回應。
-    br::require(&rs)?.request_within(Duration::from_secs(900), Method::POST, &path, Some(body)).await.map_err(|e| br::fail(&rs, e))
+    br::require(rs)?.request_within(Duration::from_secs(900), Method::POST, path, Some(body)).await.map_err(|e| br::fail(rs, e))
 }
 
 /// 讀出要附上的檔案。格式與大小先在這裡擋，不用上傳完才知道；server 會再檢查一次。
@@ -187,6 +209,20 @@ mod tests {
         let v = review(&srv.paired("小明", Role::Member).await).await.unwrap().unwrap();
         let id = format!("remote:{pid}");
         assert_eq!((v["projects"][0]["id"].as_str(), v["orders"][0]["project_id"].as_str()), (Some(id.as_str()), Some(id.as_str())));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_problem_with_the_new_project_folder_belongs_to_no_project() {
+        use aiterm_intake_core::new_projects as np;
+        let srv = TestServer::start().await;
+        let gone = tempfile::tempdir().unwrap().path().to_string_lossy().into_owned();
+        np::save_settings(&srv.state().pools.intake, &np::Settings { repo_root: gone.clone(), drop_dir: gone, reviewers: vec![] }).await.unwrap();
+        let now = std::time::Instant::now();
+        aiterm_intake_server::order_drop::collect(srv.state(), np::INBOX, now, Duration::ZERO, Duration::ZERO).await;
+        let v = review(&srv.paired("管理員", Role::Admin).await).await.unwrap().unwrap();
+        assert_eq!((v["drops"][0]["project_id"].as_str(), v["new_systems"]["can_create"].as_bool()), (Some(""), Some(true)));
+        let v = review(&srv.paired("小明", Role::Member).await).await.unwrap().unwrap();
+        assert_eq!(v["drops"], json!([]), "處理不了的人不用看到");
     }
 
     #[test]

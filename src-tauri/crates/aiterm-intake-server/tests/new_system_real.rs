@@ -21,7 +21,7 @@ async fn one_requirement_file_becomes_a_working_new_system() {
     let srv = TestServer::start().await;
     let admin = srv.paired("小華", Role::Admin).await;
     let (root, inbox) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    admin.request(Method::PUT, "/v1/runner", Some(json!({"claude_path": "claude", "max_concurrent": 4, "timeout_secs": 900, "max_turns": 60}))).await.unwrap();
+    admin.request(Method::PUT, "/v1/runner", Some(json!({"claude_path": "claude", "max_concurrent": 4, "timeout_secs": 780, "max_turns": 60}))).await.unwrap();
     admin.request(Method::PUT, "/v1/board/new-projects/settings", Some(json!({"repo_root": root.path(), "drop_dir": inbox.path(), "reviewers": []}))).await.unwrap();
     std::fs::write(
         inbox.path().join("運費試算.md"),
