@@ -7,7 +7,10 @@ export default defineConfig({
   server: {
     port: 1420,
     strictPort: true,
+    // Rust 的編譯產物有幾十萬個檔案，worktree 裡又是捷徑：監看或掃描它會讓畫面空白好幾分鐘。
+    watch: { ignored: ['**/src-tauri/**', '**/.worktrees/**'] },
   },
+  optimizeDeps: { entries: ['index.html'] },
   test: {
     environment: 'jsdom',
     setupFiles: ['src/test-setup.ts'],
