@@ -11,6 +11,7 @@ export function OrderSettingsDialog({ projectId, settings, onClose, onSaved }: {
   const [specGate, setSpecGate] = useState(settings.spec_gate);
   // 已被移除的成員不再列出，存檔時也一併拿掉（server 會拒絕不存在的審核人）。
   const [reviewers, setReviewers] = useState(settings.reviewers.filter((r) => settings.members.some((m) => m.id === r)));
+  const [dropDir, setDropDir] = useState(settings.drop_dir);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { missing, warnings } = settings.readiness;
@@ -23,7 +24,7 @@ export function OrderSettingsDialog({ projectId, settings, onClose, onSaved }: {
     setBusy(true);
     setError(null);
     try {
-      await setOrderSettings(projectId, { enabled, max_active: count, spec_gate: specGate, reviewers });
+      await setOrderSettings(projectId, { enabled, max_active: count, spec_gate: specGate, reviewers, drop_dir: dropDir.trim() });
       onClose();
       await onSaved();
     } catch (e) {
@@ -64,6 +65,12 @@ export function OrderSettingsDialog({ projectId, settings, onClose, onSaved }: {
             <input className="task-field-input ac-order-number" type="number" min={1} max={8} value={max} onChange={(e) => setMax(e.target.value)} />
           </label>
           <span className="ac-order-hint">{t.ord_max_active_hint}</span>
+          <label className="task-field">
+            <span className="task-field-label">{t.ord_drop_dir}</span>
+            <input className="task-field-input" value={dropDir} placeholder={t.ord_drop_dir_placeholder} onChange={(e) => setDropDir(e.target.value)} />
+            <span className="ac-order-hint">{t.ord_drop_dir_hint}</span>
+          </label>
+          {settings.drop_problem && <p className="ac-bad-text" data-testid="order-drop-problem">{settings.drop_problem}</p>}
           <div className="task-field">
             <span className="task-field-label">{t.ord_reviewers}</span>
             <span className="ac-order-hint">{t.ord_reviewers_hint}</span>

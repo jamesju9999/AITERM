@@ -17,6 +17,7 @@ impl Running {
         crate::runner::stop(&self.state);
         crate::orchestrator::stop(&self.state);
         crate::scheduler::stop(&self.state);
+        crate::order_drop::stop(&self.state);
         crate::routes_teams_sync::stop(&self.state);
         crate::integration::stop(&self.state);
         self.state.mcp.shutdown();
@@ -72,6 +73,7 @@ pub async fn start(bind: SocketAddr, state: Arc<AppState>, identity: Identity) -
     crate::runner::start(&state);
     crate::orchestrator::start(&state);
     crate::scheduler::start(&state);
+    crate::order_drop::start(&state);
     crate::routes_teams_sync::start(&state);
     crate::asknotify::start_reminders(&state);
     let (tx, rx) = tokio::sync::oneshot::channel();

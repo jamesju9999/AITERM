@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { LocaleProvider } from "../../../contexts/LocaleContext";
@@ -6,10 +6,17 @@ import type { OrderDetail, OrderSettings, OrderSummary } from "../../../ipc/orde
 import type { TaskRow } from "../../../ipc/tasks";
 
 vi.mock("../../../ipc/orders", () => ({
-  getOrder: vi.fn(), getOrderDiff: vi.fn(), decideOrder: vi.fn(), retryOrder: vi.fn(), moveOrder: vi.fn(), cancelOrder: vi.fn(), createOrder: vi.fn(), setOrderSettings: vi.fn(),
+  getOrder: vi.fn(), getOrderDiff: vi.fn(), decideOrder: vi.fn(), retryOrder: vi.fn(), moveOrder: vi.fn(), cancelOrder: vi.fn(), createOrder: vi.fn(), setOrderSettings: vi.fn(), openOrderFile: vi.fn(),
 }));
+const drag = vi.hoisted(() => ({ handler: null as null | ((e: { payload: { type: string; paths?: string[] } }) => void), unlisten: vi.fn() }));
+vi.mock("@tauri-apps/api/webview", () => ({
+  getCurrentWebview: () => ({ onDragDropEvent: (h: typeof drag.handler) => { drag.handler = h; return Promise.resolve(drag.unlisten); } }),
+}));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
 
-import { cancelOrder, createOrder, decideOrder, getOrder, getOrderDiff, retryOrder, setOrderSettings } from "../../../ipc/orders";
+import { open } from "@tauri-apps/plugin-dialog";
+
+import { cancelOrder, createOrder, decideOrder, getOrder, getOrderDiff, openOrderFile, retryOrder, setOrderSettings } from "../../../ipc/orders";
 import { OrdersBar } from "./OrdersBar";
 import { filterByOrder, openOrders, ordersVisible } from "./orderView";
 
@@ -17,10 +24,10 @@ const order = (id: string, o: Partial<OrderSummary> = {}): OrderSummary => ({
   id, title: `工單${id}`, status: "active", stage: "building", awaiting: null, problems: [], passed: 1, total: 3, created_by: "小華", created_at: 0, finished_at: null, can_review: true, can_manage: true, ...o,
 });
 const settings = (o: Partial<OrderSettings> = {}): OrderSettings => ({
-  enabled: true, max_active: 2, spec_gate: true, reviewers: [], readiness: { missing: [], warnings: [] }, members: [{ id: "m1", name: "小美" }], is_admin: true, can_review: true, ...o,
+  enabled: true, max_active: 2, spec_gate: true, reviewers: [], readiness: { missing: [], warnings: [] }, members: [{ id: "m1", name: "小美" }], is_admin: true, can_review: true, drop_dir: "", drop_problem: null, ...o,
 });
 const detail = (o: Partial<OrderDetail> = {}): OrderDetail => ({
-  ...order("a"), requirement: "做登入", spec: "", test_report: null, verify_card_id: null, decisions: [], cards: [], merged_sha: null, ...o,
+  ...order("a"), requirement: "做登入", files: [], spec: "", test_report: null, verify_card_id: null, decisions: [], cards: [], merged_sha: null, ...o,
 });
 const mount = (orders: OrderSummary[], s = settings()) => {
   const onChanged = vi.fn().mockResolvedValue(undefined);
@@ -88,7 +95,7 @@ describe("工單列", () => {
     vi.mocked(createOrder).mockResolvedValueOnce(order("n"));
     fireEvent.click(create);
     await waitFor(() => expect(onChanged).toHaveBeenCalled());
-    expect(createOrder).toHaveBeenLastCalledWith("remote:p", "登入", "要能登入");
+    expect(createOrder).toHaveBeenLastCalledWith("remote:p", "登入", "要能登入", []);
   });
 });
 
@@ -199,7 +206,7 @@ describe("工單設定", () => {
     fireEvent.change(max, { target: { value: "3" } });
     fireEvent.click(screen.getByLabelText("小美"));
     fireEvent.click(screen.getByRole("button", { name: "儲存" }));
-    await waitFor(() => expect(setOrderSettings).toHaveBeenCalledWith("remote:p", { enabled: true, max_active: 3, spec_gate: true, reviewers: ["m1"] }));
+    await waitFor(() => expect(setOrderSettings).toHaveBeenCalledWith("remote:p", { enabled: true, max_active: 3, spec_gate: true, reviewers: ["m1"], drop_dir: "" }));
   });
 
   it("不是管理員只能看", () => {
@@ -207,5 +214,44 @@ describe("工單設定", () => {
     fireEvent.click(screen.getByTestId("order-settings"));
     expect(screen.getByLabelText("啟用工單")).toBeDisabled();
     expect(screen.queryByRole("button", { name: "儲存" })).toBeNull();
+  });
+});
+
+describe("需求文件", () => {
+  it("拖進來或選擇檔案都能附上；只有附檔也能建立；可以移除", async () => {
+    vi.mocked(createOrder).mockResolvedValueOnce(order("n"));
+    vi.mocked(open).mockResolvedValueOnce(["C:\\需求\\畫面.png", "/tmp/報價.docx"] as never);
+    mount([]);
+    fireEvent.click(await button("＋ 新增工單"));
+    expect(await button("建立工單")).toBeDisabled();
+    act(() => drag.handler!({ payload: { type: "drop", paths: ["/tmp/報價.docx", "/tmp/多的.md"] } }));
+    fireEvent.click(await button("選擇檔案…"));
+    expect(await screen.findByText("畫面.png")).toBeInTheDocument();
+    expect(screen.getAllByText("報價.docx")).toHaveLength(1);
+    expect(screen.getByLabelText("標題")).toHaveAttribute("placeholder", "報價");
+    fireEvent.click(await button("移除 多的.md"));
+    fireEvent.click(await button("建立工單"));
+    await waitFor(() => expect(createOrder).toHaveBeenCalledWith("remote:p", "", "", ["/tmp/報價.docx", "C:\\需求\\畫面.png"]));
+    await waitFor(() => expect(drag.unlisten).toHaveBeenCalled());
+  });
+
+  it("審核人能從工單打開原檔；打不開時看得到原因", async () => {
+    vi.mocked(getOrder).mockResolvedValue(detail({ files: [{ name: "需求.docx", size: 3 }] }));
+    vi.mocked(openOrderFile).mockRejectedValueOnce("離線");
+    mount([order("a")]);
+    fireEvent.click(await screen.findByTestId("order-a"));
+    fireEvent.click(await screen.findByText("需求.docx"));
+    expect(openOrderFile).toHaveBeenCalledWith("a", "需求.docx");
+    expect(await screen.findByRole("alert")).toHaveTextContent("離線");
+  });
+
+  it("管理員設定投件資料夾，看得到目前的問題", async () => {
+    vi.mocked(setOrderSettings).mockResolvedValue(settings());
+    mount([], settings({ drop_dir: "/mnt/a", drop_problem: "讀不到投件資料夾" }));
+    fireEvent.click(await button("工單設定"));
+    expect(screen.getByTestId("order-drop-problem")).toHaveTextContent("讀不到投件資料夾");
+    fireEvent.change(screen.getByLabelText(/投件資料夾/), { target: { value: " /mnt/需求 " } });
+    fireEvent.click(await button("儲存"));
+    await waitFor(() => expect(vi.mocked(setOrderSettings).mock.calls[0][1].drop_dir).toBe("/mnt/需求"));
   });
 });

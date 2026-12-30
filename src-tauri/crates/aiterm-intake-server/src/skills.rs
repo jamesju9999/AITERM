@@ -282,7 +282,9 @@ impl SkillCtx {
 
     /// 依 Agent 的設定準備副本。技能庫裡讀不到的技能不會讓卡失敗，只在附註裡明講讀不到。
     pub async fn prepare(st: &Arc<AppState>, agent: &BoardAgent, card_id: &str) -> Self {
-        Self::prepare_with(st, agent, card_id, true).await
+        // 工單的卡不能停下來等人回答（沒有人守著）：疑問寫進規格或結果，由審核人決定。
+        let order = matches!(bs::get_card(&st.pools.intake, card_id).await, Ok(Some(c)) if c.order_id.is_some());
+        Self::prepare_with(st, agent, card_id, !order).await
     }
 
     /// 同 `prepare`；`ask` 為假時不開放（也不提）`ask_human`。

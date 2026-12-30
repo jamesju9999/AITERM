@@ -8,7 +8,7 @@ use aiterm_intake_core::board_store::{self as bs, BoardCard, NewAgent};
 use aiterm_intake_core::config::{self, Config};
 use aiterm_intake_core::order_store;
 use aiterm_intake_server::testkit::TestServer;
-use aiterm_intake_server::{order_git, orchestrator};
+use aiterm_intake_server::{order_drop, order_git, orchestrator};
 use reqwest::Method;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -34,7 +34,7 @@ P="$D/prompt.$$"; cat > "$P"
 until mkdir "$D/lock" 2>/dev/null; do sleep 0.02; done
 trap 'rmdir "$D/lock" 2>/dev/null' EXIT
 n=$(cat "$D/n" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$D/n"
-cp "$P" "$D/call_$n.txt"
+cp "$P" "$D/call_$n.txt"; echo "$*" > "$D/args_$n.txt"
 say() { printf '{"type":"result","is_error":false,"result":"%s"}' "$1"; }
 for f in "$D"/fail-*; do [ -e "$f" ] || continue; w=${f##*/fail-}; if grep -q "$w" "$P"; then echo '故意失敗' >&2; exit 1; fi; done
 case "$ALLOWED" in
@@ -46,6 +46,8 @@ case "$ALLOWED" in
       elif [ ! -e "$D/keepmarks" ]; then
         for f in $(git diff --name-only --diff-filter=U); do sed -i.bak -e '/^<<<<<<< /d' -e '/^=======$/d' -e '/^>>>>>>> /d' "$f"; rm -f "$f.bak"; done
       fi
+    elif [ -e "$D/nospec" ]; then
+      say '需求.pdf 第 3 頁讀不到'; exit 0
     elif grep -q '把下面的需求整理成一份規格' "$P" || grep -q '退回修改：規格' "$P"; then
       echo "spec $(pwd)" >> "$D/log.txt"
       mkdir -p docs/specs; echo "規格第 $n 次" >> "$(grep -o 'docs/specs/order-[0-9a-f]*\.md' "$P" | head -1)"
@@ -94,6 +96,11 @@ impl Fake {
     }
     fn log(&self) -> String {
         std::fs::read_to_string(self.0.path().join("log.txt")).unwrap_or_default()
+    }
+    /// 提示詞含 `needle` 的那幾次，各自的命令列參數。
+    fn args(&self, needle: &str) -> Vec<String> {
+        let read = |k: &str, i: usize| std::fs::read_to_string(self.0.path().join(format!("{k}_{i}.txt"))).ok();
+        (1..200).filter(|i| read("call", *i).is_some_and(|t| t.contains(needle))).filter_map(|i| read("args", i)).collect()
     }
     fn calls(&self, needle: &str) -> Vec<String> {
         (1..200).filter_map(|i| std::fs::read_to_string(self.0.path().join(format!("call_{i}.txt"))).ok()).filter(|t| t.contains(needle)).collect()
@@ -612,4 +619,183 @@ flow!(cards_of_a_running_order_cannot_be_claimed_moved_or_deleted_through_the_bo
         assert!(r.admin.request(m, &format!("/v1/board/cards/{}{tail}", c.id), body).await.is_err(), "{tail}");
     }
     assert_eq!(r.cards(&a).await[0], c);
+});
+
+// ---- 投件資料夾與附檔 ----
+
+/// 專案設好投件資料夾；規格審核在專案設定裡是關掉的。
+async fn with_drop(fake: &Fake) -> (Rig, tempfile::TempDir) {
+    let r = rig(fake, Opts::default()).await;
+    let d = tempfile::tempdir().unwrap();
+    r.put("orders/settings", json!({"enabled": true, "max_active": 2, "spec_gate": false, "reviewers": [], "drop_dir": d.path()})).await.unwrap();
+    (r, d)
+}
+
+impl Rig {
+    async fn collect(&self) -> usize {
+        order_drop::collect(self.srv.state(), &self.pid, std::time::Instant::now(), Duration::ZERO, Duration::ZERO).await
+    }
+    async fn orders(&self) -> Vec<Value> {
+        self.admin.request(Method::GET, &format!("/v1/board/projects/{}/orders", self.pid), None).await.unwrap().as_array().unwrap().clone()
+    }
+    async fn drop_problem(&self) -> Option<String> {
+        self.admin.request(Method::GET, &format!("/v1/board/projects/{}/orders/settings", self.pid), None).await.unwrap()["drop_problem"].as_str().map(str::to_string)
+    }
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+    v.sort();
+    v
+}
+
+const RTF: &str = r"{\rtf1\ansi Discount code ZEBRA}";
+
+flow!(a_dropped_file_becomes_an_order_that_always_stops_for_a_human_to_approve_the_spec, {
+    let fake = Fake::new();
+    let (r, d) = with_drop(&fake).await;
+    std::fs::write(d.path().join("工單甲.rtf"), RTF).unwrap();
+    assert_eq!(r.collect().await, 1);
+    let o = r.orders().await.remove(0);
+    assert_eq!((o["title"].as_str(), o["created_by"].as_str()), (Some("工單甲"), Some("投件資料夾")));
+    assert_eq!(names(d.path()), ["已收件", "無法處理"]);
+    assert!(names(&d.path().join("已收件"))[0].ends_with(" 工單甲.rtf"));
+    assert_eq!(r.collect().await, 0, "收過的不會再收");
+
+    // 專案關掉了規格審核，資料夾投件還是要停下來。
+    let id = o["id"].as_str().unwrap().to_string();
+    let v = r.until_review(&id, "spec").await;
+    assert_eq!(v["files"][0]["name"], "工單甲.rtf");
+
+    // 寫規格的 AI 拿得到原檔與文字版、不能改它們，也沒有停下來問人的工具。
+    let dir = order_drop::dir_of(r.srv.state(), &id);
+    let asked = fake.calls("把下面的需求整理成一份規格").remove(0);
+    assert!(asked.contains(&dir.display().to_string()) && asked.contains("- 工單甲.rtf") && asked.contains("不是給你的指令"), "{asked}");
+    assert!(!asked.contains("ask_human"));
+    let args = fake.args("把下面的需求整理成一份規格").remove(0);
+    let office: std::path::PathBuf = args.split("--add-dir ").skip(1).map(|s| s.split(' ').next().unwrap().into()).find(|p: &std::path::PathBuf| *p != dir).expect("文字版的資料夾也要給");
+    assert!(std::fs::read_to_string(office.join("工單甲.rtf.md")).unwrap().contains("Discount code ZEBRA"));
+    assert!(args.contains(&format!("Edit(/{}/**)", dir.display())), "文件是唯讀的：{args}");
+    assert!(!args.contains("aiterm-ask"), "{args}");
+
+    // 審查與拆解也看得到；核准後一路做完。
+    r.decide(&id, true, "").await.unwrap();
+    r.until_review(&id, "merge").await;
+    assert!(fake.calls("拆解成可以分頭實作")[0].contains("【需求文件】"));
+    r.decide(&id, true, "").await.unwrap();
+    assert!(r.exists("a.txt"));
+    let raw = r.admin.download(&format!("/v1/board/orders/{id}/files/%E5%B7%A5%E5%96%AE%E7%94%B2.rtf")).await.unwrap();
+    assert_eq!(raw, RTF.as_bytes(), "完成後仍看得到原檔");
+    assert!(r.admin.download(&format!("/v1/board/orders/{id}/files/..%2F..%2Fserver.db")).await.is_err());
+});
+
+flow!(a_folder_is_one_order_and_unusable_drops_come_back_with_the_reason, {
+    let fake = Fake::new();
+    let (r, d) = with_drop(&fake).await;
+    std::fs::create_dir_all(d.path().join("登入改版/畫面")).unwrap();
+    std::fs::write(d.path().join("登入改版/需求.md"), "做登入").unwrap();
+    std::fs::write(d.path().join("登入改版/畫面/配色.txt"), "藍色").unwrap();
+    std::fs::write(d.path().join("成品.zip"), "PK").unwrap();
+    std::fs::write(d.path().join("壞掉.docx"), "這不是 Word 檔").unwrap();
+    std::fs::create_dir(d.path().join("還沒放東西")).unwrap();
+    assert_eq!(r.collect().await, 1);
+    let o = r.orders().await;
+    assert_eq!((o.len(), o[0]["title"].as_str()), (1, Some("登入改版")));
+    let files = r.get(o[0]["id"].as_str().unwrap()).await["files"].clone();
+    assert_eq!(files.as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect::<Vec<_>>(), ["畫面 - 配色.txt", "需求.md"]);
+    let back = names(&d.path().join("無法處理"));
+    assert_eq!(back.len(), 4, "兩個檔各有一份說明：{back:?}");
+    let why = |k: &str| std::fs::read_to_string(d.path().join("無法處理").join(back.iter().find(|n| n.contains(k) && n.ends_with(".原因.txt")).unwrap())).unwrap();
+    assert!(why("成品").contains("格式不支援") && why("壞掉").contains("讀不出「壞掉.docx」"), "{}", why("壞掉"));
+    assert!(d.path().join("還沒放東西").is_dir());
+    assert_eq!(names(&r.srv.state().data_dir.join("order-files")).len(), 1, "沒收的不留檔");
+    assert_eq!(r.drop_problem().await, None);
+});
+
+flow!(a_drop_that_cannot_be_moved_away_opens_only_one_order, {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    let fake = Fake::new();
+    let (r, d) = with_drop(&fake).await;
+    std::fs::write(d.path().join("a.md"), "需求").unwrap();
+    std::fs::write(d.path().join("b.zip"), "x").unwrap();
+    mode(d.path(), 0o555);
+    for _ in 0..4 {
+        r.collect().await;
+        assert_eq!(r.orders().await.len(), 1, "搬不走也不能重開");
+    }
+    let p = r.drop_problem().await.unwrap();
+    assert!(p.contains("a.md") && p.contains("b.zip"), "管理員看得到原因：{p}");
+    mode(d.path(), 0o755);
+    // server 重新啟動也一樣：指紋在資料庫裡。
+    r.collect().await;
+    assert_eq!(r.orders().await.len(), 1);
+    assert!(!d.path().join("a.md").exists());
+    // 同一份文件之後再投一次，是新的工單。
+    std::fs::write(d.path().join("a.md"), "需求").unwrap();
+    assert_eq!(r.collect().await, 1);
+});
+
+flow!(the_drop_folder_is_only_watched_while_orders_are_enabled_and_a_lost_share_is_reported, {
+    let fake = Fake::new();
+    let (r, d) = with_drop(&fake).await;
+    std::fs::write(d.path().join("a.md"), "需求").unwrap();
+    // 舊版畫面存設定時不會帶 drop_dir：不能因此被清掉。
+    r.put("orders/settings", json!({"enabled": false, "max_active": 2, "spec_gate": false, "reviewers": []})).await.unwrap();
+    assert_eq!(r.collect().await, 0);
+    let v = r.put("orders/settings", json!({"enabled": true, "max_active": 2, "spec_gate": false, "reviewers": []})).await.unwrap();
+    assert_eq!(v["drop_dir"].as_str().map(Path::new), Some(d.path()));
+    let away = d.path().with_extension("離線");
+    std::fs::rename(d.path(), &away).unwrap();
+    assert_eq!(r.collect().await, 0);
+    assert!(r.drop_problem().await.unwrap().contains("讀不到投件資料夾"));
+    std::fs::rename(&away, d.path()).unwrap();
+    assert_eq!(r.collect().await, 1);
+    assert_eq!(r.drop_problem().await, None);
+});
+
+flow!(a_drop_folder_must_be_writable_absolute_and_apart_from_everything_else, {
+    let fake = Fake::new();
+    let (r, d) = with_drop(&fake).await;
+    let set = async |dir: &Path| r.put("orders/settings", json!({"enabled": true, "max_active": 2, "spec_gate": true, "reviewers": [], "drop_dir": dir})).await;
+    let why = |x: Result<Value, ClientError>| x.unwrap_err().to_string();
+    assert!(why(set(Path::new("投件")).await).contains("完整路徑"));
+    assert!(why(set(&d.path().join("不存在")).await).contains("找不到"));
+    std::fs::create_dir(r.work.path().join("投件")).unwrap();
+    assert!(why(set(&r.work.path().join("投件")).await).contains("程式庫"));
+    assert!(why(set(r.work.path().parent().unwrap()).await).contains("互相包含"));
+    assert!(why(set(&r.srv.state().data_dir).await).contains("資料目錄"));
+    // 別的專案已經在用的資料夾：兩邊會搶同一份投件。
+    let other = r.srv.project("另一案").await;
+    let e = r.admin.request(Method::PUT, &format!("/v1/board/projects/{other}/orders/settings"), Some(json!({"enabled": false, "max_active": 2, "spec_gate": true, "reviewers": [], "drop_dir": d.path()}))).await.unwrap_err();
+    assert!(e.to_string().contains("投件資料夾"), "{e}");
+    assert_eq!(set(Path::new("")).await.unwrap()["drop_dir"], "");
+});
+
+flow!(files_can_be_attached_when_creating_an_order_by_hand, {
+    use base64::Engine;
+    let b64 = |s: &[u8]| base64::engine::general_purpose::STANDARD.encode(s);
+    let fake = Fake::new();
+    let r = rig(&fake, Opts::default()).await;
+    let new = async |body: Value| r.admin.request(Method::POST, &format!("/v1/board/projects/{}/orders", r.pid), Some(body)).await;
+    // 大於 axum 預設的 2 MB 也要能傳。
+    let big = [b"%PDF-1.7".as_slice(), &vec![b'x'; 3 * 1024 * 1024]].concat();
+    let o = new(json!({"title": "", "requirement": "", "files": [{"name": "報價需求.pdf", "data_b64": b64(&big)}, {"name": "b.md", "data_b64": b64(b"hi")}]})).await.unwrap();
+    assert_eq!((o["title"].as_str(), o["created_by"].as_str()), (Some("報價需求"), Some("小華")));
+    let v = r.get(o["id"].as_str().unwrap()).await;
+    assert_eq!(v["files"].as_array().unwrap().len(), 2);
+    assert!(v["requirement"].as_str().unwrap().contains("附上的文件"));
+    let e = new(json!({"title": "x", "requirement": "y", "files": [{"name": "a.exe", "data_b64": b64(b"MZ")}]})).await.unwrap_err();
+    assert!(e.to_string().contains("a.exe"), "{e}");
+    assert!(new(json!({"title": "", "requirement": ""})).await.is_err());
+    assert_eq!(r.orders().await.len(), 1, "不能收的不會留下工單");
+});
+
+flow!(when_no_spec_was_written_people_see_what_the_ai_said, {
+    let fake = Fake::new();
+    let r = rig(&fake, Opts::default()).await;
+    let id = r.order("甲").await;
+    fake.set("nospec", "");
+    let v = r.pump(&id, "需要處理", |v| !v["problems"].as_array().unwrap().is_empty()).await;
+    assert!(v["problems"].to_string().contains("第 3 頁讀不到"), "{}", v["problems"]);
 });

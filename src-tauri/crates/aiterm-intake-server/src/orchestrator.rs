@@ -331,8 +331,10 @@ async fn run_inner(st: &Arc<AppState>, card_id: &str) -> Result<String, String> 
     let mode = if ask { Mode::ReadOnly } else { Mode::Edit { verify_command: cfg.verify_command.clone() } };
     // Agent 裝了技能：給一份一次性的副本（結束就刪），提示詞附清單。
     let skills = crate::skills::SkillCtx::prepare(st, &agent, card_id).await;
-    let prompt = format!("{}{}{}", orch::work_prompt(&agent, &card), if ask { String::new() } else { orch::verify_note(&cfg.verify_command) }, skills.note());
-    let attach = attach_for(st, &card, &skills).await;
+    let docs = crate::order_drop::for_card(st, &card).await;
+    let prompt = format!("{}{}{}{}", orch::work_prompt(&agent, &card), if ask { String::new() } else { orch::verify_note(&cfg.verify_command) }, skills.note(), docs.note);
+    let mut attach = attach_for(st, &card, &skills).await;
+    docs.give(&mut attach);
     let before = if prior.is_some() { Some(start.clone()) } else { verify::snapshot(&wt).await };
     let mut resumed: Option<Result<String, String>> = None;
     if let Some(p) = &prior {
@@ -368,8 +370,8 @@ async fn run_inner(st: &Arc<AppState>, card_id: &str) -> Result<String, String> 
         runner::git(&wt, &["commit", "-q", "-m", &format!("{}：{}", agent.name, card.title.chars().take(60).collect::<String>())]).await?;
     }
     let end = runner::git(&wt, &["rev-parse", "HEAD"]).await?.trim().to_string();
-    if order.is_some() && card.is_spec && start == end {
-        return Err("沒有寫出規格檔案，無法送審".into());
+    if let Some(o) = order.as_ref().filter(|_| card.is_spec && start == end) {
+        return Err(crate::order_drop::no_spec(o, &aiterm_intake_core::filter::redact(&text)));
     }
     bs::set_shas(pool, card_id, Some(&start), Some(&end)).await.map_err(|e| e.to_string())?;
     Ok(aiterm_intake_core::filter::redact(&text).chars().take(4000).collect())
@@ -432,14 +434,17 @@ async fn run_review(st: &Arc<AppState>, settings: &runner::RunnerSettings, work_
     };
     let verification = bs::get_verification(pool, &reviewed.id).await.ok().flatten();
     let skills = crate::skills::SkillCtx::prepare(st, agent, &card.id).await;
-    let prompt = format!("{}{}", orch::review_prompt(agent, &module, &reviewed, &diff, &previous, verification.as_ref().map(|(r, p)| (r.as_str(), *p))), skills.note());
+    let docs = crate::order_drop::for_card(st, card).await;
+    let prompt = format!("{}{}{}", orch::review_prompt(agent, &module, &reviewed, &diff, &previous, verification.as_ref().map(|(r, p)| (r.as_str(), *p))), skills.note(), docs.note);
+    let mut attach = attach_for(st, card, &skills).await;
+    docs.give(&mut attach);
     // 在被審那版的一次性 worktree 裡唯讀審查。
     let wt = review_worktree(st, &card.id);
     std::fs::create_dir_all(wt.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
     // 上次做到一半 server 就中斷的話，資料夾還在；不先清掉，這張卡怎麼重試都會失敗。
     crate::verifier::cleanup_worktree(work_dir, &wt).await;
     runner::git(work_dir, &["worktree", "add", "--detach", &wt.to_string_lossy(), &end]).await?;
-    let out = runner::exec_claude_attached(settings, &wt, &Mode::ReadOnly, &attach_for(st, card, &skills).await, &prompt, agent.model.as_deref(), &runner::SessionUse::None).await.map(|r| r.text);
+    let out = runner::exec_claude_attached(settings, &wt, &Mode::ReadOnly, &attach, &prompt, agent.model.as_deref(), &runner::SessionUse::None).await.map(|r| r.text);
     let _ = runner::git(work_dir, &["worktree", "remove", "--force", &wt.to_string_lossy()]).await;
     let _ = std::fs::remove_dir_all(&wt);
     let verdict = orch::parse_review(&out?)?;
@@ -523,14 +528,17 @@ async fn run_plan(st: &Arc<AppState>, settings: &runner::RunnerSettings, work_di
     let spec = spec_text(work_dir, card.start_sha.as_deref(), &end).await;
     let implementers: Vec<(String, String)> = candidates.iter().map(|a| (a.name.clone(), a.role.clone())).collect();
     let skills = crate::skills::SkillCtx::prepare(st, agent, &card.id).await;
-    let prompt = format!("{}{}", orch::plan_prompt(agent, &module, &implementers, &spec), skills.note());
+    let docs = crate::order_drop::for_card(st, card).await;
+    let prompt = format!("{}{}{}", orch::plan_prompt(agent, &module, &implementers, &spec), skills.note(), docs.note);
+    let mut attach = attach_for(st, card, &skills).await;
+    docs.give(&mut attach);
     // 在規格那一版的一次性 worktree 裡唯讀拆解（它可以自己讀專案裡的其他檔案）。
     let wt = review_worktree(st, &card.id);
     std::fs::create_dir_all(wt.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
     // 上次做到一半 server 就中斷的話，資料夾還在；不先清掉，這張卡怎麼重試都會失敗。
     crate::verifier::cleanup_worktree(work_dir, &wt).await;
     runner::git(work_dir, &["worktree", "add", "--detach", &wt.to_string_lossy(), &end]).await?;
-    let out = runner::exec_claude_attached(settings, &wt, &Mode::ReadOnly, &attach_for(st, card, &skills).await, &prompt, agent.model.as_deref(), &runner::SessionUse::None).await.map(|r| r.text);
+    let out = runner::exec_claude_attached(settings, &wt, &Mode::ReadOnly, &attach, &prompt, agent.model.as_deref(), &runner::SessionUse::None).await.map(|r| r.text);
     let _ = runner::git(work_dir, &["worktree", "remove", "--force", &wt.to_string_lossy()]).await;
     let _ = std::fs::remove_dir_all(&wt);
     let plan = orch::parse_plan(&out?)?;

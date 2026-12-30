@@ -1442,7 +1442,7 @@ describe("AgentCanvasView", () => {
       id: "o1", title: "登入", status: "active" as const, stage: "building" as const, awaiting: null, problems: [], passed: 0, total: 1, created_by: "小華", created_at: 0, finished_at: null, can_review: true, can_manage: true,
     };
     vi.mocked(getOrderSettings).mockImplementation(async (id) =>
-      id.startsWith("remote:") ? { enabled: true, max_active: 2, spec_gate: true, reviewers: [], readiness: { missing: [], warnings: [] }, members: [], is_admin: true, can_review: true } : null,
+      id.startsWith("remote:") ? { enabled: true, max_active: 2, spec_gate: true, reviewers: [], readiness: { missing: [], warnings: [] }, members: [], is_admin: true, can_review: true, drop_dir: "", drop_problem: null } : null,
     );
     vi.mocked(listOrders).mockResolvedValue([o]);
     vi.mocked(listProjects).mockResolvedValue([proj("remote:srv", "🌐 範例科技"), proj("p1", "HTBKTW")]);

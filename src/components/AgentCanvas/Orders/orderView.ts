@@ -36,3 +36,6 @@ export function filterByOrder<T extends TaskRow>(tasks: T[], filter: OrderFilter
 /** 工單列要不要出現：啟用後大家都看得到；沒啟用時只有管理員看得到（用來啟用），或還留著以前的工單。 */
 export const ordersVisible = (settings: OrderSettings | null, orders: OrderSummary[]): settings is OrderSettings =>
   !!settings && (settings.enabled || settings.is_admin || orders.length > 0);
+
+/** 選檔視窗列出的格式；真正的檢查在後端（`order_files.rs`）。 */
+export const ORDER_FILE_TYPES = ["docx", "doc", "docm", "odt", "rtf", "xlsx", "xls", "xlsm", "ods", "pptx", "ppt", "odp", "pdf", "png", "jpg", "jpeg", "gif", "webp", "txt", "md", "csv"];

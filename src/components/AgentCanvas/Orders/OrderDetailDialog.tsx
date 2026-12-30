@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 
 import { useLocale } from "../../../contexts/LocaleContext";
-import { cancelOrder, decideOrder, getOrder, getOrderDiff, moveOrder, retryOrder, type OrderDetail, type OrderDiff, type OrderSummary } from "../../../ipc/orders";
+import { cancelOrder, decideOrder, getOrder, getOrderDiff, moveOrder, openOrderFile, retryOrder, type OrderDetail, type OrderDiff, type OrderSummary } from "../../../ipc/orders";
 import { MarkdownText } from "../../../lib/markdown";
 import { isEnded, orderTone } from "./orderView";
 
@@ -109,6 +109,20 @@ export function OrderDetailDialog({
               <summary>{t.ord_requirement}</summary>
               <pre>{detail.requirement}</pre>
             </details>
+            {detail.files.length > 0 && (
+              <details className="ac-order-section" open={awaiting?.gate === "spec"}>
+                <summary>{t.ord_files}（{detail.files.length}）</summary>
+                <ul>
+                  {detail.files.map((f) => (
+                    <li key={f.name}>
+                      <button type="button" className="ac-order-file" title={t.ord_files_open} onClick={() => { setError(null); openOrderFile(orderId, f.name).catch((e) => setError(String(e))); }}>
+                        {f.name}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
             {detail.spec && (
               <details className="ac-order-section" open={awaiting?.gate === "spec"}>
                 <summary>{t.ord_spec}</summary>

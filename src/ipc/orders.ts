@@ -12,6 +12,8 @@ export interface OrderOptions {
   spec_gate: boolean;
   /** 審核人（成員 id）。 */
   reviewers: string[];
+  /** 投件資料夾（server 上的完整路徑）；空字串＝不收件。 */
+  drop_dir: string;
 }
 
 export interface OrderSettings extends OrderOptions {
@@ -20,6 +22,8 @@ export interface OrderSettings extends OrderOptions {
   members: { id: string; name: string }[];
   is_admin: boolean;
   can_review: boolean;
+  /** 投件資料夾目前的問題；正常為 null。 */
+  drop_problem: string | null;
 }
 
 export interface OrderSummary {
@@ -60,6 +64,8 @@ export interface OrderCard {
 
 export interface OrderDetail extends OrderSummary {
   requirement: string;
+  /** 需求文件。 */
+  files: { name: string; size: number }[];
   spec: string;
   test_report: string | null;
   verify_card_id: string | null;
@@ -79,7 +85,11 @@ export interface OrderDiff {
 export const getOrderSettings = (projectId: string): Promise<OrderSettings | null> => invoke("orders_settings_get", { projectId });
 export const setOrderSettings = (projectId: string, settings: OrderOptions): Promise<OrderSettings> => invoke("orders_settings_set", { projectId, settings });
 export const listOrders = (projectId: string): Promise<OrderSummary[]> => invoke("orders_list", { projectId });
-export const createOrder = (projectId: string, title: string, requirement: string): Promise<OrderSummary> => invoke("orders_create", { projectId, title, requirement });
+/** `paths`：這台電腦上要附的檔案；有附檔時標題與內容可以留空。 */
+export const createOrder = (projectId: string, title: string, requirement: string, paths: string[]): Promise<OrderSummary> =>
+  invoke("orders_create", { projectId, title, requirement, paths });
+/** 下載需求文件並用預設程式打開。 */
+export const openOrderFile = (orderId: string, name: string): Promise<void> => invoke("orders_open_file", { orderId, name });
 export const getOrder = (orderId: string): Promise<OrderDetail> => invoke("orders_get", { orderId });
 export const getOrderDiff = (orderId: string): Promise<OrderDiff> => invoke("orders_diff", { orderId });
 /** `sha` 是畫面上看到的版本；已經換了新版本時 server 會拒絕。 */

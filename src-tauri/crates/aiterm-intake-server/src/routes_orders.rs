@@ -1,12 +1,14 @@
 //! 工單的端點：專案設定、建立與列表、詳情與差異、審核、重試、排序、取消。
 //! 成員都能看與建立；審核與重試要是該專案的審核人或管理員，權限一律在這裡檢查。
 use crate::members::{self, Me, Role};
-use crate::order_flow;
+use crate::{order_drop, order_flow};
 use crate::routes::{api_error, Admin};
 use crate::routes_data::{bad, conflict, internal, not_found};
 use crate::state::AppState;
 use aiterm_intake_core::board_store as bs;
 use aiterm_intake_core::host::Notifier;
+use aiterm_intake_core::order_drop::Trouble;
+use aiterm_intake_core::order_files;
 use aiterm_intake_core::order_store::{self, NewOrder};
 use aiterm_intake_core::orders::{self, Decision, Order, OrderSettings, Readiness, Stage};
 use axum::extract::{Path, State};
@@ -14,6 +16,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -65,6 +68,8 @@ struct SettingsView {
     members: Vec<Person>,
     is_admin: bool,
     can_review: bool,
+    /// 投件資料夾目前的問題；`None`＝正常。
+    drop_problem: Option<String>,
 }
 
 async fn settings_view(st: &AppState, me: &Me, pid: &str) -> Result<SettingsView, sqlx::Error> {
@@ -72,7 +77,7 @@ async fn settings_view(st: &AppState, me: &Me, pid: &str) -> Result<SettingsView
     let settings = order_store::settings(&st.pools.intake, pid).await;
     let members = members::list(&st.pools.server).await.into_iter().filter(|m| m.revoked_at.is_none()).map(|m| Person { id: m.id, name: m.name }).collect();
     let is_admin = me.role == Role::Admin;
-    Ok(SettingsView { can_review: settings.can_review(&me.id, is_admin), settings, readiness: order_flow::readiness(st, pid, &agents).await, members, is_admin })
+    Ok(SettingsView { drop_problem: crate::order_drop::problem(st, pid), can_review: settings.can_review(&me.id, is_admin), settings, readiness: order_flow::readiness(st, pid, &agents).await, members, is_admin })
 }
 
 async fn get_settings(State(st): St, Extension(me): Extension<Me>, Path(pid): Path<String>) -> Response {
@@ -85,9 +90,19 @@ async fn get_settings(State(st): St, Extension(me): Extension<Me>, Path(pid): Pa
     }
 }
 
-async fn put_settings(State(st): St, Admin(me): Admin, Path(pid): Path<String>, Json(b): Json<OrderSettings>) -> Response {
+/// 沒帶 `drop_dir`（還不認得投件資料夾的舊版畫面）＝不變，不會被清掉。
+async fn put_settings(State(st): St, Admin(me): Admin, Path(pid): Path<String>, Json(raw): Json<serde_json::Value>) -> Response {
     if !project_exists(&st, &pid).await {
         return not_found();
+    }
+    let keeps_drop = raw.get("drop_dir").is_none();
+    let Ok(mut b) = serde_json::from_value::<OrderSettings>(raw) else { return bad("設定的格式不正確") };
+    let old_drop = order_store::settings(&st.pools.intake, &pid).await.drop_dir;
+    b.drop_dir = if keeps_drop { old_drop.clone() } else { b.drop_dir.trim().to_string() };
+    if !b.drop_dir.is_empty() && b.drop_dir != old_drop {
+        if let Err(e) = crate::order_drop::check_dir(&st, &pid, &b.drop_dir).await {
+            return bad(&e);
+        }
     }
     if let Err(e) = b.validate() {
         return bad(&e);
@@ -179,13 +194,30 @@ async fn list(State(st): St, Extension(me): Extension<Me>, Path(pid): Path<Strin
 struct NewBody {
     title: String,
     requirement: String,
+    #[serde(default)]
+    files: Vec<NewFile>,
 }
+
+#[derive(Deserialize)]
+struct NewFile {
+    name: String,
+    data_b64: String,
+}
+
+/// base64 比原檔大三分之一，再留一點給文字欄位。
+const BODY_LIMIT: usize = (order_files::MAX_TOTAL as usize) / 3 * 4 + 2 * 1024 * 1024;
 
 async fn create(State(st): St, Extension(me): Extension<Me>, Path(pid): Path<String>, Json(b): Json<NewBody>) -> Response {
     if !project_exists(&st, &pid).await {
         return not_found();
     }
-    if b.title.trim().is_empty() || b.requirement.trim().is_empty() {
+    // 有附檔時，標題與內容都可以不填。
+    let title = match b.files.first() {
+        Some(f) if b.title.trim().is_empty() => order_drop::title_of(&f.name, false),
+        _ => b.title.trim().to_string(),
+    };
+    let requirement = if b.requirement.trim().is_empty() && !b.files.is_empty() { order_drop::REQUIREMENT } else { b.requirement.trim() };
+    if title.is_empty() || requirement.is_empty() {
         return bad("標題與需求內容都要填");
     }
     if b.requirement.chars().count() > MAX_REQUIREMENT {
@@ -195,7 +227,19 @@ async fn create(State(st): St, Extension(me): Extension<Me>, Path(pid): Path<Str
     if !s.enabled {
         return conflict("這個專案還沒啟用工單");
     }
-    match order_store::create(&st.pools.intake, NewOrder { project_id: &pid, title: &b.title, requirement: &b.requirement, spec_gate: s.spec_gate, created_by: &me.name, created_by_id: &me.id }).await {
+    let id = uuid::Uuid::new_v4().to_string();
+    if !b.files.is_empty() {
+        let mut docs = Vec::new();
+        for f in &b.files {
+            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(f.data_b64.as_bytes()) else { return bad("檔案內容不是有效的 base64") };
+            docs.push(order_files::Doc { name: f.name.clone(), bytes });
+        }
+        if let Err(Trouble::Refuse(e) | Trouble::Later(e)) = order_drop::store(&st, &id, docs).await {
+            return bad(&e);
+        }
+    }
+    let new = NewOrder { project_id: &pid, title: &title, requirement, spec_gate: s.spec_gate, created_by: &me.name, created_by_id: &me.id };
+    match order_store::create_as(&st.pools.intake, &id, new, None).await {
         Ok(o) => {
             done(&st, &me, "order.create", &o.id).await;
             match summary(&st, &me, &o).await {
@@ -203,8 +247,18 @@ async fn create(State(st): St, Extension(me): Extension<Me>, Path(pid): Path<Str
                 Err(e) => internal(e),
             }
         }
-        Err(e) => internal(e),
+        Err(e) => {
+            order_drop::discard(&st, &id).await;
+            internal(e)
+        }
     }
+}
+
+/// 下載需求文件的原檔。只比對清單裡的名稱，不拿請求的字串組路徑。
+async fn file(State(st): St, Path((id, name)): Path<(String, String)>) -> Response {
+    let Ok(Some(o)) = order_store::get(&st.pools.intake, &id).await else { return not_found() };
+    let Some(f) = order_drop::list(&st, &o.id).into_iter().find(|f| f.name == name) else { return not_found() };
+    crate::routes_data::file_response(&order_drop::dir_of(&st, &o.id).join(f.name), "application/octet-stream", false).await
 }
 
 #[derive(Serialize)]
@@ -212,6 +266,8 @@ struct Detail {
     #[serde(flatten)]
     summary: Summary,
     requirement: String,
+    /// 需求文件。
+    files: Vec<order_files::DocInfo>,
     /// 目前這一版的規格全文；還沒寫出來就是空字串。
     spec: String,
     /// 最近一次整合與測試的結果。
@@ -232,7 +288,7 @@ async fn detail(State(st): St, Extension(me): Extension<Me>, Path(id): Path<Stri
     let test_report = cards.iter().rev().find(|c| c.card_kind == orders::KIND_INTEGRATE && c.status == bs::DONE).and_then(|c| c.ai_summary.clone());
     let verify_card_id = cards.iter().rev().find(|c| c.card_kind == "verify").map(|c| c.id.clone());
     Json(Detail {
-        summary, requirement: o.requirement.clone(), spec: order_flow::spec_of(&st, &o, &cards).await, test_report, verify_card_id,
+        summary, requirement: o.requirement.clone(), files: order_drop::list(&st, &o.id), spec: order_flow::spec_of(&st, &o, &cards).await, test_report, verify_card_id,
         decisions: order_store::decisions(&st.pools.intake, &id).await.unwrap_or_default(), cards, merged_sha: o.merged_sha.clone(),
     })
     .into_response()
@@ -343,9 +399,10 @@ async fn cancel(State(st): St, Extension(me): Extension<Me>, Path(id): Path<Stri
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/v1/board/projects/{pid}/orders/settings", get(get_settings).put(put_settings))
-        .route("/v1/board/projects/{pid}/orders", get(list).post(create))
+        .route("/v1/board/projects/{pid}/orders", get(list).post(create).layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT)))
         .route("/v1/board/orders/{id}", get(detail))
         .route("/v1/board/orders/{id}/diff", get(diff))
+        .route("/v1/board/orders/{id}/files/{name}", get(file))
         .route("/v1/board/orders/{id}/decision", post(decision))
         .route("/v1/board/orders/{id}/retry", post(retry))
         .route("/v1/board/orders/{id}/move", post(shift))

@@ -25,6 +25,8 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             reason TEXT NOT NULL DEFAULT '', decided_by TEXT NOT NULL, decided_at INTEGER NOT NULL, consumed INTEGER NOT NULL DEFAULT 0)",
         "CREATE INDEX IF NOT EXISTS board_order_decisions_order ON board_order_decisions(order_id)",
         "CREATE INDEX IF NOT EXISTS board_cards_order ON board_cards(order_id)",
+        // 已經開成工單、但原檔還沒移走的投件；移走後就刪掉。
+        "CREATE TABLE IF NOT EXISTS board_order_drops (project_id TEXT NOT NULL, stamp TEXT NOT NULL, order_id TEXT NOT NULL, PRIMARY KEY (project_id, stamp))",
     ] {
         sqlx::query(sql).execute(pool).await?;
     }
@@ -57,14 +59,33 @@ pub struct NewOrder<'a> {
 }
 
 pub async fn create(pool: &SqlitePool, n: NewOrder<'_>) -> Result<Order, sqlx::Error> {
-    let id = uuid::Uuid::new_v4().to_string();
+    create_as(pool, &uuid::Uuid::new_v4().to_string(), n, None).await
+}
+
+/// 用事先決定的 id 建立（文件已經放在這個 id 的資料夾）。`stamp` 是投件的指紋，和工單同一筆交易寫入：
+/// 之後不管在哪一步中斷，同一份投件都不會開第二張。
+pub async fn create_as(pool: &SqlitePool, id: &str, n: NewOrder<'_>, stamp: Option<&str>) -> Result<Order, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    if let Some(s) = stamp {
+        sqlx::query("INSERT INTO board_order_drops (project_id, stamp, order_id) VALUES (?,?,?)").bind(n.project_id).bind(s).bind(id).execute(&mut *tx).await?;
+    }
     sqlx::query(
         "INSERT INTO board_orders (id, project_id, title, requirement, sort_order, spec_gate, created_by, created_by_id, created_at)
          VALUES (?,?,?,?,(SELECT COALESCE(MAX(sort_order), 0) + 1 FROM board_orders WHERE project_id = ?),?,?,?,?)",
     )
-    .bind(&id).bind(n.project_id).bind(n.title.trim()).bind(n.requirement.trim()).bind(n.project_id).bind(n.spec_gate).bind(n.created_by).bind(n.created_by_id).bind(now())
-    .execute(pool).await?;
-    Ok(get(pool, &id).await?.expect("剛建立的工單"))
+    .bind(id).bind(n.project_id).bind(n.title.trim()).bind(n.requirement.trim()).bind(n.project_id).bind(n.spec_gate).bind(n.created_by).bind(n.created_by_id).bind(now())
+    .execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(get(pool, id).await?.expect("剛建立的工單"))
+}
+
+/// 這份投件是不是已經開過工單（只剩原檔還沒移走）。
+pub async fn drop_taken(pool: &SqlitePool, pid: &str, stamp: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM board_order_drops WHERE project_id = ? AND stamp = ?)").bind(pid).bind(stamp).fetch_one(pool).await
+}
+
+pub async fn forget_drop(pool: &SqlitePool, pid: &str, stamp: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM board_order_drops WHERE project_id = ? AND stamp = ?").bind(pid).bind(stamp).execute(pool).await.map(|_| ())
 }
 
 pub async fn get(pool: &SqlitePool, id: &str) -> Result<Option<Order>, sqlx::Error> {
@@ -230,7 +251,7 @@ mod tests {
         let p = pool().await;
         let s = settings(&p, "P").await;
         assert_eq!((s.enabled, s.max_active, s.spec_gate, s.reviewers.len()), (false, 2, true, 0));
-        save_settings(&p, "P", &OrderSettings { enabled: true, max_active: 3, spec_gate: false, reviewers: vec!["m1".into()] }).await.unwrap();
+        save_settings(&p, "P", &OrderSettings { enabled: true, max_active: 3, spec_gate: false, reviewers: vec!["m1".into()], drop_dir: "/投件".into() }).await.unwrap();
         assert_eq!(settings(&p, "P").await.max_active, 3);
         assert_eq!(settings(&p, "別的").await.max_active, 2);
     }
@@ -298,5 +319,18 @@ mod tests {
         assert!(crate::board_formations::switch_to(&p, "P", &other, "t").await.unwrap().is_err());
         finish(&p, &o.id, "x").await.unwrap();
         assert!(crate::board_formations::switch_to(&p, "P", &other, "t").await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_drop_opens_exactly_one_order_until_it_is_filed_away() {
+        let p = pool().await;
+        let n = || NewOrder { project_id: "P", title: "t", requirement: "r", spec_gate: true, created_by: "投件資料夾", created_by_id: "" };
+        assert!(!drop_taken(&p, "P", "s").await.unwrap());
+        create_as(&p, "o1", n(), Some("s")).await.unwrap();
+        assert!(drop_taken(&p, "P", "s").await.unwrap() && !drop_taken(&p, "Q", "s").await.unwrap());
+        assert!(create_as(&p, "o2", n(), Some("s")).await.is_err());
+        assert_eq!(list(&p, "P").await.unwrap().len(), 1, "失敗時整筆都不留");
+        forget_drop(&p, "P", "s").await.unwrap();
+        create_as(&p, "o2", n(), Some("s")).await.unwrap();
     }
 }

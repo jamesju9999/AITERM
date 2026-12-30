@@ -1,21 +1,52 @@
-import { useState } from "react";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { open } from "@tauri-apps/plugin-dialog";
+import { useEffect, useState } from "react";
 
 import { useLocale } from "../../../contexts/LocaleContext";
 import { createOrder } from "../../../ipc/orders";
+import { unlistenOnCleanup } from "../../../lib/eventSubscription";
+import { ORDER_FILE_TYPES } from "./orderView";
 
-/** 新增工單：標題與需求全文。建立後 server 依序開工。 */
+const baseName = (p: string) => p.split(/[\\/]/).pop() || p;
+
+/** 新增工單：寫下需求，或附上需求文件（拖進視窗或選擇檔案）。建立後 server 依序開工。 */
 export function NewOrderDialog({ projectId, onClose, onCreated }: { projectId: string; onClose: () => void; onCreated: () => Promise<void> }) {
   const { t } = useLocale();
   const [title, setTitle] = useState("");
   const [requirement, setRequirement] = useState("");
+  /** 這台電腦上要附的檔案（完整路徑）；內容由後端讀取與檢查。 */
+  const [paths, setPaths] = useState<string[]>([]);
+  const [over, setOver] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const add = (more: string[]) => setPaths((cur) => [...new Set([...cur, ...more])]);
+  // 視窗的檔案拖放由 Tauri 接管，網頁的 drop 事件收不到。
+  useEffect(
+    () =>
+      unlistenOnCleanup(
+        getCurrentWebview().onDragDropEvent(({ payload }) => {
+          setOver(payload.type === "enter" || payload.type === "over");
+          if (payload.type === "drop") add(payload.paths);
+        }),
+        "drag-drop",
+      ),
+    [],
+  );
+  const pick = async () => {
+    try {
+      const got = await open({ multiple: true, filters: [{ name: t.ord_files, extensions: ORDER_FILE_TYPES }] });
+      if (got) add(Array.isArray(got) ? got : [got]);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
 
   const submit = async () => {
     setBusy(true);
     setError(null);
     try {
-      await createOrder(projectId, title.trim(), requirement.trim());
+      await createOrder(projectId, title.trim(), requirement.trim(), paths);
       onClose();
       await onCreated();
     } catch (e) {
@@ -26,24 +57,42 @@ export function NewOrderDialog({ projectId, onClose, onCreated }: { projectId: s
 
   return (
     <div className="task-dialog-backdrop">
-      <div className="task-dialog ac-order-dialog" role="dialog" aria-label={t.ord_new}>
+      <div className={`task-dialog ac-order-dialog${over ? " ac-order-dialog--over" : ""}`} role="dialog" aria-label={t.ord_new}>
         <h3 className="task-dialog-title">{t.ord_new}</h3>
         <p className="ac-dialog-desc">{t.ord_new_desc}</p>
         <label className="task-field">
           <span className="task-field-label">{t.ord_field_title}</span>
-          <input className="task-field-input" autoFocus value={title} onChange={(e) => setTitle(e.target.value)} />
+          <input className="task-field-input" autoFocus value={title} placeholder={paths[0] && baseName(paths[0]).replace(/\.[^.]+$/, "")} onChange={(e) => setTitle(e.target.value)} />
         </label>
         <label className="task-field">
           <span className="task-field-label">{t.ord_requirement}</span>
-          <textarea className="task-field-input" rows={12} value={requirement} onChange={(e) => setRequirement(e.target.value)} />
+          <textarea className="task-field-input" rows={paths.length ? 5 : 10} value={requirement} placeholder={paths.length ? t.ord_requirement_optional : undefined} onChange={(e) => setRequirement(e.target.value)} />
         </label>
+        <div className="ac-order-drop">
+          <span>{t.ord_files_hint}</span>
+          <button type="button" className="aiterm-btn aiterm-btn--secondary" disabled={busy} onClick={() => void pick()}>
+            {t.ord_files_pick}
+          </button>
+          {paths.length > 0 && (
+            <ul>
+              {paths.map((p) => (
+                <li key={p} title={p}>
+                  <span>{baseName(p)}</span>
+                  <button type="button" className="aiterm-btn aiterm-btn--ghost" disabled={busy} aria-label={t.ord_files_remove(baseName(p))} onClick={() => setPaths((cur) => cur.filter((x) => x !== p))}>
+                    ✕
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
         {error && <p className="ac-bad-text">{error}</p>}
         <div className="task-dialog-actions">
           <button type="button" className="aiterm-btn aiterm-btn--secondary" onClick={onClose}>
             {t.cancel}
           </button>
-          <button type="button" className="aiterm-btn aiterm-btn--primary" disabled={busy || !title.trim() || !requirement.trim()} onClick={() => void submit()}>
-            {t.ord_create}
+          <button type="button" className="aiterm-btn aiterm-btn--primary" disabled={busy || (paths.length === 0 && (!title.trim() || !requirement.trim()))} onClick={() => void submit()}>
+            {busy && paths.length > 0 ? t.ord_uploading : t.ord_create}
           </button>
         </div>
       </div>

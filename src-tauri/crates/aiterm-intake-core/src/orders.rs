@@ -73,11 +73,13 @@ pub struct OrderSettings {
     pub spec_gate: bool,
     /// 審核人（成員 id）。
     pub reviewers: Vec<String>,
+    /// 投件資料夾：server 看得到的絕對路徑；空白＝不收件。
+    pub drop_dir: String,
 }
 
 impl Default for OrderSettings {
     fn default() -> Self {
-        Self { enabled: false, max_active: 2, spec_gate: true, reviewers: vec![] }
+        Self { enabled: false, max_active: 2, spec_gate: true, reviewers: vec![], drop_dir: String::new() }
     }
 }
 

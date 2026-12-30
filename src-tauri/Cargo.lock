@@ -188,6 +188,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "dirs 6.0.0",
+ "encoding_rs",
  "futures-util",
  "hmac",
  "image",

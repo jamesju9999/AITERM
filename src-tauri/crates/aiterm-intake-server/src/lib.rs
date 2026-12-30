@@ -34,6 +34,7 @@ pub mod routes_db;
 pub mod routes_mcp;
 pub mod mcpreg;
 pub mod orchestrator;
+pub mod order_drop;
 pub mod order_flow;
 pub mod order_git;
 pub mod scheduler;
