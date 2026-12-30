@@ -1163,8 +1163,11 @@ flow!(a_new_system_interrupted_anywhere_is_finished_once_or_leaves_nothing_behin
         std::fs::create_dir(dir).unwrap();
         sh(dir, "git init -q && git symbolic-ref HEAD refs/heads/main && echo x > README.md && git add -A && git -c user.name=t -c user.email=a@b.c commit -qm init");
     };
-    // 一、只有暫存的程式庫：當作沒發生。別人取的名字不能動。
+    // 一、只有暫存的程式庫：當作沒發生。沒有記錄的（例如別台 server 正在建的）不能動。
     repo(Path::new(&making(&ids[0], "x").tmp_dir));
+    np::set_tmp(n.r.pool(), &making(&ids[0], "x").tmp_dir).await.unwrap();
+    let other = format!(".aiterm-new-{}", uuid::Uuid::new_v4());
+    std::fs::create_dir(n.root.path().join(&other)).unwrap();
     std::fs::create_dir(n.root.path().join(".aiterm-new-自己取的")).unwrap();
     // 二、工單成立了，還沒改名。
     let a = making(&ids[1], "甲系統");
@@ -1193,7 +1196,57 @@ flow!(a_new_system_interrupted_anywhere_is_finished_once_or_leaves_nothing_behin
             assert_eq!(bs::list_agents(n.r.pool(), &m.project_id).await.unwrap().len(), 5, "{}", m.name);
         }
     }
-    assert_eq!(names(n.root.path()), [".aiterm-new-自己取的", "丙系統", "乙系統", "乙系統-2", "甲系統"]);
+    assert_eq!(names(n.root.path()), [other.as_str(), ".aiterm-new-自己取的", "丙系統", "乙系統", "乙系統-2", "甲系統"]);
+});
+
+flow!(a_new_system_whose_repository_was_swept_away_is_rebuilt, {
+    let fake = Fake::new();
+    let n = NewRig::new(&fake).await;
+    let st = n.r.srv.state();
+    for (i, name) in ["甲系統", "乙系統"].into_iter().enumerate() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let m = np::Making { project_id: id.clone(), order_id: format!("o{i}"), name: name.into(), tmp_dir: n.root.path().join(format!(".aiterm-new-{id}")).to_string_lossy().into_owned(), work_dir: None };
+        np::create(n.r.pool(), &m, "r", "t", "", None).await.unwrap();
+        if i == 1 {
+            np::set_work_dir(n.r.pool(), &id, &n.root.path().join(name).to_string_lossy()).await.unwrap();
+        }
+    }
+    // 還沒準備好時，同名的投件留在原處等，不叫人去刪一個看不到的專案。
+    let e = aiterm_intake_server::new_system::check(st, &np::settings(n.r.pool()).await, "甲系統").await.unwrap_err();
+    assert!(matches!(&e, aiterm_intake_server::new_system::Refusal::Later(w) if w.contains("正在建立中")));
+    assert_eq!(aiterm_intake_server::new_system::resume(st).await, Vec::<String>::new());
+    assert_eq!(names(n.root.path()), ["乙系統", "甲系統"]);
+    for p in n.projects().await {
+        assert_eq!(sh(Path::new(&p.2), "git ls-files; git status --porcelain"), ".gitignore\nREADME.md");
+    }
+});
+
+flow!(only_the_test_command_the_reviewer_saw_can_be_approved, {
+    let fake = Fake::new();
+    fake.set("specextra", "\n測試指令：`sh ./check.sh`\n");
+    let n = NewRig::new(&fake).await;
+    n.drop("工單甲.md", "做一個請假系統");
+    n.collect().await;
+    let (pid, ..) = n.projects().await.remove(0);
+    let id = n.first_order(&pid).await;
+    let v = n.r.until_review(&id, "spec").await;
+    let approve = |seen: &'static str| n.r.post(&n.r.admin, &id, "decision", Some(json!({"gate": "spec", "sha": v["awaiting"]["sha"], "approve": true, "reason": "", "test_command": seen})));
+    for seen in ["", "npm test"] {
+        assert!(approve(seen).await.unwrap_err().to_string().contains("測試指令和畫面上看到的不同"), "{seen}");
+    }
+    assert_eq!((config::load(n.r.pool(), &pid).await.verify_command.as_str(), n.r.get(&id).await["stage"].as_str()), ("", Some("spec_review")));
+    approve("sh ./check.sh").await.unwrap();
+    assert_eq!(config::load(n.r.pool(), &pid).await.verify_command, "sh ./check.sh");
+});
+
+flow!(reviewers_can_be_changed_while_the_folders_are_offline, {
+    let fake = Fake::new();
+    let n = NewRig::new(&fake).await;
+    let (root, inbox) = (n.root.path().to_path_buf(), n.inbox.path().to_path_buf());
+    std::fs::remove_dir(&root).unwrap();
+    std::fs::remove_dir_all(&inbox).unwrap();
+    n.set(json!({"repo_root": root, "drop_dir": inbox, "reviewers": []})).await.unwrap();
+    assert!(n.set(json!({"repo_root": root, "drop_dir": inbox.join("x"), "reviewers": []})).await.is_err());
 });
 
 flow!(only_admins_and_chosen_reviewers_create_new_systems_and_the_folders_are_checked, {

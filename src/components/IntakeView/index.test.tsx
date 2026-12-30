@@ -771,6 +771,19 @@ describe("IntakeView", () => {
     expect(screen.getByText(/not_allowed 3/)).toBeInTheDocument();
   });
 
+  it("saving other settings keeps a test command that was approved after the page was opened", async () => {
+    vi.mocked(ipc.intakeList).mockResolvedValue([]);
+    vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ enabled: false }));
+    wrap();
+    fireEvent.click(await screen.findByText(t.intake_settings));
+    fireEvent.click(await screen.findByLabelText(t.intake_set_enabled));
+    vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ enabled: false, verify_command: "npm test" }));
+    fireEvent.click(screen.getByText(t.intake_set_save));
+    await waitFor(() =>
+      expect(ipc.intakeSetConfig).toHaveBeenCalledWith("p1", expect.objectContaining({ enabled: true, verify_command: "npm test" }), false),
+    );
+  });
+
   it("web form: LAN mode warns about exposure and the port only shows when enabled", async () => {
     vi.mocked(ipc.intakeList).mockResolvedValue([]);
     vi.mocked(ipc.intakeGetConfig).mockResolvedValue(cfgView({ enabled: true }));

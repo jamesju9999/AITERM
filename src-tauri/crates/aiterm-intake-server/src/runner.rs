@@ -260,8 +260,11 @@ pub fn claude_args_attached(s: &RunnerSettings, mode: &Mode, attach: &Attach, se
         Mode::ReadOnly => ("Read,Grep,Glob".to_string(), "Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch,Task".to_string()),
         Mode::Edit { verify_command } => {
             let mut a = "Read,Grep,Glob,Edit,Write,MultiEdit".to_string();
-            if !verify_command.trim().is_empty() {
-                a.push_str(&format!(",Bash({})", verify_command.trim()));
+            let cmd = verify_command.trim();
+            // 括號和逗號會把清單切成別的規則（例如變成放行所有指令）；結尾的 `:*` 是「開頭相同就放行」。
+            // 這種指令不給 AI 自己跑，做完後 server 一樣會執行它來檢查。
+            if !cmd.is_empty() && !cmd.contains(['(', ')', ',']) && !cmd.ends_with(":*") {
+                a.push_str(&format!(",Bash({cmd})"));
             }
             (a, "WebFetch,WebSearch,NotebookEdit".to_string())
         }
@@ -910,6 +913,15 @@ mod third_party_args_tests {
         let args = claude_args_attached(&s, &Mode::ReadOnly, &a, &SessionUse::None);
         assert_eq!(value_after(&args, "--allowedTools"), "Read,Grep,Glob,mcp__gh__list_issues,mcp__gh__get_issue");
         assert!(!value_after(&args, "--disallowedTools").contains("mcp__"));
+    }
+
+    #[test]
+    fn a_test_command_cannot_smuggle_other_permissions_into_the_allow_list() {
+        let allowed = |cmd: &str| value_after(&claude_args_attached(&RunnerSettings::default(), &Mode::Edit { verify_command: cmd.into() }, &Attach::default(), &SessionUse::None), "--allowedTools").to_string();
+        assert!(allowed(" npm test ").ends_with(",Bash(npm test)"));
+        for bad in ["npm test #),Bash(*", "a,b", "npm:*"] {
+            assert_eq!(allowed(bad), "Read,Grep,Glob,Edit,Write,MultiEdit", "{bad}");
+        }
     }
 
     #[test]

@@ -93,7 +93,7 @@ export function NewOrderDialog({ projectId, acceptsDrop, onClose, onCreated }: {
         </div>
         {error && <p className="ac-bad-text">{error}</p>}
         <div className="task-dialog-actions">
-          <button type="button" className="aiterm-btn aiterm-btn--secondary" onClick={onClose}>
+          <button type="button" className="aiterm-btn aiterm-btn--secondary" disabled={busy} onClick={onClose}>
             {t.cancel}
           </button>
           <button type="button" className="aiterm-btn aiterm-btn--primary" disabled={busy || (paths.length === 0 && (!title.trim() || !requirement.trim()))} onClick={() => void submit()}>

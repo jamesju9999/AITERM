@@ -143,9 +143,9 @@ export const createNewSystem = (title: string, requirement: string, paths: strin
 export const openOrderFile = (orderId: string, name: string): Promise<void> => invoke("orders_open_file", { orderId, name });
 export const getOrder = (orderId: string): Promise<OrderDetail> => invoke("orders_get", { orderId });
 export const getOrderDiff = (orderId: string): Promise<OrderDiff> => invoke("orders_diff", { orderId });
-/** `sha` 是畫面上看到的版本；已經換了新版本時 server 會拒絕。 */
-export const decideOrder = (orderId: string, gate: OrderGate, sha: string, approve: boolean, reason: string): Promise<void> =>
-  invoke("orders_decide", { orderId, gate, sha, approve, reason });
+/** `sha` 與 `testCommand` 是畫面上看到的版本與測試指令；和 server 現在的不同時會拒絕。 */
+export const decideOrder = (orderId: string, gate: OrderGate, sha: string, approve: boolean, reason: string, testCommand = ""): Promise<void> =>
+  invoke("orders_decide", { orderId, gate, sha, approve, reason, testCommand });
 export const retryOrder = (orderId: string): Promise<void> => invoke("orders_retry", { orderId });
 export const moveOrder = (orderId: string, up: boolean): Promise<void> => invoke("orders_move", { orderId, up });
 export const cancelOrder = (orderId: string): Promise<void> => invoke("orders_cancel", { orderId });

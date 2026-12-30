@@ -464,6 +464,9 @@ struct DecisionBody {
     approve: bool,
     #[serde(default)]
     reason: String,
+    /// 核准規格時，畫面上列出的測試指令；沒有列就是空字串。
+    #[serde(default)]
+    test_command: Option<String>,
 }
 
 async fn decision(State(st): St, Extension(me): Extension<Me>, Path(id): Path<String>, Json(b): Json<DecisionBody>) -> Response {
@@ -477,7 +480,7 @@ async fn decision(State(st): St, Extension(me): Extension<Me>, Path(id): Path<St
     if !b.approve && b.reason.trim().is_empty() {
         return bad("退回時請寫下理由，AI 會照著修改");
     }
-    match order_flow::decide(&st, &id, &b.gate, &b.sha, b.approve, &b.reason, &me.name).await {
+    match order_flow::decide(&st, &id, &b.gate, &b.sha, b.approve, &b.reason, &me.name, b.test_command.as_deref()).await {
         Ok(()) => {
             done(&st, &me, &format!("order.{}.{}", b.gate, if b.approve { "approve" } else { "reject" }), &id).await;
             StatusCode::NO_CONTENT.into_response()

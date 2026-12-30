@@ -123,7 +123,7 @@ describe("審核", () => {
     fireEvent.click(approve);
     expect(decideOrder).not.toHaveBeenCalled();
     fireEvent.click(await button("確定合併到主線？"));
-    await waitFor(() => expect(decideOrder).toHaveBeenCalledWith("a", "merge", "sha1", true, ""));
+    await waitFor(() => expect(decideOrder).toHaveBeenCalledWith("a", "merge", "sha1", true, "", ""));
   });
 
   it("版本換了就重讀內容與差異；被拒絕時顯示原因", async () => {
@@ -140,7 +140,7 @@ describe("審核", () => {
     fireEvent.click(await button("核准並合併"));
     fireEvent.click(await button("確定合併到主線？"));
     expect(await screen.findByRole("alert")).toHaveTextContent("已經不是等待審核");
-    expect(decideOrder).toHaveBeenCalledWith("a", "merge", "sha2", true, "");
+    expect(decideOrder).toHaveBeenCalledWith("a", "merge", "sha2", true, "", "");
   });
 
   it("按了第一下核准後版本換了：要重新確認，不會一下就核准沒看過的版本", async () => {

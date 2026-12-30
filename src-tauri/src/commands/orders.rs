@@ -161,8 +161,8 @@ pub async fn orders_diff(order_id: String, rs: Rs<'_>) -> Result<Value, String> 
 
 /// `sha` 是審核人畫面上看到的版本；已經換了新版本時 server 會拒絕。
 #[tauri::command]
-pub async fn orders_decide(order_id: String, gate: String, sha: String, approve: bool, reason: String, rs: Rs<'_>) -> Result<(), String> {
-    send(&rs, Method::POST, &order_path(&order_id, "/decision"), Some(json!({"gate": gate, "sha": sha, "approve": approve, "reason": reason}))).await.map(|_| ())
+pub async fn orders_decide(order_id: String, gate: String, sha: String, approve: bool, reason: String, test_command: String, rs: Rs<'_>) -> Result<(), String> {
+    send(&rs, Method::POST, &order_path(&order_id, "/decision"), Some(json!({"gate": gate, "sha": sha, "approve": approve, "reason": reason, "test_command": test_command}))).await.map(|_| ())
 }
 
 #[tauri::command]

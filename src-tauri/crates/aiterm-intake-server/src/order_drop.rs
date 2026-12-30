@@ -272,11 +272,13 @@ pub async fn collect(st: &AppState, pid: &str, now: Instant, file_wait: Duration
     let entries = match blocking(move || drop::scan(&from)).await {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => {
-            set_problem(st, pid, Some(format!("讀不到投件資料夾 {}：{e}", dir.display())));
+            trouble.push(format!("讀不到投件資料夾 {}：{e}", dir.display()));
+            set_problem(st, pid, Some(trouble.join("；")));
             return 0;
         }
         Err(e) => {
-            set_problem(st, pid, Some(e));
+            trouble.push(e);
+            set_problem(st, pid, Some(trouble.join("；")));
             return 0;
         }
     };
@@ -285,7 +287,8 @@ pub async fn collect(st: &AppState, pid: &str, now: Instant, file_wait: Duration
     if dir.join(drop::TAKEN).is_dir() {
         let present: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         if let Err(e) = order_store::keep_drops(&st.pools.intake, pid, &present).await {
-            set_problem(st, pid, Some(format!("資料庫錯誤：{e}")));
+            trouble.push(format!("資料庫錯誤：{e}"));
+            set_problem(st, pid, Some(trouble.join("；")));
             return 0;
         }
     }

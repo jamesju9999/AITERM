@@ -242,8 +242,22 @@ pub async fn decisions(pool: &SqlitePool, order_id: &str) -> Result<Vec<Decision
 }
 
 pub async fn decide(pool: &SqlitePool, order_id: &str, gate: &str, sha: &str, approve: bool, reason: &str, by: &str) -> Result<i64, sqlx::Error> {
+    let mut c = pool.acquire().await?;
+    record(&mut c, order_id, gate, sha, approve, reason, by).await
+}
+
+/// 核准規格，同時改專案設定：兩件事要嘛都成立、要嘛都沒有，不會留下沒人核准卻已生效的指令。
+pub async fn approve_spec_with(pool: &SqlitePool, o: &Order, sha: &str, reason: &str, by: &str, cfg: &crate::config::Config) -> Result<i64, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    crate::config::save_in(&mut tx, &o.project_id, cfg).await?;
+    let id = record(&mut tx, &o.id, crate::orders::GATE_SPEC, sha, true, reason, by).await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+async fn record(c: &mut sqlx::SqliteConnection, order_id: &str, gate: &str, sha: &str, approve: bool, reason: &str, by: &str) -> Result<i64, sqlx::Error> {
     let r = sqlx::query("INSERT INTO board_order_decisions (order_id, gate, sha, decision, reason, decided_by, decided_at) VALUES (?,?,?,?,?,?,?)")
-        .bind(order_id).bind(gate).bind(sha).bind(if approve { "approve" } else { "reject" }).bind(reason.trim()).bind(by).bind(now()).execute(pool).await?;
+        .bind(order_id).bind(gate).bind(sha).bind(if approve { "approve" } else { "reject" }).bind(reason.trim()).bind(by).bind(now()).execute(&mut *c).await?;
     Ok(r.last_insert_rowid())
 }
 

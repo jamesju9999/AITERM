@@ -41,6 +41,17 @@ pub async fn save_settings(pool: &SqlitePool, s: &Settings) -> Result<(), sqlx::
     store::set_setting(pool, KEY, &serde_json::to_string(s).unwrap_or_default()).await
 }
 
+/// 正在建的暫存程式庫：先記下來才建資料夾，之後只清有記錄的，不去猜哪些是自己的（別台 server 可能用同一個位置）。
+const TMP_KEY: &str = "new_projects_tmp";
+
+pub async fn set_tmp(pool: &SqlitePool, dir: &str) -> Result<(), sqlx::Error> {
+    store::set_setting(pool, TMP_KEY, dir).await
+}
+
+pub async fn tmp(pool: &SqlitePool) -> Result<Option<String>, sqlx::Error> {
+    Ok(store::get_setting(pool, TMP_KEY).await?.filter(|s| !s.is_empty()))
+}
+
 pub const TABLE: &str = "CREATE TABLE IF NOT EXISTS board_new_projects (
     project_id TEXT PRIMARY KEY NOT NULL, order_id TEXT NOT NULL, name TEXT NOT NULL, tmp_dir TEXT NOT NULL, work_dir TEXT,
     created_at INTEGER NOT NULL, ready INTEGER NOT NULL DEFAULT 0)";

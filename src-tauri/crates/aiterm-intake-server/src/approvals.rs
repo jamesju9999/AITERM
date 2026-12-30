@@ -63,7 +63,7 @@ impl approvals::ApprovalHost for Host {
                 return Err("合併要回 AITerm 看過差異再核准".into());
             }
             let (id, sha) = key.split_once('@').ok_or("卡片的內容不對")?;
-            crate::order_flow::decide(&self.0, id, gate, sha, approve, reason, &by.label()).await?;
+            crate::order_flow::decide(&self.0, id, gate, sha, approve, reason, &by.label(), None).await?;
             self.done(by, &format!("order.{gate}.{}", if approve { "approve" } else { "reject" }), id).await;
             return Ok(());
         }

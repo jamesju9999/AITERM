@@ -220,7 +220,7 @@ export function OrderDetailDialog({
                 {rejecting ? t.ord_reject_send : t.ord_reject}
               </button>
               {!rejecting && (
-                <button type="button" className="aiterm-btn aiterm-btn--primary" disabled={busy || !canApprove} onClick={() => twice("approve", () => decideOrder(orderId, awaiting.gate, awaiting.sha, true, ""))}>
+                <button type="button" className="aiterm-btn aiterm-btn--primary" disabled={busy || !canApprove} onClick={() => twice("approve", () => decideOrder(orderId, awaiting.gate, awaiting.sha, true, "", detail.test_command ?? ""))}>
                   {confirming === "approve" ? t.ord_approve_confirm(awaiting.gate) : t.ord_approve(awaiting.gate)}
                 </button>
               )}

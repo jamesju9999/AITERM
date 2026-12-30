@@ -274,7 +274,8 @@ async fn fast_forward(wd: &std::path::Path, o: &Order, sha: &str, main: &str) ->
 // ---- 人的操作 ----
 
 /// 核准或退回目前等待審核的那一版。`sha` 是審核人畫面上看到的版本，對不上就拒絕。
-pub async fn decide(st: &AppState, id: &str, gate: &str, sha: &str, approve: bool, reason: &str, by: &str) -> Result<(), String> {
+/// `seen` 是畫面上列出的測試指令；`None`＝這個來源不會回報（Teams 卡片）。
+pub async fn decide(st: &AppState, id: &str, gate: &str, sha: &str, approve: bool, reason: &str, by: &str, seen: Option<&str>) -> Result<(), String> {
     let pool = &st.pools.intake;
     let _one = MERGE.lock().await;
     let o = order_store::get(pool, id).await.map_err(db)?.ok_or("找不到這張工單")?;
@@ -290,8 +291,8 @@ pub async fn decide(st: &AppState, id: &str, gate: &str, sha: &str, approve: boo
         }
     }
     if approve && gate == GATE_SPEC {
-        // 先於核准寫入：核准之後馬上會拆工、開工。
-        crate::new_system::adopt_test(st, &o, &spec_of(st, &o, &cards).await, by).await?;
+        let spec = spec_of(st, &o, &cards).await;
+        return crate::new_system::approve_spec(st, &o, &spec, sha, reason, by, seen).await.map(|_| ());
     }
     let d = order_store::decide(pool, id, gate, sha, approve, reason, by).await.map_err(db)?;
     if approve && gate == GATE_MERGE {

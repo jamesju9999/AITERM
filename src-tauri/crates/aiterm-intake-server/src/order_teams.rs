@@ -64,10 +64,16 @@ pub async fn gate(st: &AppState, kind: &str, key: &str, full: bool) -> Result<Op
     if full && open {
         if name == GATE_SPEC {
             let spec = order_flow::spec_of(st, &o, &cards).await;
-            if let Some(cmd) = crate::new_system::proposed_test(st, &o, &spec).await {
+            let cmd = crate::new_system::proposed_test(st, &o, &spec).await;
+            let unclear = cmd.as_deref().is_some_and(may_look_different);
+            if let Some(cmd) = cmd {
                 g.facts.push(("核准後的測試指令".into(), if cmd.is_empty() { "規格沒有寫；核准後不會自動測試".into() } else { cmd }));
             }
-            fill_spec(&mut g, &spec)
+            fill_spec(&mut g, &spec).inspect(|()| {
+                if unclear {
+                    g.no_approve = Some("測試指令含有特殊符號，卡片上顯示的可能和實際執行的不同；請到 AITerm 的審核台確認後再核准。".into());
+                }
+            })
         } else {
             fill_merge(st, &mut g, &o, &cards).await
         }
@@ -96,6 +102,11 @@ async fn closed_note(st: &AppState, o: &Order, gate: &str, sha: &str) -> String 
         Some(d) => format!("{} 已退回：{}", d.decided_by, d.reason),
         None => "這一版已經不用審了：主線或內容有變動，新的版本準備好會再送一張".into(),
     }
+}
+
+/// Teams 會把這些符號當成格式，畫面上的指令就不是真正會執行的那一個。
+fn may_look_different(cmd: &str) -> bool {
+    cmd.contains(['*', '[', ']', '`', '~', '\\', '<', '>', '#', '&']) || cmd.matches('_').count() > 1
 }
 
 fn head(s: &str, max: usize) -> String {
@@ -179,6 +190,12 @@ pub async fn scan(st: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commands_teams_would_reformat_are_sent_to_the_review_desk() {
+        assert!(["npm test", "sh ./check.sh", "python3 -m unittest tests/test_app.py"].iter().all(|c| !may_look_different(c)));
+        assert!(["python -m __init__", "ls *a*", "[x](http://y)"].iter().all(|c| may_look_different(c)));
+    }
 
     #[test]
     fn a_spec_that_does_not_fit_shows_its_start_and_cannot_be_approved_in_teams() {

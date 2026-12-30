@@ -45,7 +45,9 @@ async fn put_settings(State(st): St, Admin(me): Admin, Json(mut b): Json<Setting
     if let Err(e) = known(&st, &b.reviewers).await {
         return bad(e);
     }
-    if !b.repo_root.is_empty() {
+    // 路徑沒改就不檢查：磁碟離線時，仍要能改審核人。
+    let old = np::settings(&st.pools.intake).await;
+    if b.repo_root != old.repo_root && !b.repo_root.is_empty() {
         if let Err(e) = new_system::check_root(&st, &b.repo_root).await {
             return bad(&e);
         }
@@ -53,7 +55,7 @@ async fn put_settings(State(st): St, Admin(me): Admin, Json(mut b): Json<Setting
     if let Err(e) = new_system::check_pair(&b.repo_root, &b.drop_dir) {
         return bad(&e);
     }
-    if !b.drop_dir.is_empty() {
+    if b.drop_dir != old.drop_dir && !b.drop_dir.is_empty() {
         if let Err(e) = order_drop::check_dir(&st, np::INBOX, &b.drop_dir).await {
             return bad(&e);
         }

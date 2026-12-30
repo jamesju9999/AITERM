@@ -765,8 +765,14 @@ pub async fn get_setting(pool: &SqlitePool, key: &str) -> Result<Option<String>,
 }
 
 pub async fn set_setting(pool: &SqlitePool, key: &str, value: &str) -> Result<(), sqlx::Error> {
+    let mut c = pool.acquire().await?;
+    set_setting_in(&mut c, key, value).await
+}
+
+/// 在呼叫端的交易裡寫入設定。
+pub(crate) async fn set_setting_in(c: &mut sqlx::SqliteConnection, key: &str, value: &str) -> Result<(), sqlx::Error> {
     sqlx::query("INSERT INTO intake_settings (key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
-        .bind(key).bind(value).execute(pool).await?;
+        .bind(key).bind(value).execute(&mut *c).await?;
     Ok(())
 }
 

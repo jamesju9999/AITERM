@@ -496,6 +496,10 @@ pub async fn save(pool: &SqlitePool, project_id: &str, c: &Config) -> Result<(),
     store::set_setting(pool, &key_for(project_id), &serde_json::to_string(c).unwrap_or_default()).await
 }
 
+pub(crate) async fn save_in(c: &mut sqlx::SqliteConnection, project_id: &str, cfg: &Config) -> Result<(), sqlx::Error> {
+    store::set_setting_in(c, &key_for(project_id), &serde_json::to_string(cfg).unwrap_or_default()).await
+}
+
 /// server 上的資料庫連線被刪除時，把它從所有專案已勾選的清單裡拿掉（不留指向不存在連線的設定）。回傳改了幾個專案。
 pub async fn forget_db_conn(pool: &SqlitePool, conn_id: &str) -> Result<usize, sqlx::Error> {
     let rows: Vec<(String, String)> = sqlx::query_as("SELECT key, value FROM intake_settings WHERE key = 'config' OR key LIKE 'config:%'").fetch_all(pool).await?;

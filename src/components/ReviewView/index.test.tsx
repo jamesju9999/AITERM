@@ -88,7 +88,7 @@ describe("審核台", () => {
     fireEvent.click(await screen.findByRole("button", { name: "核准規格" }));
     vi.mocked(getOrderReview).mockResolvedValue(review());
     fireEvent.click(await screen.findByRole("button", { name: "確定核准？" }));
-    await waitFor(() => expect(decideOrder).toHaveBeenCalledWith("甲", "spec", "sha-甲", true, ""));
+    await waitFor(() => expect(decideOrder).toHaveBeenCalledWith("甲", "spec", "sha-甲", true, "", ""));
     await screen.findByText("目前沒有等你處理的事。");
   });
 

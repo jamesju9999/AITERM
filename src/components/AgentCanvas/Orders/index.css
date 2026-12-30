@@ -40,3 +40,4 @@
 .ac-order-drop li > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ac-order-file { padding: 0; border: 0; background: none; color: #60a5fa; font: inherit; text-align: left; cursor: pointer; overflow-wrap: anywhere; }
 .ac-order-file:hover { text-decoration: underline; }
+.ac-order-spec h1 { margin: 0 0 8px; font-size: 18px; letter-spacing: normal; }

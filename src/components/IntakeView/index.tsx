@@ -1253,6 +1253,7 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
   // 連到 server 時：設定是 server 的，只有管理員能改；資料夾是 server 上的路徑，不能用本機的選擇器。
   const readOnly = remote.connected && remote.role !== "admin";
   const [cfg, setCfg] = useState<IntakeConfig | null>(null);
+  const verifyEdited = useRef(false);
   const [hasOwn, setHasOwn] = useState(true);
   const [chanTab, setChanTab] = useState<"mail" | "telegram" | "line" | "teams" | "web">("mail");
   const [sec, setSec] = useState<SettingsSec>("channels");
@@ -1321,6 +1322,7 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
   }, [remote.connected, sec]);
 
   useEffect(() => {
+    verifyEdited.current = false;
     intakeGetConfig(projectId)
       .then((v) => {
         setCfg(v.config);
@@ -1388,6 +1390,8 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
       // Teams 進階清單在編輯時保留原始行（才打得出換行），存檔前去掉空白行；空清單＝後端用預設。
       const cleanLines = (v: string[] | undefined) => (v === undefined ? undefined : v.map((s) => s.trim()).filter(Boolean));
       const out: IntakeConfig = { ...cfg! };
+      // 這裡是空的，可能是打開之後才由核准的規格設好；不能把它蓋掉。
+      if (!out.verify_command?.trim() && !verifyEdited.current) out.verify_command = (await intakeGetConfig(projectId)).config.verify_command;
       if (out.teams_allowed_tenants !== undefined) out.teams_allowed_tenants = cleanLines(out.teams_allowed_tenants);
       if (out.teams_issuers !== undefined) out.teams_issuers = cleanLines(out.teams_issuers);
       await intakeSetConfig(projectId, out, tgDefault);
@@ -2255,7 +2259,10 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
         <input
           value={cfg.verify_command}
           placeholder="npm test"
-          onChange={(e) => set("verify_command", e.target.value)}
+          onChange={(e) => {
+            verifyEdited.current = true;
+            set("verify_command", e.target.value);
+          }}
         />
       </label>
       <label className="intake__field">
