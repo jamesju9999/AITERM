@@ -204,10 +204,15 @@ pub async fn conflict_diff(work_dir: &Path, start: &str, end: &str) -> Result<St
     Ok(out)
 }
 
+/// `git diff --name-status` 的每一行。
+pub async fn changed_files(work_dir: &Path, main: &str, sha: &str) -> Result<Vec<String>, String> {
+    Ok(git(work_dir, &["-c", "core.quotepath=off", "diff", "--name-status", &format!("{main}...{sha}")]).await?.lines().map(str::to_string).collect())
+}
+
 /// 工單成果相對主線的檔案清單與差異。
 pub async fn diff(work_dir: &Path, main: &str, sha: &str, limit: usize) -> Result<(Vec<String>, String, bool), String> {
     let range = format!("{main}...{sha}");
-    let files = git(work_dir, &["-c", "core.quotepath=off", "diff", "--name-status", &range]).await?.lines().map(str::to_string).collect();
+    let files = changed_files(work_dir, main, sha).await?;
     let patch = git(work_dir, &["diff", &range]).await?;
     let cut = patch.chars().count() > limit;
     Ok((files, patch.chars().take(limit).collect(), cut))

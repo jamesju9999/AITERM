@@ -5,6 +5,7 @@ use crate::{order_drop, order_flow};
 use crate::routes::{api_error, Admin};
 use crate::routes_data::{bad, conflict, internal, not_found};
 use crate::state::AppState;
+use aiterm_intake_core::board_questions::{self, BoardQuestion};
 use aiterm_intake_core::board_store as bs;
 use aiterm_intake_core::host::Notifier;
 use aiterm_intake_core::order_drop::Trouble;
@@ -90,14 +91,18 @@ async fn get_settings(State(st): St, Extension(me): Extension<Me>, Path(pid): Pa
     }
 }
 
-/// 沒帶 `drop_dir`（還不認得投件資料夾的舊版畫面）＝不變，不會被清掉。
+/// 沒帶 `drop_dir`、`notify`（還不認得這些設定的舊版畫面）＝不變，不會被清掉。
 async fn put_settings(State(st): St, Admin(me): Admin, Path(pid): Path<String>, Json(raw): Json<serde_json::Value>) -> Response {
     if !project_exists(&st, &pid).await {
         return not_found();
     }
-    let keeps_drop = raw.get("drop_dir").is_none();
+    let (keeps_drop, keeps_notify) = (raw.get("drop_dir").is_none(), raw.get("notify").is_none());
     let Ok(mut b) = serde_json::from_value::<OrderSettings>(raw) else { return bad("設定的格式不正確") };
-    let old_drop = order_store::settings(&st.pools.intake, &pid).await.drop_dir;
+    let old = order_store::settings(&st.pools.intake, &pid).await;
+    let old_drop = old.drop_dir;
+    if keeps_notify {
+        b.notify = old.notify;
+    }
     b.drop_dir = if keeps_drop { old_drop.clone() } else { b.drop_dir.trim().to_string() };
     if !b.drop_dir.is_empty() && b.drop_dir != old_drop {
         if let Err(e) = crate::order_drop::check_dir(&st, &pid, &b.drop_dir).await {
@@ -153,17 +158,19 @@ struct Summary {
     created_by: String,
     created_at: i64,
     finished_at: Option<i64>,
+    /// 從什麼時候停在現在的狀態（等審核或卡住時顯示等了多久）。
+    waiting_since: i64,
     can_review: bool,
     can_manage: bool,
 }
 
 async fn summary(st: &AppState, me: &Me, o: &Order) -> Result<(Summary, Vec<bs::BoardCard>), String> {
     let (v, cards) = order_flow::view(st, o, false).await?;
-    let mut problems: Vec<String> = v.stuck.iter().map(|s| s.reason.clone()).collect();
-    problems.extend(o.attention.clone());
+    let problems = order_flow::problems_in(o, &v);
     let s = Summary {
         id: o.id.clone(), title: o.title.clone(), status: o.status.clone(), stage: v.stage, awaiting: v.awaiting.map(|(g, sha)| Awaiting { gate: g.into(), sha }), problems,
         passed: v.progress.0, total: v.progress.1, created_by: o.created_by.clone(), created_at: o.created_at, finished_at: o.finished_at,
+        waiting_since: order_flow::waiting_since(st, o, &cards).await,
         can_review: can_review(st, me, &o.project_id).await, can_manage: can_manage(st, me, o).await,
     };
     Ok((s, cards))
@@ -188,6 +195,85 @@ async fn list(State(st): St, Extension(me): Extension<Me>, Path(pid): Path<Strin
         }
     }
     Json(out).into_response()
+}
+
+// ---- 審核台：所有專案 ----
+
+#[derive(Serialize)]
+struct InProject<T> {
+    project_id: String,
+    #[serde(flatten)]
+    row: T,
+}
+
+#[derive(Serialize)]
+struct AskedIn {
+    #[serde(flatten)]
+    question: BoardQuestion,
+    card_title: String,
+    agent_name: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ReviewView {
+    /// 有啟用工單，或還有工單、問題可看的專案。
+    projects: Vec<Person>,
+    orders: Vec<InProject<Summary>>,
+    questions: Vec<AskedIn>,
+    drops: Vec<DropProblem>,
+}
+
+#[derive(Serialize)]
+struct DropProblem {
+    project_id: String,
+    problem: String,
+}
+
+/// 審核台最多附幾張已結束的工單（所有專案合計，最近的）。
+const REVIEW_ENDED: usize = 20;
+
+async fn review(State(st): St, Extension(me): Extension<Me>) -> Response {
+    match review_view(&st, &me).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+async fn review_view(st: &AppState, me: &Me) -> Result<ReviewView, sqlx::Error> {
+    let pool = &st.pools.intake;
+    let mut v = ReviewView { projects: vec![], orders: vec![], questions: vec![], drops: vec![] };
+    let asked = board_questions::all_open(pool).await?;
+    let (mut open, mut ended) = (Vec::new(), Vec::new());
+    for p in crate::routes_data::project_list(st).await {
+        let rows = order_store::list(pool, &p.id).await?;
+        let mine: Vec<&BoardQuestion> = asked.iter().filter(|q| q.project_id == p.id).collect();
+        if !order_store::settings(pool, &p.id).await.enabled && rows.is_empty() && mine.is_empty() {
+            continue;
+        }
+        for q in mine {
+            let agent_name = match q.agent_id.as_deref() {
+                Some(a) => bs::get_agent(pool, a).await?.map(|a| a.name),
+                None => None,
+            };
+            v.questions.push(AskedIn { card_title: bs::get_card(pool, &q.card_id).await?.map(|c| c.title).unwrap_or_default(), agent_name, question: q.clone() });
+        }
+        if let Some(problem) = order_drop::problem(st, &p.id) {
+            v.drops.push(DropProblem { project_id: p.id.clone(), problem });
+        }
+        let (done, going): (Vec<Order>, Vec<Order>) = rows.into_iter().partition(|o| o.finished_at.is_some());
+        ended.extend(done);
+        open.extend(going);
+        v.projects.push(Person { id: p.id, name: p.name });
+    }
+    ended.sort_by_key(|o| std::cmp::Reverse(o.finished_at));
+    ended.truncate(REVIEW_ENDED);
+    for o in open.iter().chain(&ended) {
+        match summary(st, me, o).await {
+            Ok((row, _)) => v.orders.push(InProject { project_id: o.project_id.clone(), row }),
+            Err(e) => log::warn!("讀不到工單「{}」的狀態：{e}", o.title),
+        }
+    }
+    Ok(v)
 }
 
 #[derive(Deserialize)]
@@ -241,6 +327,7 @@ async fn create(State(st): St, Extension(me): Extension<Me>, Path(pid): Path<Str
     let new = NewOrder { project_id: &pid, title: &title, requirement, spec_gate: s.spec_gate, created_by: &me.name, created_by_id: &me.id };
     match order_store::create_as(&st.pools.intake, &id, new, None).await {
         Ok(o) => {
+            crate::order_teams::created(&st, &o).await;
             done(&st, &me, "order.create", &o.id).await;
             match summary(&st, &me, &o).await {
                 Ok((s, _)) => (StatusCode::CREATED, Json(s)).into_response(),
@@ -400,6 +487,7 @@ pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/v1/board/projects/{pid}/orders/settings", get(get_settings).put(put_settings))
         .route("/v1/board/projects/{pid}/orders", get(list).post(create).layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT)))
+        .route("/v1/board/review", get(review))
         .route("/v1/board/orders/{id}", get(detail))
         .route("/v1/board/orders/{id}/diff", get(diff))
         .route("/v1/board/orders/{id}/files/{name}", get(file))

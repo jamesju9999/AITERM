@@ -37,6 +37,7 @@ pub mod orchestrator;
 pub mod order_drop;
 pub mod order_flow;
 pub mod order_git;
+pub mod order_teams;
 pub mod scheduler;
 pub mod state;
 pub mod verify_env;

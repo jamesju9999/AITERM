@@ -4,6 +4,7 @@ use aiterm_intake_core::approvals::{self, AgentQuestion, Approver, Gate, KIND_CA
 use aiterm_intake_core::board_store as bs;
 use aiterm_intake_core::board_questions as bq;
 use aiterm_intake_core::host::Notifier;
+use aiterm_intake_core::orders::GATE_MERGE;
 use aiterm_intake_core::{store, teams_api, teams_bots, teams_server};
 use std::sync::Arc;
 
@@ -56,6 +57,16 @@ impl approvals::ApprovalHost for Host {
     }
     async fn decide_gate(&self, kind: &str, key: &str, by: &Approver, all: &[String], approve: bool, reason: &str) -> Result<(), String> {
         let who = format!("Teams:{}", all.join("+"));
+        if let Some(gate) = crate::order_teams::gate_of(kind) {
+            // 卡片上本來就沒有核准鈕；這裡再擋一次，寫進主線的決定只能在 AITerm 做。
+            if approve && gate == GATE_MERGE {
+                return Err("合併要回 AITerm 看過差異再核准".into());
+            }
+            let (id, sha) = key.split_once('@').ok_or("卡片的內容不對")?;
+            crate::order_flow::decide(&self.0, id, gate, sha, approve, reason, &by.label()).await?;
+            self.done(by, &format!("order.{gate}.{}", if approve { "approve" } else { "reject" }), id).await;
+            return Ok(());
+        }
         match kind {
             KIND_ITEM_MERGE => crate::routes_data::decide_merge(&self.0, key, approve, &who).await.map_err(|e| e.text()),
             KIND_CARD_MERGE if approve => {
@@ -133,7 +144,14 @@ impl approvals::Apis for Apis {
         }
         let qs: Vec<bs::BoardDbQuery> = sqlx::query_as("SELECT * FROM board_db_queries WHERE decision = 'pending'").fetch_all(pool).await.unwrap_or_default();
         out.extend(qs.into_iter().map(db_gate));
+        out.extend(crate::order_teams::open_gates(&self.0).await);
         out
+    }
+    async fn gate_full(&self, kind: &str, key: &str) -> Option<Gate> {
+        match crate::order_teams::gate_of(kind) {
+            Some(_) => crate::order_teams::gate(&self.0, kind, key, true).await,
+            None => self.gate(kind, key).await,
+        }
     }
     async fn gate(&self, kind: &str, key: &str) -> Option<Gate> {
         let pool = &self.0.pools.intake;
@@ -141,7 +159,7 @@ impl approvals::Apis for Apis {
             KIND_ITEM_MERGE => store::get_item(pool, key).await.ok()?.map(item_gate),
             KIND_CARD_MERGE => bs::get_card(pool, key).await.ok()?.map(card_gate),
             KIND_DB_WRITE => sqlx::query_as::<_, bs::BoardDbQuery>("SELECT * FROM board_db_queries WHERE id = ?").bind(key.parse::<i64>().ok()?).fetch_optional(pool).await.ok()?.map(db_gate),
-            _ => None,
+            _ => crate::order_teams::gate(&self.0, kind, key, false).await,
         }
     }
 }
@@ -158,7 +176,7 @@ fn item_gate(i: store::IntakeItem) -> Gate {
     Gate {
         kind: KIND_ITEM_MERGE.into(), key: i.id.clone(), project_id: i.project_id.clone(), title: format!("程式修改待合併：{}", i.subject),
         facts: vec![("分支".into(), i.branch.clone().unwrap_or_default()), ("驗證".into(), verified.into())],
-        detail: i.verification.clone().or(i.reply_draft.clone()).unwrap_or_default(), can_reject: true, open, closed_note, created_at: i.updated_at,
+        detail: i.verification.clone().or(i.reply_draft.clone()).unwrap_or_default(), can_reject: true, open, closed_note, created_at: i.updated_at, ..Default::default()
     }
 }
 
@@ -166,7 +184,7 @@ fn card_gate(c: bs::BoardCard) -> Gate {
     let open = c.card_kind == "merge" && c.status != bs::DONE;
     Gate {
         kind: KIND_CARD_MERGE.into(), key: c.id.clone(), project_id: c.project_id.clone(), title: format!("看板合併：{}", c.title), facts: vec![("卡片".into(), c.title.clone())],
-        detail: c.body.chars().take(1500).collect(), can_reject: false, open, closed_note: (!open).then(|| "已在 AITerm 合併".to_string()), created_at: c.updated_at,
+        detail: c.body.chars().take(1500).collect(), can_reject: false, open, closed_note: (!open).then(|| "已在 AITerm 合併".to_string()), created_at: c.updated_at, ..Default::default()
     }
 }
 
@@ -179,7 +197,7 @@ fn db_gate(q: bs::BoardDbQuery) -> Gate {
     };
     Gate {
         kind: KIND_DB_WRITE.into(), key: q.id.to_string(), project_id: q.project_id.clone(), title: format!("資料庫寫入：{}", q.connection_name),
-        facts: vec![("連線".into(), q.connection_name.clone())], detail: q.sql.clone(), can_reject: true, open, closed_note, created_at: q.started_at,
+        facts: vec![("連線".into(), q.connection_name.clone())], detail: q.sql.clone(), can_reject: true, open, closed_note, created_at: q.started_at, ..Default::default()
     }
 }
 
@@ -203,8 +221,13 @@ pub fn wiring(st: &Arc<AppState>) -> teams_server::ApprovalWiring {
 }
 
 pub async fn tick_once(st: &Arc<AppState>) {
-    if let Err(e) = approvals::tick(&st.pools.intake, &Apis(st.clone()), crate::db::now()).await {
+    let apis = Apis(st.clone());
+    if let Err(e) = approvals::tick(&st.pools.intake, &apis, crate::db::now()).await {
         log::warn!("Teams 核准卡片：{e}");
+    }
+    crate::order_teams::scan(st).await;
+    if let Err(e) = aiterm_intake_core::order_notices::flush(&st.pools.intake, &apis, crate::db::now()).await {
+        log::warn!("工單通知：{e}");
     }
 }
 

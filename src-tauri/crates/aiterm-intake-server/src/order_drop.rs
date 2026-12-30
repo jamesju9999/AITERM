@@ -9,6 +9,7 @@ use aiterm_intake_core::host::Notifier;
 use aiterm_intake_core::office_copies::{self, Area, Source};
 use aiterm_intake_core::order_drop::{self as drop, Entry, Settler, Trouble};
 use aiterm_intake_core::order_files::{self as of, Doc, DocInfo};
+use aiterm_intake_core::order_notices::Kind;
 use aiterm_intake_core::order_store::{self, NewOrder};
 use aiterm_intake_core::reply_attach;
 use std::collections::{HashMap, HashSet};
@@ -311,6 +312,7 @@ async fn take(st: &AppState, pid: &str, dir: &Path, e: &Entry) -> Result<bool, F
             Err(Trouble::Later(why)) => return Err(Fail::Later(why)),
             Err(Trouble::Refuse(why)) => {
                 crate::audit::record(&st.pools.server, WHO, "order.refuse", &e.name).await;
+                crate::order_teams::tell(st, pid, Kind::Refused, &format!("📥 投件「{}」無法處理：{why}", e.name)).await;
                 return file_away(dir, drop::REFUSED, e, Some(why.clone())).await.map(|()| false).map_err(|_| Fail::Stuck(why));
             }
         }
@@ -322,9 +324,12 @@ async fn take(st: &AppState, pid: &str, dir: &Path, e: &Entry) -> Result<bool, F
         }
         // 能寫進共用資料夾的人不一定是專案成員：規格一定先給審核人看過。
         let new = NewOrder { project_id: pid, title: &title_of(&e.name, e.is_dir), requirement: REQUIREMENT, spec_gate: true, created_by: WHO, created_by_id: "" };
-        if let Err(err) = order_store::create_as(pool, &id, new, Some((&e.name, &e.stamp))).await {
-            discard(st, &id).await;
-            return Err(db(err));
+        match order_store::create_as(pool, &id, new, Some((&e.name, &e.stamp))).await {
+            Ok(o) => crate::order_teams::created(st, &o).await,
+            Err(err) => {
+                discard(st, &id).await;
+                return Err(db(err));
+            }
         }
         crate::audit::record(&st.pools.server, WHO, "order.create", &id).await;
         opened = true;

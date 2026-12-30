@@ -835,3 +835,169 @@ flow!(before_the_spec_is_approved_a_document_cannot_change_or_run_project_code, 
     assert!(!args.split("--allowedTools ").nth(1).unwrap().split(" --").next().unwrap().contains("Bash"), "{args}");
 });
 
+
+// ---- Teams 卡片、通知與審核台 ----
+
+use aiterm_intake_core::approvals as cards_core;
+use aiterm_intake_server::approvals as teams_cards;
+use wiremock::matchers::{method, path_regex};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const AAD: &str = "aad-1";
+
+/// 專案接上假的 Teams：審核卡片與通知都送私訊給小王。
+struct Desk {
+    ms: MockServer,
+    read: std::sync::atomic::AtomicUsize,
+}
+
+impl Desk {
+    async fn on(r: &Rig) -> Self {
+        let ms = MockServer::start().await;
+        Mock::given(method("POST")).and(path_regex("/oauth2/")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"access_token": "T", "expires_in": 3600}))).mount(&ms).await;
+        Mock::given(path_regex("/v3/conversations/")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "card-1"}))).mount(&ms).await;
+        *r.srv.state().teams_login_base.lock() = ms.uri();
+        let creds = aiterm_intake_core::teams_server::Credentials { app_id: "app".into(), tenant_id: "tid".into(), secret: "s".into(), public_url: "https://bot.example.com".into() };
+        r.admin.teams_set_credentials(&creds).await.unwrap();
+        let seen = json!({"type": "message", "serviceUrl": ms.uri(), "from": {"id": "29:x", "aadObjectId": AAD, "name": "小王"}, "conversation": {"conversationType": "personal", "id": "a:1", "tenantId": "tid"}, "channelData": {"tenant": {"id": "tid"}}});
+        aiterm_intake_core::teams_directory::record(r.pool(), "default", &seen, 1).await.unwrap();
+        let mut cfg = config::load(r.pool(), &r.pid).await;
+        cfg.teams_approval = config::TeamsApproval::Personal;
+        cfg.teams_approvers = vec![config::TeamsApprover { address: format!("teams:{AAD}"), name: "小王".into(), high_risk: false }];
+        config::save(r.pool(), &r.pid, &cfg).await.unwrap();
+        Self { ms, read: Default::default() }
+    }
+    async fn tick(&self, r: &Rig) {
+        teams_cards::tick_once(r.srv.state()).await;
+    }
+    /// 上次讀過之後新送出的卡片與通知（不含更新既有卡片）。
+    async fn sent(&self) -> Vec<String> {
+        let all: Vec<String> = self.ms.received_requests().await.unwrap().into_iter().filter(|q| q.method.as_str() == "POST" && q.url.path().contains("/activities")).map(|q| String::from_utf8(q.body).unwrap()).collect();
+        let from = self.read.swap(all.len(), std::sync::atomic::Ordering::SeqCst);
+        all[from..].to_vec()
+    }
+    /// 按下這個關卡目前的卡片。
+    async fn press(&self, r: &Rig, kind: &str, verb: &str, reason: &str) -> Value {
+        let (id, v): (String, i64) = sqlx::query_as("SELECT id, version FROM approval_requests WHERE kind = ? ORDER BY rowid DESC LIMIT 1").bind(kind).fetch_one(r.pool()).await.unwrap();
+        let act = json!({"type": "invoke", "name": "adaptiveCard/action", "from": {"aadObjectId": AAD, "name": "小王"}, "value": {"action": {"verb": verb, "data": {"req": id, "v": v, "reason": reason}}}});
+        let out = cards_core::handle_invoke(r.pool(), std::sync::Arc::new(teams_cards::Host(r.srv.state().clone())), std::sync::Arc::new(teams_cards::Apis(r.srv.state().clone())), &act, 1_900_000_000).await;
+        for _ in 0..200 {
+            let st: String = sqlx::query_scalar("SELECT status FROM approval_requests WHERE id = ?").bind(&id).fetch_one(r.pool()).await.unwrap();
+            if st != "busy" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        out
+    }
+}
+
+flow!(a_spec_is_approved_from_teams_but_a_merge_can_only_be_sent_back_there, {
+    let fake = Fake::new();
+    fake.plan("甲", &["echo 甲 > a.txt"]);
+    let r = rig(&fake, Opts { spec_gate: true, ..Default::default() }).await;
+    let desk = Desk::on(&r).await;
+    let a = r.order("甲").await;
+    let v = r.until_review(&a, "spec").await;
+    desk.tick(&r).await;
+    let sent = desk.sent().await;
+    let card = sent.iter().find(|c| c.contains("規格待核准")).expect("規格卡片");
+    assert!(card.contains("gate_approve") && card.contains("工單甲"), "{card}");
+    assert!(v["spec"].as_str().unwrap().contains("規格第 1 次") && card.contains("規格第 1 次"), "規格全文要在卡片上：{card}");
+    desk.tick(&r).await;
+    assert!(desk.sent().await.is_empty(), "同一版只送一張");
+
+    desk.press(&r, "order_spec", "gate_approve", "").await;
+    let d = r.get(&a).await["decisions"][0].clone();
+    assert_eq!((d["decision"].as_str(), d["decided_by"].as_str()), (Some("approve"), Some("Teams:小王")));
+    r.until_review(&a, "merge").await;
+    desk.tick(&r).await;
+    let card = desk.sent().await.into_iter().find(|c| c.contains("合併待審核")).expect("合併卡片");
+    assert!(!card.contains("gate_approve") && card.contains("gate_reject") && card.contains("a.txt"), "{card}");
+    let main = r.git("git rev-parse HEAD");
+    let no = desk.press(&r, "order_merge", "gate_approve", "").await;
+    assert!(no["value"].as_str().unwrap().contains("AITerm"), "{no}");
+    let host = teams_cards::Host(r.srv.state().clone());
+    let sha = r.get(&a).await["awaiting"]["sha"].as_str().unwrap().to_string();
+    let by = cards_core::Approver { address: format!("teams:{AAD}"), name: "小王".into() };
+    assert!(cards_core::ApprovalHost::decide_gate(&host, "order_merge", &format!("{a}@{sha}"), &by, &[], true, "").await.is_err(), "繞過卡片也不行");
+    assert_eq!(r.git("git rev-parse HEAD"), main);
+
+    desk.press(&r, "order_merge", "gate_reject", "少了離島").await;
+    let v = r.pump(&a, "修改後的新版本", |v| v["awaiting"]["gate"] == "merge" && v["awaiting"]["sha"] != sha.as_str()).await;
+    assert!(v["decisions"].to_string().contains("少了離島") && !fake.calls("少了離島").is_empty());
+    desk.tick(&r).await;
+    assert!(desk.sent().await.iter().any(|c| c.contains("合併待審核")), "新版本是新的一張卡片");
+    r.decide(&a, true, "").await.unwrap();
+    desk.tick(&r).await;
+    assert!(desk.sent().await.iter().any(|c| c.contains("工單通知") && c.contains("已完成")));
+    let audit: Vec<String> = sqlx::query_scalar("SELECT action FROM audit WHERE member = 'Teams:小王' ORDER BY rowid").fetch_all(&r.srv.state().pools.server).await.unwrap();
+    assert_eq!(audit, ["order.spec.approve", "order.merge.reject"]);
+});
+
+flow!(an_old_card_cannot_decide_a_newer_version, {
+    let fake = Fake::new();
+    let r = rig(&fake, Opts { spec_gate: true, ..Default::default() }).await;
+    let desk = Desk::on(&r).await;
+    let a = r.order("甲").await;
+    let old = r.until_review(&a, "spec").await["awaiting"]["sha"].as_str().unwrap().to_string();
+    desk.tick(&r).await;
+    r.decide(&a, false, "再寫清楚").await.unwrap();
+    r.pump(&a, "新版規格", |v| v["awaiting"]["gate"] == "spec" && v["awaiting"]["sha"] != old.as_str()).await;
+    // 舊卡片還沒來得及更新就被按下。
+    desk.press(&r, "order_spec", "gate_approve", "").await;
+    assert_eq!(r.get(&a).await["awaiting"]["gate"], "spec", "沒看過的版本不能被核准");
+});
+
+flow!(new_refused_and_stuck_orders_are_told_in_teams_once, {
+    let fake = Fake::new();
+    let (r, d) = with_drop(&fake).await;
+    let desk = Desk::on(&r).await;
+    fake.set("fail-工單甲", "");
+    std::fs::write(d.path().join("工單甲.md"), "需求").unwrap();
+    std::fs::write(d.path().join("成品.zip"), "PK").unwrap();
+    r.collect().await;
+    let a = r.orders().await[0]["id"].as_str().unwrap().to_string();
+    desk.tick(&r).await;
+    let sent = desk.sent().await;
+    assert!(sent.len() == 1 && sent[0].contains("新工單「工單甲」") && sent[0].contains("「成品.zip」無法處理"), "{sent:?}");
+    r.pump(&a, "卡住", |v| v["problems"].as_array().is_some_and(|p| !p.is_empty())).await;
+    desk.tick(&r).await;
+    assert!(desk.sent().await.is_empty(), "先等一下，可能自己好");
+    sqlx::query("UPDATE order_notices SET due_at = 0 WHERE status = 'pending'").execute(r.pool()).await.unwrap();
+    desk.tick(&r).await;
+    desk.tick(&r).await;
+    let sent = desk.sent().await;
+    assert!(sent.len() == 1 && sent[0].contains("卡住"), "{sent:?}");
+});
+
+flow!(the_review_desk_gathers_every_project_for_any_member, {
+    let fake = Fake::new();
+    let r = rig(&fake, Opts { spec_gate: true, ..Default::default() }).await;
+    let ming = r.srv.paired("小明", Role::Member).await;
+    let quiet = r.srv.project("沒用工單的專案").await;
+    let asking = r.srv.project("在問問題的專案").await;
+    agent(&r.srv, &asking, "coder", "工程師", false).await;
+    let card = bs::create_workflow_card(r.pool(), bs::NewWorkflowCard { project_id: &asking, title: "做登入", body: "", kind: "work", agent_id: None, module_id: None, review_of: None, status: "running", depends_on: None, from_spec: None, order_id: None }).await.unwrap();
+    aiterm_intake_core::board_questions::ask(r.pool(), &aiterm_intake_core::board_questions::NewQuestion { project_id: &asking, card_id: &card.id, agent_id: None, question: "用哪一種？", options: &["甲".to_string(), "乙".to_string()], recommended: None, context: None }).await.unwrap().unwrap();
+    let a = r.order("甲").await;
+    r.until_review(&a, "spec").await;
+    let v = ming.request(Method::GET, "/v1/board/review", None).await.unwrap();
+    let ids: Vec<&str> = v["projects"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
+    assert!(ids.contains(&r.pid.as_str()) && ids.contains(&asking.as_str()) && !ids.contains(&quiet.as_str()), "{v}");
+    let o = &v["orders"][0];
+    assert_eq!((o["project_id"].as_str(), o["awaiting"]["gate"].as_str(), o["can_review"].as_bool()), (Some(r.pid.as_str()), Some("spec"), Some(false)));
+    assert!(o["waiting_since"].as_i64().unwrap() >= o["created_at"].as_i64().unwrap());
+    assert_eq!((v["questions"][0]["question"].as_str(), v["questions"][0]["card_title"].as_str()), (Some("用哪一種？"), Some("做登入")));
+    assert_eq!(r.admin.request(Method::GET, "/v1/board/review", None).await.unwrap()["orders"][0]["can_review"], true);
+});
+
+flow!(older_screens_do_not_reset_the_notice_choices, {
+    let fake = Fake::new();
+    let r = rig(&fake, Opts::default()).await;
+    let base = json!({"enabled": true, "max_active": 2, "spec_gate": false, "reviewers": []});
+    let mut with = base.clone();
+    with["notify"] = json!({"stuck": true, "refused": true, "done": false, "created": false});
+    r.put("orders/settings", with.clone()).await.unwrap();
+    assert_eq!(r.put("orders/settings", base).await.unwrap()["notify"], with["notify"]);
+});

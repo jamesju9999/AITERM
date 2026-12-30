@@ -42,6 +42,21 @@ pub async fn view(st: &AppState, o: &Order, with_main: bool) -> Result<(View, Ve
     Ok((orders::evaluate(o, &cards, &agents, &decisions, &ctx), cards))
 }
 
+/// 需要人處理的原因；空的＝沒有卡住。
+pub async fn problems(st: &AppState, o: &Order) -> Result<Vec<String>, String> {
+    Ok(problems_in(o, &view(st, o, false).await?.0))
+}
+
+pub fn problems_in(o: &Order, v: &View) -> Vec<String> {
+    v.stuck.iter().map(|s| s.reason.clone()).chain(o.attention.clone()).collect()
+}
+
+/// 從什麼時候停在現在的狀態：最後一張卡片結束，或最後一次審核（例如核准後沒能合併，要再審一次）。
+pub async fn waiting_since(st: &AppState, o: &Order, cards: &[BoardCard]) -> i64 {
+    let decided = order_store::decisions(&st.pools.intake, &o.id).await.unwrap_or_default().iter().map(|d| d.decided_at).max();
+    cards.iter().filter_map(|c| c.finished_at).chain(decided).max().or(o.started_at).unwrap_or(o.created_at)
+}
+
 /// 推進專案的所有工單；回傳有沒有變動。一張工單出錯只記在它自己身上，不影響別張。
 pub async fn advance(st: &AppState, pid: &str) -> Result<usize, sqlx::Error> {
     let pool = &st.pools.intake;
@@ -234,7 +249,9 @@ async fn finalize(st: &AppState, o: &Order, sha: &str, decision: i64) -> Result<
             return Err(e);
         }
     }
-    order_store::finish(pool, &o.id, sha).await.map_err(db)?;
+    if order_store::finish(pool, &o.id, sha).await.map_err(db)? {
+        crate::order_teams::tell(st, &o.project_id, aiterm_intake_core::order_notices::Kind::Done, &format!("✅ 工單「{}」已完成，合併到主線", o.title)).await;
+    }
     if let Ok(Some(done)) = order_store::get(pool, &o.id).await {
         clean(st, &done).await;
     }
