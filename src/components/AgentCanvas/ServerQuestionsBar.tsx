@@ -21,6 +21,7 @@ export function ServerQuestionsBar({ projectId, agentName, active }: { projectId
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [drafts, setDrafts] = useState<Record<number, string>>({});
 
   const load = useCallback(async () => {
     try {
@@ -73,7 +74,7 @@ export function ServerQuestionsBar({ projectId, agentName, active }: { projectId
             <p className="ac-dialog-desc">{t.ac_ask_desc}</p>
             <div className="ac-db-conns ac-questions-list">
               {rows.map((q) => (
-                <ServerQuestionRow key={q.id} q={q} from={agentName(q.agent_id)} busy={busy} onAnswer={(a) => run(() => answerServerQuestion(q.id, a))} onCancel={isAdmin ? () => run(() => cancelServerQuestion(q.id)) : undefined} />
+                <ServerQuestionRow key={q.id} q={q} from={agentName(q.agent_id)} busy={busy} draft={drafts[q.id] ?? ""} onDraft={(v) => setDrafts((d) => ({ ...d, [q.id]: v }))} onAnswer={(a) => run(() => answerServerQuestion(q.id, a))} onCancel={isAdmin ? () => run(() => cancelServerQuestion(q.id)) : undefined} />
               ))}
             </div>
             {error && (

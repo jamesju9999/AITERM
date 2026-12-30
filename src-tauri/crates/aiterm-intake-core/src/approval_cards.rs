@@ -72,7 +72,8 @@ fn card_markdown(md: &str) -> String {
     let mut was_item = false;
     for raw in md.lines() {
         let t = raw.trim();
-        if t.starts_with("```") {
+        // 同一行又有反引號的不是程式碼區塊的開頭，照原文顯示：不能讓人核准到看不見的字。
+        if t.strip_prefix("```").is_some_and(|rest| !rest.contains('`')) {
             code = !code;
             continue;
         }
@@ -110,7 +111,7 @@ pub fn notice_card(project: &str, lines: &[String]) -> Value {
     let mut body = vec![json!({"type": "TextBlock", "text": format!("🏭 工單通知｜{project}"), "weight": "Bolder", "size": "Medium", "wrap": true})];
     body.extend(lines.iter().take(20).map(|l| text(cut(l, 300))));
     if lines.len() > 20 {
-        body.push(text(format!("……另有 {} 則，請到 AITerm 的審核台查看。", lines.len() - 20)));
+        body.push(text(format!("……另有 {} 則，請到 AITerm 的審核台，或投件資料夾的「無法處理」查看。", lines.len() - 20)));
     }
     card(body, vec![])
 }
@@ -466,6 +467,7 @@ mod tests {
     fn markdown_is_reduced_to_what_a_card_can_show() {
         let md = "# 目標\n第一行\n第二行\n\n- 甲\n- 乙\n\n| 地區 | 運費 |\n|---|:-:|\n| 本島 | 100 |\n```\n# 不是標題\n```\n#標籤";
         assert_eq!(card_markdown(md), "**目標**\n\n第一行\n\n第二行\n\n- 甲\n- 乙\n\n地區｜運費\n\n本島｜100\n\n# 不是標題\n\n#標籤");
+        assert_eq!(card_markdown("```直接上線```\n# 標題"), "```直接上線```\n\n**標題**");
         assert!(fits(&"字".repeat(6000)) && !fits(&"字".repeat(6001)));
     }
 

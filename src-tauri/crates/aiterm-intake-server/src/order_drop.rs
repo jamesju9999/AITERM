@@ -32,9 +32,21 @@ const SLOW: Duration = Duration::from_secs(180);
 pub struct Drops {
     /// 每個專案最近一次的狀況；`None`＝正常。
     problems: parking_lot::Mutex<HashMap<String, String>>,
+    /// server 啟動後看過的專案；還沒看過的不知道有沒有問題。
+    checked: parking_lot::Mutex<HashSet<String>>,
     watch: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Mutex<Watch>>>>,
     running: parking_lot::Mutex<HashMap<String, Instant>>,
     task: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drops {
+    /// 測試用：回到 server 剛啟動、什麼都還沒看過的樣子。
+    #[doc(hidden)]
+    pub fn forget(&self) {
+        self.problems.lock().clear();
+        self.checked.lock().clear();
+        self.watch.lock().clear();
+    }
 }
 
 #[derive(Default)]
@@ -49,7 +61,13 @@ pub fn problem(st: &AppState, pid: &str) -> Option<String> {
     st.drops.problems.lock().get(pid).cloned()
 }
 
+/// server 啟動後看過這個專案的投件資料夾了沒。
+pub fn checked(st: &AppState, pid: &str) -> bool {
+    st.drops.checked.lock().contains(pid)
+}
+
 fn set_problem(st: &AppState, pid: &str, why: Option<String>) {
+    st.drops.checked.lock().insert(pid.to_string());
     let mut p = st.drops.problems.lock();
     let before = match &why {
         Some(w) => p.insert(pid.to_string(), w.clone()),
@@ -257,7 +275,10 @@ pub async fn collect(st: &AppState, pid: &str, now: Instant, file_wait: Duration
         // 已經知道不能收：不重讀內容，只再試著移走。
         if let Some(why) = w.stuck.get(&e.stamp).cloned() {
             match file_away(&dir, drop::REFUSED, &e, Some(why.clone())).await {
-                Ok(()) => _ = w.stuck.remove(&e.stamp),
+                Ok(()) => {
+                    w.stuck.remove(&e.stamp);
+                    refused(st, pid, &e.name, &why).await;
+                }
                 Err(m) => trouble.push(format!("{m}（{why}）")),
             }
             continue;
@@ -276,6 +297,11 @@ pub async fn collect(st: &AppState, pid: &str, now: Instant, file_wait: Duration
         st.events.changed();
     }
     opened
+}
+
+/// 移走之後才通知：移不走的會列在投件資料夾的問題裡，而且每次重啟都會再判斷一次，不能每次都通知。
+async fn refused(st: &AppState, pid: &str, name: &str, why: &str) {
+    crate::order_teams::tell(st, pid, Kind::Refused, &format!("📥 投件「{name}」無法處理：{why}")).await;
 }
 
 enum Fail {
@@ -312,8 +338,11 @@ async fn take(st: &AppState, pid: &str, dir: &Path, e: &Entry) -> Result<bool, F
             Err(Trouble::Later(why)) => return Err(Fail::Later(why)),
             Err(Trouble::Refuse(why)) => {
                 crate::audit::record(&st.pools.server, WHO, "order.refuse", &e.name).await;
-                crate::order_teams::tell(st, pid, Kind::Refused, &format!("📥 投件「{}」無法處理：{why}", e.name)).await;
-                return file_away(dir, drop::REFUSED, e, Some(why.clone())).await.map(|()| false).map_err(|_| Fail::Stuck(why));
+                if file_away(dir, drop::REFUSED, e, Some(why.clone())).await.is_err() {
+                    return Err(Fail::Stuck(why));
+                }
+                refused(st, pid, &e.name, &why).await;
+                return Ok(false);
             }
         }
         // 讀 Office 檔可能要好幾分鐘，這段時間有人補了檔案就重來，不能漏掉。

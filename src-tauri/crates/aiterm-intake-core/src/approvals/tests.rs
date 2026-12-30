@@ -49,7 +49,8 @@ impl TeamsApi for FakeTeams {
 type Questions = Arc<Mutex<Vec<AgentQuestion>>>;
 type Gates = Arc<Mutex<Vec<Gate>>>;
 
-struct FakeApis(Arc<FakeTeams>, Questions, Gates);
+/// 最後一欄：暫時讀不到的東西（`gate` 狀態、`full` 內容）。
+struct FakeApis(Arc<FakeTeams>, Questions, Gates, Mutex<Vec<&'static str>>);
 #[async_trait::async_trait]
 impl Apis for FakeApis {
     async fn open_questions(&self) -> Vec<AgentQuestion> {
@@ -61,8 +62,17 @@ impl Apis for FakeApis {
     async fn open_gates(&self) -> Vec<Gate> {
         self.2.lock().iter().filter(|g| g.open).cloned().collect()
     }
-    async fn gate(&self, kind: &str, key: &str) -> Option<Gate> {
-        self.2.lock().iter().find(|g| g.kind == kind && g.key == key).cloned()
+    async fn gate(&self, kind: &str, key: &str) -> Result<Option<Gate>, sqlx::Error> {
+        if self.3.lock().contains(&"gate") {
+            return Err(sqlx::Error::PoolTimedOut);
+        }
+        Ok(self.2.lock().iter().find(|g| g.kind == kind && g.key == key).cloned())
+    }
+    async fn gate_full(&self, kind: &str, key: &str) -> Result<Option<Gate>, sqlx::Error> {
+        if self.3.lock().contains(&"full") {
+            return Err(sqlx::Error::PoolTimedOut);
+        }
+        self.gate(kind, key).await
     }
     async fn teams(&self, _bot: &str) -> Option<Arc<dyn TeamsApi>> {
         Some(self.0.clone())
@@ -150,7 +160,7 @@ async fn fx(mode: TeamsApproval) -> Fx {
     let teams = Arc::new(FakeTeams::default());
     let questions: Questions = Arc::default();
     let gates: Gates = Arc::default();
-    let apis = Arc::new(FakeApis(teams.clone(), questions.clone(), gates.clone()));
+    let apis = Arc::new(FakeApis(teams.clone(), questions.clone(), gates.clone(), Mutex::default()));
     let host = Arc::new(FakeHost { pool: pool.clone(), calls: Mutex::default(), send_fails: Mutex::default(), questions: questions.clone(), gates: gates.clone() });
     Fx { pool, teams, apis, host, questions, gates }
 }
@@ -822,4 +832,45 @@ async fn a_merge_card_has_no_approve_button_and_a_forged_press_is_refused_but_it
     handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&r, "gate_reject", BOSS, json!({"reason": "少了離島"})), NOW).await;
     settle().await;
     assert_eq!(f.host.calls.lock().clone(), vec!["gate order_merge o1@sha1 false [張經理] 少了離島".to_string()]);
+}
+
+#[tokio::test]
+async fn a_moment_of_unreadable_state_neither_closes_the_card_nor_posts_one_that_cannot_be_approved() {
+    let f = fx(TeamsApproval::Channel).await;
+    f.gates.lock().push(order_gate(KIND_ORDER_SPEC));
+    f.apis.3.lock().push("full");
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    assert!(f.teams.posted.lock().is_empty(), "讀不到內容就先不送");
+    assert!(delivery_error(&f.pool, "p1").await.unwrap().contains("讀不到"));
+    f.apis.3.lock().clear();
+    tick(&f.pool, f.apis.as_ref(), NOW + RETRY_SECS).await.unwrap();
+    assert!(f.teams.posted.lock()[0].1.to_string().contains("gate_approve"));
+    assert_eq!(delivery_error(&f.pool, "p1").await, None);
+
+    f.apis.3.lock().push("gate");
+    tick(&f.pool, f.apis.as_ref(), NOW + 400).await.unwrap();
+    let r = only_request(&f.pool).await;
+    assert_eq!(r.status, OPEN, "讀不到不等於已刪除");
+    let no = handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&r, "gate_approve", BOSS, json!({})), NOW + 400).await;
+    assert!(no["value"].as_str().unwrap().contains("讀不到") && f.host.calls.lock().is_empty(), "{no}");
+    f.apis.3.lock().clear();
+    handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&r, "gate_approve", BOSS, json!({})), NOW + 401).await;
+    settle().await;
+    assert_eq!(f.host.calls.lock().len(), 1);
+}
+
+#[tokio::test]
+async fn turning_teams_off_and_on_again_sends_a_fresh_card_for_an_order_still_waiting() {
+    let f = fx(TeamsApproval::Channel).await;
+    f.gates.lock().push(order_gate(KIND_ORDER_SPEC));
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    let mut cfg = config::load(&f.pool, "p1").await;
+    cfg.teams_approval = TeamsApproval::Off;
+    config::save(&f.pool, "p1", &cfg).await.unwrap();
+    tick(&f.pool, f.apis.as_ref(), NOW + 10).await.unwrap();
+    cfg.teams_approval = TeamsApproval::Channel;
+    config::save(&f.pool, "p1", &cfg).await.unwrap();
+    tick(&f.pool, f.apis.as_ref(), NOW + 20).await.unwrap();
+    tick(&f.pool, f.apis.as_ref(), NOW + 30).await.unwrap();
+    assert_eq!(f.teams.posted.lock().len(), 2);
 }

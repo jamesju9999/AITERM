@@ -36,10 +36,6 @@ async fn teams_on(st: &AppState, pid: &str) -> bool {
     config::load(&st.pools.intake, pid).await.teams_approval != TeamsApproval::Off
 }
 
-async fn active(st: &AppState, pid: &str) -> Vec<Order> {
-    order_store::by_status(&st.pools.intake, pid, orders::ACTIVE).await.unwrap_or_default()
-}
-
 // ---- 審核卡片 ----
 
 pub async fn open_gates(st: &AppState) -> Vec<Gate> {
@@ -48,7 +44,7 @@ pub async fn open_gates(st: &AppState) -> Vec<Gate> {
         if !teams_on(st, &p.id).await {
             continue;
         }
-        for o in active(st, &p.id).await {
+        for o in order_store::by_status(&st.pools.intake, &p.id, orders::ACTIVE).await.unwrap_or_default() {
             let Ok((v, cards)) = order_flow::view(st, &o, false).await else { continue };
             if let Some((gate, sha)) = v.awaiting {
                 out.push(base(st, &o, &cards, gate, &sha, true).await);
@@ -59,21 +55,21 @@ pub async fn open_gates(st: &AppState) -> Vec<Gate> {
 }
 
 /// `full` 會到 git 讀規格與改動的檔案。
-pub async fn gate(st: &AppState, kind: &str, key: &str, full: bool) -> Option<Gate> {
-    let name = gate_of(kind)?;
-    let (id, sha) = key.split_once('@')?;
-    let o = order_store::get(&st.pools.intake, id).await.ok()??;
-    let (v, cards) = order_flow::view(st, &o, false).await.ok()?;
+pub async fn gate(st: &AppState, kind: &str, key: &str, full: bool) -> Result<Option<Gate>, sqlx::Error> {
+    let (Some(name), Some((id, sha))) = (gate_of(kind), key.split_once('@')) else { return Ok(None) };
+    let Some(o) = order_store::get(&st.pools.intake, id).await? else { return Ok(None) };
+    let (v, cards) = order_flow::view(st, &o, false).await.map_err(sqlx::Error::Protocol)?;
     let open = v.awaiting.as_ref().is_some_and(|(g, s)| *g == name && s == sha);
     let mut g = base(st, &o, &cards, name, sha, open).await;
     if full && open {
         if name == GATE_SPEC {
-            fill_spec(&mut g, &order_flow::spec_of(st, &o, &cards).await);
+            fill_spec(&mut g, &order_flow::spec_of(st, &o, &cards).await)
         } else {
-            fill_merge(st, &mut g, &o, &cards).await;
+            fill_merge(st, &mut g, &o, &cards).await
         }
+        .map_err(sqlx::Error::Protocol)?;
     }
-    Some(g)
+    Ok(Some(g))
 }
 
 async fn base(st: &AppState, o: &Order, cards: &[BoardCard], gate: &'static str, sha: &str, open: bool) -> Gate {
@@ -102,32 +98,34 @@ fn head(s: &str, max: usize) -> String {
     if s.chars().count() <= max { s.to_string() } else { format!("{}……", s.chars().take(max).collect::<String>()) }
 }
 
-fn fill_spec(g: &mut Gate, spec: &str) {
+fn fill_spec(g: &mut Gate, spec: &str) -> Result<(), String> {
     if spec.trim().is_empty() {
-        g.no_approve = Some("讀不到規格內容，請到 AITerm 的審核台查看後再核准。".into());
-    } else if fits(spec) {
+        return Err("讀不到規格內容".into());
+    }
+    if fits(spec) {
         g.detail = spec.into();
     } else {
         g.detail = head(spec, PREVIEW);
         g.no_approve = Some("規格太長，卡片只顯示開頭；請到 AITerm 的審核台看完全文再核准。".into());
     }
+    Ok(())
 }
 
-async fn fill_merge(st: &AppState, g: &mut Gate, o: &Order, cards: &[BoardCard]) {
+async fn fill_merge(st: &AppState, g: &mut Gate, o: &Order, cards: &[BoardCard]) -> Result<(), String> {
     let mut d = String::new();
-    if let (Some(sha), Some(main), Ok(wd)) = (o.integrated_sha.as_deref(), o.integrated_main_sha.as_deref(), orchestrator::work_dir_of(st, &o.project_id).await) {
-        if let Ok(files) = order_git::changed_files(&wd, main, sha).await {
-            d.push_str(&format!("# 改動的檔案（{}）\n", files.len()));
-            d.extend(files.iter().take(MAX_FILES).map(|f| format!("- {}\n", head(&f.replace('\t', " "), 200))));
-            if files.len() > MAX_FILES {
-                d.push_str(&format!("- ……另有 {} 個\n", files.len() - MAX_FILES));
-            }
+    if let (Some(sha), Some(main)) = (o.integrated_sha.as_deref(), o.integrated_main_sha.as_deref()) {
+        let files = order_git::changed_files(&orchestrator::work_dir_of(st, &o.project_id).await?, main, sha).await?;
+        d.push_str(&format!("# 改動的檔案（{}）\n", files.len()));
+        d.extend(files.iter().take(MAX_FILES).map(|f| format!("- {}\n", head(&f.replace('\t', " "), 200))));
+        if files.len() > MAX_FILES {
+            d.push_str(&format!("- ……另有 {} 個\n", files.len() - MAX_FILES));
         }
     }
     if let Some(r) = cards.iter().rev().find(|c| c.card_kind == orders::KIND_INTEGRATE && c.status == DONE).and_then(|c| c.ai_summary.as_deref()) {
         d.push_str(&format!("\n# 整合與測試結果\n{}\n", head(r, MAX_REPORT)));
     }
     g.detail = d;
+    Ok(())
 }
 
 // ---- 通知 ----
@@ -148,29 +146,43 @@ pub async fn scan(st: &AppState) {
     for p in crate::routes_data::project_list(st).await {
         if !teams_on(st, &p.id).await {
             // 關掉的期間不追蹤；再打開時還沒解決的會通知一次。
-            notices::states(pool, &p.id, &[], crate::db::now()).await.ok();
+            notices::states(pool, &p.id, &[], &[], crate::db::now()).await.ok();
             continue;
         }
-        let mut now = Vec::new();
-        let mut open = active(st, &p.id).await;
-        open.extend(order_store::by_status(pool, &p.id, orders::QUEUED).await.unwrap_or_default());
-        let mut unreadable = false;
+        // 這一輪讀不到的維持原狀：當成解決了的話，之後會再通知一次。
+        let (mut now, mut unknown) = (Vec::new(), Vec::new());
+        let (Ok(mut open), Ok(waiting)) = (order_store::by_status(pool, &p.id, orders::ACTIVE).await, order_store::by_status(pool, &p.id, orders::QUEUED).await) else { continue };
+        // 排隊中的只可能是開不了工，不必算整張工單的狀態。
+        open.extend(waiting.into_iter().filter(|o| o.attention.is_some()));
         for o in open {
             match order_flow::problems(st, &o).await {
                 Ok(why) if why.is_empty() => {}
                 Ok(why) => now.push((format!("order:{}", o.id), Kind::Stuck, format!("⚠️ 工單「{}」卡住，需要人處理：{}", o.title, why.join("；")), STUCK_SETTLE)),
-                Err(_) => unreadable = true,
+                Err(_) => unknown.push(format!("order:{}", o.id)),
             }
         }
-        // 這一輪讀不到就不更新，免得把還沒解決的問題當成解決了、之後又通知一次。
-        if unreadable {
-            continue;
-        }
-        if let Some(why) = order_drop::problem(st, &p.id) {
+        if !order_drop::checked(st, &p.id) {
+            unknown.push("drop".into());
+        } else if let Some(why) = order_drop::problem(st, &p.id) {
             now.push(("drop".into(), Kind::Refused, format!("📥 投件資料夾有問題：{why}"), DROP_SETTLE));
         }
-        if let Err(e) = notices::states(pool, &p.id, &now, crate::db::now()).await {
+        if let Err(e) = notices::states(pool, &p.id, &now, &unknown, crate::db::now()).await {
             log::warn!("更新不了工單通知：{e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_spec_that_does_not_fit_shows_its_start_and_cannot_be_approved_in_teams() {
+        let mut g = Gate::default();
+        fill_spec(&mut g, "短規格").unwrap();
+        assert_eq!((g.detail.as_str(), g.no_approve.is_none()), ("短規格", true));
+        fill_spec(&mut g, &"字".repeat(7000)).unwrap();
+        assert!(g.no_approve.is_some() && g.detail.chars().count() < PREVIEW + 10);
+        assert!(fill_spec(&mut Gate::default(), " \n").is_err(), "讀不到就先不送卡片");
     }
 }

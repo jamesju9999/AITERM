@@ -947,6 +947,17 @@ flow!(an_old_card_cannot_decide_a_newer_version, {
     // 舊卡片還沒來得及更新就被按下。
     desk.press(&r, "order_spec", "gate_approve", "").await;
     assert_eq!(r.get(&a).await["awaiting"]["gate"], "spec", "沒看過的版本不能被核准");
+    let e: Option<String> = sqlx::query_scalar("SELECT last_error FROM approval_requests").fetch_one(r.pool()).await.unwrap();
+    assert!(e.unwrap().contains("已經不是等待審核的版本"));
+    // 舊卡片收掉、新版本另送一張，按新的那張才算數。
+    desk.sent().await;
+    desk.tick(&r).await;
+    let v = r.get(&a).await;
+    let now = v["spec"].as_str().unwrap().lines().rev().find(|l| l.contains("規格第")).unwrap().to_string();
+    let sent = desk.sent().await;
+    assert!(sent.iter().any(|c| c.contains(&now)), "{now} {sent:?}");
+    desk.press(&r, "order_spec", "gate_approve", "").await;
+    r.until_review(&a, "merge").await;
 });
 
 flow!(new_refused_and_stuck_orders_are_told_in_teams_once, {
@@ -1000,4 +1011,27 @@ flow!(older_screens_do_not_reset_the_notice_choices, {
     with["notify"] = json!({"stuck": true, "refused": true, "done": false, "created": false});
     r.put("orders/settings", with.clone()).await.unwrap();
     assert_eq!(r.put("orders/settings", base).await.unwrap()["notify"], with["notify"]);
+});
+
+flow!(a_restart_does_not_repeat_what_was_already_told_about_the_drop_folder, {
+    use std::os::unix::fs::PermissionsExt;
+    let fake = Fake::new();
+    let (r, d) = with_drop(&fake).await;
+    let desk = Desk::on(&r).await;
+    std::fs::write(d.path().join("成品.zip"), "PK").unwrap();
+    std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    r.collect().await;
+    desk.tick(&r).await;
+    assert!(desk.sent().await.is_empty(), "移不走的先當成資料夾的問題，過一陣子才通知");
+    sqlx::query("UPDATE order_notices SET due_at = 0").execute(r.pool()).await.unwrap();
+    desk.tick(&r).await;
+    assert_eq!(desk.sent().await.len(), 1);
+    // 重啟：記憶體裡的狀況都不見了，但還沒重看過資料夾，不能當成已經解決。
+    r.srv.state().drops.forget();
+    desk.tick(&r).await;
+    r.collect().await;
+    sqlx::query("UPDATE order_notices SET due_at = 0").execute(r.pool()).await.unwrap();
+    desk.tick(&r).await;
+    std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(desk.sent().await.is_empty());
 });

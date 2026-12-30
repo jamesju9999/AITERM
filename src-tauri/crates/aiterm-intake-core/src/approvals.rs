@@ -169,11 +169,12 @@ pub trait Apis: Send + Sync {
     async fn open_gates(&self) -> Vec<Gate> {
         Vec::new()
     }
-    async fn gate(&self, _kind: &str, _key: &str) -> Option<Gate> {
-        None
+    /// `Ok(None)`＝已經不存在；一時讀不到要回 `Err`，否則卡片會被當成已刪除而收掉。
+    async fn gate(&self, _kind: &str, _key: &str) -> Result<Option<Gate>, sqlx::Error> {
+        Ok(None)
     }
-    /// 畫卡片與核准前用的完整內容。
-    async fn gate_full(&self, kind: &str, key: &str) -> Option<Gate> {
+    /// 畫卡片與核准前用的完整內容；內容讀不到時回 `Err`，這張卡片晚點再送或更新。
+    async fn gate_full(&self, kind: &str, key: &str) -> Result<Option<Gate>, sqlx::Error> {
         self.gate(kind, key).await
     }
 }
@@ -329,7 +330,9 @@ fn needed(kind: &str, cfg_two: bool) -> usize {
 }
 
 async fn render_gate(pool: &SqlitePool, apis: &dyn Apis, r: &Request, project: &str) -> Result<Value, sqlx::Error> {
-    let Some(g) = apis.gate_full(&r.kind, &r.target_id).await else {
+    // 只有還在等的卡片要完整內容。
+    let g = if r.status == OPEN { apis.gate_full(&r.kind, &r.target_id).await? } else { apis.gate(&r.kind, &r.target_id).await? };
+    let Some(g) = g else {
         return Ok(cards::gone_card(project, "這個項目已經不存在。"));
     };
     let v = g.view();
@@ -389,10 +392,10 @@ pub async fn sync_cards(pool: &SqlitePool, apis: &dyn Apis, r: &Request, now: i6
     let Some(api) = apis.teams(&r.bot).await else { return Ok(()) };
     for _ in 0..3 {
         let Some(latest) = get(pool, &r.id).await? else { return Ok(()) };
-        let card = render(pool, apis, &latest).await?;
         let mut failed = None;
-        for c in &at {
-            match api.update_card(c, &card).await {
+        let card = render(pool, apis, &latest).await.map_err(|e| failed = Some(e.to_string())).ok();
+        for (c, card) in at.iter().filter_map(|c| Some((c, card.as_ref()?))) {
+            match api.update_card(c, card).await {
                 Ok(()) => {}
                 // 那則貼文已被刪掉：這張卡片不必再更新。
                 Err(crate::teams_api::TeamsSendError::Http { status: 404, .. }) => {
@@ -478,10 +481,10 @@ async fn send_cards(pool: &SqlitePool, apis: &dyn Apis, r: &Request, cfg: &Confi
     match apis.teams(&r.bot).await {
         None => errors.push("這個專案接的 Teams Bot 沒有設定憑證".into()),
         Some(api) => {
-            let card = render(pool, apis, r).await?;
             let mut posted = false;
-            for (key, t) in missing {
-                match api.post_card(t, &card).await {
+            let card = render(pool, apis, r).await.map_err(|e| errors.push(format!("卡片的內容讀不到，稍後再送：{e}"))).ok();
+            for ((key, t), card) in missing.into_iter().zip(std::iter::repeat(&card)).filter_map(|(m, c)| Some((m, c.as_ref()?))) {
+                match api.post_card(t, card).await {
                     Ok(at) => {
                         save_card(pool, r, key, &at, now).await?;
                         posted = true;
@@ -587,7 +590,13 @@ pub async fn tick(pool: &SqlitePool, apis: &dyn Apis, now: i64) -> Result<(), sq
             let q = apis.question(&r.target_id).await;
             (None, q.is_some(), q.is_some_and(|q| q.open))
         } else if is_gate(&r.kind) {
-            let g = apis.gate(&r.kind, &r.target_id).await;
+            let g = match apis.gate(&r.kind, &r.target_id).await {
+                Ok(g) => g,
+                Err(e) => {
+                    log::warn!("這一輪讀不到關卡的狀態，下一輪再看：{e}");
+                    continue;
+                }
+            };
             (None, g.is_some(), g.is_some_and(|g| g.open))
         } else {
             let item = store::get_item(pool, &r.target_id).await?;
@@ -688,6 +697,11 @@ async fn remind_and_escalate(pool: &SqlitePool, apis: &dyn Apis, r: &Request, cf
     let waited = now - r.created_at;
     let esc = i64::from(cfg.teams_approval_escalate_mins) * 60;
     if esc > 0 && !r.escalated && waited >= esc && !cfg.teams_approval_escalate_to.is_empty() {
+        // 內容暫時讀不到就下一輪再升級。
+        if let Err(e) = render(pool, apis, r).await {
+            log::warn!("Teams 核准卡片升級：內容讀不到，稍後再試：{e}");
+            return Ok(());
+        }
         sqlx::query("UPDATE approval_requests SET escalated = 1, version = version + 1 WHERE id = ?").bind(&r.id).execute(pool).await?;
         let Some(api) = apis.teams(&r.bot).await else { return Ok(()) };
         let r = get(pool, &r.id).await?.expect("剛剛還在");
@@ -745,7 +759,7 @@ async fn digest(pool: &SqlitePool, apis: &dyn Apis, project: &str, cfg: &Config,
             continue;
         }
         if is_gate(&r.kind) {
-            if let Some(g) = apis.gate(&r.kind, &r.target_id).await {
+            if let Ok(Some(g)) = apis.gate(&r.kind, &r.target_id).await {
                 rows.push(cards::DigestRow { project: name.clone(), kind: gate_label(&g.kind), who: "AITerm".into(), subject: g.title.clone(), waiting_mins: (now - r.created_at) / 60 });
             }
             continue;
@@ -882,8 +896,16 @@ async fn invoke_inner(pool: &SqlitePool, host: Arc<dyn ApprovalHost>, apis: Arc<
         return Ok(message_response("這張卡片不支援這個動作。"));
     }
     if verb == cards::VERB_GATE_APPROVE {
-        if let Some(why) = apis.gate_full(&r.kind, &r.target_id).await.and_then(|g| g.no_approve) {
-            return Ok(message_response(&why));
+        match apis.gate_full(&r.kind, &r.target_id).await {
+            Ok(g) => {
+                if let Some(why) = g.and_then(|g| g.no_approve) {
+                    return Ok(message_response(&why));
+                }
+            }
+            Err(e) => {
+                log::warn!("核准前讀不到內容：{e}");
+                return Ok(message_response("現在讀不到要核准的內容，請稍後再按一次，或到 AITerm 處理。"));
+            }
         }
     }
     if matches!(verb.as_str(), cards::VERB_REJECT | cards::VERB_REJECT_REPLY | cards::VERB_GATE_REJECT) && reason.is_empty() {

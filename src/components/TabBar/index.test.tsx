@@ -105,6 +105,17 @@ describe("TabBar mail connection-failure indicator", () => {
   });
 });
 
+describe("審核台徽章", () => {
+  it("顯示等這個人處理的件數，沒有就不顯示", () => {
+    const tabs = [{ id: "r1", title: "審核台", type: "review" as const }];
+    renderTabBar({ tabs, activeId: "r1", reviewCount: 120 });
+    expect(screen.getByRole("img", { name: "99+ 件等你處理" })).toHaveTextContent("99+");
+    cleanup();
+    renderTabBar({ tabs, activeId: "r1", reviewCount: 0 });
+    expect(screen.queryByRole("img", { name: /等你處理/ })).toBeNull();
+  });
+});
+
 // LocaleProvider 預設 zh-TW，所以這裡斷言 zh-TW 的無障礙名稱。
 describe("TabBar terminal attention indicator", () => {
   // 提示點只出現在非 active 分頁上，所以這裡刻意讓 activeId 指向另一個分頁。

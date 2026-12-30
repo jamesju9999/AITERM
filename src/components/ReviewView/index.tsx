@@ -27,6 +27,7 @@ export function ReviewView({ onCount, onOpenProject }: { onCount: (n: number) =>
   const [verify, setVerify] = useState<{ projectId: string; card: OrderCard } | null>(null);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
+  const [drafts, setDrafts] = useState<Record<number, string>>({});
 
   const count = view ? reviewList(view, null).todo.length : 0;
   useEffect(() => onCount(count), [count, onCount]);
@@ -102,6 +103,8 @@ export function ReviewView({ onCount, onOpenProject }: { onCount: (n: number) =>
                   q={x.question}
                   from={x.question.agent_name ?? ""}
                   busy={busy}
+                  draft={drafts[x.question.id] ?? ""}
+                  onDraft={(v) => setDrafts((d) => ({ ...d, [x.question.id]: v }))}
                   onAnswer={(a) => act(() => answerServerQuestion(x.question.id, a))}
                   onCancel={remote.role === "admin" ? () => act(() => cancelServerQuestion(x.question.id)) : undefined}
                 />
@@ -151,9 +154,17 @@ export function ReviewView({ onCount, onOpenProject }: { onCount: (n: number) =>
             </select>
           )}
         </div>
-        {(failed ?? error) && (
+        {error && (
           <p className="ac-bad-text" role="alert">
-            {failed ?? error}
+            {error}
+          </p>
+        )}
+        {failed && (
+          <p className="ac-bad-text" role="alert">
+            {failed}{" "}
+            <button type="button" className="rv-project" onClick={() => setFailed(null)}>
+              {t.ord_close}
+            </button>
           </p>
         )}
         {body()}

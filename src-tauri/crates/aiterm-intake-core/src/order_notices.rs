@@ -12,7 +12,9 @@ use std::collections::BTreeMap;
 const RETRY_SECS: i64 = 300;
 const MAX_TRIES: i64 = 5;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 先後順序就是一則通知裡的排列：要人處理的在前面。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, sqlx::Type)]
+#[sqlx(rename_all = "lowercase")]
 pub enum Kind {
     Stuck,
     Refused,
@@ -23,7 +25,7 @@ pub enum Kind {
 pub async fn init(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     // `state_key` 有值＝持續中的狀態；解除時清空。
     sqlx::query(
-        "CREATE TABLE IF NOT EXISTS order_notices (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL, text TEXT NOT NULL, state_key TEXT,
+        "CREATE TABLE IF NOT EXISTS order_notices (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, state_key TEXT,
           due_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', tries INTEGER NOT NULL DEFAULT 0, last_try_at INTEGER, created_at INTEGER NOT NULL)",
     )
     .execute(pool).await?;
@@ -46,15 +48,16 @@ async fn wanted(pool: &SqlitePool, pid: &str, kind: Kind) -> bool {
 /// 發生了一件事。
 pub async fn event(pool: &SqlitePool, pid: &str, kind: Kind, text: &str, now: i64) -> Result<(), sqlx::Error> {
     if wanted(pool, pid, kind).await {
-        sqlx::query("INSERT INTO order_notices (project_id, text, due_at, created_at) VALUES (?,?,?,?)").bind(pid).bind(text).bind(now).bind(now).execute(pool).await?;
+        sqlx::query("INSERT INTO order_notices (project_id, kind, text, due_at, created_at) VALUES (?,?,?,?,?)").bind(pid).bind(kind).bind(text).bind(now).bind(now).execute(pool).await?;
     }
     Ok(())
 }
 
-/// 專案目前所有持續中的問題：（鍵, 種類, 說明, 持續多久才通知）。不在清單裡的就是解除了。
-pub async fn states(pool: &SqlitePool, pid: &str, current: &[(String, Kind, String, i64)], now: i64) -> Result<(), sqlx::Error> {
+/// 專案目前所有持續中的問題：（鍵, 種類, 說明, 持續多久才通知）。不在清單裡的就是解除了；
+/// `unknown` 是這一輪不知道狀況的鍵，維持原狀。
+pub async fn states(pool: &SqlitePool, pid: &str, current: &[(String, Kind, String, i64)], unknown: &[String], now: i64) -> Result<(), sqlx::Error> {
     let known: Vec<String> = sqlx::query_scalar("SELECT state_key FROM order_notices WHERE project_id = ? AND state_key IS NOT NULL").bind(pid).fetch_all(pool).await?;
-    for k in known.iter().filter(|k| !current.iter().any(|(c, ..)| c == *k)) {
+    for k in known.iter().filter(|k| !current.iter().any(|(c, ..)| c == *k) && !unknown.contains(k)) {
         sqlx::query("UPDATE order_notices SET state_key = NULL, status = CASE WHEN status = 'pending' THEN 'dropped' ELSE status END WHERE project_id = ? AND state_key = ?").bind(pid).bind(k).execute(pool).await?;
     }
     for (key, kind, text, settle) in current {
@@ -62,7 +65,7 @@ pub async fn states(pool: &SqlitePool, pid: &str, current: &[(String, Kind, Stri
             // 還沒送出的，送的時候要是最新的原因。
             sqlx::query("UPDATE order_notices SET text = ? WHERE project_id = ? AND state_key = ? AND status = 'pending' AND text != ?").bind(text).bind(pid).bind(key).bind(text).execute(pool).await?;
         } else if wanted(pool, pid, *kind).await {
-            sqlx::query("INSERT INTO order_notices (project_id, text, state_key, due_at, created_at) VALUES (?,?,?,?,?)").bind(pid).bind(text).bind(key).bind(now + settle).bind(now).execute(pool).await?;
+            sqlx::query("INSERT INTO order_notices (project_id, kind, text, state_key, due_at, created_at) VALUES (?,?,?,?,?,?)").bind(pid).bind(kind).bind(text).bind(key).bind(now + settle).bind(now).execute(pool).await?;
         }
     }
     Ok(())
@@ -70,30 +73,30 @@ pub async fn states(pool: &SqlitePool, pid: &str, current: &[(String, Kind, Stri
 
 /// 送出到期的通知。
 pub async fn flush(pool: &SqlitePool, apis: &dyn Apis, now: i64) -> Result<(), sqlx::Error> {
-    let due: Vec<(i64, String, String)> = sqlx::query_as("SELECT id, project_id, text FROM order_notices WHERE status = 'pending' AND due_at <= ? AND (last_try_at IS NULL OR last_try_at <= ?) ORDER BY id")
+    let due: Vec<(i64, String, Kind, String)> = sqlx::query_as("SELECT id, project_id, kind, text FROM order_notices WHERE status = 'pending' AND due_at <= ? AND (last_try_at IS NULL OR last_try_at <= ?) ORDER BY id")
         .bind(now).bind(now - RETRY_SECS).fetch_all(pool).await?;
-    let mut by_project: BTreeMap<String, Vec<(i64, String)>> = BTreeMap::new();
-    for (id, pid, text) in due {
-        by_project.entry(pid).or_default().push((id, text));
-    }
-    for (pid, rows) in by_project {
-        let cfg = config::load(pool, &pid).await;
-        let sent = if cfg.teams_approval == TeamsApproval::Off {
-            None
+    let mut by_project: BTreeMap<String, Vec<(Kind, i64, String)>> = BTreeMap::new();
+    for (id, pid, kind, text) in due {
+        if wanted(pool, &pid, kind).await {
+            by_project.entry(pid).or_default().push((kind, id, text));
         } else {
-            let lines: Vec<String> = rows.iter().map(|r| r.1.clone()).collect();
-            let r = send(pool, apis, &pid, &cfg, &lines).await?;
-            if let Err(e) = &r {
-                log::warn!("工單通知送出失敗：{e}");
-                approvals::set_delivery_error(pool, &pid, Some(e)).await?;
-            }
-            Some(r.is_ok())
-        };
-        for (id, _) in rows {
+            // 等待期間被關掉：不送，也不再追蹤這一次（再打開時還沒解決的會重新通知）。
+            sqlx::query("UPDATE order_notices SET status = 'dropped', state_key = NULL WHERE id = ?").bind(id).execute(pool).await?;
+        }
+    }
+    for (pid, mut rows) in by_project {
+        rows.sort();
+        let cfg = config::load(pool, &pid).await;
+        let lines: Vec<String> = rows.iter().map(|r| r.2.clone()).collect();
+        let (sent, error) = send(pool, apis, &pid, &cfg, &lines).await?;
+        if let Some(e) = &error {
+            log::warn!("工單通知送出失敗：{e}");
+        }
+        approvals::set_delivery_error(pool, &pid, error.as_deref()).await?;
+        for (_, id, _) in rows {
             match sent {
-                None => sqlx::query("UPDATE order_notices SET status = 'dropped' WHERE id = ?").bind(id).execute(pool).await?,
-                Some(true) => sqlx::query("UPDATE order_notices SET status = 'sent' WHERE id = ?").bind(id).execute(pool).await?,
-                Some(false) => sqlx::query("UPDATE order_notices SET tries = tries + 1, last_try_at = ?, status = CASE WHEN tries + 1 >= ? THEN 'dropped' ELSE status END WHERE id = ?").bind(now).bind(MAX_TRIES).bind(id).execute(pool).await?,
+                true => sqlx::query("UPDATE order_notices SET status = 'sent' WHERE id = ?").bind(id).execute(pool).await?,
+                false => sqlx::query("UPDATE order_notices SET tries = tries + 1, last_try_at = ?, status = CASE WHEN tries + 1 >= ? THEN 'dropped' ELSE status END WHERE id = ?").bind(now).bind(MAX_TRIES).bind(id).execute(pool).await?,
             };
         }
     }
@@ -102,11 +105,11 @@ pub async fn flush(pool: &SqlitePool, apis: &dyn Apis, now: i64) -> Result<(), s
     Ok(())
 }
 
-/// 至少送到一處就算送出：重送會讓已經收到的人再收一次。
-async fn send(pool: &SqlitePool, apis: &dyn Apis, pid: &str, cfg: &config::Config, lines: &[String]) -> Result<Result<(), String>, sqlx::Error> {
+/// 回傳（有沒有送到, 送不到的說明）。至少送到一處就算送出：重送會讓已經收到的人再收一次。
+async fn send(pool: &SqlitePool, apis: &dyn Apis, pid: &str, cfg: &config::Config, lines: &[String]) -> Result<(bool, Option<String>), sqlx::Error> {
     let bot = crate::teams_bots::bot_of(cfg).to_string();
     let (to, note) = approvals::targets(pool, &bot, cfg).await?;
-    let Some(api) = apis.teams(&bot).await else { return Ok(Err("這個專案接的 Teams Bot 沒有設定憑證".into())) };
+    let Some(api) = apis.teams(&bot).await else { return Ok((false, Some("這個專案接的 Teams Bot 沒有設定憑證".into()))) };
     let card = cards::notice_card(&apis.project_name(pid).await, lines);
     let mut errors: Vec<String> = note.into_iter().collect();
     let mut sent = false;
@@ -116,7 +119,7 @@ async fn send(pool: &SqlitePool, apis: &dyn Apis, pid: &str, cfg: &config::Confi
             Err(e) => errors.push(format!("送出失敗：{e}")),
         }
     }
-    Ok(if sent { Ok(()) } else { Err(errors.join("；")) })
+    Ok((sent, (!errors.is_empty()).then(|| errors.join("；"))))
 }
 
 #[cfg(test)]
@@ -167,7 +170,7 @@ mod tests {
         }
         async fn stuck(&self, why: Option<&str>, now: i64) {
             let cur: Vec<_> = why.map(|w| ("order:1".to_string(), Kind::Stuck, w.to_string(), 60)).into_iter().collect();
-            states(&self.0, "p", &cur, now).await.unwrap();
+            states(&self.0, "p", &cur, &[], now).await.unwrap();
             self.flush(now).await;
         }
         async fn flush(&self, now: i64) {
@@ -228,6 +231,13 @@ mod tests {
         f.mode(TeamsApproval::Channel).await;
         f.flush(NOW).await;
         assert!(f.sent().is_empty());
+        f.event(Kind::Done, "等待時關掉這一種").await;
+        let set = async |done| order_store::save_settings(&f.0, "p", &crate::orders::OrderSettings { notify: crate::orders::Notify { done, ..Default::default() }, ..Default::default() }).await.unwrap();
+        set(false).await;
+        f.flush(NOW).await;
+        set(true).await;
+        f.flush(NOW).await;
+        assert!(f.sent().is_empty());
         f.event(Kind::Done, "送出前關掉").await;
         f.mode(TeamsApproval::Off).await;
         f.flush(NOW).await;
@@ -248,6 +258,7 @@ mod tests {
         assert!(f.sent().is_empty(), "還沒到重試時間");
         f.flush(NOW + RETRY_SECS).await;
         assert_eq!(f.sent().len(), 1);
+        assert_eq!(approvals::delivery_error(&f.0, "p").await, None, "送到了就不再顯示舊的問題");
         *f.1 .1.lock() = true;
         f.event(Kind::Done, "送不到").await;
         for i in 0..MAX_TRIES {
@@ -256,5 +267,19 @@ mod tests {
         *f.1 .1.lock() = false;
         f.flush(NOW + 100_000).await;
         assert_eq!(f.sent().len(), 1, "放棄之後不再送");
+    }
+
+    #[tokio::test]
+    async fn not_knowing_the_state_for_a_while_does_not_count_as_solved_and_urgent_lines_come_first() {
+        let f = fx().await;
+        f.event(Kind::Created, "新工單").await;
+        f.stuck(Some("壞了"), NOW - 100).await;
+        f.flush(NOW).await;
+        let s = f.sent();
+        assert!(s.len() == 1 && s[0].find("壞了") < s[0].find("新工單"), "{s:?}");
+        states(&f.0, "p", &[], &["order:1".to_string()], NOW + 10).await.unwrap();
+        f.stuck(Some("壞了"), NOW + 20).await;
+        f.stuck(Some("壞了"), NOW + 500).await;
+        assert_eq!(f.sent().len(), 1);
     }
 }

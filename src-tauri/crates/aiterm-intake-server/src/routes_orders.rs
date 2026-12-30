@@ -245,7 +245,7 @@ async fn review_view(st: &AppState, me: &Me) -> Result<ReviewView, sqlx::Error> 
     let asked = board_questions::all_open(pool).await?;
     let (mut open, mut ended) = (Vec::new(), Vec::new());
     for p in crate::routes_data::project_list(st).await {
-        let rows = order_store::list(pool, &p.id).await?;
+        let rows = order_store::open_and_recent(pool, &p.id, REVIEW_ENDED as i64).await?;
         let mine: Vec<&BoardQuestion> = asked.iter().filter(|q| q.project_id == p.id).collect();
         if !order_store::settings(pool, &p.id).await.enabled && rows.is_empty() && mine.is_empty() {
             continue;

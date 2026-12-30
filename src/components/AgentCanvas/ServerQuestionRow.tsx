@@ -1,12 +1,9 @@
-import { useState } from "react";
-
 import { useLocale } from "../../contexts/LocaleContext";
 import { questionOptions, type ServerQuestion } from "../../ipc/serverQuestions";
 
-/** 一個待回答的問題：點選項或自己打。`onCancel` 有給（管理員）才能取消。 */
-export function ServerQuestionRow({ q, from, busy, onAnswer, onCancel }: { q: ServerQuestion; from: string; busy: boolean; onAnswer: (answer: string) => Promise<void>; onCancel?: () => Promise<void> }) {
+/** 一個待回答的問題：點選項或自己打。`onCancel` 有給（管理員）才能取消。打到一半的字由外面保管，關掉再打開還在。 */
+export function ServerQuestionRow({ q, from, busy, draft, onDraft, onAnswer, onCancel }: { q: ServerQuestion; from: string; busy: boolean; draft: string; onDraft: (text: string) => void; onAnswer: (answer: string) => Promise<void>; onCancel?: () => Promise<void> }) {
   const { t } = useLocale();
-  const [draft, setDraft] = useState("");
   const opts = questionOptions(q);
   const answer = (text: string) => {
     if (text.trim()) void onAnswer(text.trim());
@@ -35,7 +32,7 @@ export function ServerQuestionRow({ q, from, busy, onAnswer, onCancel }: { q: Se
           aria-label={t.ac_ask_answer_ph}
           placeholder={t.ac_ask_answer_ph}
           value={draft}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => onDraft(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && !e.nativeEvent.isComposing && answer(draft)}
         />
         <button className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" disabled={busy || !draft.trim()} onClick={() => answer(draft)}>

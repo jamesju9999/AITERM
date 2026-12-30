@@ -108,6 +108,13 @@ pub async fn list(pool: &SqlitePool, pid: &str) -> Result<Vec<Order>, sqlx::Erro
     sqlx::query_as("SELECT * FROM board_orders WHERE project_id = ? ORDER BY sort_order, created_at, id").bind(pid).fetch_all(pool).await
 }
 
+/// 還沒結束的，加上最近結束的 `ended` 張。
+pub async fn open_and_recent(pool: &SqlitePool, pid: &str, ended: i64) -> Result<Vec<Order>, sqlx::Error> {
+    let mut v: Vec<Order> = sqlx::query_as("SELECT * FROM board_orders WHERE project_id = ? AND finished_at IS NULL ORDER BY sort_order, created_at, id").bind(pid).fetch_all(pool).await?;
+    v.extend(sqlx::query_as::<_, Order>("SELECT * FROM board_orders WHERE project_id = ? AND finished_at IS NOT NULL ORDER BY finished_at DESC LIMIT ?").bind(pid).bind(ended).fetch_all(pool).await?);
+    Ok(v)
+}
+
 pub async fn by_status(pool: &SqlitePool, pid: &str, status: &str) -> Result<Vec<Order>, sqlx::Error> {
     sqlx::query_as("SELECT * FROM board_orders WHERE project_id = ? AND status = ? ORDER BY sort_order, created_at, id").bind(pid).bind(status).fetch_all(pool).await
 }

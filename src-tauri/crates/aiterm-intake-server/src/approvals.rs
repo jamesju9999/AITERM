@@ -147,20 +147,20 @@ impl approvals::Apis for Apis {
         out.extend(crate::order_teams::open_gates(&self.0).await);
         out
     }
-    async fn gate_full(&self, kind: &str, key: &str) -> Option<Gate> {
+    async fn gate_full(&self, kind: &str, key: &str) -> Result<Option<Gate>, sqlx::Error> {
         match crate::order_teams::gate_of(kind) {
             Some(_) => crate::order_teams::gate(&self.0, kind, key, true).await,
             None => self.gate(kind, key).await,
         }
     }
-    async fn gate(&self, kind: &str, key: &str) -> Option<Gate> {
+    async fn gate(&self, kind: &str, key: &str) -> Result<Option<Gate>, sqlx::Error> {
         let pool = &self.0.pools.intake;
-        match kind {
-            KIND_ITEM_MERGE => store::get_item(pool, key).await.ok()?.map(item_gate),
-            KIND_CARD_MERGE => bs::get_card(pool, key).await.ok()?.map(card_gate),
-            KIND_DB_WRITE => sqlx::query_as::<_, bs::BoardDbQuery>("SELECT * FROM board_db_queries WHERE id = ?").bind(key.parse::<i64>().ok()?).fetch_optional(pool).await.ok()?.map(db_gate),
-            _ => crate::order_teams::gate(&self.0, kind, key, false).await,
-        }
+        Ok(match kind {
+            KIND_ITEM_MERGE => store::get_item(pool, key).await?.map(item_gate),
+            KIND_CARD_MERGE => bs::get_card(pool, key).await?.map(card_gate),
+            KIND_DB_WRITE => sqlx::query_as::<_, bs::BoardDbQuery>("SELECT * FROM board_db_queries WHERE id = ?").bind(key.parse::<i64>().unwrap_or(-1)).fetch_optional(pool).await?.map(db_gate),
+            _ => crate::order_teams::gate(&self.0, kind, key, false).await?,
+        })
     }
 }
 

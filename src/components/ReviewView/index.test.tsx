@@ -98,6 +98,19 @@ describe("審核台", () => {
     expect(screen.getByRole("alert").textContent).toContain("連不上");
   });
 
+  it("操作失敗的原因可以關掉；打到一半的回答切換篩選後還在", async () => {
+    vi.mocked(answerServerQuestion).mockRejectedValue("已經有人回答了");
+    await mount(review({ questions: [question] }));
+    fireEvent.click(screen.getByRole("button", { name: "甲" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("已經有人回答了");
+    fireEvent.click(within(screen.getByRole("alert")).getByRole("button"));
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "寫到一半" } });
+    fireEvent.change(screen.getByLabelText("篩選專案"), { target: { value: "remote:a" } });
+    fireEvent.change(screen.getByLabelText("篩選專案"), { target: { value: "" } });
+    expect((screen.getByRole("textbox") as HTMLInputElement).value).toBe("寫到一半");
+  });
+
   it("沒連 server、server 太舊、沒有專案用工單，各有說明，徽章歸零", async () => {
     const a = await mount(null);
     expect(screen.getByText(/server 版本較舊/)).toBeTruthy();
