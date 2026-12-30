@@ -56,6 +56,9 @@ export function AgentConfigDialog({
 }) {
   const { t } = useLocale();
   const isNew = agent === null;
+  /** 共用專案的角色都在 server 的工作資料夾裡工作，不用（也不能）選這台電腦上的程式庫。 */
+  const onServer = projectId.startsWith("remote:");
+  const picksRepo = isNew && !onServer;
   const roles = builtinRoles(kind, t);
   const [mine, setMine] = useState<CustomRole[]>(() => loadCustomRoles().filter((r) => r.kind === kind));
   const [menuOpen, setMenuOpen] = useState(false);
@@ -103,7 +106,7 @@ export function AgentConfigDialog({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!isNew) return;
+    if (!picksRepo) return;
     let alive = true;
     usedDirs(projectId)
       .then((d) => {
@@ -115,11 +118,11 @@ export function AgentConfigDialog({
     return () => {
       alive = false;
     };
-  }, [isNew, projectId]);
+  }, [picksRepo, projectId]);
 
   // 選／輸入資料夾就檢查（打字時等 300ms 再查），不讓問題拖到按「放上桌布」才出現。
   useEffect(() => {
-    if (!isNew) return;
+    if (!picksRepo) return;
     const path = dir.trim();
     if (!path) return;
     let alive = true;
@@ -132,7 +135,7 @@ export function AgentConfigDialog({
       alive = false;
       window.clearTimeout(h);
     };
-  }, [isNew, dir, repoRev]);
+  }, [picksRepo, dir, repoRev]);
 
   const fixRepo = async () => {
     setRepoBusy(true);
@@ -142,7 +145,7 @@ export function AgentConfigDialog({
     setRepoRev((n) => n + 1);
   };
 
-  const repoReady = !isNew || repo?.status === "ok";
+  const repoReady = !picksRepo || repo?.status === "ok";
 
   const pickRole = (r: Pick<RolePreset, "name" | "prefix">) => {
     setRole(r.name);
@@ -357,8 +360,10 @@ export function AgentConfigDialog({
           {notice && <span className="ac-role-notice">{notice}</span>}
         </div>
         <div className="task-field">
-          <span className="task-field-label">{t.ac_repo}</span>
-          {isNew && !lockedRepo ? (
+          <span className="task-field-label">{onServer ? t.ac_repo_server_label : t.ac_repo}</span>
+          {onServer ? (
+            <div className="ac-readonly">{t.ac_repo_server}</div>
+          ) : isNew && !lockedRepo ? (
             <>
               <div className="task-field-row">
                 <input
@@ -412,7 +417,7 @@ export function AgentConfigDialog({
           <button className="aiterm-btn aiterm-btn--secondary" disabled={busy} onClick={onCancel}>
             {t.ac_cancel}
           </button>
-          <button className="aiterm-btn aiterm-btn--primary" disabled={busy || (isNew && !dir.trim()) || !repoReady || modelMissing} onClick={() => void submit()}>
+          <button className="aiterm-btn aiterm-btn--primary" disabled={busy || (picksRepo && !dir.trim()) || !repoReady || modelMissing} onClick={() => void submit()}>
             {isNew ? t.ac_place : t.ac_save}
           </button>
         </div>
