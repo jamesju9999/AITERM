@@ -536,7 +536,7 @@ async fn a_free_answer_needs_text_and_answering_in_aiterm_closes_the_card() {
 // ───────── 第四階段：高風險 ─────────
 
 fn gate() -> Gate {
-    Gate { kind: KIND_DB_WRITE.into(), key: "9".into(), project_id: "p1".into(), title: "資料庫寫入：ERP".into(), facts: vec![("連線".into(), "ERP".into())], detail: "UPDATE orders SET x = 1".into(), can_reject: true, open: true, closed_note: None, created_at: NOW }
+    Gate { kind: KIND_DB_WRITE.into(), key: "9".into(), project_id: "p1".into(), title: "資料庫寫入：ERP".into(), facts: vec![("連線".into(), "ERP".into())], detail: "UPDATE orders SET x = 1".into(), can_reject: true, open: true, closed_note: None, created_at: NOW, ..Default::default() }
 }
 
 async fn high_risk(f: &Fx, two: bool) {
@@ -785,4 +785,41 @@ async fn an_approver_who_becomes_reachable_later_still_gets_the_card() {
     assert!(matches!(&posted[1].0, CardTarget::Person { conv: Some(c), .. } if c == "a:quiet"));
     tick(&f.pool, f.apis.as_ref(), NOW + 2 * RETRY_SECS + 2).await.unwrap();
     assert_eq!(f.teams.posted.lock().len(), 2, "已經有的不重送");
+}
+
+// ───────── 工單 ─────────
+
+fn order_gate(kind: &str) -> Gate {
+    Gate { kind: kind.into(), key: "o1@sha1".into(), project_id: "p1".into(), title: "工單：加上運費".into(), detail: "# 目標\n加上運費".into(), can_reject: true, open: true, created_at: NOW - 3 * 24 * 3600, no_approve: (kind == KIND_ORDER_MERGE).then(|| "請回 AITerm 看過差異".to_string()), ..Default::default() }
+}
+
+#[tokio::test]
+async fn any_listed_approver_can_approve_a_spec_that_has_waited_for_days_even_with_two_person_approval_on() {
+    let f = fx(TeamsApproval::Channel).await;
+    high_risk(&f, true).await;
+    f.gates.lock().push(order_gate(KIND_ORDER_SPEC));
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    let card = f.teams.posted.lock()[0].1.to_string();
+    assert!(card.contains("📋 規格待核准｜範例科技") && card.contains("**目標**") && !card.contains("高風險"), "{card}");
+    let r = only_request(&f.pool).await;
+    let ok = handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press_as(&r, "gate_approve", "aad-staff", "小王", json!({})), NOW).await;
+    assert!(ok["value"].to_string().contains("正在處理"), "{ok}");
+    settle().await;
+    assert_eq!(f.host.calls.lock().clone(), vec!["gate order_spec o1@sha1 true [小王] ".to_string()]);
+}
+
+#[tokio::test]
+async fn a_merge_card_has_no_approve_button_and_a_forged_press_is_refused_but_it_can_be_sent_back() {
+    let f = fx(TeamsApproval::Channel).await;
+    f.gates.lock().push(order_gate(KIND_ORDER_MERGE));
+    tick(&f.pool, f.apis.as_ref(), NOW).await.unwrap();
+    let card = f.teams.posted.lock()[0].1.to_string();
+    assert!(!card.contains("gate_approve") && card.contains("gate_reject") && card.contains("請回 AITerm 看過差異"), "{card}");
+    let r = only_request(&f.pool).await;
+    let no = handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&r, "gate_approve", BOSS, json!({})), NOW).await;
+    assert_eq!(no, message_response("請回 AITerm 看過差異"));
+    assert!(f.host.calls.lock().is_empty());
+    handle_invoke(&f.pool, f.host.clone(), f.apis.clone(), &press(&r, "gate_reject", BOSS, json!({"reason": "少了離島"})), NOW).await;
+    settle().await;
+    assert_eq!(f.host.calls.lock().clone(), vec!["gate order_merge o1@sha1 false [張經理] 少了離島".to_string()]);
 }

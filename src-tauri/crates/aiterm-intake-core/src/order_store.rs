@@ -262,7 +262,7 @@ mod tests {
         let p = pool().await;
         let s = settings(&p, "P").await;
         assert_eq!((s.enabled, s.max_active, s.spec_gate, s.reviewers.len()), (false, 2, true, 0));
-        save_settings(&p, "P", &OrderSettings { enabled: true, max_active: 3, spec_gate: false, reviewers: vec!["m1".into()], drop_dir: "/投件".into() }).await.unwrap();
+        save_settings(&p, "P", &OrderSettings { enabled: true, max_active: 3, spec_gate: false, reviewers: vec!["m1".into()], drop_dir: "/投件".into(), ..Default::default() }).await.unwrap();
         assert_eq!(settings(&p, "P").await.max_active, 3);
         assert_eq!(settings(&p, "別的").await.max_active, 2);
     }

@@ -31,6 +31,7 @@ pub mod board_store;
 pub mod orchestration;
 pub mod order_drop;
 pub mod order_files;
+pub mod order_notices;
 pub mod order_store;
 pub mod orders;
 pub mod schedule;

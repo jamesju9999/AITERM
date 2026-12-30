@@ -23,8 +23,11 @@ pub const VERB_ANSWER: &str = "answer";
 pub const VERB_GATE_APPROVE: &str = "gate_approve";
 pub const VERB_GATE_REJECT: &str = "gate_reject";
 
-/// 高風險關卡（合併、資料庫寫入）的卡片內容。
+/// 關卡（合併、資料庫寫入、工單審核）的卡片內容。
 pub struct GateView<'a> {
+    /// `None`＝高風險關卡；其他關卡的標題。內容是 Markdown，完整顯示（大小由宿主用 `fits` 把關）。
+    pub label: Option<&'a str>,
+    pub no_approve: Option<&'a str>,
     pub title: &'a str,
     pub facts: &'a [(String, String)],
     pub detail: &'a str,
@@ -36,14 +39,80 @@ fn gate_header(project: &str, g: &GateView) -> Vec<Value> {
     let mut facts: Vec<Value> = g.facts.iter().map(|(k, v)| json!({"title": k, "value": cut(v, 200)})).collect();
     facts.push(json!({"title": "時間", "value": when(g.created_at)}));
     let mut body = vec![
-        json!({"type": "TextBlock", "text": format!("🛡️ 高風險｜{project}"), "weight": "Bolder", "size": "Medium", "color": "Attention", "wrap": true}),
+        match g.label {
+            None => json!({"type": "TextBlock", "text": format!("🛡️ 高風險｜{project}"), "weight": "Bolder", "size": "Medium", "color": "Attention", "wrap": true}),
+            Some(l) => json!({"type": "TextBlock", "text": format!("📋 {l}｜{project}"), "weight": "Bolder", "size": "Medium", "wrap": true}),
+        },
         json!({"type": "TextBlock", "text": g.title, "weight": "Bolder", "wrap": true}),
         json!({"type": "FactSet", "facts": facts}),
     ];
     if !g.detail.trim().is_empty() {
-        body.push(json!({"type": "Container", "style": "emphasis", "items": [{"type": "TextBlock", "text": cut(g.detail, 1500), "fontType": "Monospace", "wrap": true}]}));
+        let block = match g.label {
+            None => json!({"type": "TextBlock", "text": cut(g.detail, 1500), "fontType": "Monospace", "wrap": true}),
+            Some(_) => text(card_markdown(g.detail)),
+        };
+        body.push(json!({"type": "Container", "style": "emphasis", "items": [block]}));
     }
     body
+}
+
+/// 卡片放得下的內文大小（位元組，約 6,000 個中文字）；Teams 的卡片總大小約 28 KB。
+const DETAIL_BYTES: usize = 18_000;
+
+/// 這段 Markdown 能不能整份放進卡片。
+pub fn fits(md: &str) -> bool {
+    card_markdown(md).len() <= DETAIL_BYTES
+}
+
+/// 卡片只認得粗體、清單與連結：標題轉粗體、表格轉成一列一行，其餘照原文。
+/// 卡片裡單獨的換行會被吃掉，所以清單以外的每一行自成一段。
+fn card_markdown(md: &str) -> String {
+    let mut out = String::new();
+    let mut code = false;
+    let mut was_item = false;
+    for raw in md.lines() {
+        let t = raw.trim();
+        if t.starts_with("```") {
+            code = !code;
+            continue;
+        }
+        if t.is_empty() {
+            continue;
+        }
+        let bare = t.trim_start_matches('#');
+        let item = !code && (t.starts_with("- ") || t.starts_with("* ") || t.split_once(". ").is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())));
+        let line = if code {
+            raw.trim_end().to_string()
+        } else if bare.len() < t.len() && bare.starts_with(' ') {
+            format!("**{}**", bare.trim().trim_matches('*'))
+        } else if t.starts_with('|') {
+            let cells: Vec<&str> = t.trim_matches('|').split('|').map(str::trim).collect();
+            if cells.iter().all(|c| !c.is_empty() && c.chars().all(|x| matches!(x, '-' | ':'))) {
+                continue;
+            }
+            cells.join("｜")
+        } else if item {
+            raw.trim_end().to_string()
+        } else {
+            t.to_string()
+        };
+        if !out.is_empty() {
+            out.push_str(if item && was_item { "\n" } else { "\n\n" });
+        }
+        out.push_str(&line);
+        was_item = item;
+    }
+    out
+}
+
+/// 工單通知：只告知、沒有按鈕。一次可以有好幾則。
+pub fn notice_card(project: &str, lines: &[String]) -> Value {
+    let mut body = vec![json!({"type": "TextBlock", "text": format!("🏭 工單通知｜{project}"), "weight": "Bolder", "size": "Medium", "wrap": true})];
+    body.extend(lines.iter().take(20).map(|l| text(cut(l, 300))));
+    if lines.len() > 20 {
+        body.push(text(format!("……另有 {} 則，請到 AITerm 的審核台查看。", lines.len() - 20)));
+    }
+    card(body, vec![])
 }
 
 /// `votes`：已核准的人（兩人核准時顯示）；`need`：總共需要幾位。
@@ -54,7 +123,11 @@ pub fn gate_card(project: &str, g: &GateView, votes: &[String], need: usize, req
         body.push(json!({"type": "TextBlock", "text": text, "weight": "Bolder", "wrap": true}));
     }
     notice(&mut body, error);
-    let mut actions = vec![execute("核准", VERB_GATE_APPROVE, req, v, Some("positive"))];
+    let mut actions = vec![];
+    match g.no_approve {
+        Some(why) => body.push(json!({"type": "TextBlock", "text": why, "weight": "Bolder", "wrap": true})),
+        None => actions.push(execute("核准", VERB_GATE_APPROVE, req, v, Some("positive"))),
+    }
     if g.can_reject {
         actions.push(reject_action(VERB_GATE_REJECT, req, v));
     }
@@ -387,5 +460,19 @@ mod tests {
         assert!(c.get("actions").is_none());
         assert!(c.to_string().contains("✅ 張經理 已核准處理"));
         assert!(gone_card("P", "題目已刪除").get("actions").is_none());
+    }
+
+    #[test]
+    fn markdown_is_reduced_to_what_a_card_can_show() {
+        let md = "# 目標\n第一行\n第二行\n\n- 甲\n- 乙\n\n| 地區 | 運費 |\n|---|:-:|\n| 本島 | 100 |\n```\n# 不是標題\n```\n#標籤";
+        assert_eq!(card_markdown(md), "**目標**\n\n第一行\n\n第二行\n\n- 甲\n- 乙\n\n地區｜運費\n\n本島｜100\n\n# 不是標題\n\n#標籤");
+        assert!(fits(&"字".repeat(6000)) && !fits(&"字".repeat(6001)));
+    }
+
+    #[test]
+    fn a_long_batch_of_notices_stays_one_short_card() {
+        let c = notice_card("P", &vec!["新工單".to_string(); 25]).to_string();
+        assert_eq!(c.matches("新工單").count(), 20);
+        assert!(c.contains("另有 5 則") && !c.contains("actions"));
     }
 }

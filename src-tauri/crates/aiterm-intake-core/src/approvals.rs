@@ -51,16 +51,36 @@ pub struct AgentQuestion {
     pub high_risk: bool,
 }
 
-/// 高風險關卡的種類（核准人必須勾「可核准高風險」）。
+/// 高風險關卡（核准人必須勾「可核准高風險」）。
 pub const KIND_ITEM_MERGE: &str = "item_merge";
 pub const KIND_CARD_MERGE: &str = "card_merge";
 pub const KIND_DB_WRITE: &str = "db_write";
 
-pub fn is_gate(kind: &str) -> bool {
+/// 工單的審核關卡：名單上任何一位核准人都能處理。鍵是 `<工單 id>@<版本>`，換了版本就是另一張卡片。
+pub const KIND_ORDER_SPEC: &str = "order_spec";
+pub const KIND_ORDER_MERGE: &str = "order_merge";
+
+fn is_order(kind: &str) -> bool {
+    matches!(kind, KIND_ORDER_SPEC | KIND_ORDER_MERGE)
+}
+
+fn is_risky(kind: &str) -> bool {
     matches!(kind, KIND_ITEM_MERGE | KIND_CARD_MERGE | KIND_DB_WRITE)
 }
 
-/// 高風險關卡（由宿主轉成這個樣子）。
+pub fn is_gate(kind: &str) -> bool {
+    is_risky(kind) || is_order(kind)
+}
+
+fn gate_label(kind: &str) -> &'static str {
+    match kind {
+        KIND_ORDER_SPEC => "規格待核准",
+        KIND_ORDER_MERGE => "合併待審核",
+        _ => "高風險",
+    }
+}
+
+/// 等人決定的關卡（由宿主轉成這個樣子）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Gate {
     pub kind: String,
@@ -72,6 +92,8 @@ pub struct Gate {
     pub detail: String,
     /// 有「退回」可按（有些關卡只能核准或在 AITerm 處理）。
     pub can_reject: bool,
+    /// 不能在 Teams 核准的原因（顯示在卡片上，按了也會拒絕）；`None`＝可以核准。
+    pub no_approve: Option<String>,
     pub open: bool,
     /// 結束時的說明（例如「已合併」「已被拒絕」）。
     pub closed_note: Option<String>,
@@ -80,7 +102,7 @@ pub struct Gate {
 
 impl Gate {
     fn view(&self) -> cards::GateView<'_> {
-        cards::GateView { title: &self.title, facts: &self.facts, detail: &self.detail, can_reject: self.can_reject, created_at: self.created_at }
+        cards::GateView { label: (!is_risky(&self.kind)).then(|| gate_label(&self.kind)), no_approve: self.no_approve.as_deref(), title: &self.title, facts: &self.facts, detail: &self.detail, can_reject: self.can_reject, created_at: self.created_at }
     }
 }
 
@@ -123,7 +145,7 @@ pub trait ApprovalHost: Send + Sync {
     async fn answer_question(&self, _key: &str, _by: &Approver, _text: &str) -> Result<(), String> {
         Err("這個宿主不支援在 Teams 回答 Agent 的問題".into())
     }
-    /// 核准或退回高風險關卡。`by` 是最後按下的人，`all` 是所有核准的人（兩人核准時有兩位）。預設不支援。
+    /// 核准或退回關卡。`by` 是最後按下的人，`all` 是所有核准的人（兩人核准時有兩位）。預設不支援。
     async fn decide_gate(&self, _kind: &str, _key: &str, _by: &Approver, _all: &[String], _approve: bool, _reason: &str) -> Result<(), String> {
         Err("這個宿主不支援在 Teams 核准這類動作".into())
     }
@@ -143,12 +165,16 @@ pub trait Apis: Send + Sync {
     async fn question(&self, _key: &str) -> Option<AgentQuestion> {
         None
     }
-    /// 還在等的高風險關卡。預設沒有。
+    /// 還在等的關卡。預設沒有。每一輪都會問，內容要花時間準備的留給 `gate_full`。
     async fn open_gates(&self) -> Vec<Gate> {
         Vec::new()
     }
     async fn gate(&self, _kind: &str, _key: &str) -> Option<Gate> {
         None
+    }
+    /// 畫卡片與核准前用的完整內容。
+    async fn gate_full(&self, kind: &str, key: &str) -> Option<Gate> {
+        self.gate(kind, key).await
     }
 }
 
@@ -299,11 +325,11 @@ async fn votes(pool: &SqlitePool, req: &str) -> Result<Vec<String>, sqlx::Error>
 }
 
 fn needed(kind: &str, cfg_two: bool) -> usize {
-    if is_gate(kind) && cfg_two { 2 } else { 1 }
+    if is_risky(kind) && cfg_two { 2 } else { 1 }
 }
 
 async fn render_gate(pool: &SqlitePool, apis: &dyn Apis, r: &Request, project: &str) -> Result<Value, sqlx::Error> {
-    let Some(g) = apis.gate(&r.kind, &r.target_id).await else {
+    let Some(g) = apis.gate_full(&r.kind, &r.target_id).await else {
         return Ok(cards::gone_card(project, "這個項目已經不存在。"));
     };
     let v = g.view();
@@ -411,7 +437,7 @@ async fn save_card(pool: &SqlitePool, r: &Request, target: &str, at: &CardRef, n
 }
 
 /// 依設定決定送到哪裡；回傳（（目標鍵, 目標）, 找不到時的說明）。目標鍵：`channel:<id>` 或 `teams:<aad>`。
-async fn targets(pool: &SqlitePool, bot: &str, cfg: &Config) -> Result<(Vec<(String, CardTarget)>, Option<String>), sqlx::Error> {
+pub(crate) async fn targets(pool: &SqlitePool, bot: &str, cfg: &Config) -> Result<(Vec<(String, CardTarget)>, Option<String>), sqlx::Error> {
     match cfg.teams_approval {
         TeamsApproval::Off => Ok((vec![], None)),
         TeamsApproval::Channel => match teams_directory::channel(pool, bot, cfg.teams_approval_channel.trim()).await? {
@@ -535,9 +561,9 @@ pub async fn tick(pool: &SqlitePool, apis: &dyn Apis, now: i64) -> Result<(), sq
         }
     }
 
-    // 1c. 新的高風險關卡。
+    // 1c. 新的關卡。工單會一直等到有人審，放再久都要出卡片。
     for g in apis.open_gates().await {
-        if now - g.created_at > RECENT_SECS {
+        if now - g.created_at > RECENT_SECS && !is_order(&g.kind) {
             continue;
         }
         let cfg = cfg_of(pool, &mut cfgs, &g.project_id).await;
@@ -720,7 +746,7 @@ async fn digest(pool: &SqlitePool, apis: &dyn Apis, project: &str, cfg: &Config,
         }
         if is_gate(&r.kind) {
             if let Some(g) = apis.gate(&r.kind, &r.target_id).await {
-                rows.push(cards::DigestRow { project: name.clone(), kind: "高風險", who: "AITerm".into(), subject: g.title.clone(), waiting_mins: (now - r.created_at) / 60 });
+                rows.push(cards::DigestRow { project: name.clone(), kind: gate_label(&g.kind), who: "AITerm".into(), subject: g.title.clone(), waiting_mins: (now - r.created_at) / 60 });
             }
             continue;
         }
@@ -825,7 +851,7 @@ async fn invoke_inner(pool: &SqlitePool, host: Arc<dyn ApprovalHost>, apis: Arc<
         return Ok(message_response("你不在這個專案的核准人名單，無法處理這張卡片。"));
     };
     let question = if r.kind == KIND_QUESTION { apis.question(&r.target_id).await } else { None };
-    let risky = is_gate(&r.kind) || question.as_ref().is_some_and(|q| q.high_risk);
+    let risky = is_risky(&r.kind) || question.as_ref().is_some_and(|q| q.high_risk);
     if risky && !high {
         return Ok(message_response("這是高風險動作，只有勾選「可核准高風險」的核准人能處理。"));
     }
@@ -854,6 +880,11 @@ async fn invoke_inner(pool: &SqlitePool, host: Arc<dyn ApprovalHost>, apis: Arc<
     };
     if !wants {
         return Ok(message_response("這張卡片不支援這個動作。"));
+    }
+    if verb == cards::VERB_GATE_APPROVE {
+        if let Some(why) = apis.gate_full(&r.kind, &r.target_id).await.and_then(|g| g.no_approve) {
+            return Ok(message_response(&why));
+        }
     }
     if matches!(verb.as_str(), cards::VERB_REJECT | cards::VERB_REJECT_REPLY | cards::VERB_GATE_REJECT) && reason.is_empty() {
         return Ok(message_response("請填寫退回原因。"));

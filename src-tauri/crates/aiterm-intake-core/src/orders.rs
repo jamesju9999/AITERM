@@ -75,11 +75,30 @@ pub struct OrderSettings {
     pub reviewers: Vec<String>,
     /// 投件資料夾：server 看得到的絕對路徑；空白＝不收件。
     pub drop_dir: String,
+    pub notify: Notify,
+}
+
+/// 哪些事要通知到 Teams（專案有開 Teams 核准卡片才會送）。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Notify {
+    /// 卡住、需要人處理。
+    pub stuck: bool,
+    /// 投件無法處理，以及投件資料夾的問題。
+    pub refused: bool,
+    pub done: bool,
+    pub created: bool,
+}
+
+impl Default for Notify {
+    fn default() -> Self {
+        Self { stuck: true, refused: true, done: true, created: true }
+    }
 }
 
 impl Default for OrderSettings {
     fn default() -> Self {
-        Self { enabled: false, max_active: 2, spec_gate: true, reviewers: vec![], drop_dir: String::new() }
+        Self { enabled: false, max_active: 2, spec_gate: true, reviewers: vec![], drop_dir: String::new(), notify: Notify::default() }
     }
 }
 
