@@ -3,9 +3,11 @@
 //!
 //! 順序固定：複製到 server → 建工單並記下投件指紋（同一筆交易） → 移走原檔 → 刪掉指紋。
 //! 任何一步中斷，下次只補做後面的，不會開第二張、也不會漏掉。
+use crate::new_system::Refusal;
 use crate::state::AppState;
 use aiterm_intake_core::board_store::BoardCard;
 use aiterm_intake_core::host::Notifier;
+use aiterm_intake_core::new_projects as np;
 use aiterm_intake_core::office_copies::{self, Area, Source};
 use aiterm_intake_core::order_drop::{self as drop, Entry, Settler, Trouble};
 use aiterm_intake_core::order_files::{self as of, Doc, DocInfo};
@@ -197,22 +199,32 @@ fn overlaps(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
-/// 儲存設定時檢查投件資料夾，並建立兩個子資料夾。
-pub async fn check_dir(st: &AppState, pid: &str, dir: &str) -> Result<(), String> {
-    let path = PathBuf::from(dir);
-    if !path.is_absolute() {
-        return Err("投件資料夾要填 server 上的完整路徑".into());
-    }
+/// 已經有用途的資料夾與說明；`except` 的投件資料夾不列（正在改的就是它）。
+pub(crate) async fn used_dirs(st: &AppState, except: Option<&str>) -> Vec<(PathBuf, String)> {
     let mut used: Vec<(PathBuf, String)> = vec![(st.data_dir.clone(), "server 的資料目錄".into())];
     for p in crate::routes_data::project_list(st).await {
         if let Ok(wd) = crate::orchestrator::work_dir_of(st, &p.id).await {
             used.push((wd, format!("專案「{}」的程式庫", p.name)));
         }
         let other = order_store::settings(&st.pools.intake, &p.id).await.drop_dir;
-        if p.id != pid && !other.is_empty() {
+        if except != Some(p.id.as_str()) && !other.is_empty() {
             used.push((other.into(), format!("專案「{}」的投件資料夾", p.name)));
         }
     }
+    let new = np::settings(&st.pools.intake).await.drop_dir;
+    if except != Some(np::INBOX) && !new.is_empty() {
+        used.push((new.into(), "新專案投件資料夾".into()));
+    }
+    used
+}
+
+/// 儲存設定時檢查投件資料夾，並建立兩個子資料夾。
+pub async fn check_dir(st: &AppState, pid: &str, dir: &str) -> Result<(), String> {
+    let path = PathBuf::from(dir);
+    if !path.is_absolute() {
+        return Err("投件資料夾要填 server 上的完整路徑".into());
+    }
+    let used = used_dirs(st, Some(pid)).await;
     let job = blocking(move || {
         let real = path.canonicalize().map_err(|e| format!("找不到投件資料夾（要是 server 看得到的路徑）：{e}"))?;
         if !real.is_dir() {
@@ -233,15 +245,24 @@ pub async fn check_dir(st: &AppState, pid: &str, dir: &str) -> Result<(), String
 
 // ---- 收件 ----
 
-/// 看一次這個專案的投件資料夾，回傳開了幾張工單。
+/// 看一次這個專案的投件資料夾，回傳開了幾張工單。`pid` 是 `np::INBOX` 時看的是新專案投件資料夾。
 pub async fn collect(st: &AppState, pid: &str, now: Instant, file_wait: Duration, dir_wait: Duration) -> usize {
-    let s = order_store::settings(&st.pools.intake, pid).await;
-    if !s.enabled || s.drop_dir.is_empty() {
+    let mut trouble = Vec::new();
+    let (on, drop_dir) = if pid == np::INBOX {
+        // 不管有沒有投件資料夾：從審核台建立到一半的也要接著做完。
+        trouble = crate::new_system::resume(st).await;
+        let s = np::settings(&st.pools.intake).await;
+        (s.on(), s.drop_dir)
+    } else {
+        let s = order_store::settings(&st.pools.intake, pid).await;
+        (s.enabled, s.drop_dir)
+    };
+    if !on || drop_dir.is_empty() {
         st.drops.watch.lock().remove(pid);
-        set_problem(st, pid, None);
+        set_problem(st, pid, (!trouble.is_empty()).then(|| trouble.join("；")));
         return 0;
     }
-    let dir = PathBuf::from(&s.drop_dir);
+    let dir = PathBuf::from(&drop_dir);
     let watch = st.drops.watch.lock().entry(pid.to_string()).or_default().clone();
     let Ok(mut w) = watch.try_lock() else { return 0 };
     if w.dir != dir {
@@ -269,7 +290,7 @@ pub async fn collect(st: &AppState, pid: &str, now: Instant, file_wait: Duration
         }
     }
     w.stuck.retain(|s, _| entries.iter().any(|e| e.stamp == *s));
-    let (mut opened, mut trouble) = (0, Vec::new());
+    let mut opened = 0;
     trouble.extend(entries.iter().filter(|e| e.open).map(|e| format!("「{}」還在 Office 裡開著，關閉檔案後才會收（已經關了的話，請刪掉旁邊 ~$ 開頭的檔案）", e.name)));
     for e in ready {
         // 已經知道不能收：不重讀內容，只再試著移走。
@@ -301,6 +322,10 @@ pub async fn collect(st: &AppState, pid: &str, now: Instant, file_wait: Duration
 
 /// 移走之後才通知：移不走的會列在投件資料夾的問題裡，而且每次重啟都會再判斷一次，不能每次都通知。
 async fn refused(st: &AppState, pid: &str, name: &str, why: &str) {
+    // 還沒有專案，也就沒有 Teams 設定；原因寫在「無法處理」的說明檔。
+    if pid == np::INBOX {
+        return;
+    }
     crate::order_teams::tell(st, pid, Kind::Refused, &format!("📥 投件「{name}」無法處理：{why}")).await;
 }
 
@@ -316,6 +341,16 @@ async fn file_away(dir: &Path, sub: &'static str, e: &Entry, reason: Option<Stri
     blocking(move || drop::file_away(&dir, sub, &e2, &when, reason.as_deref())).await?.map(|_| ()).map_err(|err| format!("「{}」移不到「{sub}」：{err}", e.name))
 }
 
+/// 移到「無法處理」並附上原因。
+async fn refuse(st: &AppState, pid: &str, dir: &Path, e: &Entry, why: String) -> Result<bool, Fail> {
+    crate::audit::record(&st.pools.server, WHO, "order.refuse", &e.name).await;
+    if file_away(dir, drop::REFUSED, e, Some(why.clone())).await.is_err() {
+        return Err(Fail::Stuck(why));
+    }
+    refused(st, pid, &e.name, &why).await;
+    Ok(false)
+}
+
 /// 處理一份投件；`Ok(true)`＝開了一張工單。
 async fn take(st: &AppState, pid: &str, dir: &Path, e: &Entry) -> Result<bool, Fail> {
     let pool = &st.pools.intake;
@@ -326,6 +361,15 @@ async fn take(st: &AppState, pid: &str, dir: &Path, e: &Entry) -> Result<bool, F
         return Err(Fail::Later(format!("「{}」開成工單之後又被修改，修改的內容沒有收進工單。要用新內容請改名後再投一次；不需要的話請把它移走", e.name)));
     }
     if taken.is_none() {
+        let title = title_of(&e.name, e.is_dir);
+        if pid == np::INBOX {
+            // 先擋掉一定不能開的，不必每一輪都重讀文件。
+            match crate::new_system::check(st, &np::settings(pool).await, &title).await {
+                Ok(()) => {}
+                Err(Refusal::Later(why)) => return Err(Fail::Later(why)),
+                Err(Refusal::Refuse(why)) => return refuse(st, pid, dir, e, why).await,
+            }
+        }
         let e2 = e.clone();
         let docs = blocking(move || drop::read(&e2)).await.map_err(Fail::Later)?;
         let id = uuid::Uuid::new_v4().to_string();
@@ -336,14 +380,7 @@ async fn take(st: &AppState, pid: &str, dir: &Path, e: &Entry) -> Result<bool, F
         match stored {
             Ok(_) => {}
             Err(Trouble::Later(why)) => return Err(Fail::Later(why)),
-            Err(Trouble::Refuse(why)) => {
-                crate::audit::record(&st.pools.server, WHO, "order.refuse", &e.name).await;
-                if file_away(dir, drop::REFUSED, e, Some(why.clone())).await.is_err() {
-                    return Err(Fail::Stuck(why));
-                }
-                refused(st, pid, &e.name, &why).await;
-                return Ok(false);
-            }
+            Err(Trouble::Refuse(why)) => return refuse(st, pid, dir, e, why).await,
         }
         // 讀 Office 檔可能要好幾分鐘，這段時間有人補了檔案就重來，不能漏掉。
         let e3 = e.clone();
@@ -351,13 +388,27 @@ async fn take(st: &AppState, pid: &str, dir: &Path, e: &Entry) -> Result<bool, F
             discard(st, &id).await;
             return Err(Fail::Later(format!("「{}」還在變動", e.name)));
         }
-        // 能寫進共用資料夾的人不一定是專案成員：規格一定先給審核人看過。
-        let new = NewOrder { project_id: pid, title: &title_of(&e.name, e.is_dir), requirement: REQUIREMENT, spec_gate: true, created_by: WHO, created_by_id: "" };
-        match order_store::create_as(pool, &id, new, Some((&e.name, &e.stamp))).await {
+        let from = Some((e.name.as_str(), e.stamp.as_str()));
+        let made = if pid == np::INBOX {
+            match crate::new_system::create(st, &id, &title, REQUIREMENT, (WHO, ""), from).await {
+                Ok(o) => Ok(o),
+                Err(Refusal::Later(why)) => Err(Fail::Later(why)),
+                // 讀文件的這段時間，剛好有人建了同名的。
+                Err(Refusal::Refuse(why)) => {
+                    discard(st, &id).await;
+                    return refuse(st, pid, dir, e, why).await;
+                }
+            }
+        } else {
+            // 能寫進共用資料夾的人不一定是專案成員：規格一定先給審核人看過。
+            let new = NewOrder { project_id: pid, title: &title, requirement: REQUIREMENT, spec_gate: true, created_by: WHO, created_by_id: "" };
+            order_store::create_as(pool, &id, new, from).await.map_err(db)
+        };
+        match made {
             Ok(o) => crate::order_teams::created(st, &o).await,
-            Err(err) => {
+            Err(f) => {
                 discard(st, &id).await;
-                return Err(db(err));
+                return Err(f);
             }
         }
         crate::audit::record(&st.pools.server, WHO, "order.create", &id).await;
@@ -402,20 +453,21 @@ pub fn start(st: &Arc<AppState>) {
         sweep(&me).await;
         loop {
             tokio::time::sleep(EVERY).await;
-            for p in crate::routes_data::project_list(&me).await {
+            let ids = crate::routes_data::project_list(&me).await.into_iter().map(|p| p.id);
+            for id in ids.chain([np::INBOX.to_string()]) {
                 // 每個專案各自收：一個網路磁碟卡住，不拖累別的專案，也不會越疊越多。
-                let since = me.drops.running.lock().get(&p.id).copied();
+                let since = me.drops.running.lock().get(&id).copied();
                 if let Some(t) = since {
                     if t.elapsed() > SLOW {
-                        set_problem(&me, &p.id, Some("這次收件超過 3 分鐘還沒做完：檔案很大，或網路磁碟沒有回應".into()));
+                        set_problem(&me, &id, Some("這次收件超過 3 分鐘還沒做完：檔案很大，或網路磁碟沒有回應".into()));
                     }
                     continue;
                 }
-                me.drops.running.lock().insert(p.id.clone(), Instant::now());
+                me.drops.running.lock().insert(id.clone(), Instant::now());
                 let st = me.clone();
                 tokio::spawn(async move {
-                    collect(&st, &p.id, Instant::now(), FILE_WAIT, DIR_WAIT).await;
-                    st.drops.running.lock().remove(&p.id);
+                    collect(&st, &id, Instant::now(), FILE_WAIT, DIR_WAIT).await;
+                    st.drops.running.lock().remove(&id);
                 });
             }
         }

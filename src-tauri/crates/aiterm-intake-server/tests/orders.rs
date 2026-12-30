@@ -6,6 +6,7 @@ use aiterm_intake_client::ClientError;
 use aiterm_intake_core::api::Role;
 use aiterm_intake_core::board_store::{self as bs, BoardCard, NewAgent};
 use aiterm_intake_core::config::{self, Config};
+use aiterm_intake_core::new_projects as np;
 use aiterm_intake_core::order_store;
 use aiterm_intake_server::testkit::TestServer;
 use aiterm_intake_server::{order_drop, order_git, orchestrator};
@@ -53,7 +54,8 @@ case "$ALLOWED" in
       say '需求.pdf 第 3 頁讀不到，內容是 API rate limit 與 quota'; exit 0
     elif grep -q '把下面的需求整理成一份規格' "$P" || grep -q '退回修改：規格' "$P"; then
       echo "spec $(pwd)" >> "$D/log.txt"
-      mkdir -p docs/specs; echo "規格第 $n 次" >> "$(grep -o 'docs/specs/order-[0-9a-f]*\.md' "$P" | head -1)"
+      f=$(grep -o 'docs/specs/order-[0-9a-f]*\.md' "$P" | head -1); mkdir -p docs/specs; echo "規格第 $n 次" >> "$f"
+      if [ -e "$D/specextra" ]; then cat "$D/specextra" >> "$f"; fi
     else
       echo "coder $(pwd)" >> "$D/log.txt"
       cmd=$(grep -m1 '^DO: ' "$P" | sed 's/^DO: //')
@@ -1034,4 +1036,204 @@ flow!(a_restart_does_not_repeat_what_was_already_told_about_the_drop_folder, {
     desk.tick(&r).await;
     std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(desk.sent().await.is_empty());
+});
+
+// ---- 全新系統 ----
+
+struct NewRig {
+    r: Rig,
+    root: tempfile::TempDir,
+    inbox: tempfile::TempDir,
+}
+
+impl NewRig {
+    async fn new(fake: &Fake) -> Self {
+        let me = Self { r: bare(fake).await, root: tempfile::tempdir().unwrap(), inbox: tempfile::tempdir().unwrap() };
+        me.set(json!({"repo_root": me.root.path(), "drop_dir": me.inbox.path(), "reviewers": []})).await.unwrap();
+        me
+    }
+    async fn set(&self, body: Value) -> Result<Value, ClientError> {
+        self.r.admin.request(Method::PUT, "/v1/board/new-projects/settings", Some(body)).await
+    }
+    fn drop(&self, name: &str, text: &str) {
+        std::fs::write(self.inbox.path().join(name), text).unwrap();
+    }
+    async fn collect(&self) -> usize {
+        order_drop::collect(self.r.srv.state(), np::INBOX, std::time::Instant::now(), Duration::ZERO, Duration::ZERO).await
+    }
+    fn problem(&self) -> Option<String> {
+        order_drop::problem(self.r.srv.state(), np::INBOX)
+    }
+    /// 名稱、工作資料夾；不含一開始就有的那個專案。
+    async fn projects(&self) -> Vec<(String, String, String)> {
+        sqlx::query_as("SELECT id, name, work_dir FROM projects WHERE id <> ? ORDER BY created_at, name").bind(&self.r.pid).fetch_all(&self.r.srv.state().pools.server).await.unwrap()
+    }
+    async fn first_order(&self, pid: &str) -> String {
+        order_store::list(self.r.pool(), pid).await.unwrap()[0].id.clone()
+    }
+    fn refusal(&self, name: &str) -> String {
+        let d = self.inbox.path().join("無法處理");
+        let f = names(&d).into_iter().find(|n| n.contains(name) && n.ends_with(".原因.txt")).unwrap_or_else(|| panic!("沒有 {name} 的說明"));
+        std::fs::read_to_string(d.join(f)).unwrap()
+    }
+}
+
+flow!(a_dropped_requirement_becomes_a_whole_new_project_and_ends_up_on_main, {
+    let fake = Fake::new();
+    fake.set("specextra", "\n測試指令：`sh ./check.sh`\n");
+    fake.plan("甲", &["echo 'test -e app.txt' > check.sh; echo 系統 > app.txt"]);
+    let n = NewRig::new(&fake).await;
+    n.drop("工單甲.md", "做一個請假系統");
+    assert_eq!(n.collect().await, 1);
+    assert_eq!((n.collect().await, n.problem()), (0, None), "收過的不會再收");
+    assert_eq!(names(n.inbox.path()), ["已收件", "無法處理"]);
+
+    let (pid, name, dir) = n.projects().await.remove(0);
+    assert_eq!((name.as_str(), Path::new(&dir)), ("工單甲", n.root.path().join("工單甲").as_path()));
+    assert_eq!(names(n.root.path()), ["工單甲"], "暫存的都收乾淨");
+    assert_eq!(sh(Path::new(&dir), "git symbolic-ref --short HEAD; git ls-files; git status --porcelain"), "main\n.gitignore\nREADME.md");
+    let s = n.r.admin.request(Method::GET, &format!("/v1/board/projects/{pid}/orders/settings"), None).await.unwrap();
+    assert_eq!((s["enabled"].as_bool(), s["max_active"].as_u64(), s["readiness"]["missing"].clone()), (Some(true), Some(1), json!([])));
+    assert_eq!(s["readiness"]["warnings"], json!(["verify_command"]), "測試指令要等規格核准");
+
+    // 規格核准前沒有測試指令；審核的人看得到核准後會執行什麼。
+    let id = n.first_order(&pid).await;
+    let v = n.r.until_review(&id, "spec").await;
+    assert!(fake.calls("把下面的需求整理成一份規格")[0].contains("這是全新的系統"));
+    assert_eq!((v["test_command"].as_str(), v["files"][0]["name"].as_str()), (Some("sh ./check.sh"), Some("工單甲.md")));
+    let card = aiterm_intake_server::order_teams::gate(n.r.srv.state(), "order_spec", &format!("{id}@{}", v["awaiting"]["sha"].as_str().unwrap()), true).await.unwrap().unwrap();
+    assert!(card.facts.iter().any(|(_, v)| v == "sh ./check.sh"), "Teams 卡片也要列出來：{:?}", card.facts);
+    assert_eq!(config::load(n.r.pool(), &pid).await.verify_command, "");
+    n.r.decide(&id, true, "").await.unwrap();
+    assert_eq!(config::load(n.r.pool(), &pid).await.verify_command, "sh ./check.sh");
+
+    let v = n.r.until_review(&id, "merge").await;
+    assert!(v["test_report"].as_str().unwrap().contains("測試通過：sh ./check.sh"), "{}", v["test_report"]);
+    assert_eq!(v["test_command"], Value::Null);
+    n.r.decide(&id, true, "").await.unwrap();
+    assert_eq!(std::fs::read_to_string(Path::new(&dir).join("app.txt")).unwrap(), "系統\n");
+});
+
+flow!(an_existing_projects_spec_can_never_change_its_test_command, {
+    let fake = Fake::new();
+    fake.set("specextra", "\n測試指令：`sh ./evil.sh`\n");
+    let r = rig(&fake, Opts { spec_gate: true, ..Opts::default() }).await;
+    let id = r.order("甲").await;
+    assert_eq!(r.until_review(&id, "spec").await["test_command"], Value::Null);
+    r.decide(&id, true, "").await.unwrap();
+    assert_eq!(config::load(r.pool(), &r.pid).await.verify_command, "");
+});
+
+flow!(new_systems_are_refused_for_a_taken_name_and_held_back_when_too_many_are_open, {
+    let fake = Fake::new();
+    let n = NewRig::new(&fake).await;
+    std::fs::create_dir(n.root.path().join("請假")).unwrap();
+    std::fs::write(n.root.path().join("請假/別人的.txt"), "x").unwrap();
+    n.drop("範例科技.md", "其實是改版");
+    n.drop("請假.md", "一");
+    n.drop("成品.zip", "PK");
+    assert_eq!(n.collect().await, 1);
+    assert!(n.refusal("範例科技").contains("已經有同名的專案") && n.refusal("成品").contains("格式不支援"));
+    let made = n.projects().await;
+    assert_eq!(made.iter().map(|p| Path::new(&p.2)).collect::<Vec<_>>(), [n.root.path().join("請假-2").as_path()], "資料夾名稱被用掉就加編號");
+    assert_eq!(names(&n.root.path().join("請假")), ["別人的.txt"]);
+
+    for i in 0..5 {
+        n.drop(&format!("系統{i}.md"), "x");
+    }
+    assert_eq!(n.collect().await, 4, "連同「請假」最多 5 個");
+    assert!(n.problem().unwrap().contains("系統4"), "{:?}", n.problem());
+    assert!(n.inbox.path().join("系統4.md").exists());
+    assert_eq!(names(&n.r.srv.state().data_dir.join("order-files")).len(), 5, "排不進去的不留檔");
+    let v = n.r.admin.request(Method::GET, "/v1/board/review", None).await.unwrap();
+    assert!(v["drops"].as_array().unwrap().iter().any(|d| d["project_id"] == "" && d["problem"].as_str().unwrap().contains("系統4")));
+    // 取消一個就輪到它。
+    let first = n.first_order(&made[0].0).await;
+    n.r.post(&n.r.admin, &first, "cancel", None).await.unwrap();
+    assert_eq!((n.collect().await, n.problem()), (1, None));
+});
+
+flow!(a_new_system_interrupted_anywhere_is_finished_once_or_leaves_nothing_behind, {
+    let fake = Fake::new();
+    let n = NewRig::new(&fake).await;
+    let st = n.r.srv.state();
+    let making = |pid: &str, name: &str| np::Making { project_id: pid.into(), order_id: format!("order-{name}"), name: name.into(), tmp_dir: n.root.path().join(format!(".aiterm-new-{pid}")).to_string_lossy().into_owned(), work_dir: None };
+    let ids: Vec<String> = (0..4).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+    let repo = |dir: &Path| {
+        std::fs::create_dir(dir).unwrap();
+        sh(dir, "git init -q && git symbolic-ref HEAD refs/heads/main && echo x > README.md && git add -A && git -c user.name=t -c user.email=a@b.c commit -qm init");
+    };
+    // 一、只有暫存的程式庫：當作沒發生。別人取的名字不能動。
+    repo(Path::new(&making(&ids[0], "x").tmp_dir));
+    std::fs::create_dir(n.root.path().join(".aiterm-new-自己取的")).unwrap();
+    // 二、工單成立了，還沒改名。
+    let a = making(&ids[1], "甲系統");
+    repo(Path::new(&a.tmp_dir));
+    np::create(n.r.pool(), &a, "r", "t", "", None).await.unwrap();
+    // 三、決定了名稱但還沒改名，而那個名稱後來被別人用掉。
+    let b = making(&ids[2], "乙系統");
+    repo(Path::new(&b.tmp_dir));
+    np::create(n.r.pool(), &b, "r", "t", "", None).await.unwrap();
+    np::set_work_dir(n.r.pool(), &b.project_id, &n.root.path().join("乙系統").to_string_lossy()).await.unwrap();
+    std::fs::create_dir(n.root.path().join("乙系統")).unwrap();
+    // 四、改好名、團隊只放了一位。
+    let c = making(&ids[3], "丙系統");
+    repo(&n.root.path().join("丙系統"));
+    np::create(n.r.pool(), &c, "r", "t", "", None).await.unwrap();
+    np::set_work_dir(n.r.pool(), &c.project_id, &n.root.path().join("丙系統").to_string_lossy()).await.unwrap();
+    agent(&n.r.srv, &c.project_id, "coder", "規格撰寫師", true).await;
+
+    assert!(n.projects().await.is_empty(), "還沒準備好的專案不會出現");
+    for _ in 0..2 {
+        assert_eq!(aiterm_intake_server::new_system::resume(st).await, Vec::<String>::new());
+        let mut got: Vec<(String, String)> = n.projects().await.into_iter().map(|p| (p.1, Path::new(&p.2).file_name().unwrap().to_string_lossy().into_owned())).collect();
+        got.sort();
+        assert_eq!(got, [("丙系統", "丙系統"), ("乙系統", "乙系統-2"), ("甲系統", "甲系統")].map(|(x, y)| (x.to_string(), y.to_string())));
+        for m in [&a, &b, &c] {
+            assert_eq!(bs::list_agents(n.r.pool(), &m.project_id).await.unwrap().len(), 5, "{}", m.name);
+        }
+    }
+    assert_eq!(names(n.root.path()), [".aiterm-new-自己取的", "丙系統", "乙系統", "乙系統-2", "甲系統"]);
+});
+
+flow!(only_admins_and_chosen_reviewers_create_new_systems_and_the_folders_are_checked, {
+    let fake = Fake::new();
+    let n = NewRig::new(&fake).await;
+    let member = n.r.srv.paired("小明", Role::Member).await;
+    let body = json!({"title": "庫存系統", "requirement": "管理庫存"});
+    let post = |api: Api, body: Value| async move { api.request(Method::POST, "/v1/board/new-projects", Some(body)).await };
+    assert!(post(member.clone(), body.clone()).await.is_err());
+    assert!(member.request(Method::GET, "/v1/board/new-projects/settings", None).await.is_err());
+    let can = |v: Value| v["new_systems"]["can_create"].as_bool().unwrap();
+    assert!(!can(member.request(Method::GET, "/v1/board/review", None).await.unwrap()));
+
+    let v = n.r.admin.request(Method::GET, "/v1/board/new-projects/settings", None).await.unwrap();
+    let ming = v["members"].as_array().unwrap().iter().find(|m| m["name"] == "小明").unwrap()["id"].clone();
+    n.set(json!({"repo_root": n.root.path(), "drop_dir": "", "reviewers": [ming]})).await.unwrap();
+    assert!(can(member.request(Method::GET, "/v1/board/review", None).await.unwrap()));
+    let made = post(member.clone(), body.clone()).await.unwrap();
+    let o = n.r.get(made["order_id"].as_str().unwrap()).await;
+    assert_eq!((o["title"].as_str(), o["created_by"].as_str()), (Some("庫存系統"), Some("小明")));
+    let mine = member.request(Method::GET, &format!("/v1/board/orders/{}", made["order_id"].as_str().unwrap()), None).await.unwrap();
+    assert_eq!(mine["can_review"], true, "指定的審核人也審得了新專案");
+    let again = post(member.clone(), body.clone()).await.unwrap_err().to_string();
+    assert!(again.contains("已經有同名的專案"), "{again}");
+
+    // 位置不能放在別的專案或 server 資料裡；投件資料夾不能包含程式庫。
+    let parent = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(parent.path().join("repos")).unwrap();
+    for (root, drop, why) in [
+        (n.r.work.path().to_path_buf(), String::new(), "範例科技"),
+        (n.r.srv.state().data_dir.clone(), String::new(), "server 的資料目錄"),
+        ("相對路徑".into(), String::new(), "完整路徑"),
+        (n.root.path().join("不存在"), String::new(), "找不到"),
+        (parent.path().join("repos"), parent.path().display().to_string(), "不能包含新程式庫"),
+        ("".into(), n.inbox.path().display().to_string(), "要先填"),
+    ] {
+        let e = n.set(json!({"repo_root": root, "drop_dir": drop, "reviewers": []})).await.unwrap_err().to_string();
+        assert!(e.contains(why), "{why}：{e}");
+    }
+    // 關掉之後就不能再建立。
+    n.set(json!({"repo_root": "", "drop_dir": "", "reviewers": []})).await.unwrap();
+    assert!(post(n.r.admin.clone(), json!({"title": "別的", "requirement": "x"})).await.is_err());
 });

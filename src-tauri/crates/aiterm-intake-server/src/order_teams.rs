@@ -63,7 +63,11 @@ pub async fn gate(st: &AppState, kind: &str, key: &str, full: bool) -> Result<Op
     let mut g = base(st, &o, &cards, name, sha, open).await;
     if full && open {
         if name == GATE_SPEC {
-            fill_spec(&mut g, &order_flow::spec_of(st, &o, &cards).await)
+            let spec = order_flow::spec_of(st, &o, &cards).await;
+            if let Some(cmd) = crate::new_system::proposed_test(st, &o, &spec).await {
+                g.facts.push(("核准後的測試指令".into(), if cmd.is_empty() { "規格沒有寫；核准後不會自動測試".into() } else { cmd }));
+            }
+            fill_spec(&mut g, &spec)
         } else {
             fill_merge(st, &mut g, &o, &cards).await
         }

@@ -27,6 +27,7 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         "CREATE INDEX IF NOT EXISTS board_cards_order ON board_cards(order_id)",
         // 已經開成工單、但原檔還沒移走的投件；移走後就刪掉。
         "CREATE TABLE IF NOT EXISTS board_order_drops (project_id TEXT NOT NULL, name TEXT NOT NULL, stamp TEXT NOT NULL, order_id TEXT NOT NULL, PRIMARY KEY (project_id, name))",
+        crate::new_projects::TABLE,
     ] {
         sqlx::query(sql).execute(pool).await?;
     }
@@ -66,8 +67,17 @@ pub async fn create(pool: &SqlitePool, n: NewOrder<'_>) -> Result<Order, sqlx::E
 /// 之後不管在哪一步中斷，同一份投件都不會開第二張。
 pub async fn create_as(pool: &SqlitePool, id: &str, n: NewOrder<'_>, drop: Option<(&str, &str)>) -> Result<Order, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    if let Some((name, stamp)) = drop {
-        sqlx::query("INSERT INTO board_order_drops (project_id, name, stamp, order_id) VALUES (?,?,?,?)").bind(n.project_id).bind(name).bind(stamp).bind(id).execute(&mut *tx).await?;
+    let inbox = n.project_id;
+    // 在交易裡讀回來：提交之後就不能再失敗，否則呼叫端會以為沒建成而刪掉文件。
+    let o = insert(&mut tx, id, n, drop.map(|(name, stamp)| (inbox, name, stamp))).await?;
+    tx.commit().await?;
+    Ok(o)
+}
+
+/// 在呼叫端的交易裡寫入工單。`drop` 是投件口（通常是專案 id）、名稱與指紋。
+pub(crate) async fn insert(tx: &mut sqlx::SqliteConnection, id: &str, n: NewOrder<'_>, drop: Option<(&str, &str, &str)>) -> Result<Order, sqlx::Error> {
+    if let Some((inbox, name, stamp)) = drop {
+        sqlx::query("INSERT INTO board_order_drops (project_id, name, stamp, order_id) VALUES (?,?,?,?)").bind(inbox).bind(name).bind(stamp).bind(id).execute(&mut *tx).await?;
     }
     sqlx::query(
         "INSERT INTO board_orders (id, project_id, title, requirement, sort_order, spec_gate, created_by, created_by_id, created_at)
@@ -75,10 +85,7 @@ pub async fn create_as(pool: &SqlitePool, id: &str, n: NewOrder<'_>, drop: Optio
     )
     .bind(id).bind(n.project_id).bind(n.title.trim()).bind(n.requirement.trim()).bind(n.project_id).bind(n.spec_gate).bind(n.created_by).bind(n.created_by_id).bind(now())
     .execute(&mut *tx).await?;
-    // 在交易裡讀回來：提交之後就不能再失敗，否則呼叫端會以為沒建成而刪掉文件。
-    let o = sqlx::query_as("SELECT * FROM board_orders WHERE id = ?").bind(id).fetch_one(&mut *tx).await?;
-    tx.commit().await?;
-    Ok(o)
+    sqlx::query_as("SELECT * FROM board_orders WHERE id = ?").bind(id).fetch_one(&mut *tx).await
 }
 
 /// 這個名稱的投件已經開過工單、只剩原檔還沒移走：回傳當時的指紋。

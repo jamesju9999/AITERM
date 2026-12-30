@@ -278,7 +278,7 @@ pub async fn decide(st: &AppState, id: &str, gate: &str, sha: &str, approve: boo
     let pool = &st.pools.intake;
     let _one = MERGE.lock().await;
     let o = order_store::get(pool, id).await.map_err(db)?.ok_or("找不到這張工單")?;
-    let (v, _) = view(st, &o, true).await?;
+    let (v, cards) = view(st, &o, true).await?;
     if v.awaiting.as_ref().map(|(g, s)| (*g, s.as_str())) != Some((gate, sha)) {
         return Err("這個版本已經不是等待審核的版本，請重新載入後再審".into());
     }
@@ -288,6 +288,10 @@ pub async fn decide(st: &AppState, id: &str, gate: &str, sha: &str, approve: boo
         if Some(branch.as_str()) != o.target_branch.as_deref() {
             return Err(format!("專案資料夾目前在分支「{branch}」，請先切回「{}」再核准", o.target_branch.clone().unwrap_or_default()));
         }
+    }
+    if approve && gate == GATE_SPEC {
+        // 先於核准寫入：核准之後馬上會拆工、開工。
+        crate::new_system::adopt_test(st, &o, &spec_of(st, &o, &cards).await, by).await?;
     }
     let d = order_store::decide(pool, id, gate, sha, approve, reason, by).await.map_err(db)?;
     if approve && gate == GATE_MERGE {

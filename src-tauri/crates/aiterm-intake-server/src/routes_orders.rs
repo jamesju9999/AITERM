@@ -8,6 +8,7 @@ use crate::state::AppState;
 use aiterm_intake_core::board_questions::{self, BoardQuestion};
 use aiterm_intake_core::board_store as bs;
 use aiterm_intake_core::host::Notifier;
+use aiterm_intake_core::new_projects as np;
 use aiterm_intake_core::order_drop::Trouble;
 use aiterm_intake_core::order_files;
 use aiterm_intake_core::order_store::{self, NewOrder};
@@ -30,7 +31,7 @@ const MAX_ENDED: usize = 50;
 /// 差異最多回傳多少字元。
 const MAX_DIFF: usize = 200_000;
 
-fn forbidden(msg: &str) -> Response {
+pub(crate) fn forbidden(msg: &str) -> Response {
     api_error(StatusCode::FORBIDDEN, msg)
 }
 
@@ -55,7 +56,7 @@ async fn done(st: &AppState, me: &Me, action: &str, id: &str) {
 // ---- 設定 ----
 
 #[derive(Serialize)]
-struct Person {
+pub(crate) struct Person {
     id: String,
     name: String,
 }
@@ -73,10 +74,21 @@ struct SettingsView {
     drop_problem: Option<String>,
 }
 
+/// 可以選為審核人的成員。
+pub(crate) async fn people(st: &AppState) -> Vec<Person> {
+    members::list(&st.pools.server).await.into_iter().filter(|m| m.revoked_at.is_none()).map(|m| Person { id: m.id, name: m.name }).collect()
+}
+
+/// 名單裡都是還在的成員。
+pub(crate) async fn known(st: &AppState, ids: &[String]) -> Result<(), &'static str> {
+    let all = people(st).await;
+    if ids.iter().all(|r| all.iter().any(|p| p.id == *r)) { Ok(()) } else { Err("審核人名單裡有不存在或已被移除的成員") }
+}
+
 async fn settings_view(st: &AppState, me: &Me, pid: &str) -> Result<SettingsView, sqlx::Error> {
     let agents = bs::list_agents(&st.pools.intake, pid).await?;
     let settings = order_store::settings(&st.pools.intake, pid).await;
-    let members = members::list(&st.pools.server).await.into_iter().filter(|m| m.revoked_at.is_none()).map(|m| Person { id: m.id, name: m.name }).collect();
+    let members = people(st).await;
     let is_admin = me.role == Role::Admin;
     Ok(SettingsView { drop_problem: crate::order_drop::problem(st, pid), can_review: settings.can_review(&me.id, is_admin), settings, readiness: order_flow::readiness(st, pid, &agents).await, members, is_admin })
 }
@@ -105,16 +117,16 @@ async fn put_settings(State(st): St, Admin(me): Admin, Path(pid): Path<String>, 
     }
     b.drop_dir = if keeps_drop { old_drop.clone() } else { b.drop_dir.trim().to_string() };
     if !b.drop_dir.is_empty() && b.drop_dir != old_drop {
-        if let Err(e) = crate::order_drop::check_dir(&st, &pid, &b.drop_dir).await {
+        let root = np::settings(&st.pools.intake).await.repo_root;
+        if let Err(e) = crate::order_drop::check_dir(&st, &pid, &b.drop_dir).await.and_then(|()| crate::new_system::check_pair(&root, &b.drop_dir)) {
             return bad(&e);
         }
     }
     if let Err(e) = b.validate() {
         return bad(&e);
     }
-    let known = members::list(&st.pools.server).await;
-    if b.reviewers.iter().any(|r| !known.iter().any(|m| m.id == *r && m.revoked_at.is_none())) {
-        return bad("審核人名單裡有不存在或已被移除的成員");
+    if let Err(e) = known(&st, &b.reviewers).await {
+        return bad(e);
     }
     // 只在「打開」時檢查條件：開著之後條件不見了，仍要能改其他設定或關掉。
     if b.enabled && !order_store::settings(&st.pools.intake, &pid).await.enabled {
@@ -220,7 +232,16 @@ struct ReviewView {
     projects: Vec<Person>,
     orders: Vec<InProject<Summary>>,
     questions: Vec<AskedIn>,
+    /// `project_id` 是空字串時，是新專案投件資料夾的問題。
     drops: Vec<DropProblem>,
+    new_systems: NewSystems,
+}
+
+/// 能不能從這裡建立全新系統。
+#[derive(Serialize)]
+struct NewSystems {
+    can_create: bool,
+    is_admin: bool,
 }
 
 #[derive(Serialize)]
@@ -241,7 +262,12 @@ async fn review(State(st): St, Extension(me): Extension<Me>) -> Response {
 
 async fn review_view(st: &AppState, me: &Me) -> Result<ReviewView, sqlx::Error> {
     let pool = &st.pools.intake;
-    let mut v = ReviewView { projects: vec![], orders: vec![], questions: vec![], drops: vec![] };
+    let is_admin = me.role == Role::Admin;
+    let new_systems = NewSystems { can_create: np::settings(pool).await.can_create(&me.id, is_admin), is_admin };
+    let mut v = ReviewView { projects: vec![], orders: vec![], questions: vec![], drops: vec![], new_systems };
+    if let Some(problem) = order_drop::problem(st, np::INBOX).filter(|_| v.new_systems.can_create || is_admin) {
+        v.drops.push(DropProblem { project_id: np::INBOX.into(), problem });
+    }
     let asked = board_questions::all_open(pool).await?;
     let (mut open, mut ended) = (Vec::new(), Vec::new());
     for p in crate::routes_data::project_list(st).await {
@@ -277,7 +303,7 @@ async fn review_view(st: &AppState, me: &Me) -> Result<ReviewView, sqlx::Error> 
 }
 
 #[derive(Deserialize)]
-struct NewBody {
+pub(crate) struct NewBody {
     title: String,
     requirement: String,
     #[serde(default)]
@@ -290,41 +316,59 @@ struct NewFile {
     data_b64: String,
 }
 
+impl NewBody {
+    /// 整理過的標題與內容；有附檔時兩個都可以不填。
+    pub(crate) fn texts(&self) -> Result<(String, String), String> {
+        let title = match self.files.first() {
+            Some(f) if self.title.trim().is_empty() => order_drop::title_of(&f.name, false),
+            _ => self.title.trim().to_string(),
+        };
+        let requirement = if self.requirement.trim().is_empty() && !self.files.is_empty() { order_drop::REQUIREMENT } else { self.requirement.trim() };
+        if title.is_empty() || requirement.is_empty() {
+            return Err("標題與需求內容都要填".into());
+        }
+        if requirement.chars().count() > MAX_REQUIREMENT {
+            return Err("需求內容太長（上限 10 萬字），請拆成多張工單".into());
+        }
+        Ok((title, requirement.to_string()))
+    }
+
+    pub(crate) async fn store_files(&self, st: &AppState, order_id: &str) -> Result<(), String> {
+        if self.files.is_empty() {
+            return Ok(());
+        }
+        let mut docs = Vec::new();
+        for f in &self.files {
+            let bytes = base64::engine::general_purpose::STANDARD.decode(f.data_b64.as_bytes()).map_err(|_| "檔案內容不是有效的 base64")?;
+            docs.push(order_files::Doc { name: f.name.clone(), bytes });
+        }
+        match order_drop::store(st, order_id, docs).await {
+            Ok(_) => Ok(()),
+            Err(Trouble::Refuse(e) | Trouble::Later(e)) => Err(e),
+        }
+    }
+}
+
 /// base64 比原檔大三分之一，再留一點給文字欄位。
-const BODY_LIMIT: usize = (order_files::MAX_TOTAL as usize) / 3 * 4 + 2 * 1024 * 1024;
+pub(crate) const BODY_LIMIT: usize = (order_files::MAX_TOTAL as usize) / 3 * 4 + 2 * 1024 * 1024;
 
 async fn create(State(st): St, Extension(me): Extension<Me>, Path(pid): Path<String>, Json(b): Json<NewBody>) -> Response {
     if !project_exists(&st, &pid).await {
         return not_found();
     }
-    // 有附檔時，標題與內容都可以不填。
-    let title = match b.files.first() {
-        Some(f) if b.title.trim().is_empty() => order_drop::title_of(&f.name, false),
-        _ => b.title.trim().to_string(),
+    let (title, requirement) = match b.texts() {
+        Ok(x) => x,
+        Err(e) => return bad(&e),
     };
-    let requirement = if b.requirement.trim().is_empty() && !b.files.is_empty() { order_drop::REQUIREMENT } else { b.requirement.trim() };
-    if title.is_empty() || requirement.is_empty() {
-        return bad("標題與需求內容都要填");
-    }
-    if b.requirement.chars().count() > MAX_REQUIREMENT {
-        return bad("需求內容太長（上限 10 萬字），請拆成多張工單");
-    }
     let s = order_store::settings(&st.pools.intake, &pid).await;
     if !s.enabled {
         return conflict("這個專案還沒啟用工單");
     }
     let id = uuid::Uuid::new_v4().to_string();
-    if !b.files.is_empty() {
-        let mut docs = Vec::new();
-        for f in &b.files {
-            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(f.data_b64.as_bytes()) else { return bad("檔案內容不是有效的 base64") };
-            docs.push(order_files::Doc { name: f.name.clone(), bytes });
-        }
-        if let Err(Trouble::Refuse(e) | Trouble::Later(e)) = order_drop::store(&st, &id, docs).await {
-            return bad(&e);
-        }
+    if let Err(e) = b.store_files(&st, &id).await {
+        return bad(&e);
     }
-    let new = NewOrder { project_id: &pid, title: &title, requirement, spec_gate: s.spec_gate, created_by: &me.name, created_by_id: &me.id };
+    let new = NewOrder { project_id: &pid, title: &title, requirement: &requirement, spec_gate: s.spec_gate, created_by: &me.name, created_by_id: &me.id };
     match order_store::create_as(&st.pools.intake, &id, new, None).await {
         Ok(o) => {
             crate::order_teams::created(&st, &o).await;
@@ -357,6 +401,8 @@ struct Detail {
     files: Vec<order_files::DocInfo>,
     /// 目前這一版的規格全文；還沒寫出來就是空字串。
     spec: String,
+    /// 核准這份規格後會生效的測試指令；空字串＝規格沒寫。`None`＝不適用，或現在不是在審規格。
+    test_command: Option<String>,
     /// 最近一次整合與測試的結果。
     test_report: Option<String>,
     /// 最近一次驗收卡（報告從驗收的端點讀）。
@@ -374,8 +420,13 @@ async fn detail(State(st): St, Extension(me): Extension<Me>, Path(id): Path<Stri
     };
     let test_report = cards.iter().rev().find(|c| c.card_kind == orders::KIND_INTEGRATE && c.status == bs::DONE).and_then(|c| c.ai_summary.clone());
     let verify_card_id = cards.iter().rev().find(|c| c.card_kind == "verify").map(|c| c.id.clone());
+    let spec = order_flow::spec_of(&st, &o, &cards).await;
+    let test_command = match &summary.awaiting {
+        Some(a) if a.gate == orders::GATE_SPEC => crate::new_system::proposed_test(&st, &o, &spec).await,
+        _ => None,
+    };
     Json(Detail {
-        summary, requirement: o.requirement.clone(), files: order_drop::list(&st, &o.id), spec: order_flow::spec_of(&st, &o, &cards).await, test_report, verify_card_id,
+        summary, requirement: o.requirement.clone(), files: order_drop::list(&st, &o.id), spec, test_command, test_report, verify_card_id,
         decisions: order_store::decisions(&st.pools.intake, &id).await.unwrap_or_default(), cards, merged_sha: o.merged_sha.clone(),
     })
     .into_response()
