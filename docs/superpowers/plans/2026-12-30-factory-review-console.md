@@ -8,4 +8,5 @@
 - [x] 2. core `order_notices.rs`：事件、狀態、合併送出、重試；`OrderSettings.notify`。
 - [x] 3. server：`approvals.rs` 接工單、`order_notify.rs`、`order_flow::waiting_since`、設定只覆寫有帶的欄位、`GET /v1/board/review`；測試走完整流程。
 - [x] 4. 桌面 command `orders_review`、IPC、`ReviewView`、分頁登錄與徽章、設定畫面的通知選項、i18n；測試。
-- [x] 5. 全套測試、獨立審查、實機看畫面。
+- [x] 5. 全套測試、獨立審查、以假資料在瀏覽器看畫面。
+- [ ] 6. 在真的 AITerm 連 server 操作審核台；真實 Teams 收送（要先徵得使用者同意）。
