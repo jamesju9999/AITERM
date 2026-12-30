@@ -43,6 +43,8 @@ struct GrantedPayload {
     upload_max_bytes: Option<u64>,
     /// 對方能提供 Claude Code 提問紀錄。
     claude_history: bool,
+    /// 終端機大小由這一端決定（有控制權時）。
+    viewer_size: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -76,6 +78,7 @@ struct Connection {
     /// 檔案走自己的佇列。排進 `keys` 的話，按鍵要等整個檔案傳完。
     uploads: tokio::sync::mpsc::Sender<UploadRequest>,
     history: tokio::sync::mpsc::Sender<HistoryRequest>,
+    size: tokio::sync::watch::Sender<(u16, u16)>,
     /// 前端訂閱好之後用這個放行事件 pump。見 `connect` 裡的說明。
     ///
     /// `Option` 是因為只能放行一次：`mark_ready` 取走它，重複呼叫是 no-op。
@@ -126,11 +129,13 @@ impl ViewerManager {
         let (uploads_tx, uploads_rx) = tokio::sync::mpsc::channel::<UploadRequest>(4);
         let (history_tx, history_rx) = tokio::sync::mpsc::channel::<HistoryRequest>(4);
 
+        let (size_tx, size_rx) = tokio::sync::watch::channel((0, 0));
+
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
 
         self.connections
             .lock()
-            .insert(id.clone(), Connection { keys: keys_tx, uploads: uploads_tx, history: history_tx, ready: Some(ready_tx) });
+            .insert(id.clone(), Connection { keys: keys_tx, uploads: uploads_tx, history: history_tx, size: size_tx, ready: Some(ready_tx) });
 
         tokio::spawn(run_viewer_stream(
             handshake.ws,
@@ -138,6 +143,7 @@ impl ViewerManager {
             keys_rx,
             uploads_rx,
             history_rx,
+            size_rx,
             handshake.key,
             handshake.auth_exporter,
         ));
@@ -166,10 +172,10 @@ impl ViewerManager {
             while let Some(ev) = events_rx.recv().await {
                 let id = &id_for_pump;
                 match ev {
-                    ViewerEvent::Granted { mode, cols, rows, host_os, upload_max_bytes, claude_history } => {
+                    ViewerEvent::Granted { mode, cols, rows, host_os, upload_max_bytes, claude_history, viewer_size } => {
                         let _ = app.emit(
                             &format!("share-viewer://granted/{id}"),
-                            GrantedPayload { mode, cols, rows, host_os, upload_max_bytes, claude_history },
+                            GrantedPayload { mode, cols, rows, host_os, upload_max_bytes, claude_history, viewer_size },
                         );
                     }
                     ViewerEvent::UploadProgress(p) => {
@@ -229,6 +235,13 @@ impl ViewerManager {
             .send(data)
             .map_err(|_| anyhow::anyhow!("連線已結束"))?;
         Ok(())
+    }
+
+    /// 這一端視窗容得下的大小。對方不讓這一端決定時不會真的送出去。
+    pub fn resize(&self, id: &str, cols: u16, rows: u16) {
+        if let Some(conn) = self.connections.lock().get(id) {
+            conn.size.send_replace((cols, rows));
+        }
     }
 
     /// 傳一個檔案，回傳它在主控端的路徑。同一條連線的檔案會依序傳。

@@ -49,6 +49,15 @@ pub struct Viewer {
     pub via: String,
 }
 
+impl Viewer {
+    /// 用金鑰（永久分享）進來的，不是短碼。
+    pub fn by_key(&self) -> bool {
+        self.via.starts_with(KEY_PREFIX)
+    }
+}
+
+const KEY_PREFIX: &str = "key:";
+
 /// 一個分頁可以同時有一個短碼與好幾個金鑰入口（永久連線）。觀看者與控制權是
 /// 共用的，所以不管從哪裡進來，同時都只有一個人能操作。
 #[derive(Default)]
@@ -111,7 +120,7 @@ impl ShareRegistry {
     /// 替分頁開一個金鑰入口，回傳內部代號。代號是亂數而且不給任何人看，所以
     /// 不可能被當成短碼輸入。
     pub fn open_key(&self, tab_id: &str) -> String {
-        let code = format!("key:{}", Uuid::new_v4());
+        let code = format!("{KEY_PREFIX}{}", Uuid::new_v4());
         self.tabs.lock().entry(tab_id.to_string()).or_default().keys.push(code.clone());
         code
     }

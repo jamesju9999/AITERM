@@ -55,6 +55,17 @@ pub async fn share_viewer_send(
 }
 
 #[tauri::command]
+pub async fn share_viewer_resize(
+    conn_id: String,
+    cols: u16,
+    rows: u16,
+    viewers: State<'_, Arc<ViewerManager>>,
+) -> Result<(), String> {
+    viewers.resize(&conn_id, cols, rows);
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn share_viewer_disconnect(
     conn_id: String,
     viewers: State<'_, Arc<ViewerManager>>,

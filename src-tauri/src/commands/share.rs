@@ -46,7 +46,7 @@ pub struct ShareStatus {
 /// 才是真的在上網」的邏輯（原始碼：crates.io local-ip-address 0.6.13 的
 /// `windows.rs`，用 `GetIpForwardTable` 找預設路由對應的介面索引，再用
 /// `GetAdaptersAddresses` 撈那張介面的位址）。
-fn lan_address() -> Option<String> {
+pub(crate) fn lan_address() -> Option<String> {
     #[cfg(target_os = "windows")]
     {
         local_ip_address::local_ip().ok().map(|ip| ip.to_string())
@@ -86,6 +86,19 @@ pub struct ViewerView {
     pub display_name: String,
     /// `"read_only"` 或 `"control"`。
     pub mode: String,
+}
+
+impl From<crate::share::registry::Viewer> for ViewerView {
+    fn from(v: crate::share::registry::Viewer) -> Self {
+        Self {
+            viewer_id: v.viewer_id,
+            display_name: v.display_name,
+            mode: match v.mode {
+                AccessMode::ReadOnly => "read_only".to_string(),
+                AccessMode::Control => "control".to_string(),
+            },
+        }
+    }
 }
 
 /// `share_approve` 的裁決結果。
@@ -246,14 +259,9 @@ pub async fn share_viewers(
         .registry
         .viewers(&tab_id)
         .into_iter()
-        .map(|v| ViewerView {
-            viewer_id: v.viewer_id,
-            display_name: v.display_name,
-            mode: match v.mode {
-                AccessMode::ReadOnly => "read_only".to_string(),
-                AccessMode::Control => "control".to_string(),
-            },
-        })
+        // 用永久分享進來的人列在那條連線底下，不要重複出現。
+        .filter(|v| !v.by_key())
+        .map(Into::into)
         .collect())
 }
 

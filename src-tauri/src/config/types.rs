@@ -83,6 +83,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub remote_hosts: Vec<RemoteHost>,
 
+    /// 永久分享（金鑰另外存在 Keychain）。
+    #[serde(default)]
+    pub permanent_shares: PermanentSharesConfig,
+
     /// Saved mail accounts (passwords stored separately in Keychain).
     #[serde(default)]
     pub mail_accounts: Vec<MailAccountConfig>,
@@ -433,6 +437,7 @@ impl Default for AppConfig {
             telegram_chat_id: None,
             vcs_connections: vec![],
             remote_hosts: vec![],
+            permanent_shares: PermanentSharesConfig::default(),
             mail_accounts: vec![],
             teams: TeamsConfig::default(),
             enterprise_server_url: None,
@@ -703,6 +708,35 @@ pub struct VcsConnection {
     pub write_mode: VcsWriteMode,
 }
 
+/// 讓別人用固定位址＋金鑰連進這台電腦的終端機。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PermanentSharesConfig {
+    pub port: u16,
+    pub items: Vec<PermanentShare>,
+}
+
+impl Default for PermanentSharesConfig {
+    fn default() -> Self {
+        Self { port: 8023, items: vec![] }
+    }
+}
+
+/// 一條永久分享。金鑰在 Keychain 的 `share:{id}`，不在這個檔案裡。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermanentShare {
+    pub id: String,
+    pub name: String,
+    /// 連到哪個分頁；沒有就是另開新終端機。
+    #[serde(default)]
+    pub tab_key: Option<String>,
+    #[serde(default)]
+    pub control: bool,
+    /// 終端機大小由操作的人決定。
+    #[serde(default)]
+    pub viewer_size: bool,
+}
+
 /// A saved remote terminal host. The pre-shared key lives in the OS keychain
 /// under `remote:{id}`, never in this file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -961,6 +995,7 @@ mod tests {
             telegram_chat_id: None,
             vcs_connections: vec![],
             remote_hosts: vec![],
+            permanent_shares: PermanentSharesConfig::default(),
             ..AppConfig::default()
         };
         let toml_str = toml::to_string_pretty(&cfg).unwrap();

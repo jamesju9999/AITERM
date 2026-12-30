@@ -77,14 +77,14 @@ impl std::fmt::Debug for KeyGrant {
 pub trait KeyAuth: Send + Sync + 'static {
     fn grants(&self) -> Vec<KeyGrant>;
     /// 可能要等（例如先開一個新的終端機）。`None`＝現在沒有東西可以連。
-    fn code_for<'a>(&'a self, id: &'a str) -> futures_util::future::BoxFuture<'a, Option<String>>;
+    fn code_for<'a>(&'a self, grant: &'a KeyGrant) -> futures_util::future::BoxFuture<'a, Option<String>>;
 }
 
 impl KeyAuth for HostAuth {
     fn grants(&self) -> Vec<KeyGrant> {
         vec![KeyGrant { id: String::new(), key: self.key.clone(), mode: self.mode, viewer_size: false }]
     }
-    fn code_for<'a>(&'a self, _id: &'a str) -> futures_util::future::BoxFuture<'a, Option<String>> {
+    fn code_for<'a>(&'a self, _grant: &'a KeyGrant) -> futures_util::future::BoxFuture<'a, Option<String>> {
         Box::pin(std::future::ready(Some(self.code.clone())))
     }
 }
@@ -264,7 +264,7 @@ async fn handle_share(
         JoinDecision::AutoApprove(grant) => {
             state.backoff.record_success(peer_ip);
             let code = match &state.auth {
-                Some(a) => a.code_for(&grant.id).await,
+                Some(a) => a.code_for(&grant).await,
                 None => None,
             };
             // 金鑰是對的，只是那個分頁現在沒有開。
@@ -671,7 +671,7 @@ mod auth_tests {
         // 觀看端送的 code 是空字串，但實際使用的必須是 host 自己的短碼。
         let JoinDecision::AutoApprove(grant) = decision else { panic!("{decision:?}") };
         assert_eq!(grant.mode, AccessMode::Control);
-        assert_eq!(futures_util::FutureExt::now_or_never(ha.code_for(&grant.id)), Some(Some("999999".to_string())));
+        assert_eq!(futures_util::FutureExt::now_or_never(ha.code_for(&grant)), Some(Some("999999".to_string())));
     }
 
     #[test]
