@@ -986,10 +986,10 @@ export function TerminalView({ isActive = true, onToggleSidebar, isSidebarOpen =
       const { fontSize, fontFamily } = (e as CustomEvent).detail as { fontSize: number; fontFamily: string };
       const term = termRef.current;
       if (!term) return;
-      term.options.fontSize = fontSize;
       term.options.fontFamily = fontFamily;
       const fit = fitAddonRef.current;
-      if (fit) requestAnimationFrame(() => fit.fit());
+      if (fit) requestAnimationFrame(() => fit.setFontSize(fontSize));
+      else term.options.fontSize = fontSize;
     };
     window.addEventListener("aiterm:font-changed", handler);
     return () => window.removeEventListener("aiterm:font-changed", handler);

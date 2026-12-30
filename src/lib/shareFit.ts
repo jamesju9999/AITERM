@@ -58,6 +58,13 @@ export class ShareFitAddon extends FitAddon {
     this.term = term;
   }
 
+  /** 使用者在設定裡改了字級。不能用目前字級猜：可能剛好跟縮小後的一樣。 */
+  setFontSize(size: number): void {
+    if (this.term) this.term.options.fontSize = size;
+    this.shrunk = null;
+    this.fit();
+  }
+
   /** 對方要求的大小；null＝恢復成這個視窗的大小。 */
   setViewerSize(size: TermSize | null): void {
     this.viewer = size;
@@ -70,10 +77,7 @@ export class ShareFitAddon extends FitAddon {
       super.fit();
       return;
     }
-    // 字級跟我們上次設的不一樣，代表使用者改了設定。
-    if (this.shrunk === null || term.options.fontSize !== this.shrunk) {
-      this.font = term.options.fontSize ?? 14;
-    }
+    if (this.shrunk === null) this.font = term.options.fontSize ?? 14;
     term.options.fontSize = this.font;
     this.shrunk = null;
     if (!this.viewer) {

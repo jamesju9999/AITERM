@@ -11,6 +11,9 @@ import { unlistenOnCleanup } from "../lib/eventSubscription";
 import { ensureNotificationPermission } from "../lib/notifyPermission";
 import type { Translations } from "../lib/i18n";
 
+/** 終端機分頁超過這麼久還沒啟動好，就當成開不起來。 */
+const START_LIMIT_MS = 5000;
+
 interface Args {
   tabs: Tab[];
   tabsRef: RefObject<Tab[]>;
@@ -31,12 +34,19 @@ export function usePermanentShareTabs({ tabs, tabsRef, activeIdRef, setTabs, sel
     }
   }, [tabs]);
 
+  /** 分頁 id → 第一次發現它還沒啟動好的時間。 */
+  const startingRef = useRef(new Map<string, number>());
   useEffect(() => {
     const open = async () => {
       for (const { tabKey, name } of await permanentShareTakeOpens()) {
         const old = tabsRef.current.find((tab) => tab.shareKey === tabKey);
-        // 還原的分頁還在啟動中，等一下就會回報，不用再開。
-        if (old && !old.ptySessionId) continue;
+        // 還原的分頁還在啟動中，等一下就會回報，不用再開。等太久就是沒開成功。
+        if (old && !old.ptySessionId) {
+          const since = startingRef.current.get(old.id) ?? Date.now();
+          startingRef.current.set(old.id, since);
+          if (Date.now() - since < START_LIMIT_MS) continue;
+        }
+        startingRef.current.delete(old?.id ?? "");
         const tab: Tab = { id: crypto.randomUUID(), title: name, type: "terminal", shareKey: tabKey };
         // 後端說舊的那個 shell 已經結束了，原地換掉。
         setTabs((prev) => (old ? prev.map((p) => (p.id === old.id ? tab : p)) : [...prev, tab]));

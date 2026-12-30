@@ -47,15 +47,15 @@ export function PermanentShares({ shareKey, onShareKey }: Props) {
   /** 等第二次點擊確認的動作。 */
   const [confirming, setConfirming] = useState<string | null>(null);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (retry = false) => {
     try {
-      setStatus(await permanentShareList());
+      setStatus(await permanentShareList(retry));
     } catch (e) {
       setError(String(e));
     }
   }, []);
   useEffect(() => {
-    void refresh();
+    void refresh(true);
     return unlistenOnCleanup(onShareViewersChanged(() => void refresh()), "share://viewers-changed");
   }, [refresh]);
 
@@ -201,7 +201,11 @@ export function PermanentShares({ shareKey, onShareKey }: Props) {
           <div className="aiterm-share__viewer-mode">
             {targetText[targetOf(s)]}・{s.control ? t.perm_share_control : t.perm_share_view_only}
           </div>
-          {!s.hasKey && <div className="aiterm-share__error">{t.perm_share_no_key}</div>}
+          {!s.hasKey && (
+            <div className="aiterm-share__error">
+              {s.keyError ? t.perm_share_keychain.replace("{error}", () => s.keyError!) : t.perm_share_no_key}
+            </div>
+          )}
           {s.viewers.map((v) => (
             <div key={v.viewerId} className="aiterm-share__viewer">
               <span className="aiterm-share__viewer-name">● {v.displayName}</span>
@@ -245,7 +249,7 @@ export function PermanentShares({ shareKey, onShareKey }: Props) {
             >
               {t.perm_share_edit}
             </button>
-            {confirmButton(`rotate:${s.id}`, t.perm_share_rotate, () => permanentShareRotate(s.id))}
+            {!s.keyError && confirmButton(`rotate:${s.id}`, t.perm_share_rotate, () => permanentShareRotate(s.id))}
             {confirmButton(`remove:${s.id}`, t.perm_share_remove, () => permanentShareRemove(s.id))}
           </div>
         </div>

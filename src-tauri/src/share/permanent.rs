@@ -79,6 +79,8 @@ pub struct ShareState {
     pub item: PermanentShare,
     /// 這台電腦有沒有它的金鑰。設定檔搬到別台時會是 `false`。
     pub has_key: bool,
+    /// 鑰匙圈打不開，不知道有沒有金鑰。這時不可以叫使用者換金鑰。
+    pub key_error: Option<String>,
     /// 目前連到哪個 PTY。
     pub session_id: Option<String>,
     pub viewers: Vec<Viewer>,
@@ -88,6 +90,8 @@ pub struct ShareState {
 struct State {
     /// 連線 id → 金鑰。
     keys: HashMap<String, Vec<u8>>,
+    /// 連線 id → 金鑰讀不出來的原因。
+    key_errors: HashMap<String, String>,
     /// 分頁識別碼 → PTY session id。
     tabs: HashMap<String, String>,
     /// 連線 id → (PTY session id, registry 入口)。
@@ -141,14 +145,24 @@ impl PermanentShares {
         self.items().into_iter().find(|i| i.id == id)
     }
 
-    /// 啟動時讀金鑰並開始監聽。讀鑰匙圈會等人，不可以在主執行緒呼叫。
+    /// 讀還沒讀到的金鑰並開始監聽。啟動時呼叫，之前讀不到的話打開面板時再試。
+    /// 讀鑰匙圈可能要等使用者，所以不在主執行緒做。
     pub async fn restore(self: &Arc<Self>) {
         let me = Arc::clone(self);
         let _ = tokio::task::spawn_blocking(move || {
             for item in me.items() {
-                if let Err(e) = me.load_key(&item.id) {
-                    log::warn!("永久分享的金鑰讀不到：{e:#}");
+                if me.state.lock().keys.contains_key(&item.id) {
+                    continue;
                 }
+                let loaded = me.load_key(&item.id);
+                let mut state = me.state.lock();
+                match loaded {
+                    Ok(()) => state.key_errors.remove(&item.id),
+                    Err(e) => {
+                        log::warn!("永久分享的金鑰讀不到：{e:#}");
+                        state.key_errors.insert(item.id, format!("{e:#}"))
+                    }
+                };
             }
         })
         .await;
@@ -159,7 +173,8 @@ impl PermanentShares {
         if let Some(key) = self.store.get(&secret_name(id))?.and_then(|h| tls::decode_hex(&h)) {
             // 空的或太短的金鑰等於沒有金鑰，不可以拿來放行。
             if key.len() == 32 {
-                self.state.lock().keys.insert(id.to_string(), key);
+                // 讀的期間使用者可能剛好換了金鑰，不要用舊的蓋回去。
+                self.state.lock().keys.entry(id.to_string()).or_insert(key);
             }
         }
         Ok(())
@@ -204,6 +219,11 @@ impl PermanentShares {
         }
     }
 
+    /// 有金鑰因為鑰匙圈打不開而沒讀到。
+    pub fn keys_unread(&self) -> bool {
+        !self.state.lock().key_errors.is_empty()
+    }
+
     /// 監聽不起來的原因，例如埠被占用。
     pub fn error(&self) -> Option<String> {
         self.state.lock().error.clone()
@@ -229,6 +249,7 @@ impl PermanentShares {
                 let open = state.open.get(&item.id);
                 ShareState {
                     has_key: state.keys.contains_key(&item.id),
+                    key_error: state.key_errors.get(&item.id).cloned(),
                     session_id: open.map(|(pty, _)| pty.clone()),
                     viewers: open
                         .map(|(pty, code)| {
@@ -262,12 +283,14 @@ impl PermanentShares {
             self.config.update(|c| c.permanent_shares.items.push(item))?;
         } else {
             anyhow::ensure!(self.item(&id).is_some(), "not_found");
-            self.config.update(|c| {
+            let saved = self.config.update(|c| {
                 if let Some(i) = c.permanent_shares.items.iter_mut().find(|i| i.id == item.id) {
                     *i = item;
                 }
-            })?;
+            });
+            // 寫檔失敗時記憶體裡的設定也已經改了，所以一樣要中斷。
             self.close(&id);
+            saved?;
         }
         self.sync().await;
         Ok(id)
@@ -276,7 +299,9 @@ impl PermanentShares {
     fn new_key(&self, id: &str) -> anyhow::Result<()> {
         let key = aiterm_core::share::auth::generate_key().to_vec();
         self.store.set(&secret_name(id), &tls::hex_of(&key))?;
-        self.state.lock().keys.insert(id.to_string(), key);
+        let mut state = self.state.lock();
+        state.key_errors.remove(id);
+        state.keys.insert(id.to_string(), key);
         Ok(())
     }
 
@@ -290,15 +315,20 @@ impl PermanentShares {
     }
 
     pub async fn remove(self: &Arc<Self>, id: &str) -> anyhow::Result<()> {
-        self.config.update(|c| c.permanent_shares.items.retain(|i| i.id != id))?;
-        self.state.lock().keys.remove(id);
+        let saved = self.config.update(|c| c.permanent_shares.items.retain(|i| i.id != id));
+        {
+            let mut state = self.state.lock();
+            state.keys.remove(id);
+            state.key_errors.remove(id);
+        }
         self.close(id);
         // 設定已經沒有這條連線，金鑰留著也開不了門。
         if let Err(e) = self.store.delete(&secret_name(id)) {
             log::warn!("永久分享的金鑰刪不掉：{e:#}");
         }
         self.sync().await;
-        Ok(())
+        // 寫檔失敗也要先中斷、收掉金鑰，再回報。
+        saved
     }
 
     /// 金鑰（hex），給使用者複製。
@@ -381,6 +411,7 @@ impl KeyAuth for PermanentShares {
                     key: state.keys.get(&i.id)?.clone(),
                     mode: if i.control { AccessMode::Control } else { AccessMode::ReadOnly },
                     viewer_size: i.viewer_size,
+                    in_app: true,
                 })
             })
             .collect()
@@ -392,7 +423,11 @@ impl KeyAuth for PermanentShares {
             let session = self.session_for(&item).await?;
             let mut state = self.state.lock();
             // 等待期間可能被刪除、換金鑰或改設定，那次驗證就不算數了。
-            if self.item(&grant.id).as_ref() != Some(&item) || state.keys.get(&grant.id) != Some(&grant.key) {
+            let unchanged = self.item(&grant.id).as_ref() == Some(&item)
+                && (grant.mode == AccessMode::Control) == item.control
+                && grant.viewer_size == item.viewer_size
+                && state.keys.get(&grant.id) == Some(&grant.key);
+            if !unchanged {
                 return None;
             }
             let registry = &self.server.registry;

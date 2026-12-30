@@ -33,7 +33,7 @@ vi.mock("../../contexts/LocaleContext", async () => {
 import { PermanentShares } from "./PermanentShares";
 
 const item = (over: Partial<PermanentShare> = {}): PermanentShare => ({
-  id: "a", name: "小陳", tabKey: "k1", control: false, viewerSize: false, hasKey: true, sessionId: null, viewers: [], ...over,
+  id: "a", name: "小陳", tabKey: "k1", control: false, viewerSize: false, hasKey: true, keyError: null, sessionId: null, viewers: [], ...over,
 });
 let status: PermanentStatus;
 const onShareKey = vi.fn();
@@ -161,6 +161,17 @@ describe("PermanentShares", () => {
     await user.click(await button("建立"));
     expect(await screen.findByRole("alert")).toHaveTextContent("keychain locked");
     expect(screen.getByLabelText("名稱")).toHaveValue("x");
+  });
+
+  it("does not suggest a new key when the keychain is only locked", async () => {
+    status.items = [item({ hasKey: false, keyError: "locked" })];
+    show("k1");
+    expect(await screen.findByText(/金鑰沒有遺失/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "換金鑰" })).toBeNull();
+    // 只有打開面板時才重試，有人進出時不可以一直問鑰匙圈。
+    share.changed!();
+    await waitFor(() => expect(ipc.permanentShareList).toHaveBeenLastCalledWith(false));
+    expect(ipc.permanentShareList.mock.calls[0]).toEqual([true]);
   });
 
   it("says so when the key is not on this computer", async () => {

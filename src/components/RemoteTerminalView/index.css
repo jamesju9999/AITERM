@@ -50,6 +50,9 @@
      的祖先去定位。 */
   position: relative;
   overflow-y: auto;
+  /* 捲軸出現時寬度不可以變：這個寬度會決定對方終端機的欄數，一變就是一次
+     真的 resize。跟 TerminalView.tsx 的 blockListRef 同一個理由。 */
+  scrollbar-gutter: stable;
   /* 跟 TerminalView.tsx 的 blockListRef 容器（overflowX: "clip"）同一個
      理由：只設 overflow-y 會讓瀏覽器把沒設的另一軸算成 auto，這一層就會
      變成可以被程式化橫向捲動（例如去顯示 xterm 取得焦點的 helper

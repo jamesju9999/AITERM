@@ -19,9 +19,10 @@ use tokio::sync::{mpsc, watch};
 const SIZE: PtySize = PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 };
 
 #[derive(Default)]
-struct MemoryKeys(Mutex<HashMap<String, String>>);
+struct MemoryKeys(Mutex<HashMap<String, String>>, std::sync::atomic::AtomicBool);
 impl KeyStore for MemoryKeys {
     fn get(&self, n: &str) -> anyhow::Result<Option<String>> {
+        anyhow::ensure!(!self.1.load(std::sync::atomic::Ordering::SeqCst), "locked");
         Ok(self.0.lock().get(n).cloned())
     }
     fn set(&self, n: &str, v: &str) -> anyhow::Result<()> {
@@ -384,4 +385,99 @@ async fn a_share_without_its_key_on_this_computer_stays_closed() {
         h2.shares.restore().await;
         assert!(!h2.shares.list()[0].has_key && h2.shares.server.port().is_none(), "{bad:?}");
     }
+}
+
+/// 電腦睡著或換網路時不會有斷線通知。那個人重新連回來要能再操作，大小也要還回去。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_viewer_that_vanished_gives_up_control_and_size() {
+    let h = host();
+    h.shares.server.timing.set(quick()).unwrap();
+    h.tab("t1", "READY").await;
+    let id = h.share(Some("t1"), true, true).await;
+    let key = decode_hex(&h.shares.key(&id).unwrap()).unwrap();
+
+    let mut ghost = connect_and_handshake("127.0.0.1", h.shares.port(), "", "Alice", Some(&key)).await.unwrap();
+    use futures_util::{SinkExt, StreamExt};
+    ghost.ws.next().await; // Granted
+    ghost
+        .ws
+        .send(tokio_tungstenite::tungstenite::Message::Text(r#"{"type":"resize","cols":130,"rows":40}"#.into()))
+        .await
+        .unwrap();
+    eventually("ghost took the size", || h.seen.sizes.lock().last() == Some(&Some((130, 40)))).await;
+    // 從這裡開始完全不讀也不關，等於消失了。
+
+    let mut back = h.connect(&id).await.unwrap();
+    assert!(String::from_utf8_lossy(&back.screen).starts_with("[read_only"));
+    loop {
+        if let ViewerEvent::ControlChanged { mode } = back.next().await {
+            assert_eq!(mode, "control");
+            break;
+        }
+    }
+    eventually("size given back", || h.seen.sizes.lock().last() == Some(&None)).await;
+    // 有回應的人閒置再久也不會被斷線。
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    back.keys.send(b"echo STILL_HERE\r".to_vec()).unwrap();
+    back.until("STILL_HERE").await;
+    drop(ghost);
+}
+
+fn quick() -> aiterm_lib::share::server::Timing {
+    aiterm_lib::share::server::Timing {
+        handshake: Duration::from_secs(1),
+        ping: Duration::from_millis(200),
+        silence: Duration::from_secs(1),
+        send: Duration::from_secs(1),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn silent_connections_cannot_pile_up_or_lock_people_out() {
+    let h = host();
+    h.shares.server.timing.set(quick()).unwrap();
+    h.tab("t1", "READY").await;
+    let id = h.share(Some("t1"), false, false).await;
+    let mut idle = Vec::new();
+    for _ in 0..60 {
+        idle.push(tokio::net::TcpStream::connect(("127.0.0.1", h.shares.port())).await.unwrap());
+    }
+    // 每一條都會被關掉，不會一直占著。
+    use tokio::io::AsyncReadExt;
+    for s in &mut idle {
+        let closed = tokio::time::timeout(Duration::from_secs(5), s.read(&mut [0u8; 1])).await;
+        assert!(matches!(closed, Ok(Ok(0) | Err(_))), "{closed:?}");
+    }
+    h.connect(&id).await.unwrap().until("READY").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_locked_keychain_is_not_reported_as_a_missing_key_and_recovers() {
+    let h = host();
+    let id = h.share(Some("t1"), false, false).await;
+    h.shares.server.stop();
+    let key = h.shares.key(&id);
+    h.keys.1.store(true, std::sync::atomic::Ordering::SeqCst);
+    let h2 = build(h.config.clone(), h.keys.clone(), tempfile::tempdir().unwrap());
+    h2.shares.restore().await;
+    let s = &h2.shares.list()[0];
+    assert!(!s.has_key && s.key_error.as_deref() == Some("locked") && h2.shares.keys_unread());
+    h.keys.1.store(false, std::sync::atomic::Ordering::SeqCst);
+    h2.shares.restore().await;
+    assert!(!h2.shares.keys_unread() && h2.shares.list()[0].key_error.is_none());
+    assert_eq!((h2.shares.key(&id), h2.shares.server.port()), (key, Some(h2.shares.port())));
+}
+
+/// 設定檔寫不進去時，被刪掉的那條連線不可以還有人連著。
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_disconnects_even_when_the_config_cannot_be_written() {
+    let h = host();
+    h.tab("t1", "READY").await;
+    let id = h.share(Some("t1"), true, false).await;
+    let mut v = h.connect(&id).await.unwrap();
+    // 讓暫存檔寫不進去：同名的資料夾擋在那裡（各平台都有效）。
+    std::fs::create_dir(h._dir.path().join("config.toml.tmp")).unwrap();
+    assert!(h.shares.remove(&id).await.is_err());
+    v.ended().await;
+    assert!(h.shares.key(&id).is_none());
 }

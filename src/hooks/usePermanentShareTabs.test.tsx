@@ -95,6 +95,19 @@ describe("usePermanentShareTabs", () => {
     expect(active).toBe(tabs[0].id);
   });
 
+  it("replaces a tab whose terminal never started", async () => {
+    show([tab({ shareKey: "new:a" })]);
+    const now = vi.spyOn(Date, "now").mockReturnValue(1000);
+    queue = [{ tabKey: "new:a", name: "小陳" }];
+    await nudge();
+    expect(tabs[0].id).toBe("x");
+    now.mockReturnValue(9000);
+    queue = [{ tabKey: "new:a", name: "小陳" }];
+    await nudge();
+    now.mockRestore();
+    expect(tabs.map((t) => t.id === "x")).toEqual([false]);
+  });
+
   it("notifies who connected to what", async () => {
     show([]);
     await act(async () => ipc.joined!({ name: "小陳", displayName: "Alice $&" }));

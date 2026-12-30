@@ -12,6 +12,8 @@ export interface PermanentShare {
   viewerSize: boolean;
   /** 這台電腦有沒有它的金鑰。沒有的話要換一把才能用。 */
   hasKey: boolean;
+  /** 鑰匙圈打不開，不知道有沒有金鑰——不可以叫使用者換金鑰。 */
+  keyError: string | null;
   /** 觀看者所在的 PTY，中斷與收回控制權時要用。 */
   sessionId: string | null;
   viewers: Viewer[];
@@ -33,7 +35,8 @@ export interface PermanentShareInput {
   viewerSize: boolean;
 }
 
-export const permanentShareList = () => invoke<PermanentStatus>("permanent_share_list");
+/** `retry`：上次沒讀到的金鑰、沒聽起來的埠再試一次（鑰匙圈可能會問使用者）。 */
+export const permanentShareList = (retry = false) => invoke<PermanentStatus>("permanent_share_list", { retry });
 export const permanentShareSave = (input: PermanentShareInput) => invoke<string>("permanent_share_save", { input });
 export const permanentShareRemove = (id: string) => invoke<void>("permanent_share_remove", { id });
 export const permanentShareRotate = (id: string) => invoke<void>("permanent_share_rotate", { id });

@@ -20,6 +20,8 @@ pub struct ShareView {
     pub control: bool,
     pub viewer_size: bool,
     pub has_key: bool,
+    /// 鑰匙圈打不開，不知道有沒有金鑰。
+    pub key_error: Option<String>,
     /// 觀看者所在的 PTY，中斷與收回控制權時要用。
     pub session_id: Option<String>,
     pub viewers: Vec<ViewerView>,
@@ -34,6 +36,7 @@ impl From<ShareState> for ShareView {
             control: s.item.control,
             viewer_size: s.item.viewer_size,
             has_key: s.has_key,
+            key_error: s.key_error,
             session_id: s.session_id,
             viewers: s.viewers.into_iter().map(Into::into).collect(),
         }
@@ -57,9 +60,12 @@ fn text(e: anyhow::Error) -> String {
 }
 
 #[tauri::command]
-pub async fn permanent_share_list(shares: Shares<'_>) -> Result<PermanentStatus, String> {
-    // 上次因為埠被占用而沒聽起來的話，打開面板就再試一次。
-    if shares.error().is_some() {
+pub async fn permanent_share_list(retry: bool, shares: Shares<'_>) -> Result<PermanentStatus, String> {
+    // 上次埠被占用或鑰匙圈打不開的話，打開面板時再試一次。只在打開時試——鑰匙圈
+    // 可能會跳視窗問使用者，不能每次有人進出都問。
+    if retry && shares.keys_unread() {
+        shares.restore().await;
+    } else if retry && shares.error().is_some() {
         shares.sync().await;
     }
     Ok(PermanentStatus {

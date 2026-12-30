@@ -52,11 +52,12 @@ describe("ShareFitAddon", () => {
   it("keeps a font size the user changes meanwhile", () => {
     fit.setViewerSize({ cols: 125, rows: 10 });
     expect(term.options.fontSize).toBe(8);
-    term.options.fontSize = 20; // 使用者在設定裡改的
-    fit.fit();
+    fit.setFontSize(20);
     expect(term.options.fontSize).toBe(8);
+    // 使用者選的剛好等於縮小後的字級，也要記得。
+    fit.setFontSize(8);
     fit.setViewerSize(null);
-    expect(term.options.fontSize).toBe(20);
+    expect(term.options.fontSize).toBe(8);
   });
 });
 

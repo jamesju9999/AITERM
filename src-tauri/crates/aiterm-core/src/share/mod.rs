@@ -51,6 +51,8 @@ pub struct ShareServerState {
     pub registry: Arc<ShareRegistry>,
     /// 有設定才提供 Claude Code 提問紀錄給觀看端。要在 server 啟動前設定。
     pub claude_logs: std::sync::OnceLock<Arc<crate::claude_log::ClaudeLogs>>,
+    /// 逾時設定；沒設定就用預設值。要在 server 啟動前設定。
+    pub timing: std::sync::OnceLock<server::Timing>,
 }
 
 struct Running {
@@ -65,7 +67,7 @@ struct Running {
 
 impl Default for ShareServerState {
     fn default() -> Self {
-        Self { running: Mutex::new(None), registry: Arc::new(ShareRegistry::new()), claude_logs: Default::default() }
+        Self { running: Mutex::new(None), registry: Arc::new(ShareRegistry::new()), claude_logs: Default::default(), timing: Default::default() }
     }
 }
 
@@ -144,13 +146,17 @@ impl ShareServerState {
             return Ok(p);
         }
         ensure_crypto_provider();
+        let timing = self.timing.get().copied().unwrap_or_default();
         let listener = tokio::net::TcpListener::bind(SocketAddr::from((addr, port))).await?;
         let bound = listener.local_addr()?;
-        let app_router = server::router(pty, Arc::clone(&self.registry), events, auth, self.claude_logs.get().cloned());
+        let app_router = {
+            let logs = self.claude_logs.get().cloned();
+            server::router_with_timing(pty, Arc::clone(&self.registry), events, auth, logs, timing)
+        };
         let identity = tls::ShareIdentity::generate()?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         // 自己的 accept 迴圈而不是 axum::serve——見下方「TLS 的接線」。
-        tokio::spawn(serve_tls(listener, app_router, identity, rx));
+        tokio::spawn(serve_tls(listener, app_router, identity, timing.handshake, rx));
         let mdns = match mdns::MdnsAdvertiser::start() {
             Ok(a) => Some(a),
             Err(e) => {
@@ -201,6 +207,9 @@ impl ShareServerState {
     }
 }
 
+/// 同時最多幾條還沒通過驗證的連線。
+const MAX_UNAUTHENTICATED: usize = 32;
+
 /// TLS accept 迴圈。每條連線握手完成後先導出金鑰 material，塞進 request
 /// extension（SAS 由 Task 7b 的承諾流程用它算出），
 /// 再交給 axum router。
@@ -211,6 +220,7 @@ async fn serve_tls(
     listener: tokio::net::TcpListener,
     app: Router,
     identity: tls::ShareIdentity,
+    handshake: std::time::Duration,
     mut shutdown: tokio::sync::oneshot::Receiver<()>,
 ) {
     let server_config = match rustls::ServerConfig::builder()
@@ -224,6 +234,9 @@ async fn serve_tls(
         }
     };
     let acceptor = TlsAcceptor::from(Arc::new(server_config));
+    // 這個埠可能整天開著。沒有上限的話，區網上任何人開一堆連線不說話，就能把
+    // 整個程式可以開的檔案數用光。
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_UNAUTHENTICATED));
 
     loop {
         let (stream, peer) = tokio::select! {
@@ -231,16 +244,21 @@ async fn serve_tls(
                 Ok((s, peer)) => (s, peer),
                 Err(e) => {
                     log::error!("共享 server accept 失敗：{e}");
+                    // 檔案數用光時會一直失敗，不等一下就會空轉。
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                     continue;
                 }
             },
             _ = &mut shutdown => break,
         };
 
+        // 滿了就直接關掉這條，不要排隊。
+        let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else { continue };
+        let permit = server::HandshakePermit(Arc::new(permit));
         let acceptor = acceptor.clone();
         let app = app.clone();
         tokio::spawn(async move {
-            let Ok(tls_stream) = acceptor.accept(stream).await else {
+            let Ok(Ok(tls_stream)) = tokio::time::timeout(handshake, acceptor.accept(stream)).await else {
                 // 握手失敗（對方不講 TLS、或憑證被拒）——安靜放掉這條連線。
                 return;
             };
@@ -278,13 +296,14 @@ async fn serve_tls(
                 req.extensions_mut().insert(ConnectionExporter(exporter));
                 req.extensions_mut().insert(AuthExporter(auth_exporter));
                 req.extensions_mut().insert(PeerAddr(peer));
+                req.extensions_mut().insert(permit.clone());
                 let mut app = app.clone();
                 async move { app.call(req).await }
             });
 
-            let _ = HyperBuilder::new(TokioExecutor::new())
-                .serve_connection_with_upgrades(io, svc)
-                .await;
+            // 升級成 WebSocket 之後這裡就結束了，所以時限只管升級之前。
+            let http = HyperBuilder::new(TokioExecutor::new());
+            let _ = tokio::time::timeout(handshake, http.serve_connection_with_upgrades(io, svc)).await;
         });
     }
 }
