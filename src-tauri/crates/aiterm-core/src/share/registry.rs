@@ -32,6 +32,8 @@ pub struct PendingRequest {
     /// 算出自己那一份。如果它顯示的是主控端送過去的值，中間人只要原封轉發就
     /// 能讓兩邊看起來一致，防冒充保證歸零。見 `protocol::ConnectionSas`。
     pub sas: String,
+    /// 對方用哪個入口進來的（短碼，或 `open_key` 給的內部代號）。
+    pub via: String,
 }
 
 /// 一位已獲准的觀看者。
@@ -43,13 +45,26 @@ pub struct Viewer {
     /// 產生這位觀看者的那筆 `request_id`。ws handler 手上只有 request_id
     /// （`approve` 的回傳值是給主控端 UI 的），靠這個欄位把兩者對起來。
     pub from_request: String,
+    /// 從哪個入口進來的，見 `PendingRequest::via`。
+    pub via: String,
 }
 
+/// 一個分頁可以同時有一個短碼與好幾個金鑰入口（永久連線）。觀看者與控制權是
+/// 共用的，所以不管從哪裡進來，同時都只有一個人能操作。
+#[derive(Default)]
 struct SharedTab {
-    code: String,
+    code: Option<String>,
+    /// `open_key` 發的內部代號。不顯示、不傳給任何人。
+    keys: Vec<String>,
     viewers: Vec<Viewer>,
     /// 目前持有控制權的 `viewer_id`。一支麥克風：同時最多一人。
     controller: Option<String>,
+}
+
+impl SharedTab {
+    fn has(&self, code: &str) -> bool {
+        self.code.as_deref() == Some(code) || self.keys.iter().any(|k| k == code)
+    }
 }
 
 #[derive(Default)]
@@ -80,31 +95,58 @@ impl ShareRegistry {
     /// 「重新產生短碼」這個功能。
     pub fn start_share(&self, tab_id: String) -> String {
         let mut tabs = self.tabs.lock();
-        if let Some(existing) = tabs.get(&tab_id) {
-            return existing.code.clone();
+        if let Some(existing) = tabs.get(&tab_id).and_then(|t| t.code.clone()) {
+            return existing;
         }
         let code = loop {
             let candidate = format!("{:06}", rand::rng().random_range(0..1_000_000u32));
-            if !tabs.values().any(|t| t.code == candidate) {
+            if !tabs.values().any(|t| t.has(&candidate)) {
                 break candidate;
             }
         };
-        tabs.insert(
-            tab_id,
-            SharedTab { code: code.clone(), viewers: Vec::new(), controller: None },
-        );
+        tabs.entry(tab_id).or_default().code = Some(code.clone());
         code
     }
 
-    /// 停止分享：短碼作廢、觀看者全數移除、控制權釋放。
-    pub fn stop_share(&self, tab_id: &str) {
-        self.tabs.lock().remove(tab_id);
-        self.pending.lock().retain(|_, p| p.tab_id != tab_id);
+    /// 替分頁開一個金鑰入口，回傳內部代號。代號是亂數而且不給任何人看，所以
+    /// 不可能被當成短碼輸入。
+    pub fn open_key(&self, tab_id: &str) -> String {
+        let code = format!("key:{}", Uuid::new_v4());
+        self.tabs.lock().entry(tab_id.to_string()).or_default().keys.push(code.clone());
+        code
     }
 
-    /// 是否還有任何分頁在分享中。共享 server 靠這個決定要不要關閉自己。
+    /// 停止短碼分享：短碼作廢，用短碼進來的觀看者移除、控制權釋放。從金鑰入口
+    /// 進來的人不受影響。
+    pub fn stop_share(&self, tab_id: &str) {
+        if let Some(code) = self.code_for_tab(tab_id) {
+            self.close_code(&code);
+        }
+    }
+
+    /// 關掉一個入口：只有從這個入口進來的人（與待審請求）會被中斷。
+    pub fn close_code(&self, code: &str) {
+        let mut tabs = self.tabs.lock();
+        tabs.retain(|_, tab| {
+            if tab.has(code) {
+                if tab.code.as_deref() == Some(code) {
+                    tab.code = None;
+                }
+                tab.keys.retain(|k| k != code);
+                tab.viewers.retain(|v| v.via != code);
+                if tab.controller.as_ref().is_some_and(|c| !tab.viewers.iter().any(|v| &v.viewer_id == c)) {
+                    tab.controller = None;
+                }
+            }
+            tab.code.is_some() || !tab.keys.is_empty()
+        });
+        drop(tabs);
+        self.pending.lock().retain(|_, p| p.via != code);
+    }
+
+    /// 是否還有任何分頁在用短碼分享。共享 server 靠這個決定要不要關閉自己。
     pub fn any_active(&self) -> bool {
-        !self.tabs.lock().is_empty()
+        self.tabs.lock().values().any(|t| t.code.is_some())
     }
 
     /// 短碼對應到哪個分頁；短碼不存在或已作廢時回 `None`。
@@ -112,13 +154,13 @@ impl ShareRegistry {
         self.tabs
             .lock()
             .iter()
-            .find(|(_, t)| t.code == code)
+            .find(|(_, t)| t.has(code))
             .map(|(id, _)| id.clone())
     }
 
     /// 某分頁目前的短碼；沒在分享時回 `None`。`tab_for_code` 的反向查詢。
     pub fn code_for_tab(&self, tab_id: &str) -> Option<String> {
-        self.tabs.lock().get(tab_id).map(|t| t.code.clone())
+        self.tabs.lock().get(tab_id).and_then(|t| t.code.clone())
     }
 
     /// 用短碼發起一筆待審請求。回傳 `request_id`，或在短碼無效時回 `None`。
@@ -131,7 +173,7 @@ impl ShareRegistry {
         let request_id = Uuid::new_v4().to_string();
         self.pending.lock().insert(
             request_id.clone(),
-            PendingRequest { request_id: request_id.clone(), tab_id, display_name, sas },
+            PendingRequest { request_id: request_id.clone(), tab_id, display_name, sas, via: code.to_string() },
         );
         Some(request_id)
     }
@@ -168,7 +210,7 @@ impl ShareRegistry {
         let mut tabs = self.tabs.lock();
         // `?` 在這裡的意思是「分享在裁決前就被停掉了」——見上方 doc comment
         // 對這條路徑的說明。
-        let tab = tabs.get_mut(&request.tab_id)?;
+        let tab = tabs.get_mut(&request.tab_id).filter(|t| t.has(&request.via))?;
         if mode == AccessMode::Control && tab.controller.is_some() {
             // 放回待審，讓主控端能改用唯讀重新裁決。
             drop(tabs);
@@ -181,6 +223,7 @@ impl ShareRegistry {
             display_name: request.display_name,
             mode,
             from_request: request_id.to_string(),
+            via: request.via,
         });
         if mode == AccessMode::Control {
             tab.controller = Some(viewer_id.clone());
@@ -265,6 +308,43 @@ mod tests {
         let reg = ShareRegistry::new();
         let code = reg.start_share("tab-1".to_string());
         (reg, code)
+    }
+
+    #[test]
+    fn a_key_entrance_and_a_code_on_one_tab_close_independently_but_share_control() {
+        let (reg, code) = registry_with_one_share();
+        let key = reg.open_key("tab-1");
+        assert_eq!(reg.code_for_tab("tab-1"), Some(code.clone()), "面板上的短碼不可以變成內部代號");
+        let join = |c: &str, mode| {
+            let r = reg.request_join(c, "x".to_string(), String::new()).unwrap();
+            reg.approve(&r, mode)
+        };
+        let by_key = join(&key, AccessMode::Control).unwrap();
+        assert_eq!(join(&code, AccessMode::Control), None, "控制權只有一份");
+        let by_code = join(&code, AccessMode::ReadOnly).unwrap();
+
+        reg.stop_share("tab-1");
+        let left: Vec<_> = reg.viewers("tab-1").into_iter().map(|v| v.viewer_id).collect();
+        assert_eq!(left, [by_key.clone()], "停止短碼分享不影響永久連線");
+        assert_ne!(left[0], by_code);
+        assert!(!reg.any_active() && reg.may_send_input("tab-1", &by_key));
+
+        let new_code = reg.start_share("tab-1".to_string());
+        reg.close_code(&key);
+        assert!(reg.viewers("tab-1").is_empty() && !reg.may_send_input("tab-1", &by_key));
+        assert_eq!(reg.tab_for_code(&key), None);
+        assert_eq!(reg.tab_for_code(&new_code), Some("tab-1".to_string()));
+    }
+
+    #[test]
+    fn a_tab_with_only_a_key_entrance_is_not_sharing_by_code() {
+        let reg = ShareRegistry::new();
+        let key = reg.open_key("tab-1");
+        assert_eq!(reg.code_for_tab("tab-1"), None);
+        assert!(!reg.any_active());
+        let pending = reg.request_join(&key, "x".to_string(), String::new()).unwrap();
+        reg.close_code(&key);
+        assert_eq!(reg.approve(&pending, AccessMode::ReadOnly), None);
     }
 
     #[test]

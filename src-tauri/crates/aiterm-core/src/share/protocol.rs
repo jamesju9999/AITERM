@@ -136,6 +136,9 @@ pub enum ClientMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         known: Option<String>,
     },
+    /// 觀看端視窗容得下的尺寸，請主控端照這個排版。
+    /// **只有在 `Granted.viewer_size` 為真、而且有控制權時才送。**
+    Resize { cols: u16, rows: u16 },
     /// 某個問題那一輪的內容。
     HistoryTurn { id: String, log: String, question: String },
 }
@@ -179,6 +182,9 @@ pub enum ServerMessage {
         /// 主控端能提供 Claude Code 的提問紀錄。舊版主控端不會送。
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         claude_history: bool,
+        /// 終端機的大小由有控制權的觀看端決定。舊版主控端不會送。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        viewer_size: bool,
     },
     /// 主控端 resize 了，觀看端重新 fit。
     Resize { cols: u16, rows: u16 },
@@ -285,6 +291,7 @@ mod tests {
             host_auth: None,
             upload_max_bytes: None,
             claude_history: false,
+            viewer_size: false,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains("\"type\":\"granted\""), "got {json}");
@@ -451,6 +458,7 @@ mod tests {
             host_auth: None,
             upload_max_bytes: None,
             claude_history: false,
+            viewer_size: false,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(!json.contains("host_auth"), "got {json}");
@@ -466,6 +474,7 @@ mod tests {
             host_auth: Some("cd".repeat(32)),
             upload_max_bytes: None,
             claude_history: false,
+            viewer_size: false,
         };
         let json = serde_json::to_string(&msg).unwrap();
         let back: ServerMessage = serde_json::from_str(&json).unwrap();
@@ -547,6 +556,7 @@ mod tests {
             host_auth: None,
             upload_max_bytes: None,
             claude_history: false,
+            viewer_size: false,
         };
         assert!(!serde_json::to_string(&msg).unwrap().contains("upload_max_bytes"));
     }
@@ -583,6 +593,7 @@ mod tests {
             host_auth: None,
             upload_max_bytes: Some(1),
             claude_history: true,
+            viewer_size: true,
         })
         .unwrap();
         assert!(json.contains("upload_max_bytes") && json.contains("claude_history"));

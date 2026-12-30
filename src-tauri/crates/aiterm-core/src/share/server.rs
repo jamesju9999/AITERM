@@ -56,6 +56,43 @@ pub struct HostAuth {
     pub mode: AccessMode,
 }
 
+/// 一把金鑰開得了什麼。
+#[derive(Clone, PartialEq, Eq)]
+pub struct KeyGrant {
+    pub id: String,
+    pub key: Vec<u8>,
+    pub mode: AccessMode,
+    /// 終端機大小由對方決定（有控制權時）。
+    pub viewer_size: bool,
+}
+
+/// 刻意不印金鑰：這個型別會出現在測試失敗訊息與記錄檔裡。
+impl std::fmt::Debug for KeyGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyGrant").field("id", &self.id).field("mode", &self.mode).finish_non_exhaustive()
+    }
+}
+
+/// 金鑰認證：有哪些金鑰，以及某一把對應到 registry 的哪個入口。
+pub trait KeyAuth: Send + Sync + 'static {
+    fn grants(&self) -> Vec<KeyGrant>;
+    /// 可能要等（例如先開一個新的終端機）。`None`＝現在沒有東西可以連。
+    fn code_for<'a>(&'a self, id: &'a str) -> futures_util::future::BoxFuture<'a, Option<String>>;
+}
+
+impl KeyAuth for HostAuth {
+    fn grants(&self) -> Vec<KeyGrant> {
+        vec![KeyGrant { id: String::new(), key: self.key.clone(), mode: self.mode, viewer_size: false }]
+    }
+    fn code_for<'a>(&'a self, _id: &'a str) -> futures_util::future::BoxFuture<'a, Option<String>> {
+        Box::pin(std::future::ready(Some(self.code.clone())))
+    }
+}
+
+/// 觀看端可以要求的尺寸範圍。超出的不理：太小會讓程式排版壞掉，太大會吃記憶體。
+const VIEWER_COLS: std::ops::RangeInclusive<u16> = 20..=500;
+const VIEWER_ROWS: std::ops::RangeInclusive<u16> = 5..=300;
+
 #[derive(Clone)]
 pub struct ShareAppState {
     pub pty: Arc<PtyManager>,
@@ -65,7 +102,7 @@ pub struct ShareAppState {
     pub events: Arc<dyn ShareEvents>,
     /// `Some` 時走 CLI host 的金鑰認證路徑；`None`（GUI 主控端）時行為跟
     /// 這個欄位存在之前完全一樣。
-    pub auth: Option<Arc<HostAuth>>,
+    pub auth: Option<Arc<dyn KeyAuth>>,
     /// 認證失敗的逐來源退避。GUI 路徑（`auth` 為 `None`）永遠不會走到
     /// `JoinDecision::Reject`（`decide_join` 在那條路上一律回
     /// `UseCode`），所以這個欄位對 GUI 主控端完全是死代碼。
@@ -78,7 +115,7 @@ pub fn router(
     pty: Arc<PtyManager>,
     registry: Arc<ShareRegistry>,
     events: Arc<dyn ShareEvents>,
-    auth: Option<Arc<HostAuth>>,
+    auth: Option<Arc<dyn KeyAuth>>,
     claude_logs: Option<Arc<ClaudeLogs>>,
 ) -> Router {
     Router::new()
@@ -103,28 +140,27 @@ pub fn router(
 pub enum JoinDecision {
     /// 走既有的短碼 + 人工核准流程。
     UseCode { code: String },
-    /// 金鑰驗過了：用這個短碼加入，並立刻以這個層級自動核准。
-    AutoApprove { code: String, mode: AccessMode },
+    /// 金鑰驗過了：不需要人工核准。
+    AutoApprove(KeyGrant),
     /// 拒絕。
     Reject,
 }
 
 pub fn decide_join(
-    host_auth: Option<&HostAuth>,
+    key_auth: Option<&dyn KeyAuth>,
     proof: Option<&str>,
     client_code: &str,
     exporter: &[u8],
 ) -> JoinDecision {
-    let Some(ha) = host_auth else {
+    let Some(auth) = key_auth else {
         // GUI 主控端：一律走短碼。觀看端多送的 auth 欄位直接忽略。
         return JoinDecision::UseCode { code: client_code.to_string() };
     };
-    match proof {
-        Some(p) if crate::share::auth::verify_viewer_proof(&ha.key, exporter, p) => {
-            JoinDecision::AutoApprove { code: ha.code.clone(), mode: ha.mode }
-        }
-        _ => JoinDecision::Reject,
-    }
+    let Some(proof) = proof else { return JoinDecision::Reject };
+    auth.grants()
+        .into_iter()
+        .find(|g| crate::share::auth::verify_viewer_proof(&g.key, exporter, proof))
+        .map_or(JoinDecision::Reject, JoinDecision::AutoApprove)
 }
 
 /// TLS exporter material 由 request extension 帶進來——Task 8 的 TLS accept
@@ -223,11 +259,19 @@ async fn handle_share(
     // 刻意分開導出（見 `tls::AUTH_EXPORTER_LABEL`）。
     let decision = decide_join(state.auth.as_deref(), auth.as_deref(), &code, &auth_exporter);
     let peer_ip = peer.ip();
-    let (effective_code, auto_approve) = match decision {
+    let (effective_code, grant) = match decision {
         JoinDecision::UseCode { code } => (code, None),
-        JoinDecision::AutoApprove { code, mode } => {
+        JoinDecision::AutoApprove(grant) => {
             state.backoff.record_success(peer_ip);
-            (code, Some(mode))
+            let code = match &state.auth {
+                Some(a) => a.code_for(&grant.id).await,
+                None => None,
+            };
+            // 金鑰是對的，只是那個分頁現在沒有開。
+            let Some(code) = code else {
+                return end_with(&mut ws, EndReason::HostStoppedSharing).await;
+            };
+            (code, Some(grant))
         }
         // 刻意用既有的 `Denied` 而不是新增 EndReason 變體：新變體會讓舊版
         // 觀看端在 `serde_json::from_str` 硬性失敗，變成無法解釋的斷線。
@@ -293,12 +337,15 @@ async fn handle_share(
         return end_with(&mut ws, EndReason::InvalidCode).await;
     };
 
-    // 推播給上層，讓同意視窗跳出來。`SilentEvents` 時是 no-op。
-    state.events.pending_request(&PendingRequestEvent {
-        request_id: request_id.clone(),
-        tab_id: tab_id.clone(),
-        display_name: display_name_for_event.clone(),
-    });
+    // 推播給上層，讓同意視窗跳出來。`SilentEvents` 時是 no-op。金鑰模式不需要
+    // 人核准，跳出來只會一閃而過。
+    if grant.is_none() {
+        state.events.pending_request(&PendingRequestEvent {
+            request_id: request_id.clone(),
+            tab_id: tab_id.clone(),
+            display_name: display_name_for_event.clone(),
+        });
+    }
 
     // 金鑰模式：立刻核准，等待迴圈下一輪就會看到 viewer 已建立。
     //
@@ -307,10 +354,12 @@ async fn handle_share(
     // 主控端的人按的。金鑰模式的主控端（aiterm-host）旁邊沒有人，不接住的話
     // 那筆請求就永遠掛著，觀看端永遠停在「等待對方同意」加 4 位數。
     // 自動做那個人本來會做的事：退一步以唯讀核准。
-    if let Some(mode) = auto_approve {
-        if state.registry.approve(&request_id, mode).is_none() && mode == AccessMode::Control {
+    if let Some(g) = &grant {
+        if state.registry.approve(&request_id, g.mode).is_none() && g.mode == AccessMode::Control {
             state.registry.approve(&request_id, AccessMode::ReadOnly);
         }
+        state.events.viewers_changed();
+        state.events.key_viewer_joined(&g.id, &tab_id, &display_name_for_event);
     }
 
     if !send_control(
@@ -320,6 +369,11 @@ async fn handle_share(
     .await
     {
         state.registry.deny(&request_id);
+        // 金鑰模式這時已經核准了，不收掉的話會留下一個占著控制權的幽靈。
+        if let Some(v) = state.registry.viewer_for_request(&tab_id, &request_id) {
+            state.registry.remove_viewer(&tab_id, &v);
+            state.events.viewers_changed();
+        }
         return;
     }
 
@@ -393,6 +447,9 @@ async fn handle_share(
     // 停在連線當下的舊值——畫面卡在舊高度，且新內容的絕對座標對到觀看端
     // 緩衝區裡不存在或錯位的列，疊到既有內容上變成文字重疊。
     let mut announced_size = (cols, rows);
+    let viewer_size = grant.as_ref().is_some_and(|g| g.viewer_size);
+    // 對方正在決定終端機大小；結束或失去控制權時要還給主控端。
+    let mut sizing = false;
 
     if !send_control(
         &mut ws,
@@ -401,17 +458,16 @@ async fn handle_share(
             cols,
             rows,
             host_os: std::env::consts::OS.to_string(),
-            host_auth: state
-                .auth
-                .as_ref()
-                .map(|a| crate::share::auth::host_proof(&a.key, &auth_exporter)),
+            host_auth: grant.as_ref().map(|g| crate::share::auth::host_proof(&g.key, &auth_exporter)),
             upload_max_bytes: Some(MAX_UPLOAD_BYTES),
             claude_history: state.claude_logs.is_some(),
+            viewer_size,
         },
     )
     .await
     {
         state.registry.remove_viewer(&tab_id, &viewer_id);
+        state.events.viewers_changed();
         return;
     }
 
@@ -493,6 +549,13 @@ async fn handle_share(
                     // 解析不了就忽略，跟加入傳檔之前的行為一樣。
                     if let Ok(msg) = serde_json::from_str::<ClientMessage>(&t) {
                         let allowed = state.registry.may_send_input(&tab_id, &viewer_id);
+                        if let ClientMessage::Resize { cols, rows } = msg {
+                            if viewer_size && allowed && VIEWER_COLS.contains(&cols) && VIEWER_ROWS.contains(&rows) {
+                                sizing = true;
+                                state.events.viewer_size(&tab_id, Some((cols, rows)));
+                            }
+                            continue;
+                        }
                         if let Some(reply) = history.ask(&msg, allowed).or_else(|| uploads.handle(&msg, allowed)) {
                             if !send_control(&mut ws, &reply).await {
                                 break;
@@ -540,6 +603,15 @@ async fn handle_share(
                         break;
                     }
                 }
+                if sizing && current != WireAccessMode::Control {
+                    sizing = false;
+                    state.events.viewer_size(&tab_id, None);
+                }
+                // shell 結束了但分頁還開著時，輸出的 channel 不會關閉。
+                if grant.is_some() && !state.pty.is_alive(&tab_id) {
+                    end_with(&mut ws, EndReason::SessionClosed).await;
+                    break;
+                }
                 let stopped = if current == WireAccessMode::Control {
                     uploads.expire(std::time::Instant::now())
                 } else {
@@ -564,6 +636,10 @@ async fn handle_share(
         }
     }
 
+    // 先還大小再交出控制權，順序反過來會蓋掉下一個人剛設定的大小。
+    if sizing {
+        state.events.viewer_size(&tab_id, None);
+    }
     state.registry.remove_viewer(&tab_id, &viewer_id);
 
     // 觀看者清單變了，讓主控端的面板重新抓一次。這個事件不帶內容——前端
@@ -591,9 +667,11 @@ mod auth_tests {
         let ha = host_auth(&key, "999999");
         let proof = auth::viewer_proof(&key, &exporter);
 
-        let decision = decide_join(Some(&ha), Some(proof.as_str()), "", &exporter);
+        let decision = decide_join(Some(ha.as_ref()), Some(proof.as_str()), "", &exporter);
         // 觀看端送的 code 是空字串，但實際使用的必須是 host 自己的短碼。
-        assert_eq!(decision, JoinDecision::AutoApprove { code: "999999".to_string(), mode: AccessMode::Control });
+        let JoinDecision::AutoApprove(grant) = decision else { panic!("{decision:?}") };
+        assert_eq!(grant.mode, AccessMode::Control);
+        assert_eq!(futures_util::FutureExt::now_or_never(ha.code_for(&grant.id)), Some(Some("999999".to_string())));
     }
 
     #[test]
@@ -602,7 +680,7 @@ mod auth_tests {
         let key = auth::generate_key();
         let exporter = [7u8; tls::SAS_MATERIAL_LEN];
         let ha = host_auth(&key, "999999");
-        assert_eq!(decide_join(Some(&ha), None, "384719", &exporter), JoinDecision::Reject);
+        assert_eq!(decide_join(Some(ha.as_ref()), None, "384719", &exporter), JoinDecision::Reject);
     }
 
     #[test]
@@ -612,7 +690,7 @@ mod auth_tests {
         let exporter = [7u8; tls::SAS_MATERIAL_LEN];
         let ha = host_auth(&key, "999999");
         let proof = auth::viewer_proof(&other, &exporter);
-        assert_eq!(decide_join(Some(&ha), Some(proof.as_str()), "", &exporter), JoinDecision::Reject);
+        assert_eq!(decide_join(Some(ha.as_ref()), Some(proof.as_str()), "", &exporter), JoinDecision::Reject);
     }
 
     #[test]

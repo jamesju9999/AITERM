@@ -74,6 +74,11 @@ impl ShareServerState {
         Self::default()
     }
 
+    /// 跟另一個 server 共用觀看者與控制權，但各自監聽自己的埠。
+    pub fn with_registry(registry: Arc<ShareRegistry>) -> Self {
+        Self { registry, ..Self::default() }
+    }
+
     pub fn port(&self) -> Option<u16> {
         self.running.lock().as_ref().map(|r| r.port)
     }
@@ -133,7 +138,7 @@ impl ShareServerState {
         addr: std::net::Ipv4Addr,
         port: u16,
         events: Arc<dyn ShareEvents>,
-        auth: Option<Arc<server::HostAuth>>,
+        auth: Option<Arc<dyn server::KeyAuth>>,
     ) -> anyhow::Result<u16> {
         if let Some(p) = self.port() {
             return Ok(p);
@@ -159,9 +164,13 @@ impl ShareServerState {
 
     /// 沒有分頁在分享時關閉 server。呼叫端在每次 `stop_share` 之後叫這支。
     pub fn stop_if_idle(&self) {
-        if self.registry.any_active() {
-            return;
+        if !self.registry.any_active() {
+            self.stop();
         }
+    }
+
+    /// 停止監聽。已經連上的人不受影響，要中斷他們請關掉入口。
+    pub fn stop(&self) {
         if let Some(r) = self.running.lock().take() {
             if let Some(mdns) = &r.mdns {
                 mdns.shutdown();

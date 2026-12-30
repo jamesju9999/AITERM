@@ -98,6 +98,7 @@ async fn connect_all(
                 keys_rx,
                 uploads_rx,
                 history_rx,
+                tokio::sync::watch::channel((0, 0)).1,
                 handshake.key,
                 handshake.auth_exporter,
             ));
@@ -334,6 +335,7 @@ async fn run_fake_mitm_host(listener: tokio::net::TcpListener, wrong_key: Vec<u8
             host_auth: Some(auth::host_proof(&wrong_key, &auth_material)),
             upload_max_bytes: None,
             claude_history: false,
+            viewer_size: false,
         })
         .unwrap()
         .into(),

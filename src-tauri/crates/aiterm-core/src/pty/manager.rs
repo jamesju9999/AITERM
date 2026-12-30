@@ -182,6 +182,12 @@ impl PtyManager {
         self.sessions.lock().get(id).map(|s| s.subscribe_with_history(max_bytes))
     }
 
+    /// 這個 session 存在，而且 shell 還沒結束。
+    pub fn is_alive(&self, id: &str) -> bool {
+        let session = self.sessions.lock().get(id).cloned();
+        session.is_some_and(|s| s.is_alive())
+    }
+
     /// Current terminal size (cols, rows) for the given session.
     pub fn size(&self, id: &str) -> Option<(u16, u16)> {
         self.sessions.lock().get(id).map(|s| s.size())
