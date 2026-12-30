@@ -13,6 +13,8 @@ pub const REFUSED: &str = "無法處理";
 const MAX_DEPTH: usize = 4;
 /// 一份投件最多看幾個項目；超過就不用再數了，一定超過檔案數上限。
 const MAX_SEEN: usize = 500;
+/// 移走後的檔名最長幾個位元組：Linux 上限 255，還要留給「 (2)」與「.原因.txt」。
+const MAX_FILED: usize = 220;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
@@ -23,6 +25,8 @@ pub struct Entry {
     pub stamp: String,
     /// 還不用理會：空資料夾，或裡面有正在下載的檔案。
     pub waiting: bool,
+    /// 還在 Office 裡開著（旁邊有 `~$` 開頭的檔案）：現在收的話，之後存檔的內容會漏掉。
+    pub open: bool,
 }
 
 struct Item {
@@ -36,7 +40,7 @@ struct Item {
 /// 系統檔與暫存檔：當作不存在。
 fn ignored(name: &str) -> bool {
     let l = name.to_lowercase();
-    name.starts_with('.') || name.starts_with("~$") || name.starts_with('$') || l.ends_with(".tmp") || matches!(l.as_str(), "thumbs.db" | "desktop.ini" | "system volume information")
+    name.starts_with('.') || name.starts_with("~$") || l.ends_with(".tmp") || matches!(l.as_str(), "thumbs.db" | "desktop.ini" | "system volume information" | "$recycle.bin" | "#recycle" | "@recycle" | "#snapshot" | "@eadir")
 }
 
 fn downloading(name: &str) -> bool {
@@ -44,16 +48,30 @@ fn downloading(name: &str) -> bool {
     [".part", ".partial", ".crdownload"].iter().any(|e| l.ends_with(e))
 }
 
+/// Office 的擁有者檔是 `~$` 加檔名；Word 遇到長檔名會少掉開頭兩個字。
+fn owned_by(owner: &str, name: &str) -> bool {
+    let Some(rest) = owner.strip_prefix("~$").filter(|r| !r.is_empty()) else { return false };
+    name.strip_suffix(rest).is_some_and(|cut| cut.chars().count() <= 2)
+}
+
 fn stamp_line(rel: &str, m: &std::fs::Metadata) -> String {
     let t = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
     format!("{rel}\0{}\0{t}\0{}\n", m.len(), m.file_type().is_symlink())
 }
 
-/// 看一份投件裡的所有檔案。回傳（檔案、指紋、還不用理會）。
-fn look(path: &Path) -> io::Result<(Vec<Item>, String, bool)> {
+struct Look {
+    items: Vec<Item>,
+    stamp: String,
+    waiting: bool,
+    /// 子資料夾裡有檔案還在 Office 開著。
+    open: bool,
+}
+
+/// 看一份投件裡的所有檔案。
+fn look(path: &Path) -> io::Result<Look> {
     let top = std::fs::symlink_metadata(path)?;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let (mut items, mut lines, mut busy) = (Vec::new(), Vec::new(), false);
+    let (mut items, mut lines, mut busy, mut open) = (Vec::new(), Vec::new(), false, false);
     if !top.is_dir() {
         lines.push(stamp_line(&name, &top));
         items.push(Item { rel: name.clone(), path: path.to_path_buf(), size: top.len(), link: top.file_type().is_symlink() });
@@ -65,6 +83,7 @@ fn look(path: &Path) -> io::Result<(Vec<Item>, String, bool)> {
             for e in std::fs::read_dir(&dir)? {
                 let e = e?;
                 let n = e.file_name().to_string_lossy().into_owned();
+                open |= n.starts_with("~$");
                 if ignored(&n) {
                     continue;
                 }
@@ -88,21 +107,35 @@ fn look(path: &Path) -> io::Result<(Vec<Item>, String, bool)> {
     }
     let stamp = Sha256::digest(lines.concat().as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
     let waiting = busy || items.is_empty();
-    Ok((items, stamp, waiting))
+    Ok(Look { items, stamp, waiting, open })
+}
+
+const UNREADABLE: &str = "讀不到";
+
+/// 掃描之後都沒有變動。
+pub fn unchanged(e: &Entry) -> bool {
+    look(&e.path).is_ok_and(|l| l.stamp == e.stamp)
 }
 
 /// 投件資料夾第一層的所有投件，依名稱排序。
 pub fn scan(dir: &Path) -> io::Result<Vec<Entry>> {
-    let mut out = Vec::new();
+    let (mut out, mut owners) = (Vec::new(), Vec::new());
     for e in std::fs::read_dir(dir)? {
         let e = e?;
         let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with("~$") {
+            owners.push(name.clone());
+        }
         if ignored(&name) || name == TAKEN || name == REFUSED {
             continue;
         }
-        // 看的時候剛好被移走或鎖住：這一輪先跳過，不影響別的投件。
-        let (Ok(m), Ok((_, stamp, waiting))) = (std::fs::symlink_metadata(e.path()), look(&e.path())) else { continue };
-        out.push(Entry { name, path: e.path(), is_dir: m.is_dir(), stamp, waiting });
+        let is_dir = std::fs::symlink_metadata(e.path()).is_ok_and(|m| m.is_dir());
+        // 沒有權限看的也要列出來：之後 `read` 會說明原因，不能無聲無息地略過。
+        let l = look(&e.path()).unwrap_or(Look { items: vec![], stamp: UNREADABLE.into(), waiting: false, open: false });
+        out.push(Entry { name, path: e.path(), is_dir, stamp: l.stamp, waiting: l.waiting, open: l.open });
+    }
+    for e in &mut out {
+        e.open |= owners.iter().any(|o| owned_by(o, &e.name));
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
@@ -122,7 +155,7 @@ impl Settler {
                 if seen.0 != e.stamp {
                     *seen = (e.stamp.clone(), now);
                 }
-                !e.waiting && now.duration_since(seen.1) >= if e.is_dir { dir_wait } else { file_wait }
+                !e.waiting && !e.open && now.duration_since(seen.1) >= if e.is_dir { dir_wait } else { file_wait }
             })
             .cloned()
             .collect()
@@ -140,7 +173,7 @@ pub enum Trouble {
 /// 讀出一份投件的所有文件。有任何一個不能收就整份不收，並把每一個原因都列出來。
 pub fn read(e: &Entry) -> Result<Vec<Doc>, Trouble> {
     let later = |err: io::Error| Trouble::Later(format!("讀不到「{}」：{err}", e.name));
-    let (items, stamp, _) = look(&e.path).map_err(later)?;
+    let Look { items, stamp, .. } = look(&e.path).map_err(later)?;
     let changed = || Trouble::Later(format!("「{}」還在變動", e.name));
     if stamp != e.stamp {
         return Err(changed());
@@ -158,7 +191,7 @@ pub fn read(e: &Entry) -> Result<Vec<Doc>, Trouble> {
         bad.truncate(20);
         return Err(Trouble::Refuse(bad.join("\r\n")));
     }
-    let root = e.path.canonicalize().map_err(later)?;
+    let root = e.path.parent().unwrap_or(&e.path).canonicalize().map_err(later)?;
     let mut docs = Vec::new();
     for i in &items {
         // 檢查之後才被換成捷徑的，也不能帶進資料夾以外的檔案。
@@ -168,7 +201,7 @@ pub fn read(e: &Entry) -> Result<Vec<Doc>, Trouble> {
         docs.push(Doc { name: i.rel.replace('/', " - "), bytes: std::fs::read(&i.path).map_err(later)? });
     }
     // 讀的同時有人在改：這次讀到的可能是一半新一半舊。
-    if look(&e.path).map_err(later)?.1 != e.stamp {
+    if !unchanged(e) {
         return Err(changed());
     }
     Ok(docs)
@@ -178,7 +211,11 @@ pub fn read(e: &Entry) -> Result<Vec<Doc>, Trouble> {
 pub fn file_away(dir: &Path, sub: &str, e: &Entry, when: &str, reason: Option<&str>) -> io::Result<PathBuf> {
     let to = dir.join(sub);
     std::fs::create_dir_all(&to)?;
-    let name = of::unique_name(&format!("{when} {}", e.name), |n| to.join(n).symlink_metadata().is_ok());
+    // 收下之後才改過的內容沒有進到工單，不能一起搬走，否則沒有人會發現漏了。
+    if !unchanged(e) {
+        return Err(io::Error::other("內容又有變動"));
+    }
+    let name = of::unique_name(&of::shorten(&format!("{when} {}", e.name), MAX_FILED), |n| to.join(n).symlink_metadata().is_ok());
     let dest = to.join(&name);
     std::fs::rename(&e.path, &dest)?;
     if let Some(r) = reason {
@@ -286,9 +323,64 @@ mod tests {
             let Err(Trouble::Refuse(why)) = read(&one(t.path(), n)) else { panic!("{n}") };
             assert!(why.contains("捷徑"), "{n}：{why}");
         }
+        // 檢查過後才整個換成捷徑，也讀不到外面的檔案。
+        fs::write(t.path().join("換.txt"), "x").unwrap();
+        let mut e = one(t.path(), "換.txt");
+        fs::remove_file(&e.path).unwrap();
+        std::os::unix::fs::symlink(secret.path().join("密碼.txt"), &e.path).unwrap();
+        assert!(matches!(read(&e), Err(Trouble::Later(_))));
+        e = one(t.path(), "換.txt");
+        assert!(matches!(read(&e), Err(Trouble::Refuse(_))));
         // 移走的是捷徑本身，不動它指到的東西。
         file_away(t.path(), REFUSED, &one(t.path(), "整夾"), "2026", Some("捷徑")).unwrap();
         assert!(secret.path().join("密碼.txt").exists());
+    }
+
+    #[test]
+    fn a_document_still_open_in_office_waits() {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir(t.path().join("夾")).unwrap();
+        for f in ["需求.docx", "~$需求.docx", "會員折扣需求.docx", "~$折扣需求.docx", "別的.docx", "夾/a.xlsx", "夾/~$a.xlsx"] {
+            fs::write(t.path().join(f), "x").unwrap();
+        }
+        let all = scan(t.path()).unwrap();
+        let open: Vec<&str> = all.iter().filter(|e| e.open).map(|e| e.name.as_str()).collect();
+        assert_eq!(open, ["夾", "會員折扣需求.docx", "需求.docx"]);
+        let ready = Settler::default().ready(&all, Instant::now(), Duration::ZERO, Duration::ZERO);
+        assert_eq!(names(&ready), ["別的.docx"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_without_permission_is_reported_not_ignored() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("沒權限");
+        fs::create_dir(&d).unwrap();
+        fs::write(d.join("a.md"), "x").unwrap();
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o000)).unwrap();
+        let ready = Settler::default().ready(&scan(t.path()).unwrap(), Instant::now(), Duration::ZERO, Duration::ZERO);
+        let got = read(&ready[0]);
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+        let Err(Trouble::Later(why)) = got else { panic!("{got:?}") };
+        assert!(why.contains("沒權限"), "{why}");
+    }
+
+    #[test]
+    fn changes_made_after_reading_are_never_filed_away_and_long_names_still_fit() {
+        let t = tempfile::tempdir().unwrap();
+        fs::write(t.path().join("a.md"), "1").unwrap();
+        let e = one(t.path(), "a.md");
+        fs::write(t.path().join("a.md"), "補充").unwrap();
+        assert!(file_away(t.path(), TAKEN, &e, "2026-12-30 0900", None).is_err());
+        assert!(t.path().join("a.md").exists());
+        // Linux 的檔名上限是 255 位元組，加上日期前綴後仍要放得下。
+        let long = format!("{}.docx", "長".repeat(80));
+        fs::write(t.path().join(&long), "x").unwrap();
+        let p = file_away(t.path(), REFUSED, &one(t.path(), &long), "2026-12-30 0900", Some("原因")).unwrap();
+        let n = p.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(n.len() + ".原因.txt".len() <= 255 && n.ends_with(".docx"), "{}", n.len());
+        assert!(p.with_file_name(format!("{n}.原因.txt")).exists());
     }
 
     #[test]

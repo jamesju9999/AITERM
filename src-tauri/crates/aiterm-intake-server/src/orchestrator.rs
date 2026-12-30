@@ -244,7 +244,7 @@ async fn run_card(st: Arc<AppState>, card_id: String) {
         }
         Err(e) => {
             // 額度或速率限制不是這張卡的錯：放回待派送，等重置後自動續跑（有次數上限，超過才算失敗）。
-            let waited = match runner::quota_wait(&e, now) {
+            let waited = match runner::quota_wait(&e, now).filter(|_| !e.starts_with(crate::order_drop::NO_SPEC)) {
                 Some(until) => match bs::set_card_wait(pool, &card_id, until, &e.chars().take(200).collect::<String>()).await {
                     Ok(n) if n <= bs::QUOTA_MAX_ATTEMPTS => {
                         let note = format!("Claude Code 額度或速率限制，約 {} 後自動續跑（第 {n} 次等待）", chrono::DateTime::from_timestamp(until, 0).map(|d| d.with_timezone(&chrono::Local).format("%H:%M").to_string()).unwrap_or_default());
@@ -328,13 +328,22 @@ async fn run_inner(st: &Arc<AppState>, card_id: &str) -> Result<String, String> 
     };
     // 問題收集的唯讀卡（提問、系統連線）：只讀不改，不跑驗證、不 commit。
     let ask = card.label.as_deref() == Some(aiterm_intake_core::intake_route::ASK_LABEL);
-    let mode = if ask { Mode::ReadOnly } else { Mode::Edit { verify_command: cfg.verify_command.clone() } };
+    // 規格階段還沒有人看過需求（可能是任何人丟進共用資料夾的）：只准寫規格檔，也不執行專案的指令。
+    let spec_file = match &order {
+        Some(o) if crate::order_drop::writes_spec(st, &card).await => Some(aiterm_intake_core::orders::spec_path(&o.id)),
+        _ => None,
+    };
+    let runs_verify = !ask && spec_file.is_none();
+    let mode = if ask || spec_file.is_some() { Mode::ReadOnly } else { Mode::Edit { verify_command: cfg.verify_command.clone() } };
     // Agent 裝了技能：給一份一次性的副本（結束就刪），提示詞附清單。
     let skills = crate::skills::SkillCtx::prepare(st, &agent, card_id).await;
     let docs = crate::order_drop::for_card(st, &card).await;
-    let prompt = format!("{}{}{}{}", orch::work_prompt(&agent, &card), if ask { String::new() } else { orch::verify_note(&cfg.verify_command) }, skills.note(), docs.note);
+    let prompt = format!("{}{}{}{}", orch::work_prompt(&agent, &card), if runs_verify { orch::verify_note(&cfg.verify_command) } else { String::new() }, skills.note(), docs.note);
     let mut attach = attach_for(st, &card, &skills).await;
     docs.give(&mut attach);
+    if let Some(f) = &spec_file {
+        attach.write_rule = Some(crate::order_drop::spec_rule(&wt, f)?);
+    }
     let before = if prior.is_some() { Some(start.clone()) } else { verify::snapshot(&wt).await };
     let mut resumed: Option<Result<String, String>> = None;
     if let Some(p) = &prior {
@@ -354,24 +363,29 @@ async fn run_inner(st: &Arc<AppState>, card_id: &str) -> Result<String, String> 
         }
     };
     // 專案設了驗證指令：Coder 做完由 server 在 worktree 裡實際跑一次（Coder 自己多半沒權限跑），結果交給審查。
-    if !ask && !cfg.verify_command.trim().is_empty() {
+    if runs_verify && !cfg.verify_command.trim().is_empty() {
         let report = verify::verify(&wt, before.as_deref(), &cfg.verify_command, Duration::from_secs(cfg.verify_timeout_secs.clamp(1, 600))).await;
         bs::set_verification(pool, card_id, &aiterm_intake_core::filter::redact(&report.text()), report.passed()).await.map_err(|e| e.to_string())?;
     }
-    if let Some(o) = order.as_ref().filter(|_| card.is_spec) {
+    if let Some(spec) = &spec_file {
         // 專案可能把 docs/ 設成忽略；規格一定要進版本，才能審查與交給工程師。
-        let spec = aiterm_intake_core::orders::spec_path(&o.id);
-        if wt.join(&spec).is_file() {
-            runner::git(&wt, &["add", "-f", "--", &spec]).await?;
+        if wt.join(spec).is_file() {
+            runner::git(&wt, &["add", "-f", "--", spec]).await?;
         }
+        // 規格以外的改動一律不要：主機的 Claude 設定可能放行了更多寫入。
+        if runner::git(&wt, &["diff", "--cached", "--quiet", "--", spec]).await.is_err() {
+            runner::git(&wt, &["commit", "-q", "-m", &format!("{}：{}", agent.name, card.title.chars().take(60).collect::<String>()), "--", spec]).await?;
+        }
+        runner::git(&wt, &["reset", "-q", "--hard"]).await?;
+        runner::git(&wt, &["clean", "-fdq"]).await?;
     }
     if !ask && !runner::git(&wt, &["status", "--porcelain"]).await?.trim().is_empty() {
         runner::git(&wt, &["add", "-A"]).await?;
         runner::git(&wt, &["commit", "-q", "-m", &format!("{}：{}", agent.name, card.title.chars().take(60).collect::<String>())]).await?;
     }
     let end = runner::git(&wt, &["rev-parse", "HEAD"]).await?.trim().to_string();
-    if let Some(o) = order.as_ref().filter(|_| card.is_spec && start == end) {
-        return Err(crate::order_drop::no_spec(o, &aiterm_intake_core::filter::redact(&text)));
+    if order.is_some() && card.is_spec && start == end {
+        return Err(crate::order_drop::no_spec(&aiterm_intake_core::filter::redact(&text)));
     }
     bs::set_shas(pool, card_id, Some(&start), Some(&end)).await.map_err(|e| e.to_string())?;
     Ok(aiterm_intake_core::filter::redact(&text).chars().take(4000).collect())

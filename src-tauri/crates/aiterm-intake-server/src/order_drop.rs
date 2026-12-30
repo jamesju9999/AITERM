@@ -10,7 +10,7 @@ use aiterm_intake_core::office_copies::{self, Area, Source};
 use aiterm_intake_core::order_drop::{self as drop, Entry, Settler, Trouble};
 use aiterm_intake_core::order_files::{self as of, Doc, DocInfo};
 use aiterm_intake_core::order_store::{self, NewOrder};
-use aiterm_intake_core::{orders::Order, reply_attach};
+use aiterm_intake_core::reply_attach;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,9 +20,11 @@ use std::time::{Duration, Instant};
 pub const WHO: &str = "投件資料夾";
 const EVERY: Duration = Duration::from_secs(10);
 /// 檔案與子資料夾多久沒有變動才收。
-pub const FILE_WAIT: Duration = Duration::from_secs(15);
+pub const FILE_WAIT: Duration = Duration::from_secs(30);
 pub const DIR_WAIT: Duration = Duration::from_secs(60);
-/// 一次收件做超過這麼久，多半是網路磁碟卡住了。
+/// 讀取 Office 檔的內容最多等多久；大檔案要一個一個轉。
+const CONVERT_LIMIT: Duration = Duration::from_secs(600);
+/// 一次收件做超過這麼久就告訴管理員：檔案很大，或網路磁碟卡住了。
 const SLOW: Duration = Duration::from_secs(180);
 
 #[derive(Default)]
@@ -39,7 +41,7 @@ struct Watch {
     dir: PathBuf,
     settler: Settler,
     /// 不能收、又搬不走的投件（唯讀資料夾）：內容沒變就不再處理。
-    stuck: HashSet<String>,
+    stuck: HashMap<String, String>,
 }
 
 pub fn problem(st: &AppState, pid: &str) -> Option<String> {
@@ -101,6 +103,10 @@ pub async fn store(st: &AppState, order_id: &str, docs: Vec<Doc>) -> Result<Vec<
 
 async fn store_inner(st: &AppState, order_id: &str, docs: Vec<Doc>) -> Result<Vec<DocInfo>, Trouble> {
     let dir = dir_of(st, order_id);
+    // 組不出唯讀規則就不收：否則會改檔的 AI 也能改到需求文件。
+    if reply_attach::outbox_rule(&dir).is_none() {
+        return Err(Trouble::Refuse("server 的資料目錄路徑含特殊字元，不能存放需求文件；請管理員改用一般的路徑".into()));
+    }
     let to = dir.clone();
     let files = blocking(move || of::save(&to, docs)).await.map_err(Trouble::Later)?.map_err(Trouble::Refuse)?;
     if !files.iter().any(|f| aiterm_intake_core::refs::is_office(Path::new(&f.name))) {
@@ -108,13 +114,22 @@ async fn store_inner(st: &AppState, order_id: &str, docs: Vec<Doc>) -> Result<Ve
     }
     let root = st.office_root().ok_or_else(|| Trouble::Refuse("server 的資料目錄路徑含特殊字元，無法讀取 Office 檔；請改用 PDF 或文字檔".into()))?;
     let src = office_source(&dir);
-    office_copies::prepare(&root, vec![src.clone()], None, office_copies::WAIT * 2).await;
-    let s = blocking(move || office_copies::status(&src, &root)).await.map_err(Trouble::Later)?;
+    let started = Instant::now();
+    // 轉好的會留著，每一輪接著轉剩下的。
+    let s = loop {
+        office_copies::prepare(&root, vec![src.clone()], None, office_copies::WAIT).await;
+        let (a, b) = (src.clone(), root.clone());
+        let s = blocking(move || office_copies::status(&a, &b)).await.map_err(Trouble::Later)?;
+        if s.pending.is_empty() || !s.failed.is_empty() || started.elapsed() > CONVERT_LIMIT {
+            break s;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    };
     if !s.failed.is_empty() {
         return Err(Trouble::Refuse(s.failed.iter().map(|f| format!("讀不出「{}」的內容：{}", f.file, f.reason)).collect::<Vec<_>>().join("\r\n")));
     }
     if !s.pending.is_empty() {
-        return Err(Trouble::Later(format!("還在讀取「{}」", s.pending.join("、"))));
+        return Err(Trouble::Refuse(format!("讀取「{}」太久，請拆成比較小的檔案，或改用 PDF", s.pending.join("、"))));
     }
     Ok(files)
 }
@@ -151,7 +166,8 @@ pub async fn for_card(st: &AppState, card: &BoardCard) -> Docs {
     Docs {
         note: format!("{}{}", of::note(&dir, &files), office.note),
         // 規則的格式和「只准寫這裡」相同，放進禁止清單就是「不准寫這裡」。
-        deny: dirs.iter().filter_map(|d| reply_attach::outbox_rule(d)).collect(),
+        // 文件可能要求 AI 去讀密碼檔再寫進規格：機密檔一律讀不到。
+        deny: dirs.iter().filter_map(|d| reply_attach::outbox_rule(d)).chain(aiterm_intake_core::confidential::deny_read_rules()).collect(),
         dirs: dirs.iter().map(|d| d.to_string_lossy().into_owned()).collect(),
     }
 }
@@ -225,18 +241,31 @@ pub async fn collect(st: &AppState, pid: &str, now: Instant, file_wait: Duration
         }
     };
     let ready = w.settler.ready(&entries, now, file_wait, dir_wait);
-    w.stuck.retain(|s| entries.iter().any(|e| e.stamp == *s));
+    // 兩個子資料夾還在，才確定看到的是真的投件資料夾，不是網路磁碟斷線後剩下的空資料夾。
+    if dir.join(drop::TAKEN).is_dir() {
+        let present: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        if let Err(e) = order_store::keep_drops(&st.pools.intake, pid, &present).await {
+            set_problem(st, pid, Some(format!("資料庫錯誤：{e}")));
+            return 0;
+        }
+    }
+    w.stuck.retain(|s, _| entries.iter().any(|e| e.stamp == *s));
     let (mut opened, mut trouble) = (0, Vec::new());
+    trouble.extend(entries.iter().filter(|e| e.open).map(|e| format!("「{}」還在 Office 裡開著，關閉檔案後才會收（已經關了的話，請刪掉旁邊 ~$ 開頭的檔案）", e.name)));
     for e in ready {
-        if w.stuck.contains(&e.stamp) {
-            trouble.push(format!("「{}」不能收，而且移不到「{}」", e.name, drop::REFUSED));
+        // 已經知道不能收：不重讀內容，只再試著移走。
+        if let Some(why) = w.stuck.get(&e.stamp).cloned() {
+            match file_away(&dir, drop::REFUSED, &e, Some(why.clone())).await {
+                Ok(()) => _ = w.stuck.remove(&e.stamp),
+                Err(m) => trouble.push(format!("{m}（{why}）")),
+            }
             continue;
         }
         match take(st, pid, &dir, &e).await {
             Ok(new) => opened += usize::from(new),
             Err(Fail::Stuck(why)) => {
-                w.stuck.insert(e.stamp.clone());
-                trouble.push(why);
+                trouble.push(format!("「{}」移不到「{}」（{why}）", e.name, drop::REFUSED));
+                w.stuck.insert(e.stamp.clone(), why);
             }
             Err(Fail::Later(why)) => trouble.push(why),
         }
@@ -250,6 +279,7 @@ pub async fn collect(st: &AppState, pid: &str, now: Instant, file_wait: Duration
 
 enum Fail {
     Later(String),
+    /// 不能收（原因），但也移不走。
     Stuck(String),
 }
 
@@ -264,7 +294,11 @@ async fn take(st: &AppState, pid: &str, dir: &Path, e: &Entry) -> Result<bool, F
     let pool = &st.pools.intake;
     let db = |e: sqlx::Error| Fail::Later(format!("資料庫錯誤：{e}"));
     let mut opened = false;
-    if !order_store::drop_taken(pool, pid, &e.stamp).await.map_err(db)? {
+    let taken = order_store::drop_taken(pool, pid, &e.name).await.map_err(db)?;
+    if taken.as_ref().is_some_and(|s| *s != e.stamp) {
+        return Err(Fail::Later(format!("「{}」開成工單之後又被修改，修改的內容沒有收進工單。要用新內容請改名後再投一次；不需要的話請把它移走", e.name)));
+    }
+    if taken.is_none() {
         let e2 = e.clone();
         let docs = blocking(move || drop::read(&e2)).await.map_err(Fail::Later)?;
         let id = uuid::Uuid::new_v4().to_string();
@@ -277,12 +311,18 @@ async fn take(st: &AppState, pid: &str, dir: &Path, e: &Entry) -> Result<bool, F
             Err(Trouble::Later(why)) => return Err(Fail::Later(why)),
             Err(Trouble::Refuse(why)) => {
                 crate::audit::record(&st.pools.server, WHO, "order.refuse", &e.name).await;
-                return file_away(dir, drop::REFUSED, e, Some(why.clone())).await.map(|()| false).map_err(|m| Fail::Stuck(format!("{m}（{why}）")));
+                return file_away(dir, drop::REFUSED, e, Some(why.clone())).await.map(|()| false).map_err(|_| Fail::Stuck(why));
             }
+        }
+        // 讀 Office 檔可能要好幾分鐘，這段時間有人補了檔案就重來，不能漏掉。
+        let e3 = e.clone();
+        if !blocking(move || drop::unchanged(&e3)).await.map_err(Fail::Later)? {
+            discard(st, &id).await;
+            return Err(Fail::Later(format!("「{}」還在變動", e.name)));
         }
         // 能寫進共用資料夾的人不一定是專案成員：規格一定先給審核人看過。
         let new = NewOrder { project_id: pid, title: &title_of(&e.name, e.is_dir), requirement: REQUIREMENT, spec_gate: true, created_by: WHO, created_by_id: "" };
-        if let Err(err) = order_store::create_as(pool, &id, new, Some(&e.stamp)).await {
+        if let Err(err) = order_store::create_as(pool, &id, new, Some((&e.name, &e.stamp))).await {
             discard(st, &id).await;
             return Err(db(err));
         }
@@ -296,7 +336,7 @@ async fn take(st: &AppState, pid: &str, dir: &Path, e: &Entry) -> Result<bool, F
         }
         return Err(Fail::Later(format!("{why}（工單已經開好，不會重複開）")));
     }
-    order_store::forget_drop(pool, pid, &e.stamp).await.map_err(db)?;
+    order_store::forget_drop(pool, pid, &e.name).await.map_err(db)?;
     Ok(opened)
 }
 
@@ -333,7 +373,7 @@ pub fn start(st: &Arc<AppState>) {
                 let since = me.drops.running.lock().get(&p.id).copied();
                 if let Some(t) = since {
                     if t.elapsed() > SLOW {
-                        set_problem(&me, &p.id, Some("投件資料夾沒有回應，請確認網路磁碟是否連線".into()));
+                        set_problem(&me, &p.id, Some("這次收件超過 3 分鐘還沒做完：檔案很大，或網路磁碟沒有回應".into()));
                     }
                     continue;
                 }
@@ -355,8 +395,35 @@ pub fn stop(st: &AppState) {
     }
 }
 
-/// 沒有寫出規格時的錯誤：帶上 AI 說的原因（例如哪一份文件讀不到）。
-pub fn no_spec(o: &Order, said: &str) -> String {
+/// 沒有寫出規格時的錯誤開頭。後面接的是 AI 的話，可能剛好提到額度之類的字，不能拿去判斷要不要重試。
+pub const NO_SPEC: &str = "沒有寫出規格檔案，無法送審";
+
+pub fn no_spec(said: &str) -> String {
     let said: String = said.trim().chars().take(500).collect();
-    if said.is_empty() { "沒有寫出規格檔案，無法送審".into() } else { format!("工單「{}」沒有寫出規格檔案，無法送審。AI 的說明：{said}", o.title) }
+    if said.is_empty() { NO_SPEC.into() } else { format!("{NO_SPEC}。AI 的說明：{said}") }
+}
+
+/// 這張卡是不是在寫（或改）工單的規格；規格核准之前，AI 只准寫規格檔。
+pub async fn writes_spec(st: &AppState, card: &BoardCard) -> bool {
+    if card.order_id.is_none() || !matches!(card.card_kind.as_str(), "work" | "fix" | "hfix") {
+        return false;
+    }
+    match card.module_id.as_deref() {
+        Some(m) if !card.is_spec => matches!(aiterm_intake_core::board_store::get_card(&st.pools.intake, m).await, Ok(Some(c)) if c.is_spec),
+        _ => card.is_spec,
+    }
+}
+
+/// 只放行寫入規格檔這一個檔案的規則。
+pub fn spec_rule(wt: &Path, spec: &str) -> Result<String, String> {
+    let mut rules: Vec<String> = Vec::new();
+    // 暫存路徑可能是捷徑（macOS 的 /var），兩種寫法都要認得。
+    for base in [Some(wt.to_path_buf()), wt.canonicalize().ok()].into_iter().flatten() {
+        let r = reply_attach::rule_path(&base.join(spec)).ok_or("server 的資料目錄路徑含特殊字元，無法限制 AI 只寫規格檔；請管理員改用一般的路徑")?;
+        let r = format!("Edit({r})");
+        if !rules.contains(&r) {
+            rules.push(r);
+        }
+    }
+    Ok(rules.join(","))
 }

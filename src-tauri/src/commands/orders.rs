@@ -66,7 +66,7 @@ pub async fn orders_create(project_id: String, title: String, requirement: Strin
     let files = tokio::task::spawn_blocking(move || read_files(&paths)).await.map_err(|e| e.to_string())??;
     let body = json!({"title": title, "requirement": requirement, "files": files});
     // 附檔要上傳，Office 檔還要等 server 讀完內容才回應。
-    br::require(&rs)?.request_within(Duration::from_secs(600), Method::POST, &path, Some(body)).await.map_err(|e| br::fail(&rs, e))
+    br::require(&rs)?.request_within(Duration::from_secs(900), Method::POST, &path, Some(body)).await.map_err(|e| br::fail(&rs, e))
 }
 
 /// 讀出要附上的檔案。格式與大小先在這裡擋，不用上傳完才知道；server 會再檢查一次。

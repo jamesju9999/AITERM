@@ -1708,6 +1708,7 @@ export function AgentCanvasView({
           onFilter={(filter) => setOrderFilterOf({ projectId, filter })}
           onChanged={reloadOrders}
           onOpenVerify={setVerifyFor}
+          isActive={isActive}
         />
       )}
 

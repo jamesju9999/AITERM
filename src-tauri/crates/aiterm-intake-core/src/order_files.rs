@@ -64,15 +64,11 @@ pub fn clean_name(name: &str) -> String {
         .map(|c| if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') { '_' } else { c })
         .collect();
     let s = s.trim().trim_start_matches('.').trim_end_matches(['.', ' ']);
+    let s = shorten(s, MAX_NAME);
     let (stem, e) = match s.rsplit_once('.') {
         Some((a, b)) if !a.is_empty() => (a, format!(".{b}")),
-        _ => (s, String::new()),
+        _ => (s.as_str(), String::new()),
     };
-    let mut keep = MAX_NAME.saturating_sub(e.len()).min(stem.len());
-    while !stem.is_char_boundary(keep) {
-        keep -= 1;
-    }
-    let stem = stem[..keep].trim_end();
     // Windows 的裝置名稱（CON、NUL、COM1…）不能當檔名。
     let up = stem.split('.').next().unwrap_or_default().to_ascii_uppercase();
     let reserved = matches!(up.as_str(), "CON" | "PRN" | "AUX" | "NUL") || (up.len() == 4 && (up.starts_with("COM") || up.starts_with("LPT")) && up.ends_with(|c: char| c.is_ascii_digit()));
@@ -81,6 +77,19 @@ pub fn clean_name(name: &str) -> String {
         (_, true) => format!("_{stem}{e}"),
         _ => format!("{stem}{e}"),
     }
+}
+
+/// 把檔名縮到 `max` 個位元組以內，保留副檔名。
+pub fn shorten(name: &str, max: usize) -> String {
+    let (stem, e) = match name.rsplit_once('.') {
+        Some((a, b)) if !a.is_empty() && b.len() <= 20 => (a, format!(".{b}")),
+        _ => (name, String::new()),
+    };
+    let mut keep = max.saturating_sub(e.len()).min(stem.len());
+    while !stem.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    format!("{}{e}", stem[..keep].trim_end())
 }
 
 /// 不和 `taken` 重複的名字；大小寫不同也算重複（Windows 與 macOS 會撞在一起）。

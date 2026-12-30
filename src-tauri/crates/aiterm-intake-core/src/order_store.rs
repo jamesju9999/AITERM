@@ -26,7 +26,7 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         "CREATE INDEX IF NOT EXISTS board_order_decisions_order ON board_order_decisions(order_id)",
         "CREATE INDEX IF NOT EXISTS board_cards_order ON board_cards(order_id)",
         // 已經開成工單、但原檔還沒移走的投件；移走後就刪掉。
-        "CREATE TABLE IF NOT EXISTS board_order_drops (project_id TEXT NOT NULL, stamp TEXT NOT NULL, order_id TEXT NOT NULL, PRIMARY KEY (project_id, stamp))",
+        "CREATE TABLE IF NOT EXISTS board_order_drops (project_id TEXT NOT NULL, name TEXT NOT NULL, stamp TEXT NOT NULL, order_id TEXT NOT NULL, PRIMARY KEY (project_id, name))",
     ] {
         sqlx::query(sql).execute(pool).await?;
     }
@@ -62,12 +62,12 @@ pub async fn create(pool: &SqlitePool, n: NewOrder<'_>) -> Result<Order, sqlx::E
     create_as(pool, &uuid::Uuid::new_v4().to_string(), n, None).await
 }
 
-/// 用事先決定的 id 建立（文件已經放在這個 id 的資料夾）。`stamp` 是投件的指紋，和工單同一筆交易寫入：
+/// 用事先決定的 id 建立（文件已經放在這個 id 的資料夾）。`drop` 是投件的名稱與指紋，和工單同一筆交易寫入：
 /// 之後不管在哪一步中斷，同一份投件都不會開第二張。
-pub async fn create_as(pool: &SqlitePool, id: &str, n: NewOrder<'_>, stamp: Option<&str>) -> Result<Order, sqlx::Error> {
+pub async fn create_as(pool: &SqlitePool, id: &str, n: NewOrder<'_>, drop: Option<(&str, &str)>) -> Result<Order, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    if let Some(s) = stamp {
-        sqlx::query("INSERT INTO board_order_drops (project_id, stamp, order_id) VALUES (?,?,?)").bind(n.project_id).bind(s).bind(id).execute(&mut *tx).await?;
+    if let Some((name, stamp)) = drop {
+        sqlx::query("INSERT INTO board_order_drops (project_id, name, stamp, order_id) VALUES (?,?,?,?)").bind(n.project_id).bind(name).bind(stamp).bind(id).execute(&mut *tx).await?;
     }
     sqlx::query(
         "INSERT INTO board_orders (id, project_id, title, requirement, sort_order, spec_gate, created_by, created_by_id, created_at)
@@ -75,17 +75,28 @@ pub async fn create_as(pool: &SqlitePool, id: &str, n: NewOrder<'_>, stamp: Opti
     )
     .bind(id).bind(n.project_id).bind(n.title.trim()).bind(n.requirement.trim()).bind(n.project_id).bind(n.spec_gate).bind(n.created_by).bind(n.created_by_id).bind(now())
     .execute(&mut *tx).await?;
+    // 在交易裡讀回來：提交之後就不能再失敗，否則呼叫端會以為沒建成而刪掉文件。
+    let o = sqlx::query_as("SELECT * FROM board_orders WHERE id = ?").bind(id).fetch_one(&mut *tx).await?;
     tx.commit().await?;
-    Ok(get(pool, id).await?.expect("剛建立的工單"))
+    Ok(o)
 }
 
-/// 這份投件是不是已經開過工單（只剩原檔還沒移走）。
-pub async fn drop_taken(pool: &SqlitePool, pid: &str, stamp: &str) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM board_order_drops WHERE project_id = ? AND stamp = ?)").bind(pid).bind(stamp).fetch_one(pool).await
+/// 這個名稱的投件已經開過工單、只剩原檔還沒移走：回傳當時的指紋。
+pub async fn drop_taken(pool: &SqlitePool, pid: &str, name: &str) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT stamp FROM board_order_drops WHERE project_id = ? AND name = ?").bind(pid).bind(name).fetch_optional(pool).await
 }
 
-pub async fn forget_drop(pool: &SqlitePool, pid: &str, stamp: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM board_order_drops WHERE project_id = ? AND stamp = ?").bind(pid).bind(stamp).execute(pool).await.map(|_| ())
+/// 原檔已經不在資料夾裡的記錄都可以忘掉：之後同名、同內容再投一次，是新的工單。
+pub async fn keep_drops(pool: &SqlitePool, pid: &str, present: &[&str]) -> Result<(), sqlx::Error> {
+    let names: Vec<String> = sqlx::query_scalar("SELECT name FROM board_order_drops WHERE project_id = ?").bind(pid).fetch_all(pool).await?;
+    for n in names.iter().filter(|n| !present.contains(&n.as_str())) {
+        forget_drop(pool, pid, n).await?;
+    }
+    Ok(())
+}
+
+pub async fn forget_drop(pool: &SqlitePool, pid: &str, name: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM board_order_drops WHERE project_id = ? AND name = ?").bind(pid).bind(name).execute(pool).await.map(|_| ())
 }
 
 pub async fn get(pool: &SqlitePool, id: &str) -> Result<Option<Order>, sqlx::Error> {
@@ -325,12 +336,14 @@ mod tests {
     async fn a_drop_opens_exactly_one_order_until_it_is_filed_away() {
         let p = pool().await;
         let n = || NewOrder { project_id: "P", title: "t", requirement: "r", spec_gate: true, created_by: "投件資料夾", created_by_id: "" };
-        assert!(!drop_taken(&p, "P", "s").await.unwrap());
-        create_as(&p, "o1", n(), Some("s")).await.unwrap();
-        assert!(drop_taken(&p, "P", "s").await.unwrap() && !drop_taken(&p, "Q", "s").await.unwrap());
-        assert!(create_as(&p, "o2", n(), Some("s")).await.is_err());
+        assert_eq!(drop_taken(&p, "P", "a.md").await.unwrap(), None);
+        create_as(&p, "o1", n(), Some(("a.md", "s1"))).await.unwrap();
+        assert_eq!((drop_taken(&p, "P", "a.md").await.unwrap().as_deref(), drop_taken(&p, "Q", "a.md").await.unwrap()), (Some("s1"), None));
+        assert!(create_as(&p, "o2", n(), Some(("a.md", "s2"))).await.is_err());
         assert_eq!(list(&p, "P").await.unwrap().len(), 1, "失敗時整筆都不留");
-        forget_drop(&p, "P", "s").await.unwrap();
-        create_as(&p, "o2", n(), Some("s")).await.unwrap();
+        keep_drops(&p, "P", &["a.md", "b.md"]).await.unwrap();
+        assert!(drop_taken(&p, "P", "a.md").await.unwrap().is_some());
+        keep_drops(&p, "P", &["b.md"]).await.unwrap();
+        create_as(&p, "o2", n(), Some(("a.md", "s1"))).await.unwrap();
     }
 }

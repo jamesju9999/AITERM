@@ -29,12 +29,12 @@ const settings = (o: Partial<OrderSettings> = {}): OrderSettings => ({
 const detail = (o: Partial<OrderDetail> = {}): OrderDetail => ({
   ...order("a"), requirement: "做登入", files: [], spec: "", test_report: null, verify_card_id: null, decisions: [], cards: [], merged_sha: null, ...o,
 });
-const mount = (orders: OrderSummary[], s = settings()) => {
+const mount = (orders: OrderSummary[], s = settings(), isActive = true) => {
   const onChanged = vi.fn().mockResolvedValue(undefined);
   const onFilter = vi.fn();
   const ui = (list: OrderSummary[]) => (
     <LocaleProvider>
-      <OrdersBar projectId="remote:p" settings={s} orders={list} filter="all" onFilter={onFilter} onChanged={onChanged} onOpenVerify={vi.fn()} />
+      <OrdersBar projectId="remote:p" settings={s} orders={list} filter="all" onFilter={onFilter} onChanged={onChanged} onOpenVerify={vi.fn()} isActive={isActive} />
     </LocaleProvider>
   );
   const r = render(ui(orders));
@@ -233,6 +233,14 @@ describe("需求文件", () => {
     fireEvent.click(await button("建立工單"));
     await waitFor(() => expect(createOrder).toHaveBeenCalledWith("remote:p", "", "", ["/tmp/報價.docx", "C:\\需求\\畫面.png"]));
     await waitFor(() => expect(drag.unlisten).toHaveBeenCalled());
+  });
+
+  it("分頁不在畫面上時，拖進視窗的檔案不會附到這裡", async () => {
+    drag.handler = null;
+    mount([], settings(), false);
+    fireEvent.click(await button("＋ 新增工單"));
+    await button("建立工單");
+    expect(drag.handler).toBeNull();
   });
 
   it("審核人能從工單打開原檔；打不開時看得到原因", async () => {

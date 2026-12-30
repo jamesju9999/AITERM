@@ -17,6 +17,7 @@ export function OrdersBar({
   onFilter,
   onChanged,
   onOpenVerify,
+  isActive,
 }: {
   projectId: string;
   settings: OrderSettings;
@@ -26,6 +27,8 @@ export function OrdersBar({
   onChanged: () => Promise<void>;
   /** 打開驗收報告。 */
   onOpenVerify: (cardId: string) => void;
+  /** 這個分頁正在畫面上；分頁切走後仍掛著，但不能再收拖進視窗的檔案。 */
+  isActive: boolean;
 }) {
   const { t } = useLocale();
   const [openId, setOpenId] = useState<string | null>(null);
@@ -78,7 +81,7 @@ export function OrdersBar({
         </button>
       )}
 
-      {creating && <NewOrderDialog projectId={projectId} onClose={() => setCreating(false)} onCreated={onChanged} />}
+      {creating && <NewOrderDialog projectId={projectId} acceptsDrop={isActive} onClose={() => setCreating(false)} onCreated={onChanged} />}
       {configuring && <OrderSettingsDialog projectId={projectId} settings={settings} onClose={() => setConfiguring(false)} onSaved={onChanged} />}
       {openId && <OrderDetailDialog key={openId} orderId={openId} summary={orders.find((o) => o.id === openId)} onClose={() => setOpenId(null)} onChanged={onChanged} onOpenVerify={onOpenVerify} />}
     </div>

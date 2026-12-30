@@ -10,7 +10,7 @@ import { ORDER_FILE_TYPES } from "./orderView";
 const baseName = (p: string) => p.split(/[\\/]/).pop() || p;
 
 /** 新增工單：寫下需求，或附上需求文件（拖進視窗或選擇檔案）。建立後 server 依序開工。 */
-export function NewOrderDialog({ projectId, onClose, onCreated }: { projectId: string; onClose: () => void; onCreated: () => Promise<void> }) {
+export function NewOrderDialog({ projectId, acceptsDrop, onClose, onCreated }: { projectId: string; acceptsDrop: boolean; onClose: () => void; onCreated: () => Promise<void> }) {
   const { t } = useLocale();
   const [title, setTitle] = useState("");
   const [requirement, setRequirement] = useState("");
@@ -22,17 +22,21 @@ export function NewOrderDialog({ projectId, onClose, onCreated }: { projectId: s
 
   const add = (more: string[]) => setPaths((cur) => [...new Set([...cur, ...more])]);
   // 視窗的檔案拖放由 Tauri 接管，網頁的 drop 事件收不到。
-  useEffect(
-    () =>
-      unlistenOnCleanup(
-        getCurrentWebview().onDragDropEvent(({ payload }) => {
-          setOver(payload.type === "enter" || payload.type === "over");
-          if (payload.type === "drop") add(payload.paths);
-        }),
-        "drag-drop",
-      ),
-    [],
-  );
+  const listening = acceptsDrop && !busy;
+  useEffect(() => {
+    if (!listening) return;
+    const stop = unlistenOnCleanup(
+      getCurrentWebview().onDragDropEvent(({ payload }) => {
+        setOver(payload.type === "enter" || payload.type === "over");
+        if (payload.type === "drop") add(payload.paths);
+      }),
+      "drag-drop",
+    );
+    return () => {
+      setOver(false);
+      stop();
+    };
+  }, [listening]);
   const pick = async () => {
     try {
       const got = await open({ multiple: true, filters: [{ name: t.ord_files, extensions: ORDER_FILE_TYPES }] });
