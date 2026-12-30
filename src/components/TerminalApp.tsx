@@ -34,6 +34,7 @@ import { ArchitectureView } from "./ArchitectureView";
 import { MailView } from "./MailView";
 import { IntakeView } from "./IntakeView";
 import { SystemsView } from "./SystemsView";
+import { ReviewView } from "./ReviewView";
 import { RemoteTerminalView } from "./RemoteTerminalView";
 import { HomeView } from "./HomeView";
 import { TaskBoardView } from "./TaskBoard";
@@ -113,6 +114,7 @@ export function TerminalApp({ hasUpdate = false, onClaudeDetected }: TerminalApp
     failedAccountCount: mailFailedAccountCount,
     refreshUnread: refreshMailUnread,
   } = useMailSync();
+  const [reviewCount, setReviewCount] = useState(0);
 
   // We use refs to avoid binding stale values in keyboard listeners
   const tabsRef = useRef(tabs);
@@ -415,6 +417,7 @@ export function TerminalApp({ hasUpdate = false, onClaudeDetected }: TerminalApp
     if (type === "mail") title = t.mail_tab;
     if (type === "intake") title = t.intake_tab;
     if (type === "systems") title = t.systems_tab;
+    if (type === "review") title = t.review_tab;
     if (type === "agent-canvas") title = t.agent_canvas_tab;
     if (type === "architecture") title = t.arch_tab;
     // 兩種來源要分得出來：選單挑「Claude Code」是使用者當下的意圖，換整顆圖示
@@ -442,6 +445,15 @@ export function TerminalApp({ hasUpdate = false, onClaudeDetected }: TerminalApp
     // 才能在猜錯時把它換掉。
     return newId;
   }, [t.terminal_tab, t.database_tab, t.design_tab, t.cross_db_tab, t.vcs_tab, t.doc_converter_tab, t.api_docs_tab, t.loop_studio_tab, t.code_assistant_tab, t.knowledge_base_tab, t.mail_tab, t.bridge_tab_title, selectTab]);
+
+  /** 從審核台跳到某個專案的 Agent 協作：已經開著就切過去。 */
+  const openAgentCanvas = useCallback((projectId: string, projectName: string) => {
+    const open = tabsRef.current.find((x) => x.type === "agent-canvas" && x.agentCanvasProjectId === projectId);
+    if (open) return selectTab(open.id);
+    const id = crypto.randomUUID();
+    setTabs((prev) => [...prev, { id, title: t.agent_canvas_tab, type: "agent-canvas", agentCanvasProjectId: projectId, agentCanvasProjectName: projectName || undefined }]);
+    selectTab(id);
+  }, [t.agent_canvas_tab, selectTab]);
 
   // ── 啟動請求（從 Finder／檔案管理員開資料夾、x-terminal-emulator -e …）──
   // 等待使用者確認的腳本請求，一次顯示一個。id 是單調遞增的流水號（不是 scriptPath：
@@ -820,6 +832,7 @@ export function TerminalApp({ hasUpdate = false, onClaudeDetected }: TerminalApp
           width={sidebarWidth}
           hasUpdate={hasUpdate}
           mailUnreadCount={mailUnreadCount}
+          reviewCount={reviewCount}
           mailFailedAccountCount={mailFailedAccountCount}
           onHome={showHome}
           homeActive={homeActive}
@@ -996,6 +1009,8 @@ export function TerminalApp({ hasUpdate = false, onClaudeDetected }: TerminalApp
                 />
               ) : tab.type === "intake" ? (
                 <IntakeView />
+              ) : tab.type === "review" ? (
+                <ReviewView onCount={setReviewCount} onOpenProject={openAgentCanvas} />
               ) : tab.type === "systems" ? (
                 <SystemsView />
               ) : tab.type === "mail" ? (

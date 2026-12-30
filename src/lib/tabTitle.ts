@@ -16,6 +16,7 @@ const DEFAULT_TITLE_KEY: Partial<Record<Tab["type"], keyof Translations>> = {
   mail: "mail_tab",
   "agent-canvas": "agent_canvas_tab",
   architecture: "arch_tab",
+  review: "review_tab",
 };
 
 /**

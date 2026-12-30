@@ -60,6 +60,24 @@ pub async fn orders_list(project_id: String, rs: Rs<'_>) -> Result<Value, String
     send(&rs, Method::GET, &project_path(shared(&project_id)?, ""), None).await
 }
 
+/// 審核台：所有共用專案的工單、待回答的問題與投件問題。沒連 server 或 server 較舊時回 `None`。
+#[tauri::command]
+pub async fn orders_review(rs: Rs<'_>) -> Result<Option<Value>, String> {
+    let Ok(api) = br::require(&rs) else { return Ok(None) };
+    review(&api).await.map_err(|e| br::fail(&rs, e))
+}
+
+async fn review(api: &Api) -> Result<Option<Value>, ClientError> {
+    let mut v = supported(api.request(Method::GET, "/v1/board/review", None).await)?;
+    // 畫面上的共用專案都用 `remote:` 開頭的 id。
+    for (list, key) in [("projects", "id"), ("orders", "project_id"), ("questions", "project_id"), ("drops", "project_id")] {
+        for row in v.as_mut().and_then(|v| v[list].as_array_mut()).into_iter().flatten() {
+            row[key] = br::project_id(row[key].as_str().unwrap_or_default()).into();
+        }
+    }
+    Ok(v)
+}
+
 #[tauri::command]
 pub async fn orders_create(project_id: String, title: String, requirement: String, paths: Vec<String>, rs: Rs<'_>) -> Result<Value, String> {
     let path = project_path(shared(&project_id)?, "");
@@ -158,6 +176,17 @@ mod tests {
         assert!(settings(&admin, "沒有這個專案").await.is_err());
         let e = admin.request(Method::POST, &project_path(&pid, ""), Some(json!({"title": "a", "requirement": "b"}))).await.unwrap_err();
         assert!(e.to_string().contains("還沒啟用"), "server 的原因要原樣回來：{e}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_review_desk_uses_the_ids_the_screens_know() {
+        let srv = TestServer::start().await;
+        let pid = srv.project("範例科技").await;
+        let new = aiterm_intake_core::order_store::NewOrder { project_id: &pid, title: "t", requirement: "r", spec_gate: true, created_by: "x", created_by_id: "" };
+        aiterm_intake_core::order_store::create(&srv.state().pools.intake, new).await.unwrap();
+        let v = review(&srv.paired("小明", Role::Member).await).await.unwrap().unwrap();
+        let id = format!("remote:{pid}");
+        assert_eq!((v["projects"][0]["id"].as_str(), v["orders"][0]["project_id"].as_str()), (Some(id.as_str()), Some(id.as_str())));
     }
 
     #[test]

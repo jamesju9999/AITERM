@@ -30,7 +30,7 @@ import {
 import "./index.css";
 import { displayTabTitle } from "../../lib/tabTitle";
 
-export type TabType = "terminal" | "database" | "design" | "cross-db" | "vcs" | "doc-converter" | "api-docs" | "loop-studio" | "code-assistant" | "knowledge-base" | "mail" | "remote-terminal" | "agent-canvas" | "architecture" | "intake" | "systems";
+export type TabType = "terminal" | "database" | "design" | "cross-db" | "vcs" | "doc-converter" | "api-docs" | "loop-studio" | "code-assistant" | "knowledge-base" | "mail" | "remote-terminal" | "agent-canvas" | "architecture" | "intake" | "systems" | "review";
 
 import type { MilestoneState } from "../../lib/milestones";
 
@@ -117,6 +117,8 @@ export interface TabBarProps {
   width: number;
   hasUpdate?: boolean;
   mailUnreadCount?: number;
+  /** 審核台等這個人處理的件數。 */
+  reviewCount?: number;
   /** Accounts whose mail server connection has broken. Anything above zero puts
    *  a warning marker on the Mail tab's icon — the only way a user who never
    *  opens the Mail tab learns their inbox has stopped updating. */
@@ -156,6 +158,7 @@ function getTabIcon(type: TabType, claudeBridge?: Tab["claudeBridge"], spawnedBy
     case "agent-canvas": return <WorkflowIcon size={18} />;
     case "architecture": return <LayersIcon size={18} />;
     case "systems": return <LinkIcon size={18} />;
+    case "review": return <ClipboardListIcon size={18} />;
     default: return <FileTextIcon size={18} />;
   }
 }
@@ -203,6 +206,7 @@ export function TabBar({
   width,
   hasUpdate = false,
   mailUnreadCount = 0,
+  reviewCount = 0,
   mailFailedAccountCount = 0,
   remoteTabId = null
 }: TabBarProps) {
@@ -411,6 +415,9 @@ export function TabBar({
               {getTabIcon(tab.type, tab.claudeBridge, tab.spawnedByAgent)}
               {tab.type === "mail" && mailUnreadCount > 0 && (
                 <span className="mail-unread-badge" role="img" aria-label={t.mail_unread_label(formatUnreadCount(mailUnreadCount))}>{formatUnreadCount(mailUnreadCount)}</span>
+              )}
+              {tab.type === "review" && reviewCount > 0 && (
+                <span className="mail-unread-badge" role="img" aria-label={t.rv_badge(formatUnreadCount(reviewCount))}>{formatUnreadCount(reviewCount)}</span>
               )}
               {/* Opposite corner from the unread pill so the two never overlap,
                   and deliberately not a count: "how many accounts are broken"

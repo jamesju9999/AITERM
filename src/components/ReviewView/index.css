@@ -1,0 +1,20 @@
+.rv { height: 100%; overflow: auto; background: var(--bg-primary); color: var(--text-primary); text-align: left; font-size: 13px; }
+.rv-inner { max-width: 960px; margin: 0 auto; padding: 20px 24px 40px; display: flex; flex-direction: column; gap: 20px; }
+.rv-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.rv h2 { margin: 0; font-size: 18px; }
+.rv h3 { margin: 0; font-size: 13px; color: var(--text-secondary); }
+.rv section { display: flex; flex-direction: column; gap: 8px; align-items: stretch; }
+.rv section > .aiterm-btn { align-self: flex-start; }
+.rv-filter { max-width: 240px; padding: 5px 8px; border: 1px solid var(--border-color); border-radius: 6px; background: var(--bg-tertiary); color: inherit; font: inherit; }
+.rv-empty { margin: 0; color: var(--text-muted); }
+.rv-row { display: flex; align-items: flex-start; gap: 14px; padding: 10px 14px; border: 1px solid var(--border-color); border-left: 3px solid var(--o); border-radius: 6px; background: var(--bg-secondary); }
+.rv-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.rv-title { padding: 0; border: 0; background: none; color: var(--text-primary); font: inherit; font-weight: 600; text-align: left; overflow-wrap: anywhere; }
+button.rv-title { cursor: pointer; }
+button.rv-title:hover, .rv-project:hover { text-decoration: underline; }
+.rv-why { color: #f87171; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.rv-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; color: var(--text-muted); }
+.rv-project { padding: 0; border: 0; background: none; color: #60a5fa; font: inherit; cursor: pointer; }
+.rv-time { flex: none; font-size: 12px; color: var(--text-muted); white-space: nowrap; }
+.rv-ask { display: flex; flex-direction: column; gap: 8px; padding: 10px 14px; border: 1px solid var(--border-color); border-left: 3px solid #eab308; border-radius: 6px; background: var(--bg-secondary); }
+.rv-ask .rv-time { margin-left: auto; }

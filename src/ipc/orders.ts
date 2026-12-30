@@ -1,5 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 
+import type { ServerQuestion } from "./serverQuestions";
+
 export type OrderStage =
   | "queued" | "spec" | "spec_review" | "planning" | "building" | "integrating" | "fixing" | "verifying" | "merge_review" | "done" | "cancelled";
 export type OrderGate = "spec" | "merge";
@@ -14,6 +16,15 @@ export interface OrderOptions {
   reviewers: string[];
   /** 投件資料夾（server 上的完整路徑）；空字串＝不收件。 */
   drop_dir: string;
+  /** 哪些事要通知到 Teams；較舊的 server 沒有。 */
+  notify?: OrderNotify;
+}
+
+export interface OrderNotify {
+  stuck: boolean;
+  refused: boolean;
+  done: boolean;
+  created: boolean;
 }
 
 export interface OrderSettings extends OrderOptions {
@@ -40,8 +51,21 @@ export interface OrderSummary {
   created_by: string;
   created_at: number;
   finished_at: number | null;
+  /** 從什麼時候停在現在的狀態；較舊的 server 沒有。 */
+  waiting_since?: number;
   can_review: boolean;
   can_manage: boolean;
+}
+
+export type ReviewOrder = OrderSummary & { project_id: string };
+export type ReviewQuestion = ServerQuestion & { card_title: string; agent_name: string | null };
+
+/** 審核台：所有共用專案。 */
+export interface OrderReview {
+  projects: { id: string; name: string }[];
+  orders: ReviewOrder[];
+  questions: ReviewQuestion[];
+  drops: { project_id: string; problem: string }[];
 }
 
 export interface OrderDecision {
@@ -84,6 +108,8 @@ export interface OrderDiff {
 /** 本機專案或舊版 server 回 null（不顯示工單）。 */
 export const getOrderSettings = (projectId: string): Promise<OrderSettings | null> => invoke("orders_settings_get", { projectId });
 export const setOrderSettings = (projectId: string, settings: OrderOptions): Promise<OrderSettings> => invoke("orders_settings_set", { projectId, settings });
+/** 沒連 server 或 server 較舊時回 null。 */
+export const getOrderReview = (): Promise<OrderReview | null> => invoke("orders_review");
 export const listOrders = (projectId: string): Promise<OrderSummary[]> => invoke("orders_list", { projectId });
 /** `paths`：這台電腦上要附的檔案；有附檔時標題與內容可以留空。 */
 export const createOrder = (projectId: string, title: string, requirement: string, paths: string[]): Promise<OrderSummary> =>

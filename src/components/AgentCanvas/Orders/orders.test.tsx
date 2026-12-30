@@ -253,6 +253,19 @@ describe("需求文件", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("離線");
   });
 
+  it("可以分別關掉 Teams 通知；server 較舊時不顯示也不送", async () => {
+    vi.mocked(setOrderSettings).mockResolvedValue(settings());
+    mount([], settings({ notify: { stuck: true, refused: true, done: true, created: true } }));
+    fireEvent.click(await button("工單設定"));
+    fireEvent.click(screen.getByLabelText("有新工單"));
+    fireEvent.click(await button("儲存"));
+    await waitFor(() => expect(vi.mocked(setOrderSettings).mock.calls[0][1].notify).toEqual({ stuck: true, refused: true, done: true, created: false }));
+    cleanup();
+    mount([], settings());
+    fireEvent.click(await button("工單設定"));
+    expect(screen.queryByLabelText("有新工單")).toBeNull();
+  });
+
   it("管理員設定投件資料夾，看得到目前的問題", async () => {
     vi.mocked(setOrderSettings).mockResolvedValue(settings());
     mount([], settings({ drop_dir: "/mnt/a", drop_problem: "讀不到投件資料夾" }));

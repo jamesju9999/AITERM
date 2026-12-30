@@ -2,7 +2,8 @@ import { useCallback, useEffect, useState } from "react";
 
 import { useLocale } from "../../contexts/LocaleContext";
 import { useIntakeRemote } from "../../hooks/useIntakeRemote";
-import { answerServerQuestion, cancelServerQuestion, listServerQuestions, questionOptions, type ServerQuestion } from "../../ipc/serverQuestions";
+import { answerServerQuestion, cancelServerQuestion, listServerQuestions, type ServerQuestion } from "../../ipc/serverQuestions";
+import { ServerQuestionRow } from "./ServerQuestionRow";
 
 /** 多久問一次 server 有沒有新的待回答問題（毫秒）。 */
 const POLL_MS = 3000;
@@ -20,7 +21,6 @@ export function ServerQuestionsBar({ projectId, agentName, active }: { projectId
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [drafts, setDrafts] = useState<Record<number, string>>({});
 
   const load = useCallback(async () => {
     try {
@@ -59,15 +59,6 @@ export function ServerQuestionsBar({ projectId, agentName, active }: { projectId
       setBusy(false);
     }
   };
-  const answer = (q: ServerQuestion, text: string) => {
-    const a = text.trim();
-    if (!a) return;
-    void run(async () => {
-      await answerServerQuestion(q.id, a);
-      setDrafts((d) => ({ ...d, [q.id]: "" }));
-    });
-  };
-
   return (
     <>
       <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm ac-db-approvals-btn" data-testid="ac-questions" title={t.ac_ask_pending(rows.length)} aria-label={t.ac_ask_pending(rows.length)} onClick={() => setOpen(true)}>
@@ -81,47 +72,9 @@ export function ServerQuestionsBar({ projectId, agentName, active }: { projectId
             <h3 className="task-dialog-title">{t.ac_ask_title}</h3>
             <p className="ac-dialog-desc">{t.ac_ask_desc}</p>
             <div className="ac-db-conns ac-questions-list">
-              {rows.map((q) => {
-                const opts = questionOptions(q);
-                return (
-                  <div key={q.id} className="ac-db-approval ac-question" data-testid="ac-question">
-                    <div className="ac-db-meta">
-                      Q-{q.id} · {agentName(q.agent_id)}
-                    </div>
-                    <div className="ac-question-text">{q.question}</div>
-                    {q.context && <div className="ac-dialog-desc">{t.ac_ask_context(q.context)}</div>}
-                    {q.recommended && <div className="ac-dialog-desc">{t.ac_ask_recommended(q.recommended)}</div>}
-                    {opts.length > 0 && (
-                      <div className="ac-db-approval-actions ac-question-options">
-                        {opts.map((o) => (
-                          <button key={o} className={`aiterm-btn aiterm-btn--sm ${o === q.recommended ? "aiterm-btn--primary" : "aiterm-btn--secondary"}`} disabled={busy} onClick={() => answer(q, o)}>
-                            {o}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                    <div className="ac-db-approval-actions ac-question-answer">
-                      <input
-                        className="aiterm-input"
-                        style={{ flex: 1 }}
-                        aria-label={t.ac_ask_answer_ph}
-                        placeholder={t.ac_ask_answer_ph}
-                        value={drafts[q.id] ?? ""}
-                        onChange={(e) => setDrafts((d) => ({ ...d, [q.id]: e.target.value }))}
-                        onKeyDown={(e) => e.key === "Enter" && !e.nativeEvent.isComposing && answer(q, drafts[q.id] ?? "")}
-                      />
-                      <button className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" disabled={busy || !(drafts[q.id] ?? "").trim()} onClick={() => answer(q, drafts[q.id] ?? "")}>
-                        {t.ac_ask_send}
-                      </button>
-                      {isAdmin && (
-                        <button className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" disabled={busy} onClick={() => void run(() => cancelServerQuestion(q.id))}>
-                          {t.ac_ask_cancel}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
+              {rows.map((q) => (
+                <ServerQuestionRow key={q.id} q={q} from={agentName(q.agent_id)} busy={busy} onAnswer={(a) => run(() => answerServerQuestion(q.id, a))} onCancel={isAdmin ? () => run(() => cancelServerQuestion(q.id)) : undefined} />
+              ))}
             </div>
             {error && (
               <p className="ac-bad-text" role="alert">

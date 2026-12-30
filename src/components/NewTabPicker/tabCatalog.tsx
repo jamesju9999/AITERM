@@ -3,7 +3,7 @@ import type { Tab, TabType } from "../TabBar";
 import {
   TerminalIcon, DatabaseIcon, PaintbrushIcon, LinkIcon, BranchIcon,
   FileTextIcon, BookOpenIcon, RefreshIcon, CodeIcon, LibraryIcon, MailIcon, RobotIcon, EyeIcon,
-  WorkflowIcon, LayersIcon,
+  WorkflowIcon, LayersIcon, ClipboardListIcon,
 } from "../Icons";
 
 /** 建立分頁時要一併傳給 onSelect/onOpenTab 的選項。NewTabPicker、HomeView、
@@ -88,6 +88,7 @@ const TAB_CATALOG_META: readonly TabCatalogMeta[] = [
   { id: "intake",         type: "intake",         icon: <MailIcon size={18} />,      labelKey: "intake_tab",         descKey: "new_intake_desc",         color: "#fb7185" },
   { id: "remote-terminal", type: "remote-terminal", icon: <EyeIcon size={18} />,      labelKey: "remote_terminal_tab", descKey: "new_remote_terminal_desc", color: "#2dd4bf" },
   { id: "agent-canvas",   type: "agent-canvas",   icon: <WorkflowIcon size={18} />,  labelKey: "agent_canvas_tab",   descKey: "new_agent_canvas_desc",   color: "#e879f9" },
+  { id: "review",         type: "review",         icon: <ClipboardListIcon size={18} />, labelKey: "review_tab",      descKey: "new_review_desc",         color: "#eab308" },
   { id: "systems",        type: "systems",        icon: <LinkIcon size={18} />,      labelKey: "systems_tab",        descKey: "new_systems_desc",        color: "#a3e635" },
   { id: "architecture",   type: "architecture",   icon: <LayersIcon size={18} />,    labelKey: "arch_tab",           descKey: "new_arch_desc",           color: "#34d399" },
   // Claude Code 不是獨立的 TabType，而是「終端機分頁 + claudeBridge 選項」，
@@ -144,6 +145,7 @@ export const TAB_GROUP_BY_ID: Readonly<Record<string, TabGroup>> = {
   "api-docs": "data",
   intake: "workflow",
   systems: "workflow",
+  review: "workflow",
   vcs: "workflow",
   architecture: "workflow",
   "remote-terminal": "workflow",
@@ -155,7 +157,7 @@ const GROUP_ORDER: readonly TabGroup[] = ["ai", "data", "workflow"];
 const ORDER_IN_GROUP: Readonly<Record<string, readonly string[]>> = {
   ai: ["terminal", "claude-code", "code-assistant", "agent-canvas", "loop-studio"],
   data: ["database", "cross-db", "knowledge-base", "doc-converter", "design"],
-  workflow: ["intake", "systems", "vcs", "architecture", "remote-terminal"],
+  workflow: ["intake", "review", "systems", "vcs", "architecture", "remote-terminal"],
 };
 
 /** 選單用：依組別分好的可見項目，空組不回傳。 */

@@ -103,3 +103,12 @@ describe("intake tab type coverage", () => {
     expect(terminalAppSrc).toContain("<IntakeView");
   });
 });
+
+describe("review tab type coverage", () => {
+  it("is a member of the TabType union, has an icon, a title and a render branch", () => {
+    expect(tabBarSrc).toMatch(/export type TabType =[^;]*"review"/s);
+    expect(tabBarSrc.slice(tabBarSrc.indexOf("function getTabIcon"))).toContain('case "review"');
+    expect(terminalAppSrc).toContain('type === "review") title = t.review_tab');
+    expect(terminalAppSrc).toContain("<ReviewView");
+  });
+});

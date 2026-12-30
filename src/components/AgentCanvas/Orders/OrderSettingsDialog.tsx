@@ -1,7 +1,9 @@
 import { useState } from "react";
 
 import { useLocale } from "../../../contexts/LocaleContext";
-import { setOrderSettings, type OrderSettings } from "../../../ipc/orders";
+import { setOrderSettings, type OrderNotify, type OrderSettings } from "../../../ipc/orders";
+
+const NOTICES: (keyof OrderNotify)[] = ["stuck", "refused", "done", "created"];
 
 /** 工單設定：啟用、同時進行數、規格要不要人審、誰能審核。只有管理員能改，其他人唯讀。 */
 export function OrderSettingsDialog({ projectId, settings, onClose, onSaved }: { projectId: string; settings: OrderSettings; onClose: () => void; onSaved: () => Promise<void> }) {
@@ -12,6 +14,7 @@ export function OrderSettingsDialog({ projectId, settings, onClose, onSaved }: {
   // 已被移除的成員不再列出，存檔時也一併拿掉（server 會拒絕不存在的審核人）。
   const [reviewers, setReviewers] = useState(settings.reviewers.filter((r) => settings.members.some((m) => m.id === r)));
   const [dropDir, setDropDir] = useState(settings.drop_dir);
+  const [notify, setNotify] = useState(settings.notify);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { missing, warnings } = settings.readiness;
@@ -24,7 +27,7 @@ export function OrderSettingsDialog({ projectId, settings, onClose, onSaved }: {
     setBusy(true);
     setError(null);
     try {
-      await setOrderSettings(projectId, { enabled, max_active: count, spec_gate: specGate, reviewers, drop_dir: dropDir.trim() });
+      await setOrderSettings(projectId, { enabled, max_active: count, spec_gate: specGate, reviewers, drop_dir: dropDir.trim(), ...(notify && { notify }) });
       onClose();
       await onSaved();
     } catch (e) {
@@ -85,6 +88,18 @@ export function OrderSettingsDialog({ projectId, settings, onClose, onSaved }: {
               </label>
             ))}
           </div>
+          {notify && (
+            <div className="task-field">
+              <span className="task-field-label">{t.ord_notify}</span>
+              <span className="ac-order-hint">{t.ord_notify_hint}</span>
+              {NOTICES.map((k) => (
+                <label key={k} className="ac-order-check">
+                  <input type="checkbox" checked={notify[k]} onChange={(e) => setNotify({ ...notify, [k]: e.target.checked })} />
+                  {t.ord_notify_kind(k)}
+                </label>
+              ))}
+            </div>
+          )}
         </fieldset>
         {readOnly && <p className="ac-order-hint">{t.ord_admin_only}</p>}
         {error && <p className="ac-bad-text">{error}</p>}
