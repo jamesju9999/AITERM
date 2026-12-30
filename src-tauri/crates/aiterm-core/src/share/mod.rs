@@ -12,6 +12,7 @@ pub mod mdns;
 pub mod protocol;
 pub mod registry;
 pub mod server;
+pub mod terminal_reply;
 pub mod tls;
 pub mod upload;
 pub mod upload_send;

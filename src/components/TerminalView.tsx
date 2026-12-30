@@ -1,3 +1,4 @@
+import { isTerminalReply } from "../lib/terminalReply";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useLocale } from "../contexts/LocaleContext";
@@ -1710,7 +1711,10 @@ export function TerminalView({ isActive = true, onToggleSidebar, isSidebarOpen =
 
     term.onData((data) => {
       // Panel owns keyboard while open — drop input.
-      if (panelOpenRef.current) return;
+      // 程式問終端機的問題（游標位置、底色……）不是按鍵，還是要回答；有人遠端
+      // 連著這個分頁時，也只有這裡會回答。
+      const reply = isTerminalReply(data);
+      if (panelOpenRef.current && !reply) return;
 
       const session = sessionRef.current;
       if (!session) return;

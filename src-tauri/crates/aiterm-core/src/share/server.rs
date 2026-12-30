@@ -28,6 +28,7 @@ use super::protocol::{
     ServerMessage, WireAccessMode, PROTOCOL_VERSION,
 };
 use super::registry::{AccessMode, ShareRegistry};
+use super::terminal_reply::is_terminal_reply;
 use super::tls;
 use super::upload::{UploadReceiver, MAX_UPLOAD_BYTES};
 
@@ -631,7 +632,8 @@ async fn handle_share(
                 Some(Ok(Message::Binary(keys))) => {
                     // 伺服器端授權檢查。唯讀端理應根本不送，但那是對方程式的
                     // 自律，不是安全邊界。
-                    if state.registry.may_send_input(&tab_id, &viewer_id) {
+                    let extra = state.events.answers_queries() && is_terminal_reply(&keys);
+                    if !extra && state.registry.may_send_input(&tab_id, &viewer_id) {
                         let _ = state.pty.write(&tab_id, &keys);
                     }
                 }

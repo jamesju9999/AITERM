@@ -9,6 +9,10 @@ pub struct TauriShareEvents {
 }
 
 impl ShareEvents for TauriShareEvents {
+    fn answers_queries(&self) -> bool {
+        true
+    }
+
     fn pending_request(&self, ev: &PendingRequestEvent) {
         let _ = self.app.emit("share://request-pending", ev.clone());
     }
@@ -54,6 +58,10 @@ struct ViewerSizeChanged {
 }
 
 impl ShareEvents for PermanentShareEvents {
+    fn answers_queries(&self) -> bool {
+        true
+    }
+
     fn pending_request(&self, _ev: &PendingRequestEvent) {}
 
     fn viewers_changed(&self) {

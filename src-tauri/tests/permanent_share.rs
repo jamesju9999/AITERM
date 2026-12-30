@@ -42,6 +42,9 @@ struct Seen {
     sizes: Mutex<Vec<Option<(u16, u16)>>>,
 }
 impl ShareEvents for Seen {
+    fn answers_queries(&self) -> bool {
+        true
+    }
     fn pending_request(&self, _: &PendingRequestEvent) {
         *self.pending.lock() += 1;
     }
@@ -480,4 +483,18 @@ async fn deleting_disconnects_even_when_the_config_cannot_be_written() {
     assert!(h.shares.remove(&id).await.is_err());
     v.ended().await;
     assert!(h.shares.key(&id).is_none());
+}
+
+/// 兩端各有一個終端機，程式的詢問只能有一份回覆，多的會被 vi 當成按鍵。
+#[tokio::test(flavor = "multi_thread")]
+async fn automatic_terminal_replies_from_the_viewer_do_not_reach_the_shell() {
+    let h = host();
+    h.tab("t1", "READY").await;
+    let id = h.share(Some("t1"), true, false).await;
+    let mut v = h.connect(&id).await.unwrap();
+    // 漏過去的話，「99;99R」之類的字會跟指令黏在一起。
+    for part in ["echo SA", "\x1b[99;99R", "\x1b[?12;2$y", "\x1b]11;rgb:1/1/1\x1b\\", "FE_AND_SOUND\r"] {
+        v.keys.send(part.as_bytes().to_vec()).unwrap();
+    }
+    v.until("SAFE_AND_SOUND").await;
 }

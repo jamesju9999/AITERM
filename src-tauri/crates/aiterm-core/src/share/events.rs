@@ -15,6 +15,11 @@ pub trait ShareEvents: Send + Sync + 'static {
     fn key_viewer_joined(&self, _grant_id: &str, _tab_id: &str, _display_name: &str) {}
     /// 有控制權的觀看端要求終端機改成這個大小；`None`＝恢復主控端自己的大小。
     fn viewer_size(&self, _tab_id: &str, _size: Option<(u16, u16)>) {}
+    /// 主控端自己有終端機畫面，會回答程式的詢問。這時觀看端自動送來的回覆是多
+    /// 的一份，要丟掉。CLI host 沒有畫面，只能靠觀看端回答。
+    fn answers_queries(&self) -> bool {
+        false
+    }
 }
 
 /// 什麼都不做的實作，給無人值守的 CLI host 用。
