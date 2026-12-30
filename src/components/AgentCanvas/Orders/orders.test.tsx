@@ -65,6 +65,14 @@ describe("工單列", () => {
     expect(screen.getByTestId("order-d")).toHaveTextContent("已完成");
   });
 
+  it("一張都沒有才說還沒有工單；都結束了就說沒有進行中的", () => {
+    const { update } = mount([]);
+    expect(screen.getByText(/還沒有工單/)).toBeTruthy();
+    update([order("d", { status: "done", stage: "done" })]);
+    expect(screen.queryByText(/還沒有工單/)).toBeNull();
+    expect(screen.getByText("沒有進行中的工單。")).toBeTruthy();
+  });
+
   it("舊版 server 或本機專案不顯示；沒啟用時只有管理員看得到", () => {
     expect(ordersVisible(null, [])).toBe(false);
     expect(ordersVisible(settings({ enabled: false, is_admin: false }), [])).toBe(false);

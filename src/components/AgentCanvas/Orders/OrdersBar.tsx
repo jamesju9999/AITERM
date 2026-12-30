@@ -51,7 +51,7 @@ export function OrdersBar({
             </span>
           </button>
         ))}
-        {shown.length === 0 && <span className="ac-orders-empty">{settings.enabled ? t.ord_empty : t.ord_disabled}</span>}
+        {shown.length === 0 && <span className="ac-orders-empty">{!settings.enabled ? t.ord_disabled : ended.length > 0 ? t.rv_going_empty : t.ord_empty}</span>}
       </div>
       {ended.length > 0 && (
         <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" aria-expanded={showEnded} onClick={() => setShowEnded((v) => !v)}>
