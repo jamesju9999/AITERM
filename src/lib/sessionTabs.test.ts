@@ -19,6 +19,16 @@ describe("sessionTabs", () => {
     expect(restoreSessionTabs()!.map((t) => t.agentCanvasProjectName)).toEqual(["Ask Test", "Pomodoro"]);
   });
 
+  it("略過這一版不認得的分頁，其他照常還原", () => {
+    localStorage.setItem(SESSION_TABS_KEY, JSON.stringify([
+      { title: "審核台", type: "from-a-newer-version" },
+      { title: "A", type: "terminal", cwd: "/repo" },
+    ]));
+    expect(restoreSessionTabs()!.map((t) => t.title)).toEqual(["A"]);
+    localStorage.setItem(SESSION_TABS_KEY, JSON.stringify([{ title: "x", type: "from-a-newer-version" }]));
+    expect(restoreSessionTabs()).toBeNull();
+  });
+
   it("還原時把存下的目錄當成 PTY 的起始目錄", () => {
     saveSessionTabs([
       { id: "a", title: "A", type: "terminal", cwd: "/repo/foo" },
@@ -132,5 +142,10 @@ describe("sessionTabs", () => {
     const restored = restoreSessionTabs()!;
     expect(restored[0].suggestionMilestones).toBeUndefined();
     expect(restored[1].suggestionMilestones).toBeUndefined();
+  });
+
+  it("永久分享的識別碼跟著分頁存檔，重開後金鑰才連得回同一個分頁", () => {
+    saveSessionTabs([{ id: "a", title: "A", type: "terminal", shareKey: "k1" }]);
+    expect(restoreSessionTabs()![0].shareKey).toBe("k1");
   });
 });

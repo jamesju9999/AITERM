@@ -162,6 +162,11 @@ export function ConnectDialog({ onConnected, onCancel }: Props) {
         setError(t.connect_saved_no_key);
         return;
       }
+      // 金鑰是對的，只是對方那個分頁現在沒有開著。
+      if (msg.includes("HostStoppedSharing")) {
+        setError(t.connect_tab_not_open);
+        return;
+      }
       // 連不上要說原因，不要靜默關閉——使用者才知道下一步該做什麼。
       setError(t.connect_failed.replace("{error}", msg));
     }

@@ -64,6 +64,11 @@ export function shareViewerSend(connId: string, data: string): Promise<void> {
   return invoke<void>("share_viewer_send", { connId, data });
 }
 
+/** 告訴對方這個視窗容得下多大。只有 `ViewerGranted.viewerSize` 為真時有作用。 */
+export function shareViewerResize(connId: string, cols: number, rows: number): Promise<void> {
+  return invoke<void>("share_viewer_resize", { connId, cols, rows });
+}
+
 export function shareViewerDisconnect(connId: string): Promise<void> {
   return invoke<void>("share_viewer_disconnect", { connId });
 }
@@ -82,6 +87,8 @@ export interface ViewerGranted {
   uploadMaxBytes?: number | null;
   /** 對方能提供 Claude Code 提問紀錄。後續 resize 通知一樣不可拿來更新。 */
   claudeHistory?: boolean;
+  /** 有控制權時，終端機大小由這一端決定。後續 resize 通知一樣不可拿來更新。 */
+  viewerSize?: boolean;
 }
 
 export function onShareViewerGranted(

@@ -65,6 +65,9 @@ export interface Tab {
   agentCanvasProjectId?: string;
   /** 上面那個專案的名稱，顯示在分頁標題上（會持久化）。 */
   agentCanvasProjectName?: string;
+  /** 永久分享用來認這個分頁的識別碼。會持久化——分頁重開後 id 與 PTY 都會變，
+   *  靠它才能讓同一個金鑰連回同一個分頁。 */
+  shareKey?: string;
   /** 這個終端機分頁目前實際所在的工作目錄。由 TerminalView 回報，會持久化。
    *  跟 initialCwd（開分頁時的起始目錄）是兩件事，不要混用。 */
   cwd?: string;

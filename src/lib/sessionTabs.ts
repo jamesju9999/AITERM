@@ -1,4 +1,5 @@
 import type { Tab } from "../components/TabBar";
+import { isKnownTabType } from "../components/NewTabPicker/tabCatalog";
 import { sanitizeMilestoneState } from "./milestones";
 
 export const SESSION_TABS_KEY = "aiterm-session-tabs";
@@ -8,15 +9,18 @@ export const SESSION_TABS_KEY = "aiterm-session-tabs";
 // 存下來只會讓還原出來的分頁帶著假狀態。
 type SavedTab = Pick<
   Tab,
-  "title" | "type" | "dbConnectionId" | "cwd" | "aiSummary" | "suggestionGoal" | "suggestionMilestones" | "agentCanvasProjectId" | "agentCanvasProjectName"
+  "title" | "type" | "dbConnectionId" | "cwd" | "aiSummary" | "suggestionGoal" | "suggestionMilestones" | "agentCanvasProjectId" | "agentCanvasProjectName" | "shareKey"
 >;
 
 export function restoreSessionTabs(): Tab[] | null {
   try {
     const raw = localStorage.getItem(SESSION_TABS_KEY);
     if (!raw) return null;
-    const saved: SavedTab[] = JSON.parse(raw);
-    if (!Array.isArray(saved) || saved.length === 0) return null;
+    const parsed: SavedTab[] = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return null;
+    // 換回舊版時，存檔裡可能有這一版沒有的分頁；留著會讓整個畫面空白。
+    const saved = parsed.filter((s) => isKnownTabType(s?.type));
+    if (saved.length === 0) return null;
     return saved.map(({ aiSummary, suggestionMilestones, ...s }) => ({
       ...s,
       // localStorage 的內容不可信：形狀不對的里程碑資料不能進到畫面。
@@ -38,8 +42,9 @@ export function restoreSessionTabs(): Tab[] | null {
 }
 
 export function saveSessionTabs(tabs: Tab[]) {
-  const toSave: SavedTab[] = tabs.map(({ title, type, dbConnectionId, cwd, aiSummary, lastSessionSummary, suggestionGoal, suggestionMilestones, agentCanvasProjectId, agentCanvasProjectName }) => ({
+  const toSave: SavedTab[] = tabs.map(({ title, type, dbConnectionId, cwd, aiSummary, lastSessionSummary, suggestionGoal, suggestionMilestones, agentCanvasProjectId, agentCanvasProjectName, shareKey }) => ({
     title,
+    shareKey,
     agentCanvasProjectId,
     agentCanvasProjectName,
     suggestionGoal,

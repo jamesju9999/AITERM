@@ -1,5 +1,6 @@
 //! GUI 專屬的共享接線。協定與 server 住在 `aiterm-core`。
 
+pub mod permanent;
 pub mod tauri_events;
 pub mod viewer_manager;
 

@@ -28,6 +28,7 @@ function captureHandler(name: string) {
 
 const sendMock = vi.fn();
 const disconnectMock = vi.fn().mockResolvedValue(undefined);
+const resizeMock = vi.fn().mockResolvedValue(undefined);
 const uploadDataMock = vi.fn();
 const uploadPathMock = vi.fn();
 let dropHandler: ((d: { paths: string[]; position: { x: number; y: number } }) => void) | null = null;
@@ -51,6 +52,7 @@ vi.mock("../../ipc/shareViewer", () => ({
   onShareViewerEnded: captureHandler("ended"),
   shareViewerSend: (...a: unknown[]) => sendMock(...a),
   shareViewerDisconnect: (...a: unknown[]) => disconnectMock(...a),
+  shareViewerResize: (...a: unknown[]) => resizeMock(...a),
   shareViewerReady: (...a: unknown[]) => readyMock(...a),
   // 不走 captureHandler：進度事件不在「ready 之前必須註冊完」的清單裡。
   onShareViewerUpload: (connId: string, cb: (v: never) => void) => {
@@ -135,6 +137,8 @@ let capturedBufferChangeHandler: (() => void) | null = null;
 let capturedRawKbPushHandler: (() => boolean) | null = null;
 let capturedRawKbPopHandler: (() => boolean) | null = null;
 let selectedText = "";
+let measurable = false;
+let visibleOptions: Record<string, unknown> = {};
 let capturedKeyHandler: ((e: KeyboardEvent) => boolean) | null = null;
 vi.mock("@xterm/xterm", () => ({
   Terminal: class {
@@ -156,7 +160,19 @@ vi.mock("@xterm/xterm", () => ({
     cols = 80;
     rows = 24;
     modes = { bracketedPasteMode: true };
-    options: Record<string, unknown> = {};
+    options: Record<string, unknown>;
+    constructor(options: Record<string, unknown> = {}) {
+      this.options = { ...options };
+      // 預設量不到（jsdom）；要測尺寸的測試把 measurable 打開：字級 10 時一格 10×20。
+      const opts = this.options;
+      Object.assign(this, {
+        _core: { _renderService: { dimensions: { css: { cell: {
+          get width() { return measurable ? Number(opts.fontSize) : 0; },
+          get height() { return measurable ? Number(opts.fontSize) * 2 : 0; },
+        } } } } },
+      });
+      if (options.fontSize) visibleOptions = opts;
+    }
     parser = {
       registerOscHandler: vi.fn((code: number, handler: (data: string) => boolean) => {
         if (code === 133) capturedOscHandler = handler;
@@ -258,6 +274,8 @@ beforeEach(() => {
   holdListens = null;
   failListen = null;
   capturedOscHandler = null;
+  measurable = false;
+  resizeMock.mockClear();
   capturedBufferChangeHandler = null;
   capturedRawKbPushHandler = null;
   capturedRawKbPopHandler = null;
@@ -283,6 +301,55 @@ beforeEach(() => {
   // 測試種下的種子書籤滲透到其他測試（例如「沒有書籤時仍然會渲染空清單」
   // 這個假設被悄悄打破）。每個測試開始前都重置成乾淨狀態。
   window.localStorage.removeItem("aiterm-command-bookmarks");
+});
+
+describe("終端機大小", () => {
+  const box = { w: 1033, h: 814 }; // 扣掉邊框與捲軸是 1000×800
+  beforeEach(() => {
+    measurable = true;
+    localStorage.setItem("aiterm-font-size", "10");
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(() => box.w);
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(() => box.h);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    localStorage.removeItem("aiterm-font-size");
+    localStorage.removeItem("aiterm-remote-zoom-to-fit");
+  });
+  const grant = async (over: Record<string, unknown>) => {
+    render(<RemoteTerminalView tabId="t1" connId="c1" sas="" isActive hostLabel="h" onConnectClick={vi.fn()} />);
+    await waitFor(() => expect(handlers["granted:c1"]).toBeDefined());
+    act(() => handlers["granted:c1"]({ mode: "control", cols: 200, rows: 40, hostOs: "macos", ...over } as never));
+  };
+
+  it("asks the host to use this window's size when the host allows it", async () => {
+    await grant({ viewerSize: true });
+    expect(resizeMock).toHaveBeenLastCalledWith("c1", 100, 40);
+    expect(screen.queryByRole("button", { name: t.remote_zoom_on })).toBeNull();
+    // 主控端照做之後的通知沒有這個旗標，不可以因此停掉；失去控制權才停。
+    act(() => handlers["granted:c1"]({ mode: "", cols: 100, rows: 40, hostOs: "" } as never));
+    expect(screen.queryByRole("button", { name: t.remote_zoom_on })).toBeNull();
+    resizeMock.mockClear();
+    act(() => handlers["control:c1"]("read_only" as never));
+    expect(resizeMock).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: t.remote_zoom_on })).toBeInTheDocument();
+  });
+
+  it("never asks an older host or while view-only", async () => {
+    await grant({});
+    act(() => handlers["granted:c1"]({ mode: "read_only", cols: 200, rows: 40, hostOs: "macos", viewerSize: true } as never));
+    expect(resizeMock).not.toHaveBeenCalled();
+  });
+
+  it("zooms the text so the host's whole screen fits, and back", async () => {
+    await grant({});
+    expect(visibleOptions.fontSize).toBe(10);
+    await userEvent.click(screen.getByRole("button", { name: t.remote_zoom_on }));
+    expect(visibleOptions.fontSize).toBe(5); // 200 欄 × 10 → 要縮成一半
+    expect(localStorage.getItem("aiterm-remote-zoom-to-fit")).toBe("1");
+    await userEvent.click(screen.getByRole("button", { name: t.remote_zoom_off }));
+    expect(visibleOptions.fontSize).toBe(10);
+  });
 });
 
 describe("RemoteTerminalView", () => {

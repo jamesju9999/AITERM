@@ -128,13 +128,18 @@ use commands::{
         share_revoke_control, share_start, share_status, share_stop, share_viewers,
     },
     share_viewer::{
-        share_viewer_connect, share_viewer_disconnect, share_viewer_ready, share_viewer_send,
+        share_viewer_connect, share_viewer_disconnect, share_viewer_ready, share_viewer_resize, share_viewer_send,
         share_viewer_history_list, share_viewer_history_turn, share_viewer_upload_data,
         share_viewer_upload_path,
     },
     shell::open_url,
     projects::{
         projects_create, projects_list, projects_open, projects_remove, projects_rename,
+    },
+    permanent_share::{
+        permanent_share_bind, permanent_share_key, permanent_share_list, permanent_share_remove,
+        permanent_share_rotate, permanent_share_save, permanent_share_set_port,
+        permanent_share_take_opens, permanent_share_viewer_size,
     },
     remote_hosts::{
         remote_hosts_add, remote_hosts_list, remote_hosts_remove, remote_hosts_update,
@@ -397,6 +402,30 @@ pub fn run() {
                 });
                 let activity = claude_activity::ClaudeActivity::new(dir, emit);
                 let _ = app.state::<Arc<share::ShareServerState>>().claude_logs.set(activity.logs.clone());
+                {
+                    // 永久分享：設定裡有連線的話，啟動就開始等人連進來。
+                    let config = app.state::<Arc<ConfigStore>>().inner().clone();
+                    let sizes = Arc::new(share::tauri_events::ViewerSizes::default());
+                    let nudge = app.handle().clone();
+                    let shares = Arc::new(share::permanent::PermanentShares::new(
+                        config.clone(),
+                        app.state::<Arc<SecretStore>>().inner().clone(),
+                        app.state::<Arc<PtyManager>>().inner().clone(),
+                        app.state::<Arc<share::ShareServerState>>().registry.clone(),
+                        Arc::new(share::tauri_events::PermanentShareEvents {
+                            app: app.handle().clone(),
+                            sizes: sizes.clone(),
+                            config,
+                        }),
+                        Box::new(move || {
+                            let _ = nudge.emit("share://open-terminal", ());
+                        }),
+                    ));
+                    let _ = shares.server.claude_logs.set(activity.logs.clone());
+                    app.manage(sizes);
+                    app.manage(shares.clone());
+                    tauri::async_runtime::spawn(async move { shares.restore().await });
+                }
                 app.manage(activity.clone());
                 app.manage(intake::approvals::question_bridge(app.handle().clone()));
                 intake::runtime::install(app.handle(), &activity);
@@ -886,6 +915,16 @@ pub fn run() {
             share_viewer_connect,
             share_viewer_send,
             share_viewer_disconnect,
+            share_viewer_resize,
+            permanent_share_list,
+            permanent_share_save,
+            permanent_share_remove,
+            permanent_share_rotate,
+            permanent_share_set_port,
+            permanent_share_key,
+            permanent_share_bind,
+            permanent_share_take_opens,
+            permanent_share_viewer_size,
             share_viewer_ready,
             share_viewer_upload_data,
             share_viewer_history_list,

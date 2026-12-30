@@ -237,6 +237,8 @@ pub enum ViewerEvent {
         upload_max_bytes: Option<u64>,
         /// 對方能提供 Claude Code 提問紀錄；resize 通知一律 `false`，不可拿來更新。
         claude_history: bool,
+        /// 終端機大小由這一端決定（有控制權時）；resize 通知一律 `false`，不可拿來更新。
+        viewer_size: bool,
     },
     /// 遠端 PTY 的原始位元組。
     Data(Vec<u8>),
@@ -260,11 +262,15 @@ pub async fn run_viewer_stream(
     mut keys: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
     mut uploads: tokio::sync::mpsc::Receiver<UploadRequest>,
     mut history: tokio::sync::mpsc::Receiver<HistoryRequest>,
+    // 這一端視窗容得下的大小；只留最新的一個。
+    mut size: tokio::sync::watch::Receiver<(u16, u16)>,
     key: Option<Vec<u8>>,
     auth_exporter: [u8; tls::SAS_MATERIAL_LEN],
 ) {
     let mut sender = UploadSender::default();
     let mut asked = HistoryPending::default();
+    // 對方是舊版或不讓這一端決定大小時一律不送：舊版看不懂，新版也不會理。
+    let mut may_size = false;
     loop {
         // 沒有在傳檔時這個時間不會被用到（下面的分支有條件）。
         let deadline = sender
@@ -287,7 +293,7 @@ pub async fn run_viewer_stream(
                         break;
                     };
                     match msg {
-                        ServerMessage::Granted { mode, cols, rows, host_os, host_auth, upload_max_bytes, claude_history } => {
+                        ServerMessage::Granted { mode, cols, rows, host_os, host_auth, upload_max_bytes, claude_history, viewer_size } => {
                             if !host_proof_acceptable(key.as_deref(), &auth_exporter, host_auth.as_deref()) {
                                 // 不送 Granted，也不再讀任何 Data——中間人扮演
                                 // 主控端時，這裡是唯一擋得住的地方。
@@ -303,7 +309,9 @@ pub async fn run_viewer_stream(
                                 host_os,
                                 upload_max_bytes,
                                 claude_history,
+                                viewer_size,
                             });
+                            may_size = viewer_size;
                         }
                         ServerMessage::Resize { cols, rows } => {
                             // 尺寸變更跟 Granted 用同一個事件——上層只要照著
@@ -317,6 +325,7 @@ pub async fn run_viewer_stream(
                                 host_os: String::new(),
                                 upload_max_bytes: None,
                                 claude_history: false,
+                                viewer_size: false,
                             });
                         }
                         ServerMessage::Resync => {
@@ -395,6 +404,12 @@ pub async fn run_viewer_stream(
             Some(req) = history.recv() => {
                 let msg = asked.start(req);
                 if send_json(&mut ws, &msg).await.is_err() {
+                    break;
+                }
+            },
+            Ok(()) = size.changed(), if may_size => {
+                let (cols, rows) = *size.borrow_and_update();
+                if send_json(&mut ws, &ClientMessage::Resize { cols, rows }).await.is_err() {
                     break;
                 }
             },

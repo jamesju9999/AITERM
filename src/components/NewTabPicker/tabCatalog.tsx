@@ -175,6 +175,11 @@ export function groupedVisibleTabCatalog(t: Translations): { group: TabGroup; en
   }).filter((g) => g.entries.length > 0);
 }
 
+/** 這一版認不認得這種分頁。存檔可能是別的版本寫的。 */
+export function isKnownTabType(type: unknown): type is TabType {
+  return TAB_CATALOG_META.some((m) => m.type === type);
+}
+
 /** 分頁類型對應的專屬色。只吃 type 與 claudeBridge 兩個欄位，不吃整個 Tab——
  *  呼叫端（例如 ResumeSection）手上通常已經有一個 Tab，但這裡刻意收窄參數，
  *  之後 Tab 多長欄位不會牽動這個函式，測試也只需要造兩個值。

@@ -126,6 +126,7 @@ async fn an_approved_viewer_receives_the_hosts_screen() {
         keys_rx,
         tokio::sync::mpsc::channel(1).1,
         tokio::sync::mpsc::channel(1).1,
+        tokio::sync::watch::channel((0, 0)).1,
         handshake.key,
         handshake.auth_exporter,
     ));
@@ -182,6 +183,7 @@ async fn the_viewer_is_told_why_the_connection_ended() {
         keys_rx,
         tokio::sync::mpsc::channel(1).1,
         tokio::sync::mpsc::channel(1).1,
+        tokio::sync::watch::channel((0, 0)).1,
         handshake.key,
         handshake.auth_exporter,
     ));

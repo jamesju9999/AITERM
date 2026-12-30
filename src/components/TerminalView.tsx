@@ -1,3 +1,4 @@
+import { isTerminalReply } from "../lib/terminalReply";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useLocale } from "../contexts/LocaleContext";
@@ -9,7 +10,8 @@ import { listen } from "@tauri-apps/api/event";
 import { homeDir } from "@tauri-apps/api/path";
 import { tildePath } from "../lib/prettyCwd";
 import { Terminal } from "@xterm/xterm";
-import { FitAddon } from "@xterm/addon-fit";
+import { ShareFitAddon } from "../lib/shareFit";
+import { useViewerSize } from "../hooks/useViewerSize";
 import { SearchAddon } from "@xterm/addon-search";
 import { SerializeAddon } from "@xterm/addon-serialize";
 import "@xterm/xterm/css/xterm.css";
@@ -116,6 +118,9 @@ export interface TerminalViewProps {
    *  agent-coordination tools (spawn_tab), where the backend already has a
    *  live session before any TerminalView exists to render it. */
   externalSessionId?: string;
+  /** 這個分頁的永久分享識別碼，見 `Tab.shareKey`。 */
+  shareKey?: string;
+  onShareKeyChange?: (key: string) => void;
   /** 接手的 PTY 裡後端已經啟動的指令。有值時補建一個 running 區塊，不然 Claude 的畫面沒有地方畫。 */
   externalCommand?: string;
   /** Reports whether this tab's most recent command block is currently
@@ -192,7 +197,7 @@ const SEARCH_OPTS = {
   },
 };
 
-export function TerminalView({ isActive = true, onToggleSidebar, isSidebarOpen = true, onSessionCreated, externalSessionId, externalCommand, onRunningChange, initialCwd, initialCommand, initialMission, enterpriseTask, onAgentProgress, onMissionEnd, onSummaryUpdate, onCwdChange, onAttention, onClaudeDetected, initialSuggestionGoal, onSuggestionGoalChange, initialSuggestionMilestones, onSuggestionMilestonesChange, claudeBridge, tabId, remoteOwner = null, onRemoteOwnerChange, registerCloseGuard, unregisterCloseGuard, registerBusyProbe, unregisterBusyProbe }: TerminalViewProps) {
+export function TerminalView({ isActive = true, onToggleSidebar, isSidebarOpen = true, onSessionCreated, externalSessionId, shareKey, onShareKeyChange, externalCommand, onRunningChange, initialCwd, initialCommand, initialMission, enterpriseTask, onAgentProgress, onMissionEnd, onSummaryUpdate, onCwdChange, onAttention, onClaudeDetected, initialSuggestionGoal, onSuggestionGoalChange, initialSuggestionMilestones, onSuggestionMilestonesChange, claudeBridge, tabId, remoteOwner = null, onRemoteOwnerChange, registerCloseGuard, unregisterCloseGuard, registerBusyProbe, unregisterBusyProbe }: TerminalViewProps) {
   type ViewTab = "terminal" | "files";
   const [viewTab, setViewTab] = useState<ViewTab>("terminal");
   const navigate = useNavigate();
@@ -328,7 +333,8 @@ export function TerminalView({ isActive = true, onToggleSidebar, isSidebarOpen =
    */
   const [cursorHidden, setCursorHidden] = useState(false);
 
-  const fitAddonRef = useRef<FitAddon | null>(null);
+  const fitAddonRef = useRef<ShareFitAddon | null>(null);
+  useViewerSize(sessionId, fitAddonRef);
   const serializeAddonRef = useRef<SerializeAddon | null>(null);
 
   // Deliberately does NOT call fitAddon.fit() here (unlike the Files-tab ->
@@ -981,10 +987,10 @@ export function TerminalView({ isActive = true, onToggleSidebar, isSidebarOpen =
       const { fontSize, fontFamily } = (e as CustomEvent).detail as { fontSize: number; fontFamily: string };
       const term = termRef.current;
       if (!term) return;
-      term.options.fontSize = fontSize;
       term.options.fontFamily = fontFamily;
       const fit = fitAddonRef.current;
-      if (fit) requestAnimationFrame(() => fit.fit());
+      if (fit) requestAnimationFrame(() => fit.setFontSize(fontSize));
+      else term.options.fontSize = fontSize;
     };
     window.addEventListener("aiterm:font-changed", handler);
     return () => window.removeEventListener("aiterm:font-changed", handler);
@@ -1328,7 +1334,7 @@ export function TerminalView({ isActive = true, onToggleSidebar, isSidebarOpen =
       return true;
     });
 
-    const fit = new FitAddon();
+    const fit = new ShareFitAddon();
     term.loadAddon(fit);
     fitAddonRef.current = fit;
     const searchAddon = new SearchAddon();
@@ -1705,7 +1711,10 @@ export function TerminalView({ isActive = true, onToggleSidebar, isSidebarOpen =
 
     term.onData((data) => {
       // Panel owns keyboard while open — drop input.
-      if (panelOpenRef.current) return;
+      // 程式問終端機的問題（游標位置、底色……）不是按鍵，還是要回答；有人遠端
+      // 連著這個分頁時，也只有這裡會回答。
+      const reply = isTerminalReply(data);
+      if (panelOpenRef.current && !reply) return;
 
       const session = sessionRef.current;
       if (!session) return;
@@ -2202,7 +2211,7 @@ export function TerminalView({ isActive = true, onToggleSidebar, isSidebarOpen =
               整套自動測試都沒抓到，因為測試裡直接把 PTY id 當成 tab_id 用。 */}
           <ShellWarningBadge identity={shellIdentity} />
           <ElevationBadge elevated={elevated} />
-          {sessionId && <SharePanel sessionId={sessionId} />}
+          {sessionId && <SharePanel sessionId={sessionId} shareKey={shareKey} onShareKey={onShareKeyChange} />}
           {sessionId && <IntakeToggle sessionId={sessionId} />}
           <button
             className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm"

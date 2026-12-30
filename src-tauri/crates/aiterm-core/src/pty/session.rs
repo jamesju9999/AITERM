@@ -1059,6 +1059,11 @@ impl PtySession {
         *self.last_output_at.lock() = Instant::now();
     }
 
+    /// shell 還在跑嗎。分頁還開著但 shell 已經結束時是 `false`。
+    pub fn is_alive(&self) -> bool {
+        !matches!(self.child.lock().try_wait(), Ok(Some(_)))
+    }
+
     pub fn kill(&self) -> PtyResult<()> {
         let mut child = self.child.lock();
         *self.elevated.lock() = None;
