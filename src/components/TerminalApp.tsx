@@ -48,6 +48,7 @@ import { setTabAgentProgress } from "../lib/tabAgentProgress";
 import { restoreSessionTabs, saveSessionTabs } from "../lib/sessionTabs";
 import { recordProject } from "../lib/recentProjects";
 import { useMailSync } from "../hooks/useMailSync";
+import { usePermanentShareTabs } from "../hooks/usePermanentShareTabs";
 import { getConfig } from "../ipc/config";
 import { bridgeStatus } from "../ipc/bridge";
 import { onCoordinationTabSpawned } from "../ipc/mcpToolServer";
@@ -213,6 +214,8 @@ export function TerminalApp({ hasUpdate = false, onClaudeDetected }: TerminalApp
         : prev
     );
   }, []);
+
+  usePermanentShareTabs({ tabs, tabsRef, activeIdRef, setTabs, selectTab, t });
 
   // 首頁與工作看板是兩個互斥的覆蓋畫面：顯示一個就關掉另一個。
   const showBoard = useCallback(() => { setBoardActive(true); setHomeActive(false); }, []);
@@ -1039,6 +1042,10 @@ export function TerminalApp({ hasUpdate = false, onClaudeDetected }: TerminalApp
                     );
                     setLastTerminalPtyId(ptyId);
                   }}
+                  shareKey={tab.shareKey}
+                  onShareKeyChange={(shareKey) =>
+                    setTabs((prev) => prev.map((t) => (t.id === tab.id ? { ...t, shareKey } : t)))
+                  }
                   onAgentProgress={(done, total) => {
                     setTabs((prev) => setTabAgentProgress(prev, tab.id, { done, total }));
                   }}

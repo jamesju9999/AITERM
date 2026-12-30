@@ -2,11 +2,16 @@ import { useState } from "react";
 import { useShareHost } from "../../hooks/useShareHost";
 import { useLocale } from "../../contexts/LocaleContext";
 import { LinkIcon } from "../Icons";
+import { permanentShareList } from "../../ipc/permanentShare";
+import { PermanentShares } from "./PermanentShares";
 import "./index.css";
 
 interface Props {
   /** **PTY session id，不是 React 的分頁 id。** 後端拿它去 PtyManager 查串流。 */
   sessionId: string;
+  /** 永久分享用的分頁識別碼（會跟著分頁存檔），以及記下它的方法。 */
+  shareKey?: string;
+  onShareKey?: (key: string) => void;
 }
 
 /**
@@ -19,7 +24,7 @@ interface Props {
  * （見 `src/ipc/share.ts` 的 `PendingRequest`）。面板上的 6 位短碼是
  * 另一回事——那是要給對方輸入的，本來就該顯示。
  */
-export function SharePanel({ sessionId }: Props) {
+export function SharePanel({ sessionId, shareKey, onShareKey }: Props) {
   const { t } = useLocale();
   const { sharing, code, port, lanAddress, viewers, start, stop, kick, revokeControl } =
     useShareHost(sessionId);
@@ -33,8 +38,14 @@ export function SharePanel({ sessionId }: Props) {
   const address = port ? (lanAddress ? `${lanAddress}:${port}` : `${port}`) : null;
 
   async function onButtonClick() {
-    if (!sharing) await start();
-    setOpen((v) => !v);
+    if (open) {
+      setOpen(false);
+      return;
+    }
+    // 有永久連線的人多半是來看它的，不要順便開一個沒人要的短碼。
+    const permanent = await permanentShareList().then((s) => s.items.length > 0).catch(() => false);
+    setOpen(true);
+    if (!sharing && !permanent) await start();
   }
 
   async function onCopy() {
@@ -59,8 +70,14 @@ export function SharePanel({ sessionId }: Props) {
         <span>{t.share_button}</span>
       </button>
 
-      {open && sharing && (
+      {open && (
         <div className="aiterm-share__panel" onClick={(e) => e.stopPropagation()}>
+          {!sharing && (
+            <button className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm aiterm-share__stop" onClick={() => void start()}>
+              {t.share_panel_start}
+            </button>
+          )}
+          {sharing && (<>
           <div className="aiterm-share__title">{t.share_panel_title}</div>
 
           <div className="aiterm-share__row">
@@ -122,6 +139,8 @@ export function SharePanel({ sessionId }: Props) {
           >
             {t.share_panel_stop}
           </button>
+          </>)}
+          {onShareKey && <PermanentShares shareKey={shareKey} onShareKey={onShareKey} />}
         </div>
       )}
     </span>

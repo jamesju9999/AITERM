@@ -133,4 +133,9 @@ describe("sessionTabs", () => {
     expect(restored[0].suggestionMilestones).toBeUndefined();
     expect(restored[1].suggestionMilestones).toBeUndefined();
   });
+
+  it("永久分享的識別碼跟著分頁存檔，重開後金鑰才連得回同一個分頁", () => {
+    saveSessionTabs([{ id: "a", title: "A", type: "terminal", shareKey: "k1" }]);
+    expect(restoreSessionTabs()![0].shareKey).toBe("k1");
+  });
 });

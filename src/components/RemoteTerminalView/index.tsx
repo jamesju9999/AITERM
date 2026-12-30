@@ -8,10 +8,12 @@ import {
   shareViewerReady,
   onShareViewerResync,
   shareViewerDisconnect,
+  shareViewerResize,
   shareViewerSend,
 } from "../../ipc/shareViewer";
 import { useLocale } from "../../contexts/LocaleContext";
 import { getActiveTheme, type AppTheme } from "../../lib/themes";
+import { cellSize, fontForBox, sizeForBox } from "../../lib/shareFit";
 import { attachImeCaret } from "../../lib/imeCaret";
 import { useTerminalBlocks } from "../../hooks/useTerminalBlocks";
 import { WarpInput, type WarpInputHandle } from "../WarpInput";
@@ -35,6 +37,9 @@ import { uploadErrorText, useRemoteUpload } from "./useRemoteUpload";
 import { copyKeyHandled, useRemoteClipboard } from "./useRemoteClipboard";
 import "../TerminalView.css";
 import "./index.css";
+
+const ZOOM_KEY = "aiterm-remote-zoom-to-fit";
+const readFontSize = () => parseInt(localStorage.getItem("aiterm-font-size") ?? "14", 10) || 14;
 
 interface Props {
   tabId: string;
@@ -116,6 +121,13 @@ export function RemoteTerminalView({ tabId, connId, sas, isActive, hostLabel = "
   const [hostRows, setHostRows] = useState(24);
   const rootRef = useRef<HTMLDivElement>(null);
   const [uploadMaxBytes, setUploadMaxBytes] = useState<number | null>(null);
+  // 對方讓這一端決定終端機大小（永久分享的選項）。
+  const [viewerSize, setViewerSize] = useState(false);
+  const [zoomToFit, setZoomToFit] = useState(() => localStorage.getItem(ZOOM_KEY) === "1");
+  const [hostCols, setHostCols] = useState(80);
+  /** 使用者設定的字級；縮放時實際字級會不同。 */
+  const [baseFont, setBaseFont] = useState(readFontSize);
+  const [boxTick, setBoxTick] = useState(0);
   const [historySupported, setHistorySupported] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const historySource = useMemo(() => remoteHistorySource(connId), [connId]);
@@ -278,9 +290,7 @@ export function RemoteTerminalView({ tabId, connId, sas, isActive, hostLabel = "
 
   // xterm.js 沒有公開 API 可以讀字元格高度——這裡讀的是跟 TerminalView.tsx
   // 同一個內部欄位，同一個 escape hatch，這個 repo 已經有先例。
-  const cellHeightPx =
-    (termState as unknown as { _core?: { _renderService?: { dimensions?: { css?: { cell?: { height?: number } } } } } } | null)
-      ?._core?._renderService?.dimensions?.css?.cell?.height || 14 * 1.1;
+  const [cellHeightPx, setCellHeightPx] = useState(14 * 1.1);
   // 全螢幕程式使用中，即時窗格高度改成剛好塞下主控端目前的實際列數，不再
   // 無條件撐滿容器——容器可能比內容需要的空間大（例如主控端終端機只有
   // 24 列，但觀看端視窗開得比較高），撐滿的話畫面下方會留一大片沒用到
@@ -289,6 +299,45 @@ export function RemoteTerminalView({ tabId, connId, sas, isActive, hostLabel = "
   // 時（列數比視窗能顯示的還多）一樣交給外層既有的 overflow-y:auto 捲動，
   // 不需要另外處理。
   const altBufferHeightPx = Math.round(hostRows * cellHeightPx);
+
+  // 這個視窗大小變了：重新算要多大的字，或請對方重新排版。
+  useEffect(() => {
+    const el = scrollAreaRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const ro = new ResizeObserver(() => {
+      clearTimeout(timer);
+      timer = setTimeout(() => setBoxTick((n) => n + 1), 150);
+    });
+    ro.observe(el);
+    return () => {
+      clearTimeout(timer);
+      ro.disconnect();
+    };
+  }, []);
+
+  const decidesSize = viewerSize && phase.kind === "live" && phase.mode === "control";
+  useEffect(() => {
+    const term = termRef.current;
+    const el = scrollAreaRef.current;
+    if (!termState || !term || !el) return;
+    // 邊框與外距，跟下面全螢幕程式的即時窗格一致。
+    const box = { width: el.clientWidth - 18, height: el.clientHeight - 14 };
+    if (decidesSize || !zoomToFit) {
+      if (term.options.fontSize !== baseFont) term.options.fontSize = baseFont;
+      const cell = cellSize(term);
+      const size = decidesSize && cell ? sizeForBox(box, cell) : null;
+      if (size) shareViewerResize(connId, size.cols, size.rows).catch(() => {});
+    } else {
+      const cell = cellSize(term);
+      if (cell && box.width > 0 && box.height > 0) {
+        const font = fontForBox(box, cell, term.options.fontSize ?? baseFont, { cols: hostCols, rows: hostRows });
+        if (font !== term.options.fontSize) term.options.fontSize = font;
+      }
+    }
+    // 字級變了，全螢幕程式的窗格高度要跟著重算。
+    setCellHeightPx(cellSize(term)?.height ?? 14 * 1.1);
+  }, [termState, connId, decidesSize, zoomToFit, baseFont, hostCols, hostRows, boxTick]);
 
   // hostPlatform 對一條連線來說實質上不變：onShareViewerGranted 只在第一次
   // 拿到非空 hostOs 時寫入，之後的 resize 通知帶空字串、不會再改它。所以把
@@ -369,19 +418,21 @@ export function RemoteTerminalView({ tabId, connId, sas, isActive, hostLabel = "
     const decoder = new TextDecoder("utf-8");
 
     track(
-      onShareViewerGranted(connId, ({ mode, cols, rows, hostOs, uploadMaxBytes: max, claudeHistory }) => {
+      onShareViewerGranted(connId, ({ mode, cols, rows, hostOs, uploadMaxBytes: max, claudeHistory, viewerSize: ownSize }) => {
         // 尺寸由主控端說了算——照它給的建立，不用自己的視窗大小。
         // `mode` 為空字串代表這是後續的 resize 通知，不是初次核准。
         if (mode) {
           setPhase({ kind: "live", mode });
           setUploadMaxBytes(max ?? null);
           setHistorySupported(!!claudeHistory);
+          setViewerSize(!!ownSize);
         }
         if (hostOs) setHostPlatform(hostOs === "windows" ? "windows" : "other");
         const term = termRef.current;
         if (term && cols > 0 && rows > 0) {
           term.resize?.(cols, rows);
           setHostRows(rows);
+          setHostCols(cols);
         }
       }),
     );
@@ -482,7 +533,7 @@ export function RemoteTerminalView({ tabId, connId, sas, isActive, hostLabel = "
 
     // 跟本機分頁（TerminalView.tsx）讀同一份設定來源，讓遠端分頁的外觀
     // 一開始就對得上，不用等使用者去改設定才同步。
-    const initFontSize = parseInt(localStorage.getItem("aiterm-font-size") ?? "14", 10) || 14;
+    const initFontSize = readFontSize();
     const initFontFamily = localStorage.getItem("aiterm-font-family") ?? '"Cascadia Mono", Consolas, monospace';
     const initTheme = getActiveTheme();
 
@@ -524,6 +575,8 @@ export function RemoteTerminalView({ tabId, connId, sas, isActive, hostLabel = "
       const { fontSize, fontFamily } = (e as CustomEvent).detail as { fontSize: number; fontFamily: string };
       term.options.fontSize = fontSize;
       term.options.fontFamily = fontFamily;
+      setBaseFont(fontSize);
+      setBoxTick((n) => n + 1);
     };
     window.addEventListener("aiterm:font-changed", onFontChanged);
 
@@ -666,6 +719,21 @@ export function RemoteTerminalView({ tabId, connId, sas, isActive, hostLabel = "
           >
             <span>{t.bookmarks_title}</span>
           </button>
+          {/* 這一端決定大小時本來就會剛好放滿，不需要縮放。 */}
+          {!decidesSize && (
+            <button
+              className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm"
+              title={t.remote_zoom_tooltip}
+              aria-pressed={zoomToFit}
+              onClick={(e) => {
+                e.stopPropagation();
+                localStorage.setItem(ZOOM_KEY, zoomToFit ? "0" : "1");
+                setZoomToFit(!zoomToFit);
+              }}
+            >
+              {zoomToFit ? t.remote_zoom_off : t.remote_zoom_on}
+            </button>
+          )}
           <button
             className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm aiterm-history-toggle"
             title={historyOpen ? t.prompt_history_close : t.prompt_history_btn_open}

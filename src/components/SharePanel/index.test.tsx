@@ -23,6 +23,10 @@ vi.mock("../../hooks/useShareHost", () => ({
   }),
 }));
 
+const listMock = vi.fn();
+vi.mock("../../ipc/permanentShare", () => ({ permanentShareList: () => listMock() }));
+vi.mock("./PermanentShares", () => ({ PermanentShares: () => <div>permanent section</div> }));
+
 vi.mock("../../contexts/LocaleContext", async () => {
   const { translations } = await import("../../lib/i18n");
   return { useLocale: () => ({ t: translations["zh-TW"], locale: "zh-TW", setLocale: () => {} }) };
@@ -36,12 +40,23 @@ beforeEach(() => {
   kickMock.mockReset().mockResolvedValue(undefined);
   revokeMock.mockReset().mockResolvedValue(undefined);
   hookState = { sharing: false, code: null, port: null, viewers: [] };
+  listMock.mockReset().mockResolvedValue({ items: [] });
 });
 
 describe("SharePanel", () => {
   it("starts sharing when the button is pressed", async () => {
     render(<SharePanel sessionId="t1" />);
     await userEvent.click(screen.getByRole("button", { name: /分享/ }));
+    await waitFor(() => expect(startMock).toHaveBeenCalled());
+  });
+
+  it("does not start a code nobody asked for when there are permanent connections", async () => {
+    listMock.mockResolvedValue({ items: [{}] });
+    render(<SharePanel sessionId="t1" onShareKey={() => {}} />);
+    await userEvent.click(screen.getByRole("button", { name: /分享/ }));
+    expect(await screen.findByText("permanent section")).toBeInTheDocument();
+    expect(startMock).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "開始短碼分享" }));
     expect(startMock).toHaveBeenCalled();
   });
 
@@ -113,7 +128,7 @@ describe("SharePanel", () => {
 describe("SharePanel call site", () => {
   it("is given the PTY session id, not the React tab id", async () => {
     const src = (await import("../TerminalView.tsx?raw")).default;
-    expect(src).toContain("<SharePanel sessionId={sessionId} />");
+    expect(src).toContain("<SharePanel sessionId={sessionId} ");
     expect(src).not.toMatch(/<SharePanel[^>]*\btabId\b/);
   });
 });
