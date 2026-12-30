@@ -71,7 +71,7 @@ export function ReviewView({ onCount, onOpenProject }: { onCount: (n: number) =>
           {stuck ? t.ord_needs_help : t.ord_stage(o.stage)}
           {o.stage === "building" && o.total > 0 && ` ${o.passed}/${o.total}`}
         </span>
-        <span className="rv-time">{note}</span>
+        {note && <span className="rv-time">{note}</span>}
       </div>
     );
   };

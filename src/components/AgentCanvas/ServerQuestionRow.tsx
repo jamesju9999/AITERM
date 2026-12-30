@@ -30,7 +30,7 @@ export function ServerQuestionRow({ q, from, busy, onAnswer, onCancel }: { q: Se
       )}
       <div className="ac-db-approval-actions ac-question-answer">
         <input
-          className="aiterm-input"
+          className="task-field-input"
           style={{ flex: 1 }}
           aria-label={t.ac_ask_answer_ph}
           placeholder={t.ac_ask_answer_ph}
