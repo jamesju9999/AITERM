@@ -475,7 +475,10 @@ describe("RemoteTerminalView", () => {
 
     handlers["resync:c3"](undefined as never);
 
-    await waitFor(() => expect(clearMock).toHaveBeenCalled());
+    // 走跟輸出同一個佇列；clear() 會留下游標那一行，重播後變成重複的字。
+    await waitFor(() => expect(writeMock).toHaveBeenCalled());
+    expect(new TextDecoder().decode(writeMock.mock.calls[0][0] as Uint8Array)).toBe("\x1b[?1049l\x1bc");
+    expect(clearMock).not.toHaveBeenCalled();
   });
 
   it("keeps the last screen and explains why the connection ended", async () => {

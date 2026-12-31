@@ -15,6 +15,8 @@ import { useLocale } from "../../contexts/LocaleContext";
 import { getActiveTheme, type AppTheme } from "../../lib/themes";
 import { cellSize, fontForBox, sizeForBox } from "../../lib/shareFit";
 import { attachImeCaret } from "../../lib/imeCaret";
+import { guardImeInput } from "../../lib/imeInputGuard";
+import { resetForReplay } from "../../lib/terminalResync";
 import { useTerminalBlocks } from "../../hooks/useTerminalBlocks";
 import { WarpInput, type WarpInputHandle } from "../WarpInput";
 import { TerminalBlockCard } from "../TerminalBlockCard";
@@ -469,8 +471,13 @@ export function RemoteTerminalView({ tabId, connId, sas, isActive, hostLabel = "
         // 的畫面繼續是不會自己好的。分段卡片內容也是從同一批位元組解析
         // 出來的，漏掉的部分同樣可能讓卡片內容跟畫面對不上——跟本機分頁
         // 執行 clear/cls 時「畫面跟卡片一起清空」是同一個邏輯。
-        termRef.current?.clear();
-        clearAllBlocksRef.current();
+        // 卡片也等排隊中的舊輸出處理完才清，不然那些輸出會再建出卡片。
+        if (termRef.current) {
+          resetForReplay(termRef.current, () => {
+            decoder.decode(); // 丟掉被截斷的半個字
+            clearAllBlocksRef.current();
+          });
+        }
         // 重新同步代表畫面與分段歷史都不再可信，正在跑的 Agent 迴圈接續
         // 判斷會失準——直接中止，並在對話裡說明原因（不是使用者自己按
         // 停止，靜默停止會讓人以為是 bug）。
@@ -558,6 +565,7 @@ export function RemoteTerminalView({ tabId, connId, sas, isActive, hostLabel = "
     );
     term.open(hostRef.current);
     const detachImeCaret = attachImeCaret(term);
+    guardImeInput(term);
     termRef.current = term;
     setTermState(term);
 

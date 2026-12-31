@@ -1,4 +1,5 @@
 import { isTerminalReply } from "../lib/terminalReply";
+import { guardImeInput } from "../lib/imeInputGuard";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useLocale } from "../contexts/LocaleContext";
@@ -1425,6 +1426,7 @@ export function TerminalView({ isActive = true, onToggleSidebar, isSidebarOpen =
     ta?.addEventListener("compositionstart", onCompositionStart);
     ta?.addEventListener("compositionend", onCompositionEnd);
     const detachImeCaret = attachImeCaret(term);
+    guardImeInput(term);
 
     // DECTCEM（ESC[?25h / ESC[?25l）。回傳 false 代表「我只是旁聽」，xterm 自己
     // 的 handler 仍會照常執行。用 parser handler 而不是自己掃位元組，是因為序列
