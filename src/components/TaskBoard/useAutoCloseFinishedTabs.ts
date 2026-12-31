@@ -47,6 +47,15 @@ export function useAutoCloseFinishedTabs(activeIdRef: RefObject<string>): void {
         );
       });
     });
-    return unlistenOnCleanup(un, "task-finished");
+    // 要登入的卡片會換新的分頁接著做：後端已經結束舊的行程，留著只剩空殼，所以不看設定。
+    const unClose = listen<string>("agent-tab-close", (e) => {
+      window.dispatchEvent(new CustomEvent("aiterm:close-tab", { detail: { tabId: e.payload, skipGuard: true } }));
+    });
+    const stopFinished = unlistenOnCleanup(un, "task-finished");
+    const stopClose = unlistenOnCleanup(unClose, "agent-tab-close");
+    return () => {
+      stopFinished();
+      stopClose();
+    };
   }, [activeIdRef]);
 }

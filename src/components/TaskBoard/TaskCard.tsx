@@ -48,6 +48,7 @@ export function TaskCard({
   onEditLabel,
   onChanged,
   agentName,
+  waitingLogin = false,
 }: {
   projectId: string;
   card: TaskWithAttachments;
@@ -57,6 +58,8 @@ export function TaskCard({
   onChanged: () => void;
   /** 指派給哪個 Agent（Agent 協作）。有值就顯示徽章。 */
   agentName?: string;
+  /** 要用的 AI 工具在等使用者登入，先不派。 */
+  waitingLogin?: boolean;
 }) {
   const { t } = useLocale();
   // 連到 server 的共用看板（專案 id 是 remote:…）：領取與放回走 server；停止、續聊、合併等只屬於本機的操作不顯示。
@@ -221,6 +224,7 @@ export function TaskCard({
             </div>
           )}
           {!card.parallel_ok && <div className="task-card-meta"><span className="task-card-meta-icon">⚑</span>{t.board_card_solo_hint}</div>}
+          {waitingLogin && <div className="task-card-meta">{t.ac_waiting_login}</div>}
           {card.status === "running" && (
             <div className="task-card-meta">{card.quota_wait_at ? t.board_quota_wait_hint : card.reply_wait_at ? t.board_reply_wait_hint : t.board_running_hint}</div>
           )}

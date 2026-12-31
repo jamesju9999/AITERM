@@ -26,6 +26,7 @@ let taskFinishedHandler: ((e: { payload: unknown }) => void) | null = null;
 let attentionHandler: ((e: { payload: unknown }) => void) | null = null;
 let replyHandler: ((e: { payload: unknown }) => void) | null = null;
 let questionHandler: ((e: { payload: unknown }) => void) | null = null;
+let loginHandler: ((e: { payload: unknown }) => void) | null = null;
 let verifyHandler: ((e: { payload: unknown }) => void) | null = null;
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn((event: string, handler: (e: { payload: unknown }) => void) => {
@@ -34,6 +35,7 @@ vi.mock("@tauri-apps/api/event", () => ({
     if (event === "agent-reply-wait") replyHandler = handler;
     if (event === "agent-question") questionHandler = handler;
     if (event === "agent-verify-attention") verifyHandler = handler;
+    if (event === "agent-login-required") loginHandler = handler;
     return Promise.resolve(() => {});
   }),
 }));
@@ -70,6 +72,21 @@ beforeEach(() => {
 });
 
 describe("useTaskCompletionNotifications", () => {
+  it("AI 工具要登入時通知，說明是哪個工具；設定關閉就不通知", async () => {
+    renderHook(() => useTaskCompletionNotifications(activeRef("x")));
+    loginHandler!({ payload: "codex" });
+    await waitFor(() => expect(sendNotification).toHaveBeenCalledWith(expect.objectContaining({ title: "🔑 Codex 需要登入" })));
+    expect(sendTelegramMessage).toHaveBeenCalledWith(expect.stringContaining("Codex 需要登入"));
+
+    vi.clearAllMocks();
+    getTaskBoardConfig.mockResolvedValue({ notify_desktop_on_finish: false, notify_telegram_on_finish: false });
+    loginHandler!({ payload: "claude" });
+    await waitFor(() => expect(getTaskBoardConfig).toHaveBeenCalled());
+    await Promise.resolve();
+    expect(sendNotification).not.toHaveBeenCalled();
+    expect(sendTelegramMessage).not.toHaveBeenCalled();
+  });
+
   it("成功、非目前分頁 → 桌面通知與 Telegram 都發", async () => {
     renderHook(() => useTaskCompletionNotifications(activeRef("other-tab")));
     expect(taskFinishedHandler).not.toBeNull();

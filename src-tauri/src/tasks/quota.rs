@@ -175,6 +175,10 @@ struct Entry {
     last_ref_notify: Option<Instant>,
     /// 上次用 `tell_agent` 送訊息的時間，用來限速。
     last_tell: Option<Instant>,
+    /// 走 AITerm 橋接（不用 Claude 自己的登入）。
+    bridged: bool,
+    /// 因為要登入而停下來（見 `tasks::login`）。
+    login_failed: bool,
 }
 
 /// 讀參考資料時最多多久通知畫面一次。要比畫面上線停留的時間（5 秒）短，連續讀的時候線才不會斷。
@@ -202,6 +206,9 @@ pub struct DbOutput {
 /// 把一行字打進某個分頁並送出（正式環境接 `dispatch::write_then_submit`；測試換成假的）。
 pub type TellSender = Box<dyn Fn(String, String) -> futures_util::future::BoxFuture<'static, Result<(), String>> + Send + Sync>;
 
+/// 卡片因為要登入而停下來時呼叫：`(卡片 id, 剛剛才需要登入的工具)`。
+pub type LoginHandler = Box<dyn Fn(&str, Option<&'static str>) + Send + Sync>;
+
 /// 實際查資料庫的地方（正式環境接 `mcp_server::db_ops`；測試換成假的）。
 pub struct DbBackend {
     pub connections: Box<dyn Fn() -> Vec<DbConnInfo> + Send + Sync>,
@@ -217,6 +224,9 @@ pub struct QuotaState {
     on_question: OnceLock<Box<dyn Fn(&ReplyLabel, &crate::tasks::questions::QuestionRow) + Send + Sync>>,
     db_backend: OnceLock<DbBackend>,
     on_tell: OnceLock<TellSender>,
+    /// 哪些工具在等使用者登入。
+    pub login: crate::tasks::login::LoginGate,
+    on_login: OnceLock<LoginHandler>,
     reply_grace: Duration,
 }
 
@@ -234,6 +244,8 @@ impl QuotaState {
             on_question: OnceLock::new(),
             db_backend: OnceLock::new(),
             on_tell: OnceLock::new(),
+            login: Default::default(),
+            on_login: OnceLock::new(),
             reply_grace,
         })
     }
@@ -440,6 +452,8 @@ impl QuotaState {
                 refs: Vec::new(),
                 last_ref_notify: None,
                 last_tell: None,
+                bridged: false,
+                login_failed: false,
             },
         );
     }
@@ -725,6 +739,40 @@ impl QuotaState {
         self.entries.lock().remove(task_id);
     }
 
+    pub fn set_on_login(&self, f: LoginHandler) {
+        let _ = self.on_login.set(f);
+    }
+
+    /// 這張卡走橋接。在 `register` 之後呼叫。
+    pub fn set_bridged(&self, task_id: &str) {
+        if let Some(e) = self.entries.lock().get_mut(task_id) {
+            e.bridged = true;
+        }
+    }
+
+    /// 這張卡因為要登入而停下來了：記下來、擋住同一種工具的派工，並請呼叫端結束看守。
+    pub async fn login_required(&self, task_id: &str) {
+        let Some((pool, codex, bridged)) = self.entries.lock().get(task_id).map(|e| (e.pool.clone(), e.blocking_ask, e.bridged)) else { return };
+        let newly = (!bridged)
+            .then_some(if codex { crate::tasks::login::CODEX } else { crate::tasks::login::CLAUDE })
+            .filter(|cli| self.login.require(cli));
+        // 使用者已經在分頁裡接手（變成互動卡）：不要關掉他正在用的分頁。
+        let taken_over = store::get_task(&pool, task_id).await.ok().flatten().is_some_and(|t| t.interactive);
+        if !taken_over {
+            if let Some(e) = self.entries.lock().get_mut(task_id) {
+                e.login_failed = true;
+            }
+        }
+        if let Some(f) = self.on_login.get() {
+            f(task_id, newly);
+        }
+    }
+
+    /// 是不是因為要登入而停下來的。
+    pub fn login_failed(&self, task_id: &str) -> bool {
+        self.entries.lock().get(task_id).is_some_and(|e| e.login_failed)
+    }
+
     /// 在等額度、等人回覆或等決策：monitor 據此不判卡住、不把 bell 當完成。
     pub fn is_waiting(&self, task_id: &str) -> bool {
         self.entries.lock().get(task_id).is_some_and(|e| e.wait.is_some() || e.reply_wait || e.asking)
@@ -857,6 +905,7 @@ async fn start_server(state: Arc<QuotaState>) -> Result<(u16, String), String> {
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
         match kind.as_str() {
             "stop-failure" if is_quota_failure(&json) => state.set_waiting(&task_id, true).await,
+            "stop-failure" if crate::tasks::login::is_login_failure(&json) => state.login_required(&task_id).await,
             "turn-end" => state.turn_ended(&task_id),
             "working" => {
                 state.tool_used(&task_id, &json).await;
@@ -1192,6 +1241,55 @@ mod tests {
         assert_eq!((rows[0].ref_path.as_str(), rows[0].agent_id.as_deref(), rows[0].reads), (old_src.as_str(), Some("a1"), 2));
         // 兩次讀取只通知畫面一次（節流）。
         assert_eq!(changes.load(std::sync::atomic::Ordering::SeqCst) - before, 1);
+    }
+
+    /// 登入失效：擋住同一種工具、標記這張卡，只有第一次帶「剛剛才需要登入」。
+    #[tokio::test]
+    async fn a_login_failure_marks_the_card_and_blocks_that_tool() {
+        use crate::tasks::login::{CLAUDE, CODEX};
+        let pool = mem_pool().await;
+        let mut ids = Vec::new();
+        for t in ["a", "b", "bridged", "codex", "taken-over"] {
+            ids.push(store::create_task(&pool, t, "", "/r", true, t == "taken-over").await.unwrap());
+        }
+        let state = QuotaState::new();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let c = calls.clone();
+        state.set_on_login(Box::new(move |id, newly| c.lock().push((id.to_string(), newly))));
+        for id in &ids {
+            state.register(id, "tab", pool.clone(), label());
+        }
+        state.set_bridged(&ids[2]);
+        state.set_blocking_ask(&ids[3]);
+        let client = reqwest::Client::new();
+        let fail = |id: String, body: &'static str| {
+            let (state, client) = (state.clone(), client.clone());
+            async move {
+                let base = state.hook_base(&id).await.unwrap();
+                client.post(format!("{base}/stop-failure")).body(body).send().await.unwrap();
+            }
+        };
+        const AUTH: &str = r#"{"hook_event_name":"StopFailure","error":"authentication_failed"}"#;
+
+        fail(ids[0].clone(), r#"{"error":"overloaded"}"#).await;
+        assert!(!state.login_failed(&ids[0]) && calls.lock().is_empty(), "別種失敗不算");
+
+        fail(ids[2].clone(), AUTH).await;
+        assert!(state.login_failed(&ids[2]));
+        assert!(state.login.needed().is_empty(), "橋接的卡片不用 Claude 的登入，不能擋住別人");
+
+        fail(ids[0].clone(), AUTH).await;
+        fail(ids[1].clone(), AUTH).await;
+        assert!(state.login_failed(&ids[0]) && state.login_failed(&ids[1]));
+        assert_eq!(state.login.needed(), vec![CLAUDE]);
+
+        fail(ids[4].clone(), AUTH).await;
+        assert!(!state.login_failed(&ids[4]), "使用者接手的分頁不能關掉");
+
+        state.login_required(&ids[3]).await;
+        assert_eq!(state.login.needed(), vec![CLAUDE, CODEX]);
+        let newly: Vec<_> = calls.lock().iter().map(|(_, n)| *n).collect();
+        assert_eq!(newly, vec![None, Some(CLAUDE), None, None, Some(CODEX)]);
     }
 
     #[tokio::test]

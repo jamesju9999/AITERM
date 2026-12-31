@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { PermanentShare, PermanentStatus } from "../../ipc/permanentShare";
 
@@ -10,6 +10,7 @@ const ipc = vi.hoisted(() => ({
   permanentShareRotate: vi.fn(),
   permanentShareSetPort: vi.fn(),
   permanentShareKey: vi.fn(),
+  permanentShareBind: vi.fn(),
 }));
 const share = vi.hoisted(() => ({
   shareKick: vi.fn(),
@@ -31,20 +32,22 @@ vi.mock("../../contexts/LocaleContext", async () => {
 });
 
 import { PermanentShares } from "./PermanentShares";
+import { setShareTabTitles } from "../../lib/shareTabTitles";
 
 const item = (over: Partial<PermanentShare> = {}): PermanentShare => ({
-  id: "a", name: "小陳", tabKey: "k1", control: false, viewerSize: false, hasKey: true, keyError: null, sessionId: null, viewers: [], ...over,
+  id: "a", name: "小陳", tabKey: "k1", control: false, viewerSize: false, hasKey: true, keyError: null, offline: false, sessionId: null, viewers: [], ...over,
 });
 let status: PermanentStatus;
 const onShareKey = vi.fn();
-const show = (shareKey?: string) => render(<PermanentShares shareKey={shareKey} onShareKey={onShareKey} />);
+const show = (shareKey?: string) => render(<PermanentShares sessionId="pty-9" shareKey={shareKey} onShareKey={onShareKey} />);
 const button = (name: string | RegExp) => screen.findByRole("button", { name });
 
 beforeEach(() => {
   vi.clearAllMocks();
   status = { items: [], port: 8023, lanAddress: "10.0.0.5", error: null };
   ipc.permanentShareList.mockImplementation(() => Promise.resolve({ ...status }));
-  for (const f of [ipc.permanentShareSave, ipc.permanentShareRemove, ipc.permanentShareRotate, ipc.permanentShareSetPort, share.shareKick, share.shareRevokeControl]) {
+  setShareTabTitles(new Map());
+  for (const f of [ipc.permanentShareBind, ipc.permanentShareSave, ipc.permanentShareRemove, ipc.permanentShareRotate, ipc.permanentShareSetPort, share.shareKick, share.shareRevokeControl]) {
     f.mockResolvedValue(undefined);
   }
   ipc.permanentShareKey.mockResolvedValue("deadbeef");
@@ -92,6 +95,28 @@ describe("PermanentShares", () => {
     write.mockRejectedValue(new Error("no"));
     await user.click(await button(/複製金鑰|已複製/));
     expect(await screen.findByDisplayValue("deadbeef")).toBeInTheDocument();
+  });
+
+  it("names the other tab a connection points to", async () => {
+    status.items = [item({ tabKey: "k2" })];
+    show("k1");
+    expect(await screen.findByText(/其他分頁/)).toBeInTheDocument();
+    act(() => setShareTabTitles(new Map([["k1", "這裡"], ["k2", "部署"]])));
+    expect(screen.getByText(/分頁「部署」/)).toBeInTheDocument();
+    await userEvent.setup().click(await button("編輯"));
+    expect(screen.getByRole("option", { name: "分頁「部署」" })).toBeInTheDocument();
+  });
+
+  it("says when the tab is gone and moves the connection to this one in one click", async () => {
+    status.items = [item({ tabKey: "gone", offline: true, control: true, viewerSize: true })];
+    const user = userEvent.setup();
+    show();
+    expect(await screen.findByText(/已經關閉，對方現在連不進來/)).toBeInTheDocument();
+    await user.click(await button("改連到這個分頁"));
+    const key = onShareKey.mock.calls[0][0];
+    expect(ipc.permanentShareBind).toHaveBeenCalledWith(key, "pty-9");
+    expect(ipc.permanentShareSave).toHaveBeenCalledWith({ id: "a", name: "小陳", tabKey: key, control: true, viewerSize: true });
+    expect(ipc.permanentShareBind.mock.invocationCallOrder[0]).toBeLessThan(ipc.permanentShareSave.mock.invocationCallOrder[0]);
   });
 
   it("asks once more before rotating or deleting", async () => {

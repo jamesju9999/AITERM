@@ -939,7 +939,7 @@ export const intakeServerRetentionApply = (auditDays: number, systemDays: number
 
 export interface IntakeServerRunner {
   settings: { claude_path: string; max_concurrent: number; timeout_secs: number; max_turns: number };
-  availability: { checked: boolean; available: boolean; version?: string | null; error?: string | null };
+  availability: { checked: boolean; available: boolean; version?: string | null; error?: string | null; login_needed?: boolean };
   running: number;
 }
 export const intakeServerRunnerStatus = () => invoke<IntakeServerRunner>("intake_server_runner_status");

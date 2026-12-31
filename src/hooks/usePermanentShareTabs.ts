@@ -10,6 +10,7 @@ import {
 import { unlistenOnCleanup } from "../lib/eventSubscription";
 import { ensureNotificationPermission } from "../lib/notifyPermission";
 import type { Translations } from "../lib/i18n";
+import { setShareTabTitles } from "../lib/shareTabTitles";
 
 /** 終端機分頁超過這麼久還沒啟動好，就當成開不起來。 */
 const START_LIMIT_MS = 5000;
@@ -27,6 +28,7 @@ interface Args {
 export function usePermanentShareTabs({ tabs, tabsRef, activeIdRef, setTabs, selectTab, t }: Args) {
   const boundRef = useRef(new Map<string, string>());
   useEffect(() => {
+    setShareTabTitles(new Map(tabs.flatMap((tab) => (tab.shareKey ? [[tab.shareKey, tab.title] as const] : []))));
     for (const { shareKey, ptySessionId } of tabs) {
       if (!shareKey || !ptySessionId || boundRef.current.get(shareKey) === ptySessionId) continue;
       boundRef.current.set(shareKey, ptySessionId);

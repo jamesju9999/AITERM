@@ -7,6 +7,7 @@ import { unlistenOnCleanup } from "../../lib/eventSubscription";
 import { ensureNotificationPermission } from "../../lib/notifyPermission";
 import { getTaskBoardConfig, type TaskOutcome } from "../../ipc/tasks";
 import { sendTelegramMessage } from "../../ipc/telegram";
+import { onAgentLoginRequired } from "../../ipc/agentLogin";
 
 interface TaskFinishedPayload {
   project_id: string;
@@ -113,7 +114,22 @@ export function useTaskCompletionNotifications(activeIdRef: RefObject<string>): 
         });
       });
     });
+    // AI 工具要登入：派工停下來等人。
+    const unLogin = onAgentLoginRequired((cli) => {
+      const tool = cli === "codex" ? "Codex" : "Claude Code";
+      void getTaskBoardConfig().then((cfg) => {
+        if (cfg.notify_desktop_on_finish) {
+          void ensureNotificationPermission().then((granted) => {
+            if (granted) sendNotification({ title: `🔑 ${tool} 需要登入`, body: "Agent 已停止派工，登入後按「已登入，繼續」" });
+          });
+        }
+        if (cfg.notify_telegram_on_finish) {
+          void sendTelegramMessage(`🔑 ${tool} 需要登入\nAgent 已停止派工，請回 AITerm 登入`).catch(() => {});
+        }
+      });
+    });
     const stopFinished = unlistenOnCleanup(un, "task-finished");
+    const stopLogin = unlistenOnCleanup(unLogin, "agent-login-required");
     const stopQuestion = unlistenOnCleanup(unQuestion, "agent-question");
     const stopAttention = unlistenOnCleanup(unAttention, "agent-module-attention");
     const stopReply = unlistenOnCleanup(unReply, "agent-reply-wait");
@@ -124,6 +140,7 @@ export function useTaskCompletionNotifications(activeIdRef: RefObject<string>): 
       stopReply();
       stopQuestion();
       stopVerify();
+      stopLogin();
     };
   }, [activeIdRef]);
 }

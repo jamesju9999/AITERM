@@ -242,6 +242,12 @@ async fn run_card(st: Arc<AppState>, card_id: String) {
             drop_session(pool, &card_id).await;
             crate::audit::record(&st.pools.server, WHO, "board.orchestrate", &card_id).await;
         }
+        // 要登入：同樣不是這張卡的錯，但等多久都不會自己好，所以整台先不派（見 runner::availability）。
+        Err(e) if runner::needs_login(&e) => {
+            st.runner.require_login();
+            bs::requeue_with_note(pool, &card_id, WHO, "server 上的 Claude Code 需要登入，登入後自動接著做", now).await.ok();
+            crate::audit::record(&st.pools.server, WHO, "board.orchestrate_wait", &card_id).await;
+        }
         Err(e) => {
             // 額度或速率限制不是這張卡的錯：放回待派送，等重置後自動續跑（有次數上限，超過才算失敗）。
             let waited = match runner::quota_wait(&e, now).filter(|_| !e.starts_with(crate::order_drop::NO_SPEC)) {

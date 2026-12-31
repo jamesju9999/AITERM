@@ -144,14 +144,24 @@ describe("ConnectDialog", () => {
     expect(onConnected).not.toHaveBeenCalled();
   });
 
-  it("explains that the other side does not have the shared tab open", async () => {
+  it("explains how to reconnect when the tab behind a key is gone", async () => {
+    vi.mocked(shareViewerConnect).mockRejectedValue("連線被拒：HostStoppedSharing");
+    render(<ConnectDialog onConnected={onConnected} onCancel={onCancel} />);
+    await userEvent.click(screen.getByText(/直接輸入位址/));
+    await userEvent.type(screen.getByPlaceholderText(/192\.168/), "192.168.1.33:8023");
+    await userEvent.type(screen.getByLabelText(/金鑰/), "ab".repeat(32));
+    await userEvent.click(screen.getByRole("button", { name: /^連線$/ }));
+    expect(await screen.findByText(/改連到目前的分頁/)).toBeInTheDocument();
+  });
+
+  it("says the other side stopped sharing when a one-time code is refused", async () => {
     vi.mocked(shareViewerConnect).mockRejectedValue("連線被拒：HostStoppedSharing");
     render(<ConnectDialog onConnected={onConnected} onCancel={onCancel} />);
     await userEvent.click(screen.getByText(/直接輸入位址/));
     await userEvent.type(screen.getByPlaceholderText(/192\.168/), "192.168.1.33:8023");
     await userEvent.type(screen.getByLabelText(/6 位數/), "559207");
     await userEvent.click(screen.getByRole("button", { name: /^連線$/ }));
-    expect(await screen.findByText(/沒有開著這個終端機分頁/)).toBeInTheDocument();
+    expect(await screen.findByText(/已經停止分享/)).toBeInTheDocument();
   });
 
   it("connects straight through when mDNS finds exactly one match", async () => {

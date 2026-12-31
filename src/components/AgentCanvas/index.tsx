@@ -89,6 +89,8 @@ import { listServerSkills, setAgentServerSkills, type ServerSkill } from "../../
 import { RoleIcon } from "./RoleIcon";
 import { parseDbSkill, parseSkillPaths, skillActivity, SKILL_LINGER_SECS, sqlPreview } from "./dbSkill";
 import { ToolsBanner } from "./ToolsBanner";
+import { LoginBanner } from "./LoginBanner";
+import { cardWaitsForLogin, useLoginNeeded } from "./useLoginNeeded";
 import { FixChoiceBar } from "./FixChoiceBar";
 import { RepoMovedBanner } from "./RepoMovedBanner";
 import { useMissingRepoDirs } from "./useMissingRepoDirs";
@@ -302,6 +304,7 @@ export function AgentCanvasView({
   /** 資源區的右緣與底端（桌布座標）；桌布大小要把它算進去。 */
   const [railExtent, setRailExtent] = useState({ right: 0, bottom: 0 });
   const isShared = !!projectId?.startsWith("remote:");
+  const { login, reload: reloadLogin } = useLoginNeeded(projectId);
   /** 專案的參考資料夾；記著是哪個專案的。 */
   const [refsOf, setRefsOf] = useState<{ projectId: string; list: Reference[] } | null>(null);
   const [refsOpen, setRefsOpen] = useState(false);
@@ -1716,6 +1719,8 @@ export function AgentCanvasView({
         <ToolsBanner check={tools} missing={missing} busy={toolsBusy} onRecheck={() => void recheckTools()} />
       )}
 
+      <LoginBanner login={login} onDone={() => void reloadLogin()} onError={(e) => setToast(errText(e))} />
+
       <FixChoiceBar items={fixChoices} onChoose={chooseFixMode} />
 
       {projectId && movedDirs.length > 0 && <RepoMovedBanner projectId={projectId} agents={agents} dirs={movedDirs} onDone={() => void refresh()} />}
@@ -2033,6 +2038,7 @@ export function AgentCanvasView({
                         return ids.length === 0 ? null : { names: ids.map((id) => systemNames[id] ?? id) };
                       })()}
                       onSystemsSkill={() => setSystemsSkillFor(a)}
+                      waitingLogin={cardsOf(a.id).some((c) => cardWaitsForLogin(login, c, a.cli))}
                       missingTool={
                         (a.cli ?? "claude") === "codex"
                           ? missing.includes("codex") ? "Codex" : null

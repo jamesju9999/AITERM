@@ -81,6 +81,8 @@ pub struct ShareState {
     pub has_key: bool,
     /// 鑰匙圈打不開，不知道有沒有金鑰。這時不可以叫使用者換金鑰。
     pub key_error: Option<String>,
+    /// 指定的分頁現在沒有開著的終端機，對方連不進來。另開新終端機的不算（連進來才開）。
+    pub offline: bool,
     /// 目前連到哪個 PTY。
     pub session_id: Option<String>,
     pub viewers: Vec<Viewer>,
@@ -241,15 +243,20 @@ impl PermanentShares {
     }
 
     pub fn list(&self) -> Vec<ShareState> {
-        let items = self.items();
+        let items: Vec<_> = self
+            .items()
+            .into_iter()
+            .map(|i| (i.tab_key.as_deref().is_some_and(|k| self.live_session(k).is_none()), i))
+            .collect();
         let state = self.state.lock();
         items
             .into_iter()
-            .map(|item| {
+            .map(|(offline, item)| {
                 let open = state.open.get(&item.id);
                 ShareState {
                     has_key: state.keys.contains_key(&item.id),
                     key_error: state.key_errors.get(&item.id).cloned(),
+                    offline,
                     session_id: open.map(|(pty, _)| pty.clone()),
                     viewers: open
                         .map(|(pty, code)| {

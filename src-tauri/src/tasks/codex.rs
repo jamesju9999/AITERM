@@ -209,6 +209,8 @@ pub fn trust_prompt_pending(screen: &str) -> bool {
 pub enum CodexError {
     /// 額度用完（`codex_error_info == "usage_limit_exceeded"`）；字串是 Codex 的訊息（含恢復時間）。
     UsageLimit(String),
+    /// 要重新登入（`codex_error_info == "unauthorized"`）。
+    Unauthorized,
     Other(String),
 }
 
@@ -225,6 +227,7 @@ pub fn last_error(text: &str) -> Option<CodexError> {
             let msg = e.get("message").and_then(|m| m.as_str()).unwrap_or("Codex 回報錯誤").to_string();
             match e.get("codex_error_info").and_then(|i| i.as_str()) {
                 Some("usage_limit_exceeded") => CodexError::UsageLimit(msg),
+                Some("unauthorized") => CodexError::Unauthorized,
                 _ => CodexError::Other(msg),
             }
         });
@@ -510,6 +513,8 @@ mod tests {
         }
         let other = r#"{"type":"event_msg","payload":{"type":"task_complete","error":{"message":"Model 'x' not found"}}}"#;
         assert_eq!(last_error(other), Some(CodexError::Other("Model 'x' not found".into())));
+        let auth = r#"{"type":"event_msg","payload":{"type":"task_complete","error":{"message":"401","codex_error_info":"unauthorized"}}}"#;
+        assert_eq!(last_error(auth), Some(CodexError::Unauthorized));
     }
 
     #[test]

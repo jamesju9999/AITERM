@@ -313,6 +313,47 @@ async fn nothing_is_claimed_when_auto_process_is_off_or_claude_is_unavailable() 
     assert!(view["availability"]["error"].as_str().unwrap().contains("/不存在/claude"), "{view}");
 }
 
+/// 要登入：題目不算失敗，放回待處理；整台先不領，管理員重新檢查後接著做。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_logged_out_claude_keeps_items_queued_until_an_admin_rechecks() {
+    // 實測的輸出：is_error 為真、離開碼 1。登入前每次都這樣。
+    let fake = Fake::new("[ -f \"$(dirname \"$0\")/logged-in\" ] || { printf '{\"is_error\":true,\"result\":\"Not logged in · Please run /login\"}'; exit 1; }", "好了");
+    let r = rig(&fake, true, "").await;
+    let a = r.item("第一題", "line", Level::Internal).await;
+    let b = r.item("第二題", "line", Level::Internal).await;
+    runner::tick_once(r.srv.state()).await;
+    for _ in 0..100 {
+        if !fake.read("args.txt").is_empty() && r.srv.state().runner.running() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for it in [&a, &b] {
+        let it = r.get(&it.id).await;
+        assert_eq!((it.status.as_str(), it.error, it.claimed_by), (store::QUEUED, None, None));
+    }
+    assert_eq!(runner::tick_once(r.srv.state()).await, 0, "還沒登入就不再領");
+    let view: serde_json::Value = r.admin.get("/v1/runner").await.unwrap();
+    assert_eq!((&view["availability"]["available"], &view["availability"]["login_needed"]), (&json!(false), &json!(true)), "{view}");
+
+    std::fs::write(fake.dir.path().join("logged-in"), "").unwrap();
+    let view: serde_json::Value = r.admin.request(Method::PUT, "/v1/runner", Some(view["settings"].clone())).await.unwrap();
+    assert_eq!((&view["availability"]["available"], &view["availability"]["login_needed"]), (&json!(true), &json!(false)), "{view}");
+    runner::stop(r.srv.state());
+    assert_eq!(runner::tick_once(r.srv.state()).await, 1);
+    assert_eq!(r.settle(&a.id).await.status, store::DRAFT);
+}
+
+#[test]
+fn only_claudes_own_login_errors_count_as_needing_a_login() {
+    for e in ["Not logged in · Please run /login", "Failed to authenticate. API Error: 401 OAuth access token is invalid.", "Invalid API key · Fix external API key"] {
+        assert!(runner::needs_login(&format!("Claude Code 失敗（exit status: 1）：{e}")), "{e}");
+    }
+    for e in ["git fetch 失敗：fatal: Authentication failed for 'https://x'", "Claude Code 失敗（exit status: 1）：找不到檔案", "登入頁還沒做完：please run /login 的文案", ""] {
+        assert!(!runner::needs_login(e), "{e}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failures_go_back_to_pending_with_the_reason() {
     let fake = Fake::new("exit 3", "不會用到");

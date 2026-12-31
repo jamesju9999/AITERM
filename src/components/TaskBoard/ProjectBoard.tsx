@@ -18,6 +18,8 @@ import { intakeBoardMapGet, intakeBoardMapSet } from "../../ipc/intake";
 import { listProjects, openProject, type ProjectInfo } from "../../ipc/projects";
 import { setRunningTaskTabs } from "../../lib/runningTaskTabRegistry";
 import { unlistenOnCleanup } from "../../lib/eventSubscription";
+import { LoginBanner } from "../AgentCanvas/LoginBanner";
+import { cardWaitsForLogin, useLoginNeeded } from "../AgentCanvas/useLoginNeeded";
 import { ArchiveDialog } from "./ArchiveDialog";
 import { loadFlatColumns, loadSortModes, saveFlatColumns, saveSortModes, sortByCreated, SORT_MODES, type SortMode } from "./cardSort";
 import { groupByLabel } from "./groupByLabel";
@@ -216,8 +218,11 @@ export function ProjectBoard({
    * sibling of every column has no such ancestor to be clipped by. */
   const [dragPointer, setDragPointer] = useState<{ x: number; y: number } | null>(null);
 
+  const { login, reload: reloadLogin } = useLoginNeeded(projectId);
+  const [loginError, setLoginError] = useState<string | null>(null);
   /** agent id → 名稱，給 Agent 協作指派的卡片顯示徽章。 */
   const [agentNames, setAgentNames] = useState<Record<string, string>>({});
+  const [agentClis, setAgentClis] = useState<Record<string, string | undefined>>({});
   const refresh = useCallback(async () => {
     const rows = await listTasks(projectId);
     if (!mounted.current) return;
@@ -227,6 +232,7 @@ export function ProjectBoard({
       const agents = await listAgents(projectId).catch(() => []);
       if (!mounted.current) return;
       setAgentNames(Object.fromEntries(agents.map((a) => [a.id, a.name])));
+      setAgentClis(Object.fromEntries(agents.map((a) => [a.id, a.cli])));
     }
   }, [projectId]);
 
@@ -464,6 +470,8 @@ export function ProjectBoard({
 
   return (
     <div className="task-board-inner">
+      <LoginBanner login={login} onDone={() => void reloadLogin()} onError={(e) => setLoginError(String(e))} />
+      {loginError && <div className="project-card-error" role="alert">{loginError}</div>}
       {projectId.startsWith("remote:") && <RemoteMapBar serverProjectId={projectId.slice("remote:".length)} />}
       <div className="task-board-toolbar">
         <button className="task-board-new" onClick={() => setEditing("new")}>
@@ -562,6 +570,7 @@ export function ProjectBoard({
                       onEditLabel={() => setLabelEditingFor(cardRow.id)}
                       onChanged={() => void refresh()}
                       agentName={cardRow.agent_id ? agentNames[cardRow.agent_id] : undefined}
+                      waitingLogin={cardWaitsForLogin(login, cardRow, cardRow.agent_id ? agentClis[cardRow.agent_id] : null)}
                     />
                   </div>
                 );

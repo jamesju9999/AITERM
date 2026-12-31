@@ -7,10 +7,12 @@ vi.mock("../../ipc/tasks", () => ({
   getTaskBoardConfig: (...a: unknown[]) => getTaskBoardConfig(...a),
 }));
 
+let closeHandler: ((e: { payload: unknown }) => void) | null = null;
 let taskFinishedHandler: ((e: { payload: unknown }) => void) | null = null;
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn((event: string, handler: (e: { payload: unknown }) => void) => {
     if (event === "task-finished") taskFinishedHandler = handler;
+    if (event === "agent-tab-close") closeHandler = handler;
     return Promise.resolve(() => {});
   }),
 }));
@@ -37,6 +39,16 @@ beforeEach(() => {
 });
 
 describe("useAutoCloseFinishedTabs", () => {
+  it("要登入的卡片換新分頁接著做，舊分頁不看設定、正在看也關", () => {
+    getTaskBoardConfig.mockResolvedValue({ auto_close_finished_tabs: false });
+    renderHook(() => useAutoCloseFinishedTabs(activeRef("tab-9")));
+    const onClose = vi.fn();
+    window.addEventListener("aiterm:close-tab", onClose);
+    closeHandler!({ payload: "tab-9" });
+    window.removeEventListener("aiterm:close-tab", onClose);
+    expect(onClose.mock.calls[0][0].detail).toEqual({ tabId: "tab-9", skipGuard: true });
+  });
+
   it("成功、非目前分頁、設定開啟 → dispatch aiterm:close-tab", async () => {
     renderHook(() => useAutoCloseFinishedTabs(activeRef("other-tab")));
     expect(taskFinishedHandler).not.toBeNull();

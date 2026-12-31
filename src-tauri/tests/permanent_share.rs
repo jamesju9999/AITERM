@@ -245,11 +245,16 @@ async fn a_tab_that_is_not_open_is_reported_and_works_again_once_it_is() {
     let id = h.share(Some("t1"), false, false).await;
     let err = h.connect(&id).await.err().expect("no tab").to_string();
     assert!(err.contains("HostStoppedSharing"), "{err}");
+    let new = h.share(None, true, false).await;
+    let offline = |id: &str| h.shares.list().iter().find(|s| s.item.id == id).unwrap().offline;
+    assert!(offline(&id) && !offline(&new), "分頁沒開要標示；另開新終端機的連進來才開，不算");
     // 重開後分頁的 PTY 不一樣了，金鑰不變。
     let first = h.tab("t1", "FIRST").await;
     let mut v = h.connect(&id).await.unwrap();
+    assert!(!offline(&id));
     h.pty.close(&first).unwrap();
     assert_eq!(v.ended().await, "session_closed");
+    assert!(offline(&id));
     h.tab("t1", "SECOND").await;
     h.connect(&id).await.unwrap().until("SECOND").await;
 }

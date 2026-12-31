@@ -4,7 +4,7 @@
 use aiterm_intake_client::api::Api;
 use aiterm_intake_core::api::Role;
 use aiterm_intake_core::board_store::{self as bs, BoardCard, Change, NewAgent, NewCard};
-use aiterm_intake_server::orchestrator;
+use aiterm_intake_server::{orchestrator, runner};
 use aiterm_intake_server::testkit::TestServer;
 use reqwest::Method;
 use serde_json::json;
@@ -49,6 +49,10 @@ case "$ALLOWED" in
     if [ -s "$D/lost" ] && printf '%s\n' "$@" | grep -qx -- '--resume'; then
       rm "$D/lost"; echo "lost-session" >> "$D/log.txt"
       echo "No conversation found with session ID: gone" >&2; exit 1
+    fi
+    if [ -s "$D/logout" ]; then
+      echo "logged-out" >> "$D/log.txt"
+      printf '{"type":"result","is_error":true,"result":"Failed to authenticate. API Error: 401 OAuth access token is invalid."}'; exit 1
     fi
     if [ -s "$D/quota" ]; then
       rm "$D/quota"; echo "quota-hit" >> "$D/log.txt"
@@ -636,6 +640,37 @@ async fn a_quota_limit_puts_the_card_back_to_wait_and_it_resumes_by_itself_after
     r.pump("續跑後合併待核准", |c| c.iter().any(|k| k.card_kind == "merge")).await;
     assert_eq!(bs::get_card(r.pool(), &m.id).await.unwrap().unwrap().outcome.as_deref(), Some("success"));
     assert_eq!(bs::card_wait_attempts(r.pool(), &m.id).await.unwrap(), 0, "成功後等待紀錄清掉");
+}
+
+/// 要登入：卡片不算失敗、不計入等待次數，整台先不派；重新檢查後接著做完。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_logged_out_claude_stops_dispatching_and_the_card_continues_after_a_recheck() {
+    let fake = Fake::new(&["pass"], "0");
+    std::fs::write(fake.dir.path().join("logout"), "1").unwrap();
+    let r = rig(&fake).await;
+    r.enable().await;
+    let m = r.module("登入頁", "做一個登入頁").await;
+    orchestrator::tick_once(r.srv.state()).await;
+    for _ in 0..200 {
+        let c = bs::get_card(r.pool(), &m.id).await.unwrap().unwrap();
+        if c.status == "queued" && c.error_message.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let c = bs::get_card(r.pool(), &m.id).await.unwrap().unwrap();
+    assert_eq!((c.status.as_str(), c.outcome.as_deref(), c.claimed_by.as_deref()), ("queued", None, None));
+    assert!(c.error_message.unwrap().contains("需要登入"));
+    assert_eq!(bs::card_wait_attempts(r.pool(), &m.id).await.unwrap(), 0);
+    for _ in 0..3 {
+        assert_eq!(orchestrator::tick_once(r.srv.state()).await, 0);
+    }
+    assert_eq!(fake.log(), ["logged-out"], "還沒登入就不再試");
+
+    std::fs::remove_file(fake.dir.path().join("logout")).unwrap();
+    assert!(runner::availability(r.srv.state(), true).await.available);
+    r.pump("登入後合併待核准", |c| c.iter().any(|k| k.card_kind == "merge")).await;
+    assert_eq!(bs::get_card(r.pool(), &m.id).await.unwrap().unwrap().outcome.as_deref(), Some("success"));
 }
 
 fn arg_after(args: &[String], flag: &str) -> Option<String> {

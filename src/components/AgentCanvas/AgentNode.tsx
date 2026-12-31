@@ -52,6 +52,7 @@ export function AgentNode({
   hasOrchestrator,
   hasVerifier = false,
   missingTool = null,
+  waitingLogin = false,
   dbSkill = null,
   onDbSkill,
   customSkills = null,
@@ -104,6 +105,8 @@ export function AgentNode({
   hasVerifier?: boolean;
   /** 這個 Agent 用的 AI 工具沒裝（顯示名稱，例如「Claude Code」）；有裝或還不知道是 null。 */
   missingTool?: string | null;
+  /** 這個 Agent 用的 AI 工具在等使用者登入，先不派工。 */
+  waitingLogin?: boolean;
   /** 資料庫技能：標籤文字，與正在跑的 SQL 開頭（沒有在查就是 null）。沒裝是 null。 */
   dbSkill?: { mode: string; label: string; activity: { kind: "pending" | "running" | "recent"; sql: string } | null } | null;
   onDbSkill?: () => void;
@@ -309,6 +312,7 @@ export function AgentNode({
   };
 
   const idleLine = () => {
+    if (waitingLogin && queued.length) return <span className="ac-tool-missing">{t.ac_waiting_login}</span>;
     if (agent.kind === "coder") {
       if (status === "done") return <span><span className="ac-check">✓</span> {t.ac_all_passed}</span>;
       if (queued.length) return waitingReason(queued, tasks, hasReviewer) === "deps" ? t.ac_waiting_deps : t.ac_waiting_slot;

@@ -14,6 +14,8 @@ export interface PermanentShare {
   hasKey: boolean;
   /** 鑰匙圈打不開，不知道有沒有金鑰——不可以叫使用者換金鑰。 */
   keyError: string | null;
+  /** 指定的分頁現在沒有開著的終端機，對方連不進來。另開新終端機的一律是 false。 */
+  offline: boolean;
   /** 觀看者所在的 PTY，中斷與收回控制權時要用。 */
   sessionId: string | null;
   viewers: Viewer[];

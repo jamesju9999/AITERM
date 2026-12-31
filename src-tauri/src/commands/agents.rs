@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use serde::Deserialize;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 use crate::projects::ProjectRegistry;
 use crate::tasks::agents::{self, AgentRow, NewAgent};
@@ -199,6 +199,46 @@ pub async fn agents_delete_all(project_id: String, reg: State<'_, ProjectRegistr
     let n = agents::delete_all_agents(&p.pool).await?;
     emit_updated(&app);
     Ok(n)
+}
+
+/// 一個在等使用者登入的工具，與登入要執行的指令。
+#[derive(serde::Serialize)]
+pub struct LoginNeeded {
+    pub cli: &'static str,
+    pub command: String,
+}
+
+/// 哪些工具在等使用者登入（這段期間不派用它的卡片）。
+#[tauri::command]
+pub async fn agents_login_needed(
+    app: AppHandle,
+    config: State<'_, Arc<crate::config::ConfigStore>>,
+) -> Result<Vec<LoginNeeded>, String> {
+    // 排程器在背景初始化，剛啟動時可能還沒準備好。
+    let Some(quota) = app.try_state::<Arc<crate::tasks::quota::QuotaState>>() else { return Ok(Vec::new()) };
+    Ok(quota
+        .login
+        .needed()
+        .into_iter()
+        .map(|cli| LoginNeeded {
+            cli,
+            command: match cli {
+                crate::tasks::login::CODEX => format!("{} login", crate::tasks::codex::program()),
+                _ => format!("{} /login", config.get().task_board.claude_command.trim()),
+            },
+        })
+        .collect())
+}
+
+/// 使用者說已經登入了：恢復派工。其實還沒登入的話，下一張卡會再被擋下來。
+#[tauri::command]
+pub async fn agents_login_done(cli: String, app: AppHandle, scheduler: State<'_, SchedulerHandle>) -> Result<(), String> {
+    if let Some(quota) = app.try_state::<Arc<crate::tasks::quota::QuotaState>>() {
+        quota.login.clear(&cli);
+    }
+    emit_updated(&app);
+    scheduler.poke();
+    Ok(())
 }
 
 /// 手動暫停的現況：全部暫停？哪些 Agent 個別暫停？

@@ -126,11 +126,11 @@ pub fn launch_command_with(command: &str, session_id: Option<&str>, resume: bool
 }
 
 /// App 重啟後接回對話時送的提示（取代原本的卡片內容——那些已經在對話裡了）。
-pub const RESUME_PROMPT: &str = "AITerm 剛才重新啟動，你的工作被中斷了。請先檢查目前的進度（看檔案、git status），\
+pub const RESUME_PROMPT: &str = "你的工作剛才被中斷了（AITerm 重新啟動，或需要重新登入）。請先檢查目前的進度（看檔案、git status），\
 接著把這張卡做完。如果你剛才在等 ask_human 的答案，就繼續等，不要自己決定。";
 
 /// Codex 卡片接著做的提示：沒答的問題在重開時已經作廢，需要的話重新問。
-pub const RESUME_PROMPT_CODEX: &str = "AITerm 剛才重新啟動，你的工作被中斷了。請先檢查目前的進度（看檔案、git status），\
+pub const RESUME_PROMPT_CODEX: &str = "你的工作剛才被中斷了（AITerm 重新啟動，或需要重新登入）。請先檢查目前的進度（看檔案、git status），\
 接著把這張卡做完。之前用 ask_human 問過但還沒拿到答案的問題已經取消；還需要的話請重新提問。";
 
 /// 信任畫面上「我信任」那個選項：只認「以 `Yes,` 開頭、含 `trust`」，不比對完整句子
@@ -242,6 +242,8 @@ enum Settle {
     Ready,
     /// 啟動指令已經結束（帶離開碼）——claude 沒裝、啟動就出錯、或自己退出了。
     LaunchExited(i32),
+    /// 停在登入或初次設定的畫面：打進去的提示詞會變成在選單上亂按。
+    NeedsLogin,
 }
 
 /// 分頁是新開的，第一個 C 就是我們打的啟動指令；它之後的 D 代表那個指令已經結束。
@@ -287,6 +289,9 @@ async fn wait_until_settled(pty: &PtyManager, tab_id: &str) -> Settle {
         let raw = pty.get_recent_raw(tab_id, 256 * 1024).unwrap_or_default();
         if let Some(code) = launch_exit_code(&raw) {
             return Settle::LaunchExited(code);
+        }
+        if pty.get_recent_output(tab_id, 16 * 1024).is_some_and(|s| crate::tasks::login::claude_login_screen(&s)) {
+            return Settle::NeedsLogin;
         }
         // Latch it: the raw ring is bounded, and a chatty TUI can push the
         // sequence out of the window it was found in.
@@ -477,6 +482,8 @@ pub async fn watch_codex_tui<F, Fut>(
     initial: (Option<String>, usize),
     mut rollout_path: F,
     stop: &std::sync::atomic::AtomicBool,
+    // 停在登入畫面（還沒有對話記錄時才看）。呼叫後就收手。
+    on_login: impl FnOnce(),
 ) -> bool
 where
     F: FnMut() -> Fut,
@@ -500,7 +507,14 @@ where
             trust_handled = true;
             continue;
         }
-        let Some(path) = rollout_path().await else { continue };
+        let path = rollout_path().await;
+        if path.is_none() || path == initial.0 {
+            if pty.get_recent_output(tab_id, 16 * 1024).is_some_and(|s| crate::tasks::login::codex_login_screen(&s)) {
+                on_login();
+                return false;
+            }
+        }
+        let Some(path) = path else { continue };
         let Ok(text) = std::fs::read_to_string(&path) else { continue };
         let before = if initial.0.as_deref() == Some(path.as_str()) { initial.1 } else { 0 };
         if crate::tasks::codex::completed_turns(&text) > before {
@@ -603,9 +617,15 @@ pub async fn spawn_and_run(
         eprintln!("emit mcp-coordination-tab-spawned failed: {e}");
     }
 
-    if let Settle::LaunchExited(code) = wait_until_settled(pty, &tab_id).await {
+    match wait_until_settled(pty, &tab_id).await {
+        Settle::Ready => {}
         // 分頁留著不關：使用者要看裡面的錯誤訊息（command not found 之類）。
-        return Err(launch_failed_message(claude_command, code));
+        Settle::LaunchExited(code) => return Err(launch_failed_message(claude_command, code)),
+        Settle::NeedsLogin => {
+            let _ = pty.close(&tab_id);
+            let _ = app.emit(crate::tasks::scheduler::CLOSE_TAB_EVENT, &tab_id);
+            return Err(crate::tasks::login::NEEDS_LOGIN.into());
+        }
     }
     let result = run_on_session(pty, &tab_id, prompt, request_done_marker).await?;
     Ok((tab_id, result))
@@ -1469,7 +1489,7 @@ Enter to confirm · Esc to cancel
         let watcher = watch_codex_tui(&pty, &tab, (None, 0), || {
             let p = path.clone();
             async move { Some(p) }
-        }, &stop);
+        }, &stop, || panic!("沒有登入畫面"));
         let check = async {
             assert!(wait_for_file(&dir.path().join("trusted"), 10).await.is_some(), "信任畫面沒有被確認");
             assert!(!dir.path().join("exited").exists(), "還沒做完就送了 /exit");
@@ -1479,6 +1499,35 @@ Enter to confirm · Esc to cancel
         let (done, exited) = tokio::join!(watcher, check);
         assert_eq!(exited.as_deref(), Some("/exit"));
         assert!(done, "送出 /exit 要回報做完（呼叫端據此通知 watch，不靠結束碼）");
+    }
+
+    /// 停在登入畫面：claude 不能送提示詞，codex 要通知呼叫端。
+    #[tokio::test]
+    #[cfg_attr(windows, ignore = "real-ConPTY test, broken on Windows CI — tracked separately")]
+    async fn a_login_screen_is_reported_instead_of_being_typed_into() {
+        let dir = tempfile::tempdir().unwrap();
+        let screen = |name: &str, text: &str| {
+            let (script, body) = (dir.path().join(name), dir.path().join(format!("{name}.txt")));
+            std::fs::write(&body, text).unwrap();
+            std::fs::write(&script, format!("cat {}; read a", body.display())).unwrap();
+            let pty = PtyManager::new();
+            let tab = pty.create_with_callback(settle_size(), |_| {}).unwrap();
+            pty.write(&tab, format!("sh {}\r", script.display()).as_bytes()).unwrap();
+            (pty, tab)
+        };
+        let (pty, tab) = screen("claude", "Select login method:\n 1. Claude account with subscription\n");
+        assert_eq!(wait_until_settled(&pty, &tab).await, Settle::NeedsLogin);
+
+        let (pty, tab) = screen("codex", "> 1. Sign in with ChatGPT\n  2. Sign in with Device Code\n  Press enter to continue\n");
+        let told = std::cell::Cell::new(false);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let done = tokio::time::timeout(
+            Duration::from_secs(20),
+            watch_codex_tui(&pty, &tab, (None, 0), || async { None::<String> }, &stop, || told.set(true)),
+        )
+        .await
+        .expect("看守沒有認出登入畫面");
+        assert!(!done && told.get());
     }
 
     /// 接著做／重新派工：派工當下卡片上記的 rollout 裡本來就有幾輪紀錄，不能當成這一輪做完。
@@ -1499,7 +1548,7 @@ Enter to confirm · Esc to cancel
         let watcher = watch_codex_tui(&pty, &tab, initial, || {
             let p = path.clone();
             async move { Some(p) }
-        }, &stop);
+        }, &stop, || panic!("沒有登入畫面"));
         let check = async {
             tokio::time::sleep(Duration::from_millis(CODEX_POLL_MS * 3)).await;
             assert!(!dir.path().join("exited").exists(), "舊的兩輪被當成這一輪做完了");
@@ -1521,7 +1570,7 @@ Enter to confirm · Esc to cancel
         let stop = std::sync::atomic::AtomicBool::new(true);
         let done = tokio::time::timeout(
             Duration::from_millis(CODEX_POLL_MS * 3),
-            watch_codex_tui(&pty, &tab, (None, 0), || async { None::<String> }, &stop),
+            watch_codex_tui(&pty, &tab, (None, 0), || async { None::<String> }, &stop, || panic!("沒有登入畫面")),
         )
         .await;
         assert_eq!(done.ok(), Some(false), "收手不是做完");

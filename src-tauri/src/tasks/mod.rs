@@ -23,6 +23,7 @@ pub mod ask;
 pub mod usage;
 pub mod verify_ports;
 pub mod budget;
+pub mod login;
 pub mod manual_pause;
 pub mod codex;
 pub mod context;

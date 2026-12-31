@@ -87,6 +87,20 @@ pub struct Availability {
     pub available: bool,
     pub version: Option<String>,
     pub error: Option<String>,
+    /// 裝得好好的，但要有人在 server 上登入。
+    #[serde(default)]
+    pub login_needed: bool,
+}
+
+/// 需要登入時，多久自己再試一題看看（登入後沒人按「重新檢查」也會恢復）。
+const LOGIN_RETRY: Duration = Duration::from_secs(10 * 60);
+const LOGIN_HINT: &str = "server 上的 Claude Code 需要登入，題目與卡片先留在佇列。請在 server 主機用執行 server 的帳號執行 claude /login，再按「重新檢查」；沒按的話每 10 分鐘會自己再試一次。";
+
+/// Claude Code 的錯誤是不是「要登入」（claude 2.1.358 實測：登出、憑證失效各一種說法）。
+/// 只認執行 Claude Code 失敗的訊息：git 等其他步驟也會有驗證失敗，那不是同一件事。
+pub fn needs_login(err: &str) -> bool {
+    let low = err.to_lowercase();
+    err.contains("Claude Code 失敗") && ["please run /login", "failed to authenticate", "invalid api key"].iter().any(|k| low.contains(k))
 }
 
 #[derive(Default)]
@@ -94,11 +108,18 @@ pub struct Runner {
     pub(crate) running: AtomicUsize,
     avail: parking_lot::Mutex<Option<(std::time::Instant, String, Availability)>>,
     task: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// 什麼時候發現需要登入的；有值的期間不領新的題目與卡片。
+    login: parking_lot::Mutex<Option<std::time::Instant>>,
 }
 
 impl Runner {
     pub fn running(&self) -> usize {
         self.running.load(Ordering::SeqCst)
+    }
+
+    /// Claude Code 需要登入：先不領新的工作。
+    pub fn require_login(&self) {
+        *self.login.lock() = Some(std::time::Instant::now());
     }
 }
 
@@ -106,15 +127,22 @@ impl Runner {
 pub async fn check_claude(path: &str) -> Availability {
     let run = Command::new(path).arg("--version").stdin(Stdio::null()).kill_on_drop(true).output();
     match tokio::time::timeout(Duration::from_secs(15), run).await {
-        Err(_) => Availability { checked: true, available: false, version: None, error: Some("執行 claude --version 逾時".into()) },
-        Ok(Err(e)) => Availability { checked: true, available: false, version: None, error: Some(format!("找不到或無法執行 {path}：{e}")) },
-        Ok(Ok(o)) if o.status.success() => Availability { checked: true, available: true, version: Some(String::from_utf8_lossy(&o.stdout).trim().to_string()), error: None },
-        Ok(Ok(o)) => Availability { checked: true, available: false, version: None, error: Some(format!("claude --version 失敗：{}", String::from_utf8_lossy(&o.stderr).trim().chars().take(200).collect::<String>())) },
+        Err(_) => Availability { checked: true, available: false, version: None, error: Some("執行 claude --version 逾時".into()), ..Default::default() },
+        Ok(Err(e)) => Availability { checked: true, available: false, version: None, error: Some(format!("找不到或無法執行 {path}：{e}")), ..Default::default() },
+        Ok(Ok(o)) if o.status.success() => Availability { checked: true, available: true, version: Some(String::from_utf8_lossy(&o.stdout).trim().to_string()), error: None, ..Default::default() },
+        Ok(Ok(o)) => Availability { checked: true, available: false, version: None, error: Some(format!("claude --version 失敗：{}", String::from_utf8_lossy(&o.stderr).trim().chars().take(200).collect::<String>())), ..Default::default() },
     }
 }
 
 /// 目前的可用狀態；`force` 或快取過期就重新檢查。
 pub async fn availability(st: &AppState, force: bool) -> Availability {
+    {
+        let mut login = st.runner.login.lock();
+        if !force && login.is_some_and(|at| at.elapsed() < LOGIN_RETRY) {
+            return Availability { checked: true, error: Some(LOGIN_HINT.into()), login_needed: true, ..Default::default() };
+        }
+        *login = None;
+    }
     let path = load(&st.pools.intake).await.claude_path;
     {
         let g = st.runner.avail.lock();
@@ -558,6 +586,12 @@ async fn process(st: Arc<AppState>, item: IntakeItem) {
                     }
                 }
             }
+        }
+        // 要登入不是這一題的錯：放回待處理，登入後再做。
+        Err(e) if needs_login(&e) => {
+            st.runner.require_login();
+            store::release_claim(pool, &item.id, Some(WHO), now).await.ok();
+            crate::audit::record(&st.pools.server, WHO, "item.auto_wait", &item.id).await;
         }
         Err(e) => {
             store::fail_claim(pool, &item.id, WHO, &e, now).await.ok();

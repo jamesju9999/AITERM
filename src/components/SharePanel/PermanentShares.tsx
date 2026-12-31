@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { useLocale } from "../../contexts/LocaleContext";
 import {
+  permanentShareBind,
   permanentShareKey,
   permanentShareList,
   permanentShareRemove,
@@ -12,8 +13,11 @@ import {
 } from "../../ipc/permanentShare";
 import { onShareViewersChanged, shareKick, shareRevokeControl } from "../../ipc/share";
 import { unlistenOnCleanup } from "../../lib/eventSubscription";
+import { useShareTabTitles } from "../../lib/shareTabTitles";
 
 interface Props {
+  /** 這個分頁的 PTY。 */
+  sessionId: string;
   /** 這個分頁的分享識別碼；還沒用過永久分享的分頁沒有。 */
   shareKey?: string;
   /** 替這個分頁記下識別碼（會跟著分頁存檔）。 */
@@ -35,8 +39,9 @@ interface Draft {
 const BTN = "aiterm-btn aiterm-btn--secondary aiterm-btn--sm";
 
 /** 分享面板裡的「永久連線」：固定位址＋金鑰，連進來不用核准。 */
-export function PermanentShares({ shareKey, onShareKey }: Props) {
+export function PermanentShares({ sessionId, shareKey, onShareKey }: Props) {
   const { t } = useLocale();
+  const titles = useShareTabTitles();
   const [status, setStatus] = useState<PermanentStatus | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [port, setPort] = useState<string | null>(null);
@@ -100,22 +105,26 @@ export function PermanentShares({ shareKey, onShareKey }: Props) {
     return s.tabKey === shareKey ? "tab" : "other";
   }
 
-  const targetText: Record<Target, string> = {
-    tab: t.perm_share_target_tab,
-    new: t.perm_share_target_new,
-    other: t.perm_share_target_other,
-  };
+  function targetText(tabKey: string | null): string {
+    if (tabKey === null) return t.perm_share_target_new;
+    if (tabKey === shareKey) return t.perm_share_target_tab;
+    const name = titles.get(tabKey);
+    return name === undefined ? t.perm_share_target_other : t.perm_share_target_named.replace("{name}", () => name);
+  }
+
+  /** 這個分頁的識別碼。先報到再存，存完重讀清單時才不會被當成沒開著。 */
+  async function thisTab(): Promise<string> {
+    const key = shareKey ?? crypto.randomUUID();
+    if (!shareKey) onShareKey(key);
+    await permanentShareBind(key, sessionId);
+    return key;
+  }
 
   async function save(d: Draft) {
-    let tabKey: string | null = null;
-    if (d.target === "other") tabKey = d.otherKey;
-    if (d.target === "tab") {
-      tabKey = shareKey ?? crypto.randomUUID();
-      if (!shareKey) onShareKey(tabKey);
-    }
-    const ok = await run(() =>
-      permanentShareSave({ id: d.id, name: d.name, tabKey, control: d.control, viewerSize: d.viewerSize }),
-    );
+    const ok = await run(async () => {
+      const tabKey = d.target === "tab" ? await thisTab() : d.target === "other" ? d.otherKey : null;
+      await permanentShareSave({ id: d.id, name: d.name, tabKey, control: d.control, viewerSize: d.viewerSize });
+    });
     if (ok) setDraft(null);
   }
 
@@ -199,11 +208,26 @@ export function PermanentShares({ shareKey, onShareKey }: Props) {
         <div key={s.id} className="aiterm-share__item" role="group" aria-label={s.name}>
           <div className="aiterm-share__item-name">{s.name}</div>
           <div className="aiterm-share__viewer-mode">
-            {targetText[targetOf(s)]}・{s.control ? t.perm_share_control : t.perm_share_view_only}
+            {targetText(s.tabKey)}・{s.control ? t.perm_share_control : t.perm_share_view_only}
           </div>
           {!s.hasKey && (
             <div className="aiterm-share__error">
               {s.keyError ? t.perm_share_keychain.replace("{error}", () => s.keyError!) : t.perm_share_no_key}
+            </div>
+          )}
+          {s.offline && (
+            <div className="aiterm-share__error">
+              {t.perm_share_offline}{" "}
+              <button
+                className={BTN}
+                onClick={() =>
+                  void run(async () =>
+                    permanentShareSave({ id: s.id, name: s.name, tabKey: await thisTab(), control: s.control, viewerSize: s.viewerSize }),
+                  )
+                }
+              >
+                {t.perm_share_use_this_tab}
+              </button>
             </div>
           )}
           {s.viewers.map((v) => (
@@ -275,7 +299,7 @@ export function PermanentShares({ shareKey, onShareKey }: Props) {
               <option value="tab">{t.perm_share_target_tab}</option>
               <option value="new">{t.perm_share_target_new}</option>
               {draft.otherKey && draft.otherKey !== shareKey && (
-                <option value="other">{t.perm_share_target_other}</option>
+                <option value="other">{targetText(draft.otherKey)}</option>
               )}
             </select>
           </label>

@@ -162,9 +162,9 @@ export function ConnectDialog({ onConnected, onCancel }: Props) {
         setError(t.connect_saved_no_key);
         return;
       }
-      // 金鑰是對的，只是對方那個分頁現在沒有開著。
+      // 用金鑰連：金鑰是對的，只是指定的分頁現在沒有開著。用 6 位數代碼連：對方在核准前停止分享。
       if (msg.includes("HostStoppedSharing")) {
-        setError(t.connect_tab_not_open);
+        setError(opts.typedKey || opts.savedHostId ? t.connect_tab_not_open : t.connect_stopped_sharing);
         return;
       }
       // 連不上要說原因，不要靜默關閉——使用者才知道下一步該做什麼。

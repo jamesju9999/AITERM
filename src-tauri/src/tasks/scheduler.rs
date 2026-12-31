@@ -292,9 +292,20 @@ pub(crate) async fn codex_verdict(pool: &sqlx::SqlitePool, task_id: &str, outcom
                 }
             }
         }
+        // 正常情況在這之前就處理掉了（見 codex_unauthorized）。
+        Some(crate::tasks::codex::CodexError::Unauthorized) => CodexVerdict::Outcome(monitor::TaskOutcome::Failed("Codex 需要重新登入。".into())),
         Some(crate::tasks::codex::CodexError::Other(m)) => CodexVerdict::Outcome(monitor::TaskOutcome::Failed(m)),
         None => CodexVerdict::Outcome(outcome),
     }
+}
+
+/// 最後一輪是不是因為要重新登入而失敗。
+async fn codex_unauthorized(pool: &sqlx::SqlitePool, task_id: &str) -> bool {
+    let path = store::get_task(pool, task_id).await.ok().flatten().and_then(|t| t.session_path);
+    path.filter(|p| crate::tasks::codex::is_rollout_path(p))
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| crate::tasks::codex::last_error(&t))
+        == Some(crate::tasks::codex::CodexError::Unauthorized)
 }
 
 /// 額度用完的 Codex 卡回到該 Agent 佇列最前面、標成接著做、記下等待時間；
@@ -893,6 +904,11 @@ struct ModuleAttentionEvent {
     module_title: String,
 }
 
+/// 請前端關掉某個分頁（酬載是 PTY session id）。
+pub(crate) const CLOSE_TAB_EVENT: &str = "agent-tab-close";
+/// 某個工具剛剛開始需要登入（酬載是 `claude`／`codex`）。
+pub(crate) const LOGIN_EVENT: &str = "agent-login-required";
+
 /// 驗收沒通過、要使用者決定時送給前端的通知。
 #[derive(Clone, serde::Serialize)]
 struct VerifyAttentionEvent {
@@ -924,6 +940,10 @@ pub trait Dispatcher: Send + Sync {
     async fn dispatch(&self, project: &ProjectHandle, task: &TaskRow) -> Result<(), String>;
     /// 排程器自己改了卡片狀態（例如派工失敗標成 failed）之後呼叫：正式版通知畫面重讀。
     fn changed(&self) {}
+    /// 正在等使用者登入的工具（見 `tasks::login`）：用它的卡片先不派。
+    fn login_needed(&self) -> Vec<&'static str> {
+        Vec::new()
+    }
 }
 
 /// 使用者有沒有在這張自動卡的分頁裡接手對話：夠長的整行輸入比派工當下多，就是接手了，而且不會再變回來。
@@ -1058,6 +1078,10 @@ impl RealDispatcher {
 impl Dispatcher for RealDispatcher {
     fn changed(&self) {
         let _ = self.app.emit("tasks-updated", ());
+    }
+
+    fn login_needed(&self) -> Vec<&'static str> {
+        self.quota.login.needed()
     }
 
     async fn dispatch(&self, project: &ProjectHandle, task: &TaskRow) -> Result<(), String> {
@@ -1244,7 +1268,12 @@ impl Dispatcher for RealDispatcher {
                 task.isolate_worktree,
                 self.config.get().task_board.isolate_with_worktree,
             );
-            prepare_worktree(&project.path, &task.id, &task.project_dir, isolate).await
+            // 之前派過、worktree 還在：沿用它。重建同名分支會失敗而退回原專案目錄，隔離就沒了，
+            // 而且 claude 只能在同一個目錄接回對話。
+            match task.worktree_path.as_ref().filter(|p| (isolate || resume) && std::path::Path::new(p).is_dir()) {
+                Some(p) => (std::path::PathBuf::from(p), None),
+                None => prepare_worktree(&project.path, &task.id, &task.project_dir, isolate).await,
+            }
         };
         // 參考資料夾（專案層級，整個團隊都能讀、不能寫）。只給 Agent 卡。
         let references = if task.agent_id.is_some() {
@@ -1360,10 +1389,14 @@ impl Dispatcher for RealDispatcher {
             let db = db_skill.clone();
             let skill_dirs: Vec<(String, std::path::PathBuf)> = skills.iter().map(|k| (k.name.clone(), k.path.clone().into())).collect();
             let ref_dirs: Vec<String> = references.iter().map(|r| r.path.clone()).collect();
+            let bridged = task.use_bridge;
             move |tab_id: &str| {
                 quota.register(&task_id, tab_id, pool, label);
                 if codex {
                     quota.set_blocking_ask(&task_id);
+                }
+                if bridged {
+                    quota.set_bridged(&task_id);
                 }
                 quota.set_db_skill(&task_id, db);
                 quota.set_custom_skills(&task_id, skill_dirs);
@@ -1419,7 +1452,23 @@ impl Dispatcher for RealDispatcher {
             Ok(v) => v,
             Err(e) => {
                 self.quota.unregister(&task.id);
-                return Err(e);
+                if e != crate::tasks::login::NEEDS_LOGIN {
+                    return Err(e);
+                }
+                if task.use_bridge {
+                    return Err(crate::tasks::login::BRIDGE_SETUP.into());
+                }
+                // 停在登入畫面：卡片原樣放回去，登入後再派。先擋住再放回，才不會馬上又被派出去。
+                let newly = self.quota.login.require(crate::tasks::login::CLAUDE);
+                if let Some((wt_path, wt_branch)) = &worktree_info {
+                    let _ = store::set_worktree(&project.pool, &task.id, wt_path, wt_branch).await;
+                }
+                crate::tasks::login::requeue(&project.pool, &task.id, task.resume_session).await.map_err(|e| e.to_string())?;
+                let _ = self.app.emit("tasks-updated", ());
+                if newly {
+                    let _ = self.app.emit(LOGIN_EVENT, crate::tasks::login::CLAUDE);
+                }
+                return Ok(());
             }
         };
         if resume {
@@ -1455,6 +1504,12 @@ impl Dispatcher for RealDispatcher {
 
         let (cancel_tx, cancel_rx) = oneshot::channel::<monitor::WatchControl>();
         self.cancels.lock().insert(task.id.clone(), cancel_tx);
+        // 送提示詞那段時間就已經回報要登入：那時還沒有看守可以通知，現在補上。
+        if self.quota.login_failed(&task.id) {
+            if let Some(tx) = self.cancels.lock().remove(&task.id) {
+                let _ = tx.send(monitor::WatchControl::Cancel);
+            }
+        }
 
         // 這個 async block 捕獲該專案的 pool 與資料夾路徑的複本，所以
         // watch 結束後的寫回完全不需要回頭查 registry。
@@ -1471,6 +1526,7 @@ impl Dispatcher for RealDispatcher {
         // move 而不是 clone——上面兩處用的都是 `as_deref()`，`session_id`
         // 之後不再被碰。
         let session_id_for_watch = session_id;
+        let bridged = task.use_bridge;
         let baselines = monitor::Baselines { bell: disp.bell_baseline, marker: disp.marker_baseline };
         let watch_mode = if task.interactive { monitor::WatchMode::Interactive } else { monitor::WatchMode::Auto };
         // 非互動卡片連續多久沒輸出才判定「疑似卡住」，來自使用者可調的
@@ -1524,14 +1580,18 @@ impl Dispatcher for RealDispatcher {
             // （結束碼在 Windows 上判斷不了，見 dispatch::watch_codex_tui）。非 0 的結束碼仍由 watch 收成失敗。
             let codex_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             if let Some(initial) = codex_initial {
-                let (pty, pool, task_id, tab_id, stop, cancels) =
-                    (pty.clone(), pool.clone(), task_id.clone(), tab_id.clone(), codex_stop.clone(), cancels.clone());
+                let (pty, pool, task_id, tab_id, stop, cancels, quota) =
+                    (pty.clone(), pool.clone(), task_id.clone(), tab_id.clone(), codex_stop.clone(), cancels.clone(), quota.clone());
                 tauri::async_runtime::spawn(async move {
                     let rollout = || {
                         let (pool, task_id) = (pool.clone(), task_id.clone());
                         async move { store::get_task(&pool, &task_id).await.ok().flatten().and_then(|t| t.session_path) }
                     };
-                    if dispatch::watch_codex_tui(&pty, &tab_id, initial, rollout, &stop).await {
+                    let on_login = || {
+                        let (quota, task_id) = (quota.clone(), task_id.clone());
+                        tauri::async_runtime::spawn(async move { quota.login_required(&task_id).await });
+                    };
+                    if dispatch::watch_codex_tui(&pty, &tab_id, initial, rollout, &stop, on_login).await {
                         // 給 Codex 一點時間收尾、退出（rollout 的最後幾筆在退出時寫完）。
                         tokio::time::sleep(Duration::from_secs(CODEX_EXIT_GRACE_SECS)).await;
                         if let Some(tx) = cancels.lock().remove(&task_id) {
@@ -1544,9 +1604,14 @@ impl Dispatcher for RealDispatcher {
                 &pty, &tab_id, cancel_rx, baselines, thresholds, watch_mode, &waiting, &holding, &user_took_over,
             ).await;
             codex_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let mut login_failed = quota.login_failed(&task_id);
+            if codex && !login_failed && !matches!(outcome, monitor::TaskOutcome::Cancelled) && codex_unauthorized(&pool, &task_id).await {
+                quota.login_required(&task_id).await;
+                login_failed = true;
+            }
             quota.unregister(&task_id);
             // Codex：從對話記錄判斷最後一輪有沒有出錯、是不是額度用完（不會觸發任何 hook）。
-            let outcome = if codex {
+            let outcome = if codex && !login_failed {
                 match codex_verdict(&pool, &task_id, outcome).await {
                     CodexVerdict::Requeue => {
                         if let Err(e) = crate::tasks::questions::cancel_open_for_task(&pool, &task_id).await {
@@ -1576,6 +1641,30 @@ impl Dispatcher for RealDispatcher {
                 Ok(_) => {}
                 Err(e) => eprintln!("cancel questions {task_id}: {e}"),
             }
+            // 要登入：不算失敗。卡片放回去等登入，舊分頁關掉（同一段對話不能有兩個行程在跑）。
+            let outcome = if !login_failed {
+                outcome
+            } else if bridged {
+                monitor::TaskOutcome::Failed(crate::tasks::login::BRIDGE_LOGIN.into())
+            } else {
+                let _ = write_transcript(&pty, &project_path, &task_id, &tab_id);
+                let _ = pty.close(&tab_id);
+                let root = crate::tasks::session_log::claude_projects_root();
+                let resume = match store::get_task(&pool, &task_id).await {
+                    Ok(Some(t)) => crate::tasks::login::can_resume(&t, codex, root.as_deref()),
+                    _ => false,
+                };
+                cancels.lock().remove(&task_id);
+                match crate::tasks::login::requeue(&pool, &task_id, resume).await {
+                    Ok(()) => {
+                        let _ = app.emit(CLOSE_TAB_EVENT, &tab_id);
+                        let _ = app.emit("tasks-updated", ());
+                        wake.notify_one();
+                        return;
+                    }
+                    Err(e) => monitor::TaskOutcome::Failed(format!("需要登入，而且卡片放不回佇列：{e}")),
+                }
+            };
             let outcome = match &agent_ctx {
                 Some((agent_id, _, worktree)) if card_kind == crate::tasks::workflow::KIND_REVIEW => {
                     finalize_review_card(&pool, &project_path, agent_id, &task_id, &repo_dir, worktree, outcome).await
@@ -1852,7 +1941,11 @@ pub async fn drain_once(reg: &ProjectRegistry, dispatcher: &dyn Dispatcher, max_
             };
             // Agent 的互動卡片不走這條：它們跟同一個 Agent 的其他卡片一樣
             // 要依序執行、占全域名額（見 `candidate_heads`）。
-            let Some(next) = queued.into_iter().find(|t| t.interactive && t.agent_id.is_none()) else {
+            let needed = dispatcher.login_needed();
+            let Some(next) = queued
+                .into_iter()
+                .find(|t| t.interactive && t.agent_id.is_none() && !crate::tasks::login::held(t, &Default::default(), &needed))
+            else {
                 break;
             };
             // 先原子地認領再去 spawn——理由見 store::claim_for_dispatch。
@@ -1897,7 +1990,7 @@ pub async fn drain_once(reg: &ProjectRegistry, dispatcher: &dyn Dispatcher, max_
                         break 'scan;
                     }
                 };
-                let queued = match store::list_by_status(&project.pool, store::STATUS_QUEUED).await {
+                let mut queued = match store::list_by_status(&project.pool, store::STATUS_QUEUED).await {
                     Ok(q) => q,
                     Err(e) => {
                         eprintln!("scheduler list queued ({}): {e}", project.name);
@@ -1927,7 +2020,23 @@ pub async fn drain_once(reg: &ProjectRegistry, dispatcher: &dyn Dispatcher, max_
                         break 'scan;
                     }
                 };
+                // 等登入的工具：看板的卡片跳過它、派下一張；Agent 的卡片要照順序，隊首在等就整條等。
+                let needed = dispatcher.login_needed();
+                let codex_agents: std::collections::HashSet<String> = if needed.is_empty() {
+                    Default::default()
+                } else {
+                    match crate::tasks::agents::list_agents(&project.pool).await {
+                        Ok(v) => v.into_iter().filter(|a| a.cli == crate::tasks::agents::CLI_CODEX).map(|a| a.id).collect(),
+                        Err(e) => {
+                            eprintln!("scheduler list agents ({}): {e}", project.name);
+                            break 'scan;
+                        }
+                    }
+                };
+                let held = |t: &TaskRow| crate::tasks::login::held(t, &codex_agents, &needed);
+                queued.retain(|t| t.agent_id.is_some() || !held(t));
                 let mut heads = candidate_heads(&queued, &project_running, &paused, &blocked);
+                heads.retain(|h| !held(h));
                 // 等額度的 Codex 卡：冷卻時間內這位 Agent 先不派（它的隊首就是那張卡）。
                 let now = chrono::Utc::now().timestamp();
                 heads.retain(|h| !quota_cooling(h.quota_wait_at, now));
@@ -2207,6 +2316,19 @@ pub fn spawn(app: AppHandle) -> SchedulerHandle {
             quota.set_on_tell(Box::new(move |tab_id, text| {
                 let pty = pty.clone();
                 Box::pin(async move { crate::tasks::dispatch::write_then_submit(&pty, &tab_id, &text).await })
+            }));
+        }
+        // 有卡片因為要登入而停下來：結束它的看守（卡片會放回佇列），第一次才通知使用者。
+        {
+            let (app, cancels) = (app.clone(), cancels.clone());
+            quota.set_on_login(Box::new(move |task_id, newly| {
+                if let Some(tx) = cancels.lock().remove(task_id) {
+                    let _ = tx.send(monitor::WatchControl::Cancel);
+                }
+                let _ = app.emit("tasks-updated", ());
+                if let Some(cli) = newly {
+                    let _ = app.emit(LOGIN_EVENT, cli);
+                }
             }));
         }
         // 答案要能從收件匣與 Telegram 送回來：讓指令拿得到這份狀態（解除等決策）。
@@ -2876,6 +2998,78 @@ mod loop_tests {
         drain_once(&reg, &NeverFinishes, 5).await;
         let all = store::list_tasks(&project.pool).await.unwrap();
         assert_eq!(titles(&all, "running"), vec!["A", "D"], "滿 10 分鐘就重試");
+    }
+
+    /// 等登入：只擋用同一種工具的卡片；登入後（清單空了）照原本的順序派。
+    #[tokio::test]
+    async fn drain_once_holds_only_the_tool_that_needs_a_login() {
+        struct Gated(parking_lot::Mutex<Vec<&'static str>>);
+        #[async_trait::async_trait]
+        impl Dispatcher for Gated {
+            async fn dispatch(&self, project: &ProjectHandle, task: &TaskRow) -> Result<(), String> {
+                NeverFinishes.dispatch(project, task).await
+            }
+            fn login_needed(&self) -> Vec<&'static str> {
+                self.0.lock().clone()
+            }
+        }
+        let (reg, project, _parent) = one_project_registry().await;
+        let claude = agent_in(&project, "Claude").await;
+        let codex = agent_in(&project, "Codex").await;
+        sqlx::query("UPDATE agents SET cli = 'codex' WHERE id = ?").bind(&codex).execute(&project.pool).await.unwrap();
+        card_for(&project, "A1", &claude, false).await;
+        card_for(&project, "A2", &claude, false).await;
+        card_for(&project, "C1", &codex, false).await;
+        // 看板的一般卡片：claude、互動、走橋接、codex 各一張。
+        store::create_task(&project.pool, "board", "", "/r", true, false).await.unwrap();
+        store::create_task(&project.pool, "chat", "", "/r", true, true).await.unwrap();
+        let bridged = store::create_task(&project.pool, "bridged", "", "/r", true, false).await.unwrap();
+        let plain = store::create_task(&project.pool, "board-codex", "", "/r", true, false).await.unwrap();
+        sqlx::query("UPDATE tasks SET use_bridge = 1 WHERE id = ?").bind(&bridged).execute(&project.pool).await.unwrap();
+        sqlx::query("UPDATE tasks SET cli = 'codex' WHERE id = ?").bind(&plain).execute(&project.pool).await.unwrap();
+        sqlx::query("UPDATE tasks SET status = 'queued'").execute(&project.pool).await.unwrap();
+
+        let d = Gated(parking_lot::Mutex::new(vec!["claude"]));
+        drain_once(&reg, &d, 9).await;
+        let sorted = |all: &[TaskRow], s: &str| {
+            let mut v: Vec<String> = all.iter().filter(|t| t.status == s).map(|t| t.title.clone()).collect();
+            v.sort();
+            v
+        };
+        let all = store::list_tasks(&project.pool).await.unwrap();
+        assert_eq!(sorted(&all, "running"), ["C1", "board-codex", "bridged"]);
+        assert_eq!(sorted(&all, "queued"), ["A1", "A2", "board", "chat"], "不算失敗，留在佇列");
+
+        d.0.lock().clear();
+        drain_once(&reg, &d, 9).await;
+        let all = store::list_tasks(&project.pool).await.unwrap();
+        assert_eq!(sorted(&all, "running"), ["A1", "C1", "board", "board-codex", "bridged", "chat"]);
+    }
+
+    /// 放回佇列：排到自己佇列最前面、不留失敗、Agent 不暫停；有對話記錄才標成接著做。
+    #[tokio::test]
+    async fn a_card_that_needs_a_login_goes_back_to_the_front_of_its_queue() {
+        let (_reg, project, _parent) = one_project_registry().await;
+        let a = agent_in(&project, "A").await;
+        let first = card_for(&project, "first", &a, false).await;
+        card_for(&project, "second", &a, false).await;
+        sqlx::query("UPDATE tasks SET status = 'running', session_id = 'sid-1', tab_id = 't', sort_order = 99 WHERE id = ?")
+            .bind(&first).execute(&project.pool).await.unwrap();
+
+        let root = tempfile::tempdir().unwrap();
+        let t = store::get_task(&project.pool, &first).await.unwrap().unwrap();
+        assert!(!crate::tasks::login::can_resume(&t, false, Some(root.path())), "沒有對話檔就不能接著做");
+        std::fs::create_dir_all(root.path().join("p")).unwrap();
+        std::fs::write(root.path().join("p/sid-1.jsonl"), "{}").unwrap();
+        assert!(crate::tasks::login::can_resume(&t, false, Some(root.path())));
+
+        crate::tasks::login::requeue(&project.pool, &first, true).await.unwrap();
+        let t = store::get_task(&project.pool, &first).await.unwrap().unwrap();
+        assert_eq!((t.status.as_str(), t.resume_session, t.tab_id, t.outcome), ("queued", true, None, None));
+        let mut q = store::list_by_status(&project.pool, "queued").await.unwrap();
+        q.sort_by(|x, y| x.sort_order.total_cmp(&y.sort_order));
+        assert_eq!(q.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), ["first", "second"]);
+        assert!(crate::tasks::agents::paused_agent_ids(&project.pool).await.unwrap().is_empty());
     }
 
     /// Agent 的互動卡片不能走「互動卡片無條件派工」那條捷徑，否則同一個

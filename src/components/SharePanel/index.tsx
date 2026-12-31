@@ -140,7 +140,7 @@ export function SharePanel({ sessionId, shareKey, onShareKey }: Props) {
             {t.share_panel_stop}
           </button>
           </>)}
-          {onShareKey && <PermanentShares shareKey={shareKey} onShareKey={onShareKey} />}
+          {onShareKey && <PermanentShares sessionId={sessionId} shareKey={shareKey} onShareKey={onShareKey} />}
         </div>
       )}
     </span>

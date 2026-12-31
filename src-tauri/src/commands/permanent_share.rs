@@ -22,6 +22,8 @@ pub struct ShareView {
     pub has_key: bool,
     /// 鑰匙圈打不開，不知道有沒有金鑰。
     pub key_error: Option<String>,
+    /// 指定的分頁現在沒有開著的終端機。
+    pub offline: bool,
     /// 觀看者所在的 PTY，中斷與收回控制權時要用。
     pub session_id: Option<String>,
     pub viewers: Vec<ViewerView>,
@@ -37,6 +39,7 @@ impl From<ShareState> for ShareView {
             viewer_size: s.item.viewer_size,
             has_key: s.has_key,
             key_error: s.key_error,
+            offline: s.offline,
             session_id: s.session_id,
             viewers: s.viewers.into_iter().map(Into::into).collect(),
         }

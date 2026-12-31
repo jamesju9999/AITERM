@@ -800,6 +800,9 @@ pub struct ServerRunnerAvailability {
     pub version: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
+    /// server 上的 Claude Code 要登入（舊版 server 沒有這個欄位）。
+    #[serde(default)]
+    pub login_needed: bool,
 }
 
 /// 紀錄保留天數。舊版 server 沒有這個 API（404）就回 None：畫面請使用者更新 server。
