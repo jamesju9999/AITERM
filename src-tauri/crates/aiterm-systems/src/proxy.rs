@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 use super::approvals::{Approvals, APPROVAL_TIMEOUT};
@@ -108,11 +108,42 @@ fn result_text(result: &Value) -> String {
         .unwrap_or_default()
 }
 
+/// 第一次使用時 `npx` 要先下載 Playwright MCP，網路慢的電腦一分鐘不夠。
+const START_TIMEOUT: Duration = Duration::from_secs(180);
+/// 只留錯誤輸出的最後這麼多，夠看出原因就好。
+const STDERR_KEEP: usize = 4096;
+
+/// 還沒回應的請求；`None`＝子行程的輸出已經結束，不會再有回應。
+type Waiters = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<Value>>>>>;
+
+/// 工具沒能啟動時，從它的錯誤輸出說明原因與該怎麼做。
+/// 找不到指令的訊息跟著系統語言走（而且編碼不一定是 UTF-8），所以只認指令名稱，不認句子。
+fn explain_start_failure(stderr: &str, exit_code: Option<i32>) -> String {
+    let low = stderr.to_lowercase();
+    let from_npm = low.contains("npm err");
+    let missing = ["'npx'", "\"npx\"", "'node'", "\"node\"", "command not found: npx", "npx: command not found", "npx: not found", "node: no such file"];
+    if !from_npm && (exit_code == Some(127) || missing.iter().any(|m| low.contains(m))) {
+        return "找不到 Node.js（npx），操作瀏覽器需要它。請到 nodejs.org 安裝 LTS 版，再完全關閉並重新開啟 AITerm。".into();
+    }
+    let tail = stderr.trim();
+    let network = ["etimedout", "econnrefused", "econnreset", "enotfound", "eai_again", "network", "certificate", "self_signed", "e403", "e407"];
+    let hint = if from_npm && network.iter().any(|m| low.contains(m)) {
+        "下載瀏覽器操作工具失敗，請確認這台電腦連得到 registry.npmjs.org（公司網路可能要設定代理伺服器）。"
+    } else {
+        "瀏覽器操作工具（Playwright MCP）啟動失敗。"
+    };
+    if tail.is_empty() {
+        hint.into()
+    } else {
+        format!("{hint}\n{tail}")
+    }
+}
+
 /// 與 Playwright MCP 子行程的 stdio JSON-RPC 連線（一行一則訊息）。
 pub struct Upstream {
     tx: mpsc::UnboundedSender<String>,
     next_id: AtomicU64,
-    waiters: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    waiters: Waiters,
     child: tokio::sync::Mutex<tokio::process::Child>,
 }
 
@@ -138,13 +169,20 @@ impl Upstream {
             args.extend(["--cdp-endpoint".to_string(), c.to_string()]);
         }
         args.extend(["--output-dir".to_string(), output_dir.to_string_lossy().into_owned()]);
-        let mut cmd = crate::launch::build_command("npx", &args);
-        cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
-        let mut child = cmd.spawn().map_err(|e| format!("無法啟動 Playwright MCP：{e}"))?;
+        Self::connect(crate::launch::build_command("npx", &args), START_TIMEOUT).await
+    }
+
+    async fn connect(mut cmd: tokio::process::Command, timeout: Duration) -> Result<Self, String> {
+        cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
+        let mut child = cmd.spawn().map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => explain_start_failure("", Some(127)),
+            _ => format!("無法啟動 Playwright MCP：{e}"),
+        })?;
         let mut stdin = child.stdin.take().ok_or("沒有 stdin")?;
         let stdout = child.stdout.take().ok_or("沒有 stdout")?;
+        let mut stderr = child.stderr.take().ok_or("沒有 stderr")?;
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-        let waiters: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let waiters: Waiters = Arc::new(Mutex::new(Some(HashMap::new())));
         tokio::spawn(async move {
             while let Some(line) = rx.recv().await {
                 if stdin.write_all(format!("{line}\n").as_bytes()).await.is_err() || stdin.flush().await.is_err() {
@@ -152,20 +190,50 @@ impl Upstream {
                 }
             }
         });
+        // 要一直讀到底：沒人讀的話管線會塞滿，子行程就卡住了。
+        let errors: Arc<Mutex<Vec<u8>>> = Arc::default();
+        let e = errors.clone();
+        let stderr_done = tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            while let Ok(n @ 1..) = stderr.read(&mut buf).await {
+                let mut kept = e.lock();
+                kept.extend_from_slice(&buf[..n]);
+                let extra = kept.len().saturating_sub(STDERR_KEEP);
+                kept.drain(..extra);
+            }
+        });
         let w = waiters.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            let mut out = BufReader::new(stdout);
+            let mut line = Vec::new();
+            while let Ok(1..) = out.read_until(b'\n', &mut line).await {
+                let parsed = serde_json::from_slice::<Value>(&line);
+                line.clear();
+                let Ok(v) = parsed else { continue };
                 if let Some(id) = v["id"].as_u64() {
-                    if let Some(tx) = w.lock().remove(&id) {
+                    if let Some(tx) = w.lock().as_mut().and_then(|m| m.remove(&id)) {
                         let _ = tx.send(v);
                     }
                 }
             }
+            // 子行程結束：等回應的人立刻得到錯誤，不要等到逾時。
+            w.lock().take();
         });
         let up = Self { tx, next_id: AtomicU64::new(1), waiters, child: tokio::sync::Mutex::new(child) };
-        up.request("initialize", crate::launch::initialize_params(), Duration::from_secs(60)).await?;
+        if let Err(e) = up.request("initialize", crate::launch::initialize_params(), timeout).await {
+            if up.waiters.lock().is_some() {
+                let said = String::from_utf8_lossy(&errors.lock()).trim().to_string();
+                return Err(format!(
+                    "{e}（等了 {} 秒）。第一次使用要下載瀏覽器操作工具：請確認這台電腦連得到 registry.npmjs.org，再試一次。{}{said}",
+                    timeout.as_secs(),
+                    if said.is_empty() { "" } else { "\n" }
+                ));
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(2), stderr_done).await;
+            let code = tokio::time::timeout(Duration::from_secs(2), up.child.lock().await.wait()).await.ok().and_then(Result::ok).and_then(|s| s.code());
+            let said = String::from_utf8_lossy(&errors.lock()).into_owned();
+            return Err(explain_start_failure(&said, code));
+        }
         let _ = up.tx.send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string());
         Ok(up)
     }
@@ -173,7 +241,7 @@ impl Upstream {
     pub async fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        self.waiters.lock().insert(id, tx);
+        self.waiters.lock().as_mut().ok_or("Playwright MCP 已結束")?.insert(id, tx);
         self.tx
             .send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string())
             .map_err(|_| "Playwright MCP 已結束".to_string())?;
@@ -351,6 +419,69 @@ mod tests {
         assert!(!is_blocked_page(&json!({"content":[{"type":"text","text":"- Page URL: https://x/"}]})));
         let msg = blocked_message("POST /orders");
         assert!(msg.contains("被閘門拒絕") && msg.contains("不可重試") && msg.contains("POST /orders"));
+    }
+
+    #[test]
+    fn a_failed_start_says_what_is_wrong_and_what_to_do() {
+        // 中文 Windows 的訊息是 Big5，解不開的字會變成 �，但指令名稱還在。
+        for (stderr, code) in [
+            ("'npx' is not recognized as an internal or external command,\r\noperable program or batch file.", Some(1)),
+            ("'npx' \u{fffd}\u{fffd}\u{fffd}O\u{fffd}\u{fffd}\u{fffd}\u{fffd}", Some(1)),
+            ("'\"node\"' is not recognized as an internal or external command", Some(1)),
+            ("zsh:1: command not found: npx", Some(127)),
+            ("env: node: No such file or directory", Some(127)),
+            ("", Some(127)),
+        ] {
+            let m = explain_start_failure(stderr, code);
+            assert!(m.contains("找不到 Node.js") && m.contains("重新開啟 AITerm"), "{stderr}：{m}");
+        }
+        let net = explain_start_failure("npm error code ETIMEDOUT\nnpm error network request to https://registry.npmjs.org/x failed", Some(1));
+        assert!(net.contains("registry.npmjs.org") && net.contains("代理伺服器") && net.contains("code ETIMEDOUT"), "{net}");
+        let other = explain_start_failure("npm error could not determine executable for 'npx'", Some(1));
+        assert!(other.starts_with("瀏覽器操作工具") && other.contains("could not determine"), "{other}");
+    }
+
+    #[cfg(unix)]
+    async fn start(script: &str, timeout: Duration) -> (Result<Upstream, String>, Duration) {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.args(["-c", script]);
+        let t0 = std::time::Instant::now();
+        let r = Upstream::connect(cmd, timeout).await;
+        (r, t0.elapsed())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_tool_that_dies_at_startup_is_reported_at_once_not_after_the_timeout() {
+        let (r, took) = start("echo 'npm error code ECONNREFUSED' >&2; exit 1", Duration::from_secs(60)).await;
+        let e = r.err().unwrap();
+        assert!(e.contains("ECONNREFUSED") && e.contains("registry.npmjs.org"), "{e}");
+        assert!(took < Duration::from_secs(20), "{took:?}");
+        let gone = Upstream::connect(tokio::process::Command::new("/definitely/not/here"), Duration::from_secs(60)).await.err().unwrap();
+        assert!(gone.contains("找不到 Node.js"), "{gone}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_tool_that_never_answers_times_out_with_advice() {
+        let (r, _) = start("echo downloading >&2; exec sleep 30", Duration::from_secs(2)).await;
+        let e = r.err().unwrap();
+        assert!(e.contains("initialize 逾時") && e.contains("第一次使用") && e.contains("downloading"), "{e}");
+    }
+
+    /// 大量錯誤輸出不能塞住它，雜訊與非 UTF-8 的行也不能讓連線斷掉；中途結束後的請求立刻失敗。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn noise_does_not_break_a_working_tool_and_a_later_death_is_noticed() {
+        let script = r#"head -c 300000 /dev/zero | tr '\0' 'x' >&2; printf '\261\262\n'; read a; echo '{"jsonrpc":"2.0","id":1,"result":{}}'; read b; read c; exit 0"#;
+        let (r, _) = start(script, Duration::from_secs(20)).await;
+        let up = r.unwrap_or_else(|e| panic!("{e}"));
+        let t0 = std::time::Instant::now();
+        for _ in 0..2 {
+            let e = up.request("tools/list", json!({}), Duration::from_secs(60)).await.unwrap_err();
+            assert!(e.contains("已結束"), "{e}");
+        }
+        assert!(t0.elapsed() < Duration::from_secs(20));
     }
 
     /// 需要真的 Chrome 與網路（npx 取 Playwright MCP）：
