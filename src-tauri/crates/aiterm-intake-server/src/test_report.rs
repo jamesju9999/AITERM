@@ -1,9 +1,13 @@
 //! 測試報告的下載：JSON、HTML、PDF（用這台主機的 Chrome 或 Edge 轉）與 ZIP。
 use crate::state::AppState;
-use aiterm_intake_core::testing::{report, shots, Error};
+use aiterm_intake_core::testing::{problems, report, shots, Error};
+use base64::Engine;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+/// 截圖都在記憶體裡：同時最多做兩份，組合也不佔用處理請求的執行緒。
+static TWO: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 const LIMIT: Duration = Duration::from_secs(60);
 
@@ -24,8 +28,6 @@ pub async fn render(st: &AppState, round: &str, project: &str, format: &str, zh:
     if format == "json" {
         return Ok(File { name: format!("{base}.json"), mime: "application/json", bytes: serde_json::to_vec_pretty(&v).unwrap_or_default() });
     }
-    // 截圖都在記憶體裡：同時最多做兩份，組合也不佔用處理請求的執行緒。
-    static TWO: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
     let _slot = TWO.acquire().await;
     let mut images: HashMap<String, Vec<u8>> = HashMap::new();
     for (id, _, _) in report::files(&v) {
@@ -58,6 +60,42 @@ pub async fn render(st: &AppState, round: &str, project: &str, format: &str, zh:
         }
         _ => Err(Error::Invalid("不支援的格式".into())),
     }
+}
+
+/// 專案目前的問題清單：JSON、內嵌截圖的 HTML，或三樣放在一起的 ZIP（截圖用相對路徑）。
+pub async fn problem_list(st: &AppState, pid: &str, project: &str, format: &str) -> Result<File, Error> {
+    let (v, files) = problems::collect(&st.pools.intake, pid, project, crate::db::now()).await?;
+    let base = problems::file_name(&v);
+    let json = serde_json::to_vec_pretty(&v).unwrap_or_default();
+    if format == "json" {
+        return Ok(File { name: format!("{base}.json"), mime: "application/json", bytes: json });
+    }
+    if !matches!(format, "html" | "zip") {
+        return Err(Error::Invalid("不支援的格式".into()));
+    }
+    let _slot = TWO.acquire().await;
+    let mut images: HashMap<String, Vec<u8>> = HashMap::new();
+    for (id, path) in files {
+        if let Ok(b) = tokio::fs::read(shots::path(&shots_dir(st), &id)).await {
+            images.insert(path, b);
+        }
+    }
+    let embed = format == "html";
+    let bytes = tokio::task::spawn_blocking(move || {
+        if embed {
+            let src = |p: &str| images.get(p).map(|b| format!("data:{};base64,{}", if p.ends_with(".png") { "image/png" } else { "image/jpeg" }, base64::engine::general_purpose::STANDARD.encode(b)));
+            return Ok(problems::html(&v, &src).into_bytes());
+        }
+        let html = problems::html(&v, &|p| images.contains_key(p).then(|| p.to_string()));
+        let mut entries = vec![("問題清單.json".to_string(), json), ("問題清單.html".to_string(), html.into_bytes())];
+        entries.extend(images);
+        report::zip(entries)
+    })
+    .await
+    .map_err(|_| Error::Invalid("產生問題清單時中斷，請再試一次".into()))?
+    .map_err(|e| Error::Invalid(format!("無法產生 ZIP：{e}")))?;
+    let (ext, mime) = if embed { ("html", "text/html; charset=utf-8") } else { ("zip", "application/zip") };
+    Ok(File { name: format!("{base}.{ext}"), mime, bytes })
 }
 
 /// Chrome 優先，沒有就用 Edge（Windows 內建）。

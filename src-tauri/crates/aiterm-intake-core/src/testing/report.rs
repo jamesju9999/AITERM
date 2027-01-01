@@ -144,7 +144,7 @@ pub fn zip(entries: Vec<(String, Vec<u8>)>) -> std::io::Result<Vec<u8>> {
 
 // ---- HTML ----
 
-fn esc(s: &str) -> String {
+pub(super) fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
 }
 
@@ -188,7 +188,7 @@ fn when(v: &Value) -> String {
     v.as_i64().and_then(|t| chrono::DateTime::from_timestamp(t, 0)).map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string()).unwrap_or_else(|| "—".into())
 }
 
-const CSS: &str = "*{box-sizing:border-box}body{margin:0 auto;max-width:900px;padding:32px 24px;color:#1f2328;background:#fff;font:14px/1.6 system-ui,-apple-system,'Segoe UI','PingFang TC','Microsoft JhengHei','Noto Sans TC','Noto Sans CJK TC',sans-serif}\
+pub(super) const CSS: &str = "*{box-sizing:border-box}body{margin:0 auto;max-width:900px;padding:32px 24px;color:#1f2328;background:#fff;font:14px/1.6 system-ui,-apple-system,'Segoe UI','PingFang TC','Microsoft JhengHei','Noto Sans TC','Noto Sans CJK TC',sans-serif}\
 h1{font-size:24px;margin:0 0 4px}h3{font-size:14px;margin:14px 0 6px}h2{font-size:17px;margin:28px 0 10px;padding-bottom:4px;border-bottom:1px solid #d8dce2;break-after:avoid-page}.muted{color:#6b7280}.end{margin:16px 0;padding:12px 16px;border-radius:8px;border:1px solid;font-size:18px;font-weight:700}\
 .end p{margin:6px 0 0;font-size:14px;font-weight:400;white-space:pre-wrap}.ok{color:#15803d;background:#ecfdf3}.bad{color:#b91c1c;background:#fef2f2}.warn{color:#92400e;background:#fffbeb}\
 table{width:100%;border-collapse:collapse}th,td{padding:5px 8px;border:1px solid #d8dce2;text-align:left;vertical-align:top;overflow-wrap:anywhere}th{background:#f4f5f7;font-weight:600;white-space:nowrap}\
@@ -196,7 +196,7 @@ table{width:100%;border-collapse:collapse}th,td{padding:5px 8px;border:1px solid
 dl{display:grid;grid-template-columns:auto 1fr;gap:2px 12px;margin:0}dt{color:#6b7280;white-space:nowrap}dd{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}img{display:block;max-width:100%;max-height:420px;margin-top:8px;border:1px solid #d8dce2;border-radius:6px}\
 footer{margin-top:28px;font-size:12px;color:#6b7280;overflow-wrap:anywhere}@page{margin:14mm}@media print{body{padding:0;max-width:none}}@media(max-width:600px){body{padding:16px}dl{grid-template-columns:1fr}}";
 
-fn dl(rows: &[(&str, String)]) -> String {
+pub(super) fn dl(rows: &[(&str, String)]) -> String {
     let body: String = rows.iter().filter(|(_, v)| !v.trim().is_empty() && v != "—").map(|(k, v)| format!("<dt>{k}</dt><dd>{v}</dd>")).collect();
     if body.is_empty() { String::new() } else { format!("<dl>{body}</dl>") }
 }

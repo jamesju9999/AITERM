@@ -54,6 +54,13 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack }: { id: string
       if (dest) await downloadTestFile(`rounds/${r.id}/report?format=${format}&lang=${locale === "en" ? "en" : "zh"}`, dest);
     });
 
+  const problems = (format: string) =>
+    act(async () => {
+      const day = new Date().toLocaleDateString("sv").replaceAll("-", "");
+      const dest = await save({ defaultPath: `${(p?.name ?? "").replace(/[^\p{L}\p{N}._-]+/gu, "-")}_${t.tc_problem_file}_${day}.${format}`, filters: [{ name: format.toUpperCase(), extensions: [format] }] });
+      if (dest) await downloadTestFile(`projects/${id}/problems?format=${format}`, dest);
+    });
+
   const open = p?.defects.filter((d) => d.status !== "closed") ?? [];
   // 還沒修好的問題不算：要等修好才談得上有沒有自動測試。
   const uncovered = p?.coverage?.items.filter((i) => !i.covered && (i.required || i.refs[0].startsWith("T-"))).sort((a, b) => Number(b.required) - Number(a.required)) ?? [];
@@ -73,12 +80,18 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack }: { id: string
         <>
           <section>
             <h3>{t.tc_problems(open.length)}</h3>
+            {p.triage && p.rounds.some((r) => !["preparing", "testing", "cancelled"].includes(r.status)) && (
+              <div className="tc-actions">
+                <span className="ac-order-hint">{t.tc_problem_list}</span>
+                {["zip", "html", "json"].map((f) => <button key={f} type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" disabled={busy} title={t.tc_problem_hint(f)} aria-label={t.tc_problem_as(f.toUpperCase())} onClick={() => void problems(f)}>{f.toUpperCase()}</button>)}
+              </div>
+            )}
             {open.length === 0 && <p className="rv-empty">{t.tc_no_problems}</p>}
-            {open.map((d) => <DefectCard key={d.id} d={d} ai={p.ai} busy={busy} onStart={() => void act(() => startDefect(d.id))} onChanged={load} />)}
+            {open.map((d) => <DefectCard key={d.id} d={d} ai={p.ai} triage={p.triage?.[d.id]} busy={busy} onStart={() => void act(() => startDefect(d.id))} onChanged={load} />)}
             {p.defects.length > open.length && (
               <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" aria-expanded={closed} onClick={() => setClosed((v) => !v)}>{t.tc_closed(p.defects.length - open.length)}</button>
             )}
-            {closed && p.defects.filter((d) => d.status === "closed").map((d) => <DefectCard key={d.id} d={d} busy={busy} onStart={() => {}} onChanged={load} />)}
+            {closed && p.defects.filter((d) => d.status === "closed").map((d) => <DefectCard key={d.id} d={d} triage={p.triage?.[d.id]} busy={busy} onStart={() => {}} onChanged={load} />)}
           </section>
           <section>
             <h3>{t.tc_rounds}</h3>

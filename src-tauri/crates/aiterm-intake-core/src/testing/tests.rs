@@ -898,3 +898,49 @@ async fn problems_that_were_not_real_are_not_asked_for() {
     t.pass_all(&r2, "r1").await;
     assert_eq!(coverage::list(&t.pool, P).await.unwrap(), serde_json::json!({"project": P, "based_on": null, "items": []}));
 }
+
+#[tokio::test]
+async fn the_problem_list_says_what_is_new_still_there_or_not_tested_and_keeps_engineering_notes_apart() {
+    let t = setup().await;
+    assert!(message(problems::collect(&t.pool, P, "範例系統", 0).await.map(|_| ())).contains("還沒有送出過"));
+    let r1 = t.round(&["1. 填 -100\n2. 按儲存", "開首頁", "登出"]).await;
+    t.judge(&r1, 0, "fail", &t.amy).await.unwrap();
+    t.judge(&r1, 1, "fail", &t.amy).await.unwrap();
+    t.judge(&r1, 2, "fail", &t.amy).await.unwrap();
+    t.submit(&r1).await.unwrap();
+    let list = || async { problems::collect(&t.pool, P, "範例系統", 0).await.unwrap().0 };
+    let v = list().await;
+    assert_eq!((&v["formatVersion"], &v["summary"]["byState"]["新問題"], &v["summary"]["byKind"]["未分類"]), (&serde_json::json!(1), &serde_json::json!(3), &serde_json::json!(3)));
+    assert_eq!(v["problems"][0]["tests"][0]["steps"], serde_json::json!(["填 -100", "按儲存"]));
+
+    let (a, b, c) = (t.defect(0).await, t.defect(1).await, t.defect(2).await);
+    let tri = problems::Triage { severity: "high".into(), kind: "api".into(), advice: problems::Advice { at: "a.rs:3".into(), how: "加檢查".into(), note: String::new() } };
+    problems::save_triage(&t.pool, &a.id, &tri, &t.eng).await.unwrap();
+    assert!(problems::save_triage(&t.pool, &a.id, &problems::Triage { severity: "x".into(), ..Default::default() }, &t.eng).await.is_err());
+    assert!(!serde_json::to_string(&defects::list(&t.pool, P).await.unwrap()).unwrap().contains("a.rs"), "測試網頁拿不到程式位置");
+    assert!(!serde_json::to_string(&history(&t.pool, &a.id).await.unwrap()).unwrap().contains("a.rs"));
+
+    // 下一輪：第一個重測仍不通過、第二個沒修所以沒測、第三個修好了。
+    t.fix(&a.id).await;
+    t.fix(&c.id).await;
+    let r2 = t.retest(&r1).await;
+    t.open(&r2, "r2").await;
+    assert_eq!(list().await["version"], "r1", "還在測的不算");
+    for (n, i) in t.view(&r2).await.items.iter().enumerate() {
+        match &i.item.defect_id {
+            Some(d) if *d == a.id => t.judge(&r2, n, "fail", &t.amy).await.unwrap(),
+            Some(d) if *d == c.id => t.judge(&r2, n, "pass", &t.amy).await.unwrap(),
+            _ => {}
+        }
+    }
+    t.submit(&r2).await.unwrap();
+    let v = list().await;
+    let p = |n: usize| v["problems"][n].clone();
+    assert_eq!((v["problems"].as_array().unwrap().len(), p(0)["state"].as_str(), p(0)["firstVersion"].as_str(), p(0)["lastVersion"].as_str()), (2, Some("仍存在"), Some("r1"), Some("r2")));
+    assert_eq!((p(0)["severity"].as_str(), p(0)["kind"].as_str(), p(0)["advice"]["at"].as_str(), p(0)["advice"]["note"].is_null()), (Some("High"), Some("API 後端"), Some("a.rs:3"), true));
+    assert_eq!((p(1)["id"].as_str(), p(1)["state"].as_str(), p(1)["tests"][0]["status"].as_str(), p(1)["tests"][0]["testedAt"].is_null()), (Some(report::defect_no(b.no).as_str()), Some("本次未測"), Some("未測"), true));
+    assert_eq!((v["resolved"][0]["id"].as_str(), v["resolved"][0]["result"].as_str()), (Some("D-003"), Some("已修正")));
+    let h = problems::html(&v, &|_| None);
+    assert!(h.contains("加檢查") && h.contains("本次未測") && !h.contains("<script"));
+    assert!(problems::save_triage(&t.pool, &c.id, &tri, &t.eng).await.is_err(), "結案的不能改");
+}

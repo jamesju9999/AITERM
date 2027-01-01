@@ -1,7 +1,7 @@
 import { useState } from "react";
 
 import { useLocale } from "../../contexts/LocaleContext";
-import { dispatchDefect, reportDefect, resumeDefect, type AiFix, type Defect, type FixReport, type FixResult } from "../../ipc/testing";
+import { DEFECT_KINDS, dispatchDefect, reportDefect, resumeDefect, saveTriage, SEVERITIES, type AiFix, type Defect, type FixReport, type FixResult, type Triage } from "../../ipc/testing";
 import { Field, FormDialog } from "./FormDialog";
 import { Shot } from "./Shot";
 
@@ -14,10 +14,11 @@ function Rows({ rows }: { rows: [string, string | null | undefined][] }) {
   return on.length === 0 ? null : <dl className="tc-dl">{on.map(([k, v]) => [<dt key={`t${k}`}>{k}</dt>, <dd key={k}>{v}</dd>])}</dl>;
 }
 
-/** 一個缺陷，以及工程師能做的事：開始處理、派給 AI、回報結果、改回待修正。不能結案。 */
-export function DefectCard({ d, ai, busy, onStart, onChanged }: { d: Defect; ai?: AiFix; busy: boolean; onStart: () => void; onChanged: () => Promise<void> }) {
+/** 一個缺陷，以及工程師能做的事：開始處理、派給 AI、回報結果、補充分類與改法、改回待修正。不能結案。 */
+export function DefectCard({ d, ai, triage, busy, onStart, onChanged }: { d: Defect; ai?: AiFix; triage?: Triage; busy: boolean; onStart: () => void; onChanged: () => Promise<void> }) {
   const { t, locale } = useLocale();
-  const [open, setOpen] = useState<"report" | "resume" | "ai" | null>(null);
+  const [open, setOpen] = useState<"report" | "resume" | "ai" | "triage" | null>(null);
+  const [tri, setTri] = useState<Triage | null>(null);
   const [fix, setFix] = useState<FixReport>(BLANK);
   /** 最近一次帶入的內容；和 `fix` 是同一個物件就表示人還沒改過。 */
   const [filled, setFilled] = useState<FixReport>(BLANK);
@@ -42,6 +43,7 @@ export function DefectCard({ d, ai, busy, onStart, onChanged }: { d: Defect; ai?
       <div className="rv-main">
         <div className="rv-title">{no} {d.title}</div>
         <Rows rows={[[t.tc_steps, d.steps], [t.tc_expected, d.expected], [t.tc_actual, d.actual]]} />
+        {triage && <Rows rows={[[t.tc_severity, triage.severity && t.tc_severity_name(triage.severity)], [t.tc_kind, triage.kind && t.tc_kind_name(triage.kind)], [t.tc_advice_at, triage.advice.at], [t.tc_advice_how, triage.advice.how], [t.tc_advice_note, triage.advice.note]]} />}
         {d.files.length > 0 && <div className="tc-shots">{d.files.map((f) => <Shot key={f.id} {...f} />)}</div>}
         {d.fix && <Rows rows={[[t.tc_last_fix, `${t.tc_result(d.fix.result)}：${d.fix.reason}`], [t.tc_fix_version, d.fix.version]]} />}
         {HOLDS.includes(d.status) && <Rows rows={[[t.tc_reason, d.reason], [t.tc_wait_for, d.wait_for], [t.tc_next_check, d.next_check], [t.tc_target_version, d.target_version]]} />}
@@ -63,6 +65,7 @@ export function DefectCard({ d, ai, busy, onStart, onChanged }: { d: Defect; ai?
           {workable && ai && !aiBusy && !d.proposal && (
             <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={() => { setOrder((o) => ({ ...o, agent: ai.agents[0]?.id ?? "" })); setOpen("ai"); }}>{work ? t.tc_ai_again : t.tc_ai_fix}</button>
           )}
+          {triage && d.status !== "closed" && <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={() => { setTri(triage); setOpen("triage"); }}>{t.tc_triage}</button>}
           {HOLDS.includes(d.status) && <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={() => setOpen("resume")}>{t.tc_resume}</button>}
         </div>
       </div>
@@ -107,6 +110,23 @@ export function DefectCard({ d, ai, busy, onStart, onChanged }: { d: Defect; ai?
           </label>
           {ai.agents.length === 0 && <p className="tc-note">{ai.problem ?? (ai.server_runs ? t.tc_ai_no_agents : t.tc_ai_server_off)}</p>}
           <Field area label={t.tc_ai_note} hint={t.tc_ai_note_hint} value={order.note} onChange={(note) => setOrder({ ...order, note })} />
+        </FormDialog>
+      )}
+      {open === "triage" && tri && (
+        <FormDialog title={`${t.tc_triage} ${no}`} action={t.ord_save} onClose={() => setOpen(null)} onSubmit={async () => { await saveTriage(d.id, tri); await onChanged(); }}>
+          <p className="ac-dialog-desc">{t.tc_triage_desc}</p>
+          {([["severity", t.tc_severity, SEVERITIES, t.tc_severity_name], ["kind", t.tc_kind, DEFECT_KINDS, t.tc_kind_name]] as const).map(([key, label, codes, name]) => (
+            <label key={key} className="task-field">
+              <span className="task-field-label">{label}</span>
+              <select className="task-field-input" value={tri[key]} onChange={(e) => setTri({ ...tri, [key]: e.target.value })}>
+                <option value="">{t.tc_not_set}</option>
+                {codes.map((c) => <option key={c} value={c}>{name(c)}</option>)}
+              </select>
+            </label>
+          ))}
+          <Field label={t.tc_advice_at} hint={t.tc_advice_at_hint} value={tri.advice.at} onChange={(at) => setTri({ ...tri, advice: { ...tri.advice, at } })} />
+          <Field area label={t.tc_advice_how} value={tri.advice.how} onChange={(how) => setTri({ ...tri, advice: { ...tri.advice, how } })} />
+          <Field area label={t.tc_advice_note} hint={t.tc_advice_note_hint} value={tri.advice.note} onChange={(note) => setTri({ ...tri, advice: { ...tri.advice, note } })} />
         </FormDialog>
       )}
       {open === "resume" && (

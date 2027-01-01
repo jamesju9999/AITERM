@@ -12,7 +12,7 @@ use aiterm_intake_core::attach::{self, Raw};
 use aiterm_intake_core::board_store as bs;
 use aiterm_intake_core::host::Notifier;
 use aiterm_intake_core::order_store;
-use aiterm_intake_core::testing::{self, ai_fix, defects, notify, people, rounds, rules::FixReport, shots, Actor, Error, Settings};
+use aiterm_intake_core::testing::{self, ai_fix, defects, notify, people, problems, rounds, rules::FixReport, shots, Actor, Error, Settings};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -194,6 +194,7 @@ async fn one_project(State(st): St, Extension(me): Extension<Me>, Path(pid): Pat
         let p = project(&st, &pid).await?;
         let (missed, people_tested) = rounds::ai_missed(pool, &pid).await?;
         let mut v = json!({
+            "triage": problems::triages(pool, &pid).await?,
             "ai": ai_state(&st, &pid).await?,
             "ai_missed": {"items": missed, "total": people_tested}, "coverage": testing::coverage::list(pool, &pid).await?,
             "id": pid, "name": p.name, "settings": testing::settings(pool, &pid).await, "rounds": rounds::list(pool, &pid).await?, "defects": defects::list(pool, &pid).await?,
@@ -249,6 +250,17 @@ async fn report(State(st): St, Path(id): Path<String>, Query(q): Query<ReportQue
     }
 }
 
+async fn problem_list(State(st): St, Path(pid): Path<String>, Query(q): Query<ReportQuery>) -> Response {
+    let r = async {
+        let p = project(&st, &pid).await?;
+        test_report::problem_list(&st, &pid, &p.name, &q.format).await
+    };
+    match r.await {
+        Ok(f) => download(f),
+        Err(e) => fail(e),
+    }
+}
+
 #[derive(Deserialize)]
 struct Release {
     reason: String,
@@ -284,6 +296,7 @@ struct DefectBody {
     /// 派給 AI：補充說明與哪一位 Agent；沒有 Agent 就放進共用看板。
     note: String,
     agent: Option<String>,
+    triage: problems::Triage,
 }
 
 async fn dispatch(st: &AppState, id: &str, b: &DefectBody, by: &Actor) -> Result<(), Error> {
@@ -324,6 +337,7 @@ async fn defect_act(State(st): St, Extension(me): Extension<Me>, Path((id, act))
     let r = match act.as_str() {
         "start" => defects::start(pool, &id, &by).await,
         "report" => defects::report(pool, &id, &b.fix, &by).await,
+        "triage" => problems::save_triage(pool, &id, &b.triage, &by).await,
         "dispatch" => dispatch(&st, &id, &b, &by).await,
         "resume" => defects::resume(pool, &id, &b.reason, &by).await,
         _ => Err(Error::NotFound),
@@ -367,6 +381,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/v1/testing/testers/{id}/{act}", post(tester_act))
         .route("/v1/testing/projects/{pid}", get(one_project))
         .route("/v1/testing/projects/{pid}/settings", axum::routing::put(put_settings))
+        .route("/v1/testing/projects/{pid}/problems", get(problem_list))
         .route("/v1/testing/rounds/{id}", get(round))
         .route("/v1/testing/rounds/{id}/ai", get(ai))
         .route("/v1/testing/rounds/{id}/report", get(report))

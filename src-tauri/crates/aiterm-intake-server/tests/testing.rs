@@ -141,6 +141,22 @@ async fn a_problem_goes_to_the_engineer_and_comes_back_for_a_retest() {
     assert!(shot.starts_with(&[0x89, b'P', b'N', b'G']));
     let did = d["id"].as_str().unwrap();
 
+    // 問題清單：嚴重度與改法由工程師補；ZIP 裡的路徑和 JSON 寫的一致。
+    eng.request(Method::POST, &format!("/v1/testing/defects/{did}/triage"), Some(json!({"triage": {"severity": "high", "kind": "ui", "advice": {"at": "a.js:3"}}}))).await.unwrap();
+    let get = |f: &str| {
+        let (eng, url) = (&eng, format!("/v1/testing/projects/{}/problems?format={f}", s.pid));
+        async move { eng.download(&url).await.unwrap() }
+    };
+    let list: Value = serde_json::from_slice(&get("json").await).unwrap();
+    assert_eq!((&list["problems"][0]["severity"], &list["problems"][0]["advice"]["at"], &list["problems"][0]["source"]), (&json!("High"), &json!("a.js:3"), &json!("人工測試")));
+    let image = list["problems"][0]["tests"][0]["evidence"][0]["screenshot"].as_str().unwrap().to_string();
+    let zip = get("zip").await;
+    for name in ["問題清單.json", "問題清單.html", &image] {
+        assert!(zip.windows(name.len()).any(|w| w == name.as_bytes()), "{name}");
+    }
+    assert!(String::from_utf8(get("html").await).unwrap().contains("data:image/png;base64,"));
+    assert!(!lead.get(&format!("/api/projects/{}", s.pid)).await.1.to_string().contains("a.js:3"), "測試網頁看不到程式位置");
+
     // 派給 AI：沒開 server 執行就放共用看板，截圖跟著過去；做完只有草稿，不會自己回報。
     let send = |b: Value| {
         let (eng, url) = (&eng, format!("/v1/testing/defects/{did}/dispatch"));

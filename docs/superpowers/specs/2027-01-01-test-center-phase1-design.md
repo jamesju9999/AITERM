@@ -474,6 +474,35 @@ AI 不能自己決定暫緩、延後或不修，只能提議；等負責人決�
 - 轉 PDF 時 Chrome 只讀這一份本機檔案、不連網路、使用暫時的設定檔，限時 60 秒，同時只轉一份。
 - 報告不包含規格全文、程式碼、登入連結與測試帳號說明。
 
+## 問題清單
+
+團隊現在的合作方式是：不管 AI 測還是人工測，最後都輸出一份「問題清單」給組員；JSON 給其他系統匯入，HTML 給工程師直接交給 AI 修。測試報告記錄「一輪測了什麼」，問題清單記錄「**專案現在還有哪些問題**」，兩者分開下載。
+
+- **在哪裡**：桌面版專案頁「沒解決的問題」下方，任何 server 成員都能下載。測試網頁沒有，因為內容有程式位置。
+- **範圍**：專案所有還沒解決的問題，以最近一次送出結果的輪次為準。進行中的輪次不算；AI 找到的問題要經過人工判定才列入。還沒送出過結果時不提供下載。已結案的另列編號、標題、結果與版本，不算在問題數裡。
+- **格式**：沿用團隊現有的 JSON（`formatVersion` 1），欄位名稱與中文值都不改，只增加欄位，原本的匯入程式不用修改。
+
+| 欄位 | 怎麼來 |
+|---|---|
+| `id` | 測試中心的編號 `D-001`，每次下載都一樣，可以用來比對 |
+| `state` | 最近一輪沒測到＝「本次未測」；這一輪第一次發現＝「新問題」，同一個案例以前結案過＝「再次發生」；更早就發現、這一輪仍不通過＝「仍存在」 |
+| `severity`、`kind` | 由工程師填；沒填寫「未評估」「未分類」，不代為猜測 |
+| `advice` | 程式位置、建議改法、修改前注意；都沒填是 `null` |
+| `tests` | 一筆：操作（拆成步驟）、應該看到、實際看到、截圖。沒有測試角色的資料，`role` 固定 `null` |
+| `notReproduced` | 工程師回報「無法重現」、等重測時為 `true` |
+| `intermittent` | 測試中心沒有記錄，固定 `false` |
+| 新增的欄位 | `origin`、`resolved`、`summary.bySeverity`；每筆 `source`、`progress`、`handler`、`reportedBy`、`lastFix`、`hold` |
+
+| 下載 | 內容 |
+|---|---|
+| ZIP | JSON、HTML 與原始截圖；截圖路徑是相對路徑（`images/D-001_01.png`），放到哪台電腦都能開 |
+| HTML | 單一檔案，截圖內嵌；統計、總表、每個問題的明細與已結案 |
+| JSON | 只有文字；截圖路徑要搭配 ZIP 才找得到檔案 |
+
+**分類與改法**：工程師在缺陷卡按「分類與改法」，填嚴重度、分類、程式位置、建議改法、修改前注意，結案後不能改。派給 AI 修正時一起帶進卡片，並提醒 AI 建議可能依舊版程式寫的，要先對照現在的程式。測試網頁與歷程都看不到內容，歷程只記「補充分類與改法」。
+
+匯入別人的問題清單不在這次範圍，另外決定。
+
 ## 送到其他系統（第 2 階段，接在對外 API 之後，先做 ClickUp）
 
 第 1 階段先把報告格式定好；這一節先確定設計，做到時不用改資料。
@@ -601,7 +630,7 @@ AI 不能自己決定暫緩、延後或不修，只能提議；等負責人決�
 | `test_items` | 輪次、來源案例、標題、操作、預期、分派給誰、`result`、實際、判定人與時間、是否承接上一輪、是否測試中新增、`rev`；另加 `level`（`must`｜`suggest`｜`optional`）、`level_reason`、`sampled`、`ai_result`、`skip_by`、`skip_reason`、`skip_ok_by` |
 | `test_ai_reports` | 輪次、來源（`verify`｜`command`｜`import`）、`subject_sha`、內容（JSON）、時間 |
 | `test_log` | 輪次、項目、缺陷、案例共用的歷程：對象、動作、人員、時間、說明 |
-| `test_defects` | 專案、編號、輪次、項目（可空）、操作、預期、實際、狀態、結案原因、回報人、等誰、下次檢查日期、預計版本、`order_id`、`previous_id` |
+| `test_defects` | 專案、編號、輪次、項目（可空）、操作、預期、實際、狀態、結案原因、回報人、等誰、下次檢查日期、預計版本、`order_id`、`previous_id`；另加 `first_round`（第一次發現的輪次）、`severity`、`kind`、`advice`（JSON） |
 | `test_files` | 所屬項目或缺陷、檔名、種類、大小 |
 | `test_round_done` | 誰已按「我測完了」 |
 | `test_teams`、`test_team_members`、`test_team_projects` | 測試組、成員與角色（`lead`｜`tester`）、負責的專案 |
@@ -639,6 +668,7 @@ preparing → carried（沿用）
 | core `testing/plan.rs` | 由規格、AI 結果、缺陷與案例組成清單並決定級別、抽測；純函式，亂數由外部傳入 |
 | core `testing/ai_report.rs` | 把 `verify.json` 與 JUnit 轉成同一種格式；純函式 |
 | core `testing/{people,cases,rounds,defects,shots}.rs` | 各自的資料表讀寫與規則 |
+| core `testing/problems.rs` | 問題清單的 JSON 與 HTML；嚴重度、分類與建議改法 |
 | core `testing/report.rs` | 從輪次產生 JSON 與 HTML；純函式 |
 | server `test_report.rs` | 產生下載的報告；用本機的 Chrome／Edge 轉 PDF |
 | core `orders.rs` | 新增 `HumanTest` 階段與 `StartTest` 動作；人工測試的狀態由 `Ctx` 傳入，不直接依賴測試中心 |
@@ -664,7 +694,9 @@ GET    /v1/testing/rounds/{id}、/rounds/{id}/report?format=json|html|pdf|zip&la
 POST   /v1/testing/rounds/{id}/release              carry（之後）
 GET    /v1/testing/rounds/{id}/ai                   AI 測試的完整內容（之後）
 POST   /v1/board/orders/{id}/criteria               需求確認：同意或修改驗收條件（之後）
+GET    /v1/testing/projects/{pid}/problems?format=json|html|zip   問題清單
 GET    /v1/testing/defects/{id}                     歷程
+POST   /v1/testing/defects/{id}/triage              嚴重度、分類、建議改法
 POST   /v1/testing/defects/{id}/start|report|resume 開始處理、修正回報（含提議暫緩等）、改回待修正
 GET    /v1/testing/files/{id}                       截圖
 POST   /v1/testing/teams ●                          DELETE /v1/testing/teams/{id} ●

@@ -92,6 +92,15 @@ export interface ProjectNotify {
   off: string[];
 }
 
+/** 工程師補充的分類與建議改法；代碼是空字串表示還沒填。 */
+export interface Triage {
+  severity: string;
+  kind: string;
+  advice: { at: string; how: string; note: string };
+}
+export const SEVERITIES = ["critical", "high", "medium", "low"];
+export const DEFECT_KINDS = ["ui", "api", "db", "script", "other"];
+
 /** 派給 AI 修正的進度；draft＝AI 做完後寫的回報草稿，版本是空的。 */
 export interface AiWork {
   state: "waiting" | "working" | "reviewing" | "ready" | "failed" | "gone";
@@ -119,6 +128,8 @@ export interface TestProject {
   can_release: boolean;
   /** 較舊的 server 沒有。 */
   ai?: AiFix;
+  /** 依缺陷 id；較舊的 server 沒有。 */
+  triage?: Record<string, Triage>;
   /** 只有管理員有；較舊的 server 沒有。 */
   notify?: ProjectNotify;
   /** AI 說通過、人測不通過的項目；total＝AI 說通過而且人測過的總數。 */
@@ -210,6 +221,7 @@ export const setTesterPerson = (id: string, person: string | null): Promise<void
 export const releaseRound = (id: string, reason: string, impact: string): Promise<void> => call("POST", `rounds/${id}/release`, { reason, impact });
 export const startDefect = (id: string): Promise<void> => call("POST", `defects/${id}/start`, {});
 export const dispatchDefect = (id: string, note: string, agent: string | null): Promise<void> => call("POST", `defects/${id}/dispatch`, { note, agent });
+export const saveTriage = (id: string, triage: Triage): Promise<void> => call("POST", `defects/${id}/triage`, { triage });
 export const reportDefect = (id: string, fix: FixReport): Promise<void> => call("POST", `defects/${id}/report`, { fix });
 export const resumeDefect = (id: string, reason: string): Promise<void> => call("POST", `defects/${id}/resume`, { reason });
 /** 回傳啟動失敗的原因；正常為 null。 */

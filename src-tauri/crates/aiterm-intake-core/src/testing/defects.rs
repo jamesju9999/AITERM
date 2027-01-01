@@ -158,8 +158,8 @@ async fn insert(c: &mut SqliteConnection, n: NewDefect<'_>, by: &Actor) -> Resul
         None => None,
     };
     sqlx::query(
-        "INSERT INTO test_defects(id, project_id, no, round_id, item_id, case_id, title, steps, expected, actual, reported_by, previous_id, created_at, updated_at, reported_by_id)
-         VALUES (?1,?2,(SELECT COALESCE(MAX(no),0)+1 FROM test_defects WHERE project_id = ?2),?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12,?13)",
+        "INSERT INTO test_defects(id, project_id, no, round_id, item_id, case_id, title, steps, expected, actual, reported_by, previous_id, created_at, updated_at, reported_by_id, first_round)
+         VALUES (?1,?2,(SELECT COALESCE(MAX(no),0)+1 FROM test_defects WHERE project_id = ?2),?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12,?13,?3)",
     )
     .bind(&id)
     .bind(&n.round.project_id)
