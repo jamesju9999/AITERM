@@ -2,10 +2,11 @@ import { save } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useState } from "react";
 
 import { useLocale } from "../../contexts/LocaleContext";
-import { downloadTestFile, getTestProject, releaseRound, saveTestSettings, startDefect, type NotifyOverview, type TestProject, type TestRound, type TestSettings } from "../../ipc/testing";
+import { defectNo, downloadTestFile, getTestProject, releaseRound, saveTestSettings, startDefect, type NotifyOverview, type TestProject, type TestRound, type TestSettings } from "../../ipc/testing";
 import { AiResults } from "./AiResults";
 import { DefectCard } from "./DefectCard";
 import { Field, FormDialog } from "./FormDialog";
+import { ImportDialog } from "./ImportDialog";
 import { ProjectNotifyDialog } from "./NotifyDialog";
 
 const TONE: Record<string, string> = { preparing: "muted", testing: "work", passed: "ok", failed: "bad", known_issues: "review", released: "bad", cancelled: "muted" };
@@ -21,6 +22,7 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack }: { id: string
   const [ai, setAi] = useState<string | null>(null);
   const [settings, setSettings] = useState<TestSettings | null>(null);
 
+  const [importing, setImporting] = useState(false);
   const [notifying, setNotifying] = useState(false);
 
   const load = useCallback(async () => {
@@ -62,6 +64,8 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack }: { id: string
     });
 
   const open = p?.defects.filter((d) => d.status !== "closed") ?? [];
+  const canList = p?.triage && (Object.keys(p.imported ?? {}).length > 0 || p.rounds.some((r) => !["preparing", "testing", "cancelled"].includes(r.status)));
+  const importer = p?.imported && p.can_release && <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" disabled={busy} onClick={() => setImporting(true)}>{t.tc_imp}</button>;
   // 還沒修好的問題不算：要等修好才談得上有沒有自動測試。
   const uncovered = p?.coverage?.items.filter((i) => !i.covered && (i.required || i.refs[0].startsWith("T-"))).sort((a, b) => Number(b.required) - Number(a.required)) ?? [];
   const latest = p?.rounds.find((r) => r.status !== "cancelled");
@@ -80,18 +84,20 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack }: { id: string
         <>
           <section>
             <h3>{t.tc_problems(open.length)}</h3>
-            {p.triage && p.rounds.some((r) => !["preparing", "testing", "cancelled"].includes(r.status)) && (
+            {canList && (
               <div className="tc-actions">
                 <span className="ac-order-hint">{t.tc_problem_list}</span>
                 {["zip", "html", "json"].map((f) => <button key={f} type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" disabled={busy} title={t.tc_problem_hint(f)} aria-label={t.tc_problem_as(f.toUpperCase())} onClick={() => void problems(f)}>{f.toUpperCase()}</button>)}
+                {importer}
               </div>
             )}
+            {!canList && importer && <div className="tc-actions">{importer}</div>}
             {open.length === 0 && <p className="rv-empty">{t.tc_no_problems}</p>}
-            {open.map((d) => <DefectCard key={d.id} d={d} ai={p.ai} triage={p.triage?.[d.id]} busy={busy} onStart={() => void act(() => startDefect(d.id))} onChanged={load} />)}
+            {open.map((d) => <DefectCard key={d.id} d={d} ai={p.ai} triage={p.triage?.[d.id]} ext={p.imported?.[d.id]} busy={busy} onStart={() => void act(() => startDefect(d.id))} onChanged={load} />)}
             {p.defects.length > open.length && (
               <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" aria-expanded={closed} onClick={() => setClosed((v) => !v)}>{t.tc_closed(p.defects.length - open.length)}</button>
             )}
-            {closed && p.defects.filter((d) => d.status === "closed").map((d) => <DefectCard key={d.id} d={d} triage={p.triage?.[d.id]} busy={busy} onStart={() => {}} onChanged={load} />)}
+            {closed && p.defects.filter((d) => d.status === "closed").map((d) => <DefectCard key={d.id} d={d} triage={p.triage?.[d.id]} ext={p.imported?.[d.id]} busy={busy} onStart={() => {}} onChanged={load} />)}
           </section>
           <section>
             <h3>{t.tc_rounds}</h3>
@@ -133,11 +139,12 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack }: { id: string
       {release && (
         <FormDialog title={`${t.tc_release} ${release.round.version}`} action={t.tc_release} onClose={() => setRelease(null)} onSubmit={async () => { await releaseRound(release.round.id, release.reason, release.impact); await load(); }}>
           <p className="ac-dialog-desc">{t.tc_release_desc}</p>
-          <div className="tc-note">{open.map((d) => <div key={d.id}>D-{String(d.no).padStart(3, "0")} {d.title}（{t.tc_defect_status(d.status)}）</div>)}</div>
+          <div className="tc-note">{open.map((d) => <div key={d.id}>{defectNo(d)} {d.title}（{t.tc_defect_status(d.status)}）</div>)}</div>
           <Field area label={t.tc_release_reason} value={release.reason} onChange={(reason) => setRelease({ ...release, reason })} />
           <Field area label={t.tc_release_impact} value={release.impact} onChange={(impact) => setRelease({ ...release, impact })} />
         </FormDialog>
       )}
+      {importing && <ImportDialog id={id} onClose={() => setImporting(false)} onChanged={load} />}
       {notifying && p?.notify && notify && <ProjectNotifyDialog id={id} value={p.notify} notify={notify} onClose={() => setNotifying(false)} onChanged={load} />}
       {settings && (
         <FormDialog title={t.tc_project_settings} action={t.ord_save} onClose={() => setSettings(null)} onSubmit={async () => { await saveTestSettings(id, settings); await load(); }}>

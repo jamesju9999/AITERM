@@ -32,6 +32,8 @@ struct Row {
     updated_at: i64,
     held_at: Option<i64>,
     card_id: Option<String>,
+    ext_id: Option<String>,
+    kind: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -70,6 +72,18 @@ pub struct Defect {
     pub due: bool,
     /// 派給 AI 修正的看板卡片。
     pub card_id: Option<String>,
+    /// 從問題清單匯入的：對方的編號。沒有對應的輪次，`round_id` 是空字串。
+    pub ext_id: Option<String>,
+    /// 匯入的後端、資料庫、腳本問題：畫面上測不出來，不排進人工清單，由新的清單確認。
+    pub auto_check: bool,
+}
+
+impl Defect {
+    /// 給人看的編號。
+    pub fn label(&self) -> String {
+        let no = super::report::defect_no(self.no);
+        self.ext_id.as_ref().map_or(no.clone(), |e| format!("{e}（{no}）"))
+    }
 }
 
 impl From<Row> for Defect {
@@ -79,6 +93,7 @@ impl From<Row> for Defect {
             due: rules::hold_due(&r.status, &r.next_check, chrono::Local::now().date_naive()), id: r.id, project_id: r.project_id, no: r.no, round_id: r.round_id, item_id: r.item_id, case_id: r.case_id, title: r.title,
             steps: r.steps, expected: r.expected, actual: r.actual, status: r.status, resolution: r.resolution, reported_by: r.reported_by, handler: r.handler, reason: r.reason, wait_for: r.wait_for,
             next_check: r.next_check, target_version: r.target_version, proposal: parse(r.proposal), fix: parse(r.fix), previous_id: r.previous_id, created_at: r.created_at, updated_at: r.updated_at, held_at: r.held_at, card_id: r.card_id,
+            auto_check: r.ext_id.is_some() && matches!(r.kind.as_str(), "api" | "db" | "script"), ext_id: r.ext_id,
         }
     }
 }
@@ -233,6 +248,9 @@ pub async fn dismiss(pool: &SqlitePool, id: &str, reason: &str, by: &Actor) -> R
     let reason = required("駁回的原因", reason, 1000)?;
     let mut tx = begin(pool).await?;
     let d = get(&mut tx, id).await?;
+    if d.ext_id.is_some() && d.round_id.is_empty() {
+        return conflict("匯入的問題不能用這裡駁回");
+    }
     let r = rounds::get(&mut tx, &d.round_id).await?;
     if r.status != "testing" || d.item_id.is_some() || d.status != "open" {
         return conflict("只有還沒送出的清單外問題可以駁回");
@@ -249,7 +267,7 @@ pub async fn dismiss(pool: &SqlitePool, id: &str, reason: &str, by: &Actor) -> R
 /// 工程師可以處理的：輪次已送出，狀態是待修正或修正中。
 async fn workable(c: &mut SqliteConnection, id: &str) -> Result<Defect> {
     let d = get(c, id).await?;
-    if rounds::get(c, &d.round_id).await?.active() {
+    if !d.round_id.is_empty() && rounds::get(c, &d.round_id).await?.active() {
         return conflict("測試還在進行，結果送出後才能處理");
     }
     if !matches!(d.status.as_str(), "open" | "fixing") {

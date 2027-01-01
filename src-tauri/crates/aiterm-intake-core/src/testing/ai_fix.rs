@@ -14,7 +14,7 @@ use std::collections::HashMap;
 pub const LABEL: &str = "測試中心";
 
 fn no(d: &Defect) -> String {
-    format!("D-{:03}", d.no)
+    d.label()
 }
 
 /// 卡片內容。測試人員寫的文字包在資料區塊裡。

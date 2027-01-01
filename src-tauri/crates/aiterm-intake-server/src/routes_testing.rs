@@ -12,8 +12,9 @@ use aiterm_intake_core::attach::{self, Raw};
 use aiterm_intake_core::board_store as bs;
 use aiterm_intake_core::host::Notifier;
 use aiterm_intake_core::order_store;
-use aiterm_intake_core::testing::{self, ai_fix, defects, notify, people, problems, rounds, rules::FixReport, shots, Actor, Error, Settings};
-use axum::extract::{Path, Query, State};
+use aiterm_intake_core::testing::{self, ai_fix, defects, notify, import, people, problems, rounds, rules::FixReport, shots, Actor, Error, Settings};
+use base64::Engine;
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -194,7 +195,7 @@ async fn one_project(State(st): St, Extension(me): Extension<Me>, Path(pid): Pat
         let p = project(&st, &pid).await?;
         let (missed, people_tested) = rounds::ai_missed(pool, &pid).await?;
         let mut v = json!({
-            "triage": problems::triages(pool, &pid).await?,
+            "triage": problems::triages(pool, &pid).await?, "imported": import::imported(pool, &pid).await?,
             "ai": ai_state(&st, &pid).await?,
             "ai_missed": {"items": missed, "total": people_tested}, "coverage": testing::coverage::list(pool, &pid).await?,
             "id": pid, "name": p.name, "settings": testing::settings(pool, &pid).await, "rounds": rounds::list(pool, &pid).await?, "defects": defects::list(pool, &pid).await?,
@@ -259,6 +260,52 @@ async fn problem_list(State(st): St, Path(pid): Path<String>, Query(q): Query<Re
         Ok(f) => download(f),
         Err(e) => fail(e),
     }
+}
+
+#[derive(Deserialize)]
+struct Import {
+    list: Value,
+    /// 同意把清單裡已經沒有的結案。
+    #[serde(default)]
+    close: bool,
+    /// 只看會發生什麼事。
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// 匯入會影響之後能不能上版，也能結案，所以和放行同一個權限。
+async fn import_list(State(st): St, Extension(me): Extension<Me>, Path(pid): Path<String>, Json(b): Json<Import>) -> Response {
+    let r = async {
+        project(&st, &pid).await?;
+        if !can_release(&st, &me, &pid).await {
+            return Err(Error::Forbidden);
+        }
+        let list: import::List = serde_json::from_value(b.list).map_err(|e| Error::Invalid(format!("問題清單的格式不正確：{e}")))?;
+        import::apply(&st.pools.intake, &pid, &list, b.close, b.dry_run, &actor(&me)).await
+    }
+    .await;
+    if r.is_ok() && !b.dry_run {
+        done(&st, &me, "problems.import", &pid).await;
+    }
+    reply(r.map(|o| json!(o)))
+}
+
+#[derive(Deserialize)]
+struct ImportShot {
+    name: String,
+    data_b64: String,
+}
+
+async fn import_shot(State(st): St, Extension(me): Extension<Me>, Path(id): Path<String>, Json(b): Json<ImportShot>) -> Response {
+    let r = async {
+        let d = defects::find(&st.pools.intake, &id).await?;
+        if !can_release(&st, &me, &d.project_id).await {
+            return Err(Error::Forbidden);
+        }
+        let bytes = base64::engine::general_purpose::STANDARD.decode(&b.data_b64).map_err(|_| Error::Invalid("圖片內容不正確".into()))?;
+        import::add_shot(&st.pools.intake, &shots_dir(&st), &id, &b.name, bytes, &actor(&me)).await
+    };
+    reply(r.await.map(|()| json!({})))
 }
 
 #[derive(Deserialize)]
@@ -381,7 +428,8 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/v1/testing/testers/{id}/{act}", post(tester_act))
         .route("/v1/testing/projects/{pid}", get(one_project))
         .route("/v1/testing/projects/{pid}/settings", axum::routing::put(put_settings))
-        .route("/v1/testing/projects/{pid}/problems", get(problem_list))
+        .route("/v1/testing/projects/{pid}/problems", get(problem_list).post(import_list).layer(DefaultBodyLimit::max(10 * 1024 * 1024)))
+        .route("/v1/testing/imported/{id}/shot", post(import_shot).layer(DefaultBodyLimit::max(shots::MAX_BYTES * 4 / 3 + 4096)))
         .route("/v1/testing/rounds/{id}", get(round))
         .route("/v1/testing/rounds/{id}/ai", get(ai))
         .route("/v1/testing/rounds/{id}/report", get(report))

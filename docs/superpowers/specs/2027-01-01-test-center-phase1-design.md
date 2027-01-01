@@ -501,7 +501,28 @@ AI 不能自己決定暫緩、延後或不修，只能提議；等負責人決�
 
 **分類與改法**：工程師在缺陷卡按「分類與改法」，填嚴重度、分類、程式位置、建議改法、修改前注意，結案後不能改。派給 AI 修正時一起帶進卡片，並提醒 AI 建議可能依舊版程式寫的，要先對照現在的程式。測試網頁與歷程都看不到內容，歷程只記「補充分類與改法」。
 
-匯入別人的問題清單不在這次範圍，另外決定。
+### 匯入問題清單
+
+桌面版專案頁按「匯入問題清單」，選 JSON，或含截圖的 ZIP（測試中心自己下載的那種）。權限和「強制放行」相同（管理員或專案審核人），因為匯入會擋住之後的「通過」，也可以結案。
+
+- **先預覽再匯入**：列出會新增、更新、改回待修正、清單裡已經沒有、已結案不動的各有哪些。有任何一筆格式不對、編號重複，整份都不匯入，並說明是哪一筆。
+- **編號**：保留對方的編號（`BUG-0009`），畫面、通知、報告都用它；測試中心的 `D-006` 仍保留，AI 結果的 `covers` 兩種都能填。同一個 `edition` 的同一個編號是同一個問題。
+- **內容**：標題、操作、預期、實際、程式位置與改法。再下載時這些欄位、時間與測試編號都和原本一樣；「友善度 高」這類不在四級內的嚴重度不代為換算，顯示並輸出原文。
+
+| 再次匯入新的清單時 | 處理 |
+|---|---|
+| 新的編號 | 新增，狀態「待修正」 |
+| 還沒解決 | 更新內容，狀態不變；嚴重度、分類、改法有人在測試中心改過就不蓋掉；「本次未測」保留上次看到的結果 |
+| 待重測，或以「已修正」「無法重現」結案，而清單在那之後又測到 | 改回「待修正」，歷程寫明哪一版 |
+| 以「不是問題」「不修」「誤報」結案 | 不動，這些是人的決定 |
+| 清單裡已經沒有 | 列出來；匯入的人勾選同意才結案（已修正），預設不勾 |
+| 正在人工重測 | 結果由測試人員決定，匯入不改狀態 |
+
+- 比上次匯入舊的清單、從這個測試中心自己下載的清單，不能匯入。
+- **不是畫面的問題**（API 後端、資料庫、過版腳本）不排進人工清單，也不因為 AI 沒有對應就要求人測；工程師回報修正後，由下一份清單確認。畫面問題照原本流程由測試人員重測。
+- 匯入的問題沒有解決前，輪次結論只會是「只剩已知問題」，不會是「通過」。匯入不發通知，避免一次送出幾十則。
+- **截圖**：ZIP 裡的直接用；JSON 旁邊的相對路徑也找得到。`E:\…` 這種絕對路徑不會直接去讀，要由使用者選截圖資料夾，再從路徑結尾比對。找不到的不擋匯入，之後再匯入同一份會補上。每個問題最多 20 張，新清單的截圖取代舊清單的。
+- 不匯入：文字證據檔（`raw`）、沒有編號的失敗（只顯示數量）、`resolved`。
 
 ## 送到其他系統（第 2 階段，接在對外 API 之後，先做 ClickUp）
 
@@ -630,7 +651,7 @@ AI 不能自己決定暫緩、延後或不修，只能提議；等負責人決�
 | `test_items` | 輪次、來源案例、標題、操作、預期、分派給誰、`result`、實際、判定人與時間、是否承接上一輪、是否測試中新增、`rev`；另加 `level`（`must`｜`suggest`｜`optional`）、`level_reason`、`sampled`、`ai_result`、`skip_by`、`skip_reason`、`skip_ok_by` |
 | `test_ai_reports` | 輪次、來源（`verify`｜`command`｜`import`）、`subject_sha`、內容（JSON）、時間 |
 | `test_log` | 輪次、項目、缺陷、案例共用的歷程：對象、動作、人員、時間、說明 |
-| `test_defects` | 專案、編號、輪次、項目（可空）、操作、預期、實際、狀態、結案原因、回報人、等誰、下次檢查日期、預計版本、`order_id`、`previous_id`；另加 `first_round`（第一次發現的輪次）、`severity`、`kind`、`advice`（JSON） |
+| `test_defects` | 專案、編號、輪次、項目（可空）、操作、預期、實際、狀態、結案原因、回報人、等誰、下次檢查日期、預計版本、`order_id`、`previous_id`；另加 `first_round`（第一次發現的輪次）、`severity`、`kind`、`advice`（JSON）、`ext_id`、`ext`（匯入清單的原文；匯入的 `round_id` 是空字串） |
 | `test_files` | 所屬項目或缺陷、檔名、種類、大小 |
 | `test_round_done` | 誰已按「我測完了」 |
 | `test_teams`、`test_team_members`、`test_team_projects` | 測試組、成員與角色（`lead`｜`tester`）、負責的專案 |
@@ -668,6 +689,7 @@ preparing → carried（沿用）
 | core `testing/plan.rs` | 由規格、AI 結果、缺陷與案例組成清單並決定級別、抽測；純函式，亂數由外部傳入 |
 | core `testing/ai_report.rs` | 把 `verify.json` 與 JUnit 轉成同一種格式；純函式 |
 | core `testing/{people,cases,rounds,defects,shots}.rs` | 各自的資料表讀寫與規則 |
+| core `testing/import.rs`、`problem_file.rs` | 匯入問題清單；在桌面版讀檔與找截圖 |
 | core `testing/problems.rs` | 問題清單的 JSON 與 HTML；嚴重度、分類與建議改法 |
 | core `testing/report.rs` | 從輪次產生 JSON 與 HTML；純函式 |
 | server `test_report.rs` | 產生下載的報告；用本機的 Chrome／Edge 轉 PDF |
@@ -695,6 +717,8 @@ POST   /v1/testing/rounds/{id}/release              carry（之後）
 GET    /v1/testing/rounds/{id}/ai                   AI 測試的完整內容（之後）
 POST   /v1/board/orders/{id}/criteria               需求確認：同意或修改驗收條件（之後）
 GET    /v1/testing/projects/{pid}/problems?format=json|html|zip   問題清單
+POST   /v1/testing/projects/{pid}/problems          匯入問題清單 {list, dry_run, close}（放行權限）
+POST   /v1/testing/imported/{id}/shot               匯入清單的截圖（放行權限）
 GET    /v1/testing/defects/{id}                     歷程
 POST   /v1/testing/defects/{id}/triage              嚴重度、分類、建議改法
 POST   /v1/testing/defects/{id}/start|report|resume 開始處理、修正回報（含提議暫緩等）、改回待修正

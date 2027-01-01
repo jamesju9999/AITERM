@@ -6,6 +6,7 @@ use aiterm_intake_core::api::Role;
 use aiterm_intake_core::board_store as bs;
 use aiterm_intake_server::test_report;
 use aiterm_intake_server::testkit::{free_port, TestServer};
+use base64::Engine;
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 
@@ -208,8 +209,27 @@ async fn a_problem_goes_to_the_engineer_and_comes_back_for_a_retest() {
         assert!(zip.windows(name.len()).any(|w| w == name.as_bytes()), "{name}");
     }
 
+    // 匯入別人的清單：只有能放行的人可以；截圖要在清單上才收。
+    let url = format!("/v1/testing/projects/{}/problems", s.pid);
+    let body = |dry: bool| Some(json!({"dry_run": dry, "list": {"formatVersion": 1, "edition": "UAT", "runId": "x", "version": "r9", "reportAt": "2026-12-30 18:00:00", "problems": [{"id": "BUG-0007", "state": "仍存在", "kind": "API 後端", "severity": "High", "title": "可空白", "tests": [{"steps": ["a"], "expected": "b", "actual": "c", "evidence": [{"screenshot": "images/s.png"}]}]}]}}));
+    assert!(eng.request(Method::POST, &url, body(false)).await.is_err());
+    assert_eq!(s.admin.request(Method::POST, &url, body(true)).await.unwrap()["added"][0]["id"], "BUG-0007");
+    let out = s.admin.request(Method::POST, &url, body(false)).await.unwrap();
+    let shot = |name: &str| (format!("/v1/testing/imported/{}/shot", out["shots"][0]["defect"].as_str().unwrap()), Some(json!({"name": name, "data_b64": base64::engine::general_purpose::STANDARD.encode(png())})));
+    for (name, ok) in [("images_s.png", true), ("other.png", false)] {
+        let (u, b) = shot(name);
+        assert_eq!(s.admin.request(Method::POST, &u, b).await.is_ok(), ok, "{name}");
+    }
+    let p: Value = s.admin.request(Method::GET, &format!("/v1/testing/projects/{}", s.pid), None).await.unwrap();
+    let got = p["defects"].as_array().unwrap().iter().find(|d| d["ext_id"] == "BUG-0007").unwrap();
+    assert_eq!((got["files"].as_array().unwrap().len(), &got["auto_check"]), (1, &json!(true)));
+    let list: Value = serde_json::from_slice(&s.admin.download(&format!("{url}?format=json")).await.unwrap()).unwrap();
+    let bug = list["problems"].as_array().unwrap().iter().find(|p| p["id"] == "BUG-0007").unwrap();
+    assert_eq!(bug["tests"][0]["evidence"][0]["screenshot"], "images/BUG-0007_01.png");
+    s.admin.request(Method::POST, &url, Some(json!({"close": true, "list": {"formatVersion": 1, "edition": "UAT", "reportAt": "2026-12-31", "problems": []}}))).await.unwrap();
+
     // 刪專案：測試資料與截圖一併清掉。
-    assert_eq!(std::fs::read_dir(test_report::shots_dir(s.srv.state())).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(test_report::shots_dir(s.srv.state())).unwrap().count(), 2);
     s.v1(Method::DELETE, &format!("/v1/projects/{}", s.pid), Value::Null).await.unwrap();
     assert_eq!(std::fs::read_dir(test_report::shots_dir(s.srv.state())).unwrap().count(), 0);
     assert_eq!(amy.get(&format!("/api/rounds/{r1}")).await.0, 404);

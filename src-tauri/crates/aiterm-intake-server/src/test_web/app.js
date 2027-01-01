@@ -4,7 +4,7 @@ import { WORDS } from "/words.js";
 let zh = (localStorage.getItem("lang") ?? navigator.language ?? "zh").toLowerCase().startsWith("zh");
 const t = (k, ...a) => (WORDS[k]?.[zh ? 0 : 1] ?? k).replace(/\{(\d)\}/g, (_, n) => a[n] ?? "");
 const date = (s) => (s ? new Date(s * 1000).toLocaleString(zh ? "zh-TW" : "en", { dateStyle: "short", timeStyle: "short" }) : "");
-const dno = (d) => `D-${String(d.no).padStart(3, "0")}`;
+const dno = (d) => d.ext_id ?? `D-${String(d.no).padStart(3, "0")}`;
 const cno = (c) => `T-${String(c.no).padStart(3, "0")}`;
 
 /** 建元素。文字一律當純文字，不會被當成 HTML。 */
@@ -415,7 +415,7 @@ function problem(d, lead, inRound) {
   return h("div", { class: "card" },
     h("div", { class: "row" }, h("h3", { class: "grow" }, `${dno(d)} ${d.title}`), d.due && tag(t("due"), "bad"), tag(t(`d_${d.status}`) + (d.resolution ? `・${t(`x_${d.resolution}`)}` : ""), tone(d.status))),
     dl([t("steps"), d.steps], [t("expected"), d.expected], [t("actual"), d.actual]), shotsOf(d.files, false), h("p", { class: "muted" }, `${t("reported", d.reported_by)}　${date(d.created_at)}`, d.previous_id && `　${t("previous")}`),
-    !d.submitted && h("p", { class: "muted" }, t("not_sent")), d.fix && fixInfo(d.fix),
+    !d.submitted && h("p", { class: "muted" }, t("not_sent")), d.auto_check && d.status !== "closed" && h("p", { class: "muted" }, t("auto_check")), d.fix && fixInfo(d.fix),
     ["on_hold", "deferred", "wont_fix"].includes(d.status) && dl([t("reason"), d.reason], [t("wait_for"), d.wait_for], [t("next_check"), d.next_check], [t("target_version"), d.target_version]),
     d.proposal && h("div", { class: "note" }, h("b", null, `${t("proposes")}：${t(`x_${d.proposal.result}`)}`), dl([t("reason"), d.proposal.reason], [t("wait_for"), d.proposal.wait_for], [t("next_check"), d.proposal.next_check], [t("target_version"), d.proposal.target_version]), lead ? [h("p", { class: "muted" }, t("hold_block")), h("div", { class: "row" }, btn(t("agree"), () => act("decide", { accept: true }), "pass"), btn(t("disagree"), why(t("disagree"), "decide")))] : h("p", { class: "muted" }, t("waiting_lead"))),
     lead && h("div", { class: "row" },

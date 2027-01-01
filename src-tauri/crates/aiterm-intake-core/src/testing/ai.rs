@@ -149,6 +149,8 @@ fn reference(s: &str) -> Result<String> {
     match up.split_once('-').map(|(k, n)| (k, n.parse::<u32>())) {
         Some(("D", Ok(n))) => Ok(super::report::defect_no(n.into())),
         Some(("T", Ok(n))) => Ok(super::coverage::case_no(n.into())),
+        // 匯入的問題沿用對方的編號，例如 BUG-0009；存不存在之後再查。
+        Some((k, Ok(_))) if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric()) => Ok(up),
         _ => invalid(format!("covers 要填案例或問題的編號，例如 T-001、D-004，收到「{}」", s.trim().chars().take(50).collect::<String>())),
     }
 }
@@ -446,7 +448,7 @@ mod tests {
         assert!(one(Check { actual: " ".into(), ..check("b", "pass") }).contains("actual"));
         assert!(one(Check { reason: String::new(), ..check("b", "unsure") }).contains("reason"));
         assert!(one(check("a", "pass")).contains("重複"));
-        assert!(one(Check { covers: vec!["X-1".into()], ..check("b", "pass") }).contains("X-1"));
+        assert!(one(Check { covers: vec!["負數".into()], ..check("b", "pass") }).contains("負數"));
         let c = AiReport { checks: vec![Check { covers: vec![" d-4 ".into(), "D-004".into(), "T-12".into()], ..check("b", "pass") }], ..Default::default() }.clean().unwrap();
         assert_eq!(c.checks[0].covers, ["D-004", "T-012"], "寫法統一、去掉重複");
         assert!(one(Check { shots: vec!["../x.png".into()], ..check("b", "pass") }).contains("路徑"));

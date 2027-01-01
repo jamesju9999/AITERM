@@ -173,7 +173,7 @@ pub async fn status(pool: &SqlitePool, system: &Actor, id: &str) -> Result<Value
         .map(|v| {
             let d = &v.defect;
             json!({
-                "id": d.id, "no": report::defect_no(d.no), "title": d.title, "steps": d.steps, "expected": d.expected, "actual": d.actual, "status": d.status, "resolution": d.resolution, "reported_by": d.reported_by,
+                "id": d.id, "no": report::defect_no(d.no), "ext_id": d.ext_id, "title": d.title, "steps": d.steps, "expected": d.expected, "actual": d.actual, "status": d.status, "resolution": d.resolution, "reported_by": d.reported_by,
                 "ready": v.submitted, "fix": d.fix, "files": v.files.iter().map(|f| json!({"id": f.id, "name": f.name, "mime": f.mime})).collect::<Vec<_>>(),
             })
         })

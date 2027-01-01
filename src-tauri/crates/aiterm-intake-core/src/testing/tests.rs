@@ -944,3 +944,70 @@ async fn the_problem_list_says_what_is_new_still_there_or_not_tested_and_keeps_e
     assert!(h.contains("加檢查") && h.contains("本次未測") && !h.contains("<script"));
     assert!(problems::save_triage(&t.pool, &c.id, &tri, &t.eng).await.is_err(), "結案的不能改");
 }
+
+fn listed(run: &str, at: &str, problems: serde_json::Value) -> import::List {
+    serde_json::from_value(serde_json::json!({"formatVersion": 1, "edition": "UAT", "runId": run, "version": format!("UAT {run}"), "reportAt": at, "problems": problems, "unregisteredFailures": []})).unwrap()
+}
+
+fn bug(id: &str, kind: &str, severity: &str, tested: &str) -> serde_json::Value {
+    serde_json::json!({"id": id, "state": "仍存在", "kind": kind, "severity": severity, "title": format!("{id} 的標題"), "advice": {"at": "A.java:1", "how": "加檢查", "note": null}, "intermittent": true, "notReproduced": false,
+        "firstSeen": "2026-12-22", "firstVersion": "r8", "lastTested": tested, "lastVersion": "UAT r35",
+        "tests": [{"id": "TC-1", "title": "t", "status": "失敗", "role": "Administrator", "steps": ["開頁面", "按儲存"], "expected": "被拒絕", "actual": "被接受", "untestedReason": null, "testedAt": tested,
+            "evidence": [{"caption": "c", "screenshot": "E:\\kit\\run1\\TC-1_02.jpg", "raw": null}]}]})
+}
+
+#[tokio::test]
+async fn an_imported_list_keeps_its_numbers_and_later_lists_update_the_same_problems() {
+    let t = setup().await;
+    let go = |l: import::List, close: bool, dry: bool| { let (p, by) = (t.pool.clone(), t.eng.clone()); async move { import::apply(&p, P, &l, close, dry, &by).await } };
+    let first = || serde_json::json!([bug("BUG-0001", "UI 畫面", "友善度 高", "2026-12-30 17:00:00"), bug("BUG-0002", "API 後端", "High", "2026-12-30 17:00:00"), bug("BUG-0003", "API 後端", "Low", "2026-12-30 17:00:00")]);
+    let day = "2026-12-30 18:00:00";
+
+    assert_eq!(go(listed("r35", day, first()), false, true).await.unwrap().added.len(), 3);
+    assert!(defects::list(&t.pool, P).await.unwrap().is_empty(), "預覽不寫入");
+    let o = go(listed("r35", day, first()), false, false).await.unwrap();
+    assert_eq!((o.added.len(), o.shots.len(), o.shots[0].name.as_str()), (3, 3, "run1_TC-1_02.jpg"));
+    let (a, b) = (t.defect(0).await, t.defect(1).await);
+    assert_eq!((a.label().as_str(), a.steps.as_str(), a.auto_check, b.auto_check), ("BUG-0001（D-001）", "1. 開頁面\n2. 按儲存", false, true));
+
+    // 再輸出：編號、原文、步驟都和匯入的一樣。
+    let v = problems::collect(&t.pool, P, "範例系統", 0).await.unwrap().0;
+    for (out, was) in v["problems"].as_array().unwrap().iter().zip(first().as_array().unwrap()) {
+        for k in ["id", "state", "kind", "severity", "title", "advice", "intermittent", "firstSeen", "firstVersion", "lastTested", "lastVersion"] {
+            assert_eq!(out[k], was[k], "{k}");
+        }
+        for k in ["id", "status", "role", "steps", "expected", "actual", "testedAt"] {
+            assert_eq!(out["tests"][0][k], was["tests"][0][k], "{k}");
+        }
+    }
+
+    // 後端問題不排進人工清單，修好了也一樣；但沒解決就不能算通過。
+    t.fix(&b.id).await;
+    let r1 = t.round(&["開首頁"]).await;
+    let bound: Vec<_> = t.view(&r1).await.items.iter().filter_map(|i| i.item.defect_id.clone()).collect();
+    assert_eq!(bound, [a.id.clone()]);
+    t.judge(&r1, 0, "pass", &t.amy).await.unwrap();
+    assert_eq!(t.submit(&r1).await.unwrap(), "known_issues");
+
+    // 下一份清單：1 還在、2 測到還在（修了沒好）、3 不見了。人改過的嚴重度不蓋掉。
+    let mine = problems::Triage { severity: "critical".into(), ..problems::triage(&t.pool, &a.id).await.unwrap() };
+    problems::save_triage(&t.pool, &a.id, &mine, &t.eng).await.unwrap();
+    let mut x = bug("BUG-0001", "UI 畫面", "Medium", "2030-01-01 10:00:00");
+    x["advice"]["how"] = "改這裡".into();
+    let next = || listed("r36", "2030-01-01 11:00:00", serde_json::json!([x.clone(), bug("BUG-0002", "API 後端", "High", "2030-01-01 10:00:00")]));
+    let o = go(next(), false, false).await.unwrap();
+    assert_eq!((o.updated.len(), o.reopened.len(), o.missing[0].id.as_str()), (1, 1, "BUG-0003"));
+    assert_eq!((t.defect(1).await.status.as_str(), t.defect(2).await.status.as_str()), ("open", "open"), "沒同意就不結案");
+    let now = problems::triage(&t.pool, &a.id).await.unwrap();
+    assert_eq!((now.severity.as_str(), now.advice.how.as_str()), ("critical", "改這裡"));
+    assert!(message(go(listed("r35", day, first()), false, false).await).contains("更新的清單"));
+    go(next(), true, false).await.unwrap();
+    let c = t.defect(2).await;
+    assert_eq!((c.status.as_str(), c.resolution.as_deref()), ("closed", Some("fixed")));
+
+    // 有編號重複、自己下載的清單、格式不對：整份不匯入。
+    let n = |l| go(l, false, false);
+    assert!(message(n(listed("x", "2031-01-01", serde_json::json!([x.clone(), x.clone()]))).await).contains("兩個"));
+    assert!(message(n(listed(&r1, "2031-01-01", serde_json::json!([]))).await).contains("這個測試中心"));
+    assert!(message(n(listed("x", "", serde_json::json!([]))).await).contains("reportAt"));
+}

@@ -1,7 +1,7 @@
 import { useState } from "react";
 
 import { useLocale } from "../../contexts/LocaleContext";
-import { DEFECT_KINDS, dispatchDefect, reportDefect, resumeDefect, saveTriage, SEVERITIES, type AiFix, type Defect, type FixReport, type FixResult, type Triage } from "../../ipc/testing";
+import { DEFECT_KINDS, defectNo, dispatchDefect, reportDefect, resumeDefect, saveTriage, SEVERITIES, type AiFix, type Defect, type FixReport, type FixResult, type Imported, type Triage } from "../../ipc/testing";
 import { Field, FormDialog } from "./FormDialog";
 import { Shot } from "./Shot";
 
@@ -15,7 +15,7 @@ function Rows({ rows }: { rows: [string, string | null | undefined][] }) {
 }
 
 /** 一個缺陷，以及工程師能做的事：開始處理、派給 AI、回報結果、補充分類與改法、改回待修正。不能結案。 */
-export function DefectCard({ d, ai, triage, busy, onStart, onChanged }: { d: Defect; ai?: AiFix; triage?: Triage; busy: boolean; onStart: () => void; onChanged: () => Promise<void> }) {
+export function DefectCard({ d, ai, triage, ext, busy, onStart, onChanged }: { d: Defect; ai?: AiFix; triage?: Triage; ext?: Imported; busy: boolean; onStart: () => void; onChanged: () => Promise<void> }) {
   const { t, locale } = useLocale();
   const [open, setOpen] = useState<"report" | "resume" | "ai" | "triage" | null>(null);
   const [tri, setTri] = useState<Triage | null>(null);
@@ -37,19 +37,21 @@ export function DefectCard({ d, ai, triage, busy, onStart, onChanged }: { d: Def
     }
     setOpen("report");
   };
-  const no = `D-${String(d.no).padStart(3, "0")}`;
+  const no = defectNo(d);
   return (
     <div className={`rv-row ac-order--${TONE[d.status] ?? "muted"}`} data-testid={`defect-${d.no}`}>
       <div className="rv-main">
         <div className="rv-title">{no} {d.title}</div>
         <Rows rows={[[t.tc_steps, d.steps], [t.tc_expected, d.expected], [t.tc_actual, d.actual]]} />
-        {triage && <Rows rows={[[t.tc_severity, triage.severity && t.tc_severity_name(triage.severity)], [t.tc_kind, triage.kind && t.tc_kind_name(triage.kind)], [t.tc_advice_at, triage.advice.at], [t.tc_advice_how, triage.advice.how], [t.tc_advice_note, triage.advice.note]]} />}
+        {triage && <Rows rows={[[t.tc_severity, triage.severity ? t.tc_severity_name(triage.severity) : ext?.severity], [t.tc_kind, triage.kind ? t.tc_kind_name(triage.kind) : ext?.kind], [t.tc_advice_at, triage.advice.at], [t.tc_advice_how, triage.advice.how], [t.tc_advice_note, triage.advice.note]]} />}
         {d.files.length > 0 && <div className="tc-shots">{d.files.map((f) => <Shot key={f.id} {...f} />)}</div>}
         {d.fix && <Rows rows={[[t.tc_last_fix, `${t.tc_result(d.fix.result)}：${d.fix.reason}`], [t.tc_fix_version, d.fix.version]]} />}
         {HOLDS.includes(d.status) && <Rows rows={[[t.tc_reason, d.reason], [t.tc_wait_for, d.wait_for], [t.tc_next_check, d.next_check], [t.tc_target_version, d.target_version]]} />}
         {d.proposal && <div className="tc-note">{t.tc_proposed(t.tc_result(d.proposal.result))}</div>}
         <div className="rv-meta">
           <span>{t.tc_reported(d.reported_by, new Date(d.created_at * 1000).toLocaleString(locale))}</span>
+          {ext && <span>{t.tc_imp_meta(`D-${String(d.no).padStart(3, "0")}`, ext.last_version, ext.last_tested)}{ext.intermittent && `・${t.tc_intermittent}`}</span>}
+          {d.auto_check && d.status !== "closed" && <span>{t.tc_auto_check}</span>}
           {d.handler && d.status === "fixing" && <span>{t.tc_handler(d.handler)}</span>}
           {!d.submitted && <span>{t.tc_not_sent}</span>}
         </div>

@@ -57,6 +57,10 @@ export interface Defect {
   files: { id: string; name: string }[];
   /** 那一輪送出了沒；送出前不能處理。 */
   submitted: boolean;
+  /** 從問題清單匯入時，對方的編號。 */
+  ext_id?: string | null;
+  /** 畫面上測不出來，由新的清單確認。 */
+  auto_check?: boolean;
 }
 
 export interface TestSettings {
@@ -101,6 +105,36 @@ export interface Triage {
 export const SEVERITIES = ["critical", "high", "medium", "low"];
 export const DEFECT_KINDS = ["ui", "api", "db", "script", "other"];
 
+/** 匯入的問題在原本清單上的資料（只列畫面用到的）。 */
+export interface Imported {
+  edition: string;
+  severity: string;
+  kind: string;
+  last_version: string;
+  last_tested: string;
+  intermittent: boolean;
+}
+export interface ImportLine {
+  id: string;
+  title: string;
+  status: string;
+}
+export interface ImportOutcome {
+  edition: string;
+  version: string;
+  report_at: string;
+  added: ImportLine[];
+  updated: ImportLine[];
+  reopened: ImportLine[];
+  kept: ImportLine[];
+  missing: ImportLine[];
+  unregistered: number;
+  images: { found: number; missing: number; failed: string[] };
+}
+
+/** 給人看的編號；匯入的用對方的。 */
+export const defectNo = (d: Pick<Defect, "no" | "ext_id">): string => d.ext_id ?? `D-${String(d.no).padStart(3, "0")}`;
+
 /** 派給 AI 修正的進度；draft＝AI 做完後寫的回報草稿，版本是空的。 */
 export interface AiWork {
   state: "waiting" | "working" | "reviewing" | "ready" | "failed" | "gone";
@@ -130,6 +164,8 @@ export interface TestProject {
   ai?: AiFix;
   /** 依缺陷 id；較舊的 server 沒有。 */
   triage?: Record<string, Triage>;
+  /** 依缺陷 id；較舊的 server 沒有，也就不能匯入。 */
+  imported?: Record<string, Imported>;
   /** 只有管理員有；較舊的 server 沒有。 */
   notify?: ProjectNotify;
   /** AI 說通過、人測不通過的項目；total＝AI 說通過而且人測過的總數。 */
@@ -232,4 +268,6 @@ export const createTesterLink = (id: string): Promise<{ url: string; expires_at:
 export const saveTestTeam = (t: TestTeam): Promise<{ id: string }> => call("POST", "teams", t);
 export const removeTestTeam = (id: string): Promise<void> => call("DELETE", `teams/${id}`);
 export const downloadTestFile = (path: string, dest: string): Promise<void> => invoke("testing_download", { path, dest });
+/** 匯入這台電腦上的問題清單；`commit` 是 false 時只預覽。 */
+export const importProblems = (project: string, path: string, folder: string | null, commit: boolean, close: boolean): Promise<ImportOutcome> => invoke("testing_import", { project, path, folder, commit, close });
 export const getTestShot = (id: string): Promise<string> => invoke("testing_shot", { id });

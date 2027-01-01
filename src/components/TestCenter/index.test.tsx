@@ -7,15 +7,15 @@ import type { Defect, TestOverview, TestProject, TestRound } from "../../ipc/tes
 const env = vi.hoisted(() => ({ remote: { id: "s1", connected: true, online: true, addr: "a:1", name: "", role: "admin" as string | null, error: null }, changed: null as null | (() => void) }));
 vi.mock("../../hooks/useIntakeRemote", () => ({ useIntakeRemote: () => env.remote }));
 vi.mock("../../ipc/tasks", () => ({ onTasksUpdated: (cb: () => void) => { env.changed = cb; return Promise.resolve(() => {}); } }));
-vi.mock("@tauri-apps/plugin-dialog", () => ({ save: vi.fn() }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ save: vi.fn(), open: vi.fn() }));
 vi.mock("../../ipc/testing", () => ({
   getTestOverview: vi.fn(), getTestProject: vi.fn(), saveTestSettings: vi.fn(), releaseRound: vi.fn(), startDefect: vi.fn(), dispatchDefect: vi.fn(), reportDefect: vi.fn(), resumeDefect: vi.fn(),
-  saveTestWeb: vi.fn(), addTester: vi.fn(), testerAction: vi.fn(), createTesterLink: vi.fn(), saveTestTeam: vi.fn(), removeTestTeam: vi.fn(), downloadTestFile: vi.fn(), saveTriage: vi.fn(), SEVERITIES: ["critical", "high", "medium", "low"], DEFECT_KINDS: ["ui", "api", "db", "script", "other"], getTestShot: vi.fn(), getTestAi: vi.fn(),
+  saveTestWeb: vi.fn(), addTester: vi.fn(), testerAction: vi.fn(), createTesterLink: vi.fn(), saveTestTeam: vi.fn(), removeTestTeam: vi.fn(), downloadTestFile: vi.fn(), saveTriage: vi.fn(), importProblems: vi.fn(), defectNo: (d: { no: number; ext_id?: string }) => d.ext_id ?? `D-${String(d.no).padStart(3, "0")}`, SEVERITIES: ["critical", "high", "medium", "low"], DEFECT_KINDS: ["ui", "api", "db", "script", "other"], getTestShot: vi.fn(), getTestAi: vi.fn(),
   saveTestNotify: vi.fn(), saveProjectNotify: vi.fn(), setTesterPerson: vi.fn(), TEST_CHANNELS: ["teams", "line", "telegram", "email"], TEST_EVENTS: ["ready", "assigned", "done", "result", "handled", "due"],
 }));
 
-import { save } from "@tauri-apps/plugin-dialog";
-import { createTesterLink, dispatchDefect, downloadTestFile, getTestAi, getTestOverview, getTestProject, getTestShot, releaseRound, reportDefect, saveProjectNotify, saveTriage, saveTestNotify, saveTestTeam, saveTestWeb, setTesterPerson } from "../../ipc/testing";
+import { open as pick, save } from "@tauri-apps/plugin-dialog";
+import { createTesterLink, dispatchDefect, downloadTestFile, getTestAi, importProblems, getTestOverview, getTestProject, getTestShot, releaseRound, reportDefect, saveProjectNotify, saveTriage, saveTestNotify, saveTestTeam, saveTestWeb, setTesterPerson } from "../../ipc/testing";
 import { TestCenterView } from ".";
 
 const round = (o: Partial<TestRound> = {}): TestRound => ({ id: "r1", no: 1, version: "r41", summary: "", status: "failed", deadline: 0, created_at: 1, ended_at: 2, reason: "", counts: { total: 3, pass: 2, fail: 1, blocked: 0, pending: 0, known: 0 }, ...o });
@@ -129,6 +129,25 @@ describe("測試中心", () => {
     click("關閉");
     click("回報結果");
     expect(reason().value).toBe("我改寫的");
+  });
+
+  it("匯入問題清單先預覽，同意了才寫入和結案；匯入的問題顯示對方的編號", async () => {
+    const line = (id: string) => ({ id, title: "標題", status: "open" });
+    const out = { edition: "UAT", version: "r36", report_at: "2027-01-01", added: [line("BUG-0001")], updated: [], reopened: [], kept: [], missing: [line("BUG-0002")], unregistered: 0, images: { found: 1, missing: 2, failed: [] } };
+    vi.mocked(importProblems).mockResolvedValue(out);
+    await openProject(project({ rounds: [], defects: [defect({ ext_id: "BUG-0002", auto_check: true })], triage: {}, imported: {} }));
+    expect(screen.getByText(/^BUG-0002 /)).toBeTruthy();
+    expect(screen.getByText("不列入人工測試，修好後由新的清單確認")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "匯入問題清單" }));
+    vi.mocked(pick).mockResolvedValueOnce("/tmp/l.json").mockResolvedValueOnce("/tmp/shots");
+    fireEvent.click(screen.getByRole("button", { name: "選擇檔案…" }));
+    fireEvent.click(await screen.findByRole("button", { name: "選擇截圖資料夾…" }));
+    await waitFor(() => expect(importProblems).toHaveBeenLastCalledWith("p1", "/tmp/l.json", "/tmp/shots", false, false));
+    fireEvent.click(await screen.findByRole("checkbox"));
+    fireEvent.click(screen.getByRole("button", { name: "匯入" }));
+    await screen.findByText("匯入完成。");
+    expect(importProblems).toHaveBeenLastCalledWith("p1", "/tmp/l.json", "/tmp/shots", true, true);
+    expect(screen.queryByRole("button", { name: "匯入" })).toBeNull();
   });
 
   it("問題清單可以下載，分類與改法由工程師補；舊 server 沒有這些", async () => {

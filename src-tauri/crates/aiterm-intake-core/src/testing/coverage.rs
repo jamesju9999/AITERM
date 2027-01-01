@@ -73,16 +73,18 @@ pub(crate) async fn entries(c: &mut SqliteConnection, pid: &str) -> Result<Vec<E
         }
         let missed = missed.contains(&d.id);
         let no = report::defect_no(d.no);
+        let ext = d.ext_id.as_ref().map(|e| e.to_ascii_uppercase());
         match out.iter_mut().find(|e| e.case.as_ref().is_some_and(|k| Some(&k.id) == d.case_id.as_ref())) {
             Some(e) => {
                 e.refs.push(no);
+                e.refs.extend(ext);
                 e.required |= fixed;
                 e.ai_missed |= missed;
                 e.defects.push(d);
             }
             None => {
                 let content = Content { title: d.title.clone(), precondition: pre.get(&d.id).cloned().unwrap_or_default(), steps: d.steps.clone(), expected: d.expected.clone() };
-                out.push(Entry { refs: vec![no], content, case: None, defects: vec![d], required: fixed, ai_missed: missed });
+                out.push(Entry { refs: [Some(no), ext].into_iter().flatten().collect(), content, case: None, defects: vec![d], required: fixed, ai_missed: missed });
             }
         }
     }
@@ -102,6 +104,7 @@ pub(crate) async fn check_refs(c: &mut SqliteConnection, pid: &str, r: &AiReport
     let mut known: HashSet<String> = HashSet::new();
     known.extend(sqlx::query_scalar::<_, i64>("SELECT no FROM test_cases WHERE project_id = ?").bind(pid).fetch_all(&mut *c).await?.into_iter().map(case_no));
     known.extend(sqlx::query_scalar::<_, i64>("SELECT no FROM test_defects WHERE project_id = ?").bind(pid).fetch_all(&mut *c).await?.into_iter().map(report::defect_no));
+    known.extend(sqlx::query_scalar::<_, String>("SELECT upper(ext_id) FROM test_defects WHERE project_id = ? AND ext_id IS NOT NULL").bind(pid).fetch_all(&mut *c).await?);
     for k in &r.checks {
         if let Some(x) = k.covers.iter().find(|x| !known.contains(*x)) {
             return invalid(format!("checks 的「{}」：covers 找不到編號 {x}", k.id));

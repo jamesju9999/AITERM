@@ -359,7 +359,7 @@ pub(crate) async fn create_from(pool: &SqlitePool, pid: &str, new: &NewRound, pa
     bind_defects(&mut tx, pid, &id, &mut list, by).await?;
     if let Some(s) = source {
         coverage::check_refs(&mut tx, pid, &s.ai).await?;
-        for e in coverage::unclaimed(&mut tx, pid, &s.ai).await? {
+        for e in coverage::unclaimed(&mut tx, pid, &s.ai).await?.into_iter().filter(|e| e.case.is_some() || e.defects.iter().any(|d| !d.auto_check)) {
             require(&mut list, e, &id, by);
         }
     }
@@ -448,7 +448,7 @@ async fn bind_defects(c: &mut SqliteConnection, pid: &str, round: &str, list: &m
             i.defect_id = None;
         }
     }
-    for d in &open {
+    for d in open.iter().filter(|d| !d.auto_check) {
         let result = if d.status == "retest" { "pending" } else { "known" };
         // 在清單上發現的問題記得原本的前置條件；清單外回報的沒有。
         let pre: Option<String> = sqlx::query_scalar("SELECT precondition FROM test_items WHERE id = ?").bind(&d.item_id).fetch_optional(&mut *c).await?;

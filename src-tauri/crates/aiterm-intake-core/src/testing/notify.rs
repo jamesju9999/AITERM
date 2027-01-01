@@ -326,7 +326,7 @@ async fn from_log(pool: &SqlitePool, rows: &[Row], names: &HashMap<String, Strin
 const ENGINEER: &str = "\n請到 AITerm 的「測試中心」查看";
 
 fn dno(d: &Defect) -> String {
-    format!("D-{:03}", d.no)
+    d.label()
 }
 
 async fn due(pool: &SqlitePool, names: &HashMap<String, String>, web: &str) -> Result<Vec<Draft>> {

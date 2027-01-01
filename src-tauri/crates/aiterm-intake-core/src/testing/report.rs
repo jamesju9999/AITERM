@@ -21,7 +21,7 @@ fn shot_json(s: &shots::Shot) -> Value {
 
 fn known(d: &Defect, now: i64) -> Value {
     json!({
-        "no": defect_no(d.no), "title": d.title, "actual": d.actual, "status": d.status, "reason": d.reason, "wait_for": d.wait_for, "next_check": d.next_check, "target_version": d.target_version,
+        "no": d.label(), "title": d.title, "actual": d.actual, "status": d.status, "reason": d.reason, "wait_for": d.wait_for, "next_check": d.next_check, "target_version": d.target_version,
         "reported_at": d.created_at, "open_days": (now - d.created_at).max(0) / 86_400,
     })
 }
@@ -41,7 +41,7 @@ pub(crate) async fn collect(c: &mut SqliteConnection, id: &str, project: &str, t
             None => None,
         };
         if let Some(d) = bound.as_ref().filter(|d| d.fix.is_some() && i.result != "known") {
-            retested.push(json!({"no": defect_no(d.no), "title": d.title, "fix": d.fix, "outcome": i.result}));
+            retested.push(json!({"no": d.label(), "title": d.title, "fix": d.fix, "outcome": i.result}));
         }
         items.push(item_json(i, bound.as_ref(), shots::of_owner(c, &i.id).await?));
     }
@@ -53,7 +53,7 @@ pub(crate) async fn collect(c: &mut SqliteConnection, id: &str, project: &str, t
         }
         people.insert(d.reported_by.clone());
         found.push(json!({
-            "no": defect_no(d.no), "title": d.title, "steps": d.steps, "expected": d.expected, "actual": d.actual, "status": d.status, "resolution": d.resolution, "reported_by": d.reported_by,
+            "no": d.label(), "title": d.title, "steps": d.steps, "expected": d.expected, "actual": d.actual, "status": d.status, "resolution": d.resolution, "reported_by": d.reported_by,
             "in_list": d.item_id.is_some(), "files": files.iter().map(shot_json).collect::<Vec<_>>(),
         }));
     }
@@ -79,7 +79,7 @@ fn item_json(i: &Item, bound: Option<&Defect>, files: Vec<shots::Shot>) -> Value
     json!({
         "title": i.title, "precondition": i.precondition, "steps": i.steps, "expected": i.expected, "result": i.result, "actual": i.actual, "assignee": i.assignee, "judged_by": i.judged_by, "judged_at": i.judged_at,
         "level": i.level, "code": i.code, "why": i.why, "skip_by": i.skip_by, "skip_reason": i.skip_reason, "skip_ok_by": i.skip_ok_by,
-        "carried": i.carried, "added_late": i.added_late, "added_by": i.added_by, "defect": bound.map(|d| defect_no(d.no)), "files": files.iter().map(shot_json).collect::<Vec<_>>(),
+        "carried": i.carried, "added_late": i.added_late, "added_by": i.added_by, "defect": bound.map(|d| d.label()), "files": files.iter().map(shot_json).collect::<Vec<_>>(),
     })
 }
 

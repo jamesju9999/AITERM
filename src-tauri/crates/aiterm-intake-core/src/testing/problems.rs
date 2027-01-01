@@ -3,7 +3,7 @@
 use super::defects::{self, Defect};
 use super::report::{defect_no, dl, esc, CSS};
 use super::rounds::{self, Item, Round};
-use super::{begin, conflict, coverage, invalid, log, text, Actor, Error, Result};
+use super::{begin, conflict, coverage, import, invalid, log, text, Actor, Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
@@ -52,6 +52,18 @@ pub async fn triages(pool: &SqlitePool, pid: &str) -> Result<HashMap<String, Tri
 
 pub async fn triage(pool: &SqlitePool, id: &str) -> Result<Triage> {
     Ok(triage_of(sqlx::query_as::<_, Row>(&format!("{TRIAGE}id = ?")).bind(id).fetch_optional(pool).await?.ok_or(Error::NotFound)?).1)
+}
+
+pub(crate) async fn triage_in(c: &mut sqlx::SqliteConnection, id: &str) -> Result<Triage> {
+    Ok(triage_of(sqlx::query_as::<_, Row>(&format!("{TRIAGE}id = ?")).bind(id).fetch_optional(c).await?.ok_or(Error::NotFound)?).1)
+}
+
+/// 匯入的：沒有人改過就用清單的原文（例如「友善度 高」）。
+fn original(code: &str, was: Option<(&str, &str)>, list: &[(&'static str, &'static str)], none: &str) -> String {
+    match was {
+        Some((c, raw)) if c == code && !raw.is_empty() => raw.into(),
+        _ => label(list, code).unwrap_or(none).into(),
+    }
 }
 
 pub async fn save_triage(pool: &SqlitePool, id: &str, t: &Triage, by: &Actor) -> Result<()> {
@@ -121,18 +133,22 @@ pub async fn collect(pool: &SqlitePool, pid: &str, project: &str, at: i64) -> Re
     let triage = triages(pool, pid).await?;
     let first: HashMap<String, String> = sqlx::query_as::<_, (String, String)>("SELECT id, COALESCE(first_round, round_id) FROM test_defects WHERE project_id = ?").bind(pid).fetch_all(pool).await?.into_iter().collect();
     let all: Vec<Round> = rounds::list(pool, pid).await?.into_iter().map(|s| s.round).collect();
-    let Some(last) = all.iter().filter(|r| !r.active() && r.status != "cancelled").max_by_key(|r| r.no) else {
+    let imported = import::imported(pool, pid).await?;
+    let no = |d: &Defect| d.ext_id.clone().unwrap_or_else(|| defect_no(d.no));
+    let last = all.iter().filter(|r| !r.active() && r.status != "cancelled").max_by_key(|r| r.no);
+    if last.is_none() && imported.is_empty() {
         return invalid("還沒有送出過測試結果，沒有問題清單可以下載");
-    };
+    }
+    let (last_id, ended) = last.map_or(("", 0), |r| (r.id.as_str(), r.ended_at.unwrap_or(0)));
     let version = |id: &str| all.iter().find(|r| r.id == id).map_or("", |r| r.version.as_str());
     let mut c = pool.acquire().await?;
-    let known: Vec<Item> = rounds::items(&mut c, &last.id).await?;
+    let known: Vec<Item> = rounds::items(&mut c, last_id).await?;
     let (mut images, mut problems, mut resolved): (Images, Vec<Value>, Vec<Value>) = Default::default();
     // `list` 是新的在前，交接時照編號看比較順。
     for v in views.iter().rev().filter(|v| v.submitted) {
         let d = &v.defect;
         if d.status == "closed" {
-            resolved.push(json!({"id": defect_no(d.no), "title": d.title, "result": resolution(d.resolution.as_deref().unwrap_or("")), "version": d.fix.as_ref().map(|f| &f.version).filter(|v| !v.is_empty()), "closedAt": time(Some(d.updated_at))}));
+            resolved.push(json!({"id": no(d), "title": d.title, "result": resolution(d.resolution.as_deref().unwrap_or("")), "version": d.fix.as_ref().map(|f| &f.version).filter(|v| !v.is_empty()), "closedAt": time(Some(d.updated_at))}));
             continue;
         }
         let t = triage.get(&d.id).cloned().unwrap_or_default();
@@ -144,21 +160,36 @@ pub async fn collect(pool: &SqlitePool, pid: &str, project: &str, at: i64) -> Re
             Some(id) => sqlx::query_scalar::<_, i64>("SELECT no FROM test_cases WHERE id = ?").bind(id).fetch_optional(&mut *c).await?,
             None => None,
         };
-        let tested = d.round_id == last.id;
+        let ext = imported.get(&d.id);
+        let judged = item.as_ref().and_then(|i| i.judged_at);
+        // 匯入的清單比最近一次人工測試新，就以清單為準。
+        let from_list = ext.filter(|e| e.tested_at().unwrap_or(0) > judged.unwrap_or(0));
+        let tested = match from_list {
+            Some(e) => e.state != "本次未測" && e.at > ended,
+            None => d.round_id == last_id,
+        };
         let first_round = first.get(&d.id).map_or(d.round_id.as_str(), String::as_str);
-        let state = match (tested, first_round == last.id, d.previous_id.is_some()) {
+        let state = match (tested, first_round == last_id, d.previous_id.is_some()) {
             (false, ..) => "本次未測",
             (true, true, true) => "再次發生",
             (true, true, false) => "新問題",
             (true, false, _) => "仍存在",
         };
+        let state = from_list.filter(|_| tested).map_or(state, |e| e.state.as_str());
         let why = (!tested).then(|| if known.iter().any(|i| i.result == "known" && i.defect_id.as_ref() == Some(&d.id)) { "這一輪列為已知問題，沒有重測；實際結果是上次測到的" } else { "這一輪沒有測這一項；實際結果是上次測到的" });
+        let untested = ext.filter(|e| !tested && !e.untested.is_empty()).map(|e| e.untested.as_str());
         let last_tested = item.as_ref().and_then(|i| i.judged_at).unwrap_or(d.created_at);
+        let last_tested = from_list.and_then(|e| e.tested_at()).unwrap_or(last_tested);
+        let first_version = ext.map_or_else(|| version(first_round), |e| e.first_version.as_str());
+        let first_seen = ext.map(|e| e.first_seen.clone()).filter(|s| !s.is_empty()).or_else(|| time(Some(d.created_at)).map(|t| t[..10].to_string()));
+        let (severity, kind) = (original(&t.severity, ext.map(|e| (e.triage.severity.as_str(), e.severity.as_str())), &SEVERITIES, NO_SEVERITY), original(&t.kind, ext.map(|e| (e.triage.kind.as_str(), e.kind.as_str())), &KINDS, NO_KIND));
+        // 編號可能是別的系統給的，不能直接當檔名。
+        let file: String = no(d).chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' }).collect();
         let evidence: Vec<Value> = v.files.iter().map(|f| {
             let path = match images.iter().find(|(id, _)| *id == f.id) {
                 Some((_, p)) => p.clone(),
                 None => {
-                    let p = format!("images/{}_{:02}.{}", defect_no(d.no), images.iter().filter(|(_, p)| p.starts_with(&format!("images/{}_", defect_no(d.no)))).count() + 1, if f.mime == "image/png" { "png" } else { "jpg" });
+                    let p = format!("images/{}_{:02}.{}", file, images.iter().filter(|(_, p)| p.starts_with(&format!("images/{}_", file))).count() + 1, if f.mime == "image/png" { "png" } else { "jpg" });
                     images.push((f.id.clone(), p.clone()));
                     p
                 }
@@ -167,28 +198,37 @@ pub async fn collect(pool: &SqlitePool, pid: &str, project: &str, at: i64) -> Re
         }).collect();
         let some = |s: &str| (!s.is_empty()).then(|| s.to_string());
         problems.push(json!({
-            "id": defect_no(d.no), "state": state, "kind": label(&KINDS, &t.kind).unwrap_or(NO_KIND), "severity": label(&SEVERITIES, &t.severity).unwrap_or(NO_SEVERITY), "title": d.title,
+            "id": no(d), "state": state, "kind": kind, "severity": severity, "title": d.title,
             "advice": (t.advice != Advice::default()).then(|| json!({"at": some(&t.advice.at), "how": some(&t.advice.how), "note": some(&t.advice.note)})),
-            "intermittent": false, "notReproduced": d.status == "retest" && d.fix.as_ref().is_some_and(|f| f.result == "cannot_reproduce"),
-            "firstSeen": time(Some(d.created_at)).map(|t| t[..10].to_string()), "firstVersion": version(first_round), "lastTested": time(Some(last_tested)), "lastVersion": version(&d.round_id),
+            "intermittent": ext.is_some_and(|e| e.intermittent), "notReproduced": d.status == "retest" && d.fix.as_ref().is_some_and(|f| f.result == "cannot_reproduce"),
+            "firstSeen": first_seen, "firstVersion": first_version, "lastTested": time(Some(last_tested)), "lastVersion": from_list.map_or_else(|| version(&d.round_id), |e| e.last_version.as_str()),
             "tests": [{
-                "id": case.map_or_else(|| defect_no(d.no), coverage::case_no), "title": d.title, "status": if tested { "失敗" } else { "未測" }, "role": null, "precondition": item.as_ref().and_then(|i| some(&i.precondition)),
-                "steps": steps(&d.steps), "expected": d.expected, "actual": d.actual, "untestedReason": why, "testedAt": tested.then(|| time(Some(last_tested))).flatten(), "evidence": evidence,
+                "id": ext.map(|e| e.test_id.clone()).filter(|i| !i.is_empty()).unwrap_or_else(|| case.map_or_else(|| defect_no(d.no), coverage::case_no)), "title": ext.map(|e| e.test_title.as_str()).filter(|t| !t.is_empty()).unwrap_or(&d.title), "status": if tested { "失敗" } else { "未測" }, "role": ext.and_then(|e| some(&e.role)), "precondition": item.as_ref().and_then(|i| some(&i.precondition)),
+                "steps": steps(&d.steps), "expected": d.expected, "actual": Some(&d.actual).filter(|a| !a.starts_with(import::UNSEEN)), "untestedReason": untested.or(why), "testedAt": tested.then(|| time(Some(last_tested))).flatten(), "evidence": evidence,
             }],
             // 以下是原本格式沒有的。
-            "source": if item.as_ref().is_some_and(|i| i.ai_value()["status"] == "fail") { "AI 測試，人工確認" } else { "人工測試" },
+            "source": if ext.is_some() { format!("匯入（{}）", d.reported_by) } else if item.as_ref().is_some_and(|i| i.ai_value()["status"] == "fail") { "AI 測試，人工確認".into() } else { "人工測試".into() },
             "progress": progress(d), "handler": d.handler.as_ref().filter(|_| d.status == "fixing"), "reportedBy": d.reported_by,
             "lastFix": d.fix.as_ref().map(|f| json!({"result": resolution(&f.result), "reason": f.reason, "version": some(&f.version), "tests": some(&f.tests), "impact": some(&f.impact)})),
             "hold": matches!(d.status.as_str(), "on_hold" | "deferred" | "wont_fix").then(|| json!({"reason": d.reason, "waitFor": some(&d.wait_for), "nextCheck": some(&d.next_check), "targetVersion": some(&d.target_version)})),
         }));
     }
-    let count = |key: &str, names: Vec<&str>| -> Value { names.into_iter().map(|n| (n.to_string(), json!(problems.iter().filter(|p| p[key] == n).count()))).collect::<serde_json::Map<_, _>>().into() };
+    // 原文不在固定名單裡的（例如「友善度 高」）排在後面。
+    let count = |key: &str, names: Vec<&str>| -> Value {
+        let mut names: Vec<String> = names.into_iter().map(str::to_string).collect();
+        for p in &problems {
+            if let Some(n) = p[key].as_str().filter(|n| !names.iter().any(|x| x == n)) {
+                names.push(n.into());
+            }
+        }
+        names.into_iter().map(|n| { let found = problems.iter().filter(|p| p[key] == n.as_str()).count(); (n, json!(found)) }).collect::<serde_json::Map<_, _>>().into()
+    };
     let summary = json!({
         "problems": problems.len(), "byState": count("state", STATES.to_vec()), "byKind": count("kind", KINDS.iter().map(|k| k.1).chain([NO_KIND]).collect()),
         "bySeverity": count("severity", SEVERITIES.iter().map(|k| k.1).chain([NO_SEVERITY]).collect()), "unregisteredFailures": 0,
     });
     let v = json!({
-        "formatVersion": 1, "edition": project, "runId": last.id, "version": last.version, "startedAt": time(last.opened_at), "endedAt": time(last.ended_at), "reportAt": time(Some(at)), "origin": "AITerm 測試中心",
+        "formatVersion": 1, "edition": project, "runId": last.map(|r| &r.id), "version": last.map(|r| r.version.as_str()).or_else(|| imported.values().max_by_key(|e| e.at).map(|e| e.last_version.as_str())), "startedAt": last.and_then(|r| time(r.opened_at)), "endedAt": last.and_then(|r| time(r.ended_at)), "reportAt": time(Some(at)), "origin": "AITerm 測試中心",
         "summary": summary, "problems": problems, "unregisteredFailures": [], "resolved": resolved,
     });
     Ok((v, images))
