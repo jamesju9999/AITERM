@@ -5,6 +5,7 @@ import { useIntakeRemote } from "../../hooks/useIntakeRemote";
 import { onTasksUpdated } from "../../ipc/tasks";
 import { getTestOverview, type TestOverview } from "../../ipc/testing";
 import { unlistenOnCleanup } from "../../lib/eventSubscription";
+import { Help } from "./Help";
 import { NotifyDialog } from "./NotifyDialog";
 import { ProjectPane } from "./ProjectPane";
 import { TeamsDialog } from "./TeamsDialog";
@@ -87,6 +88,7 @@ export function TestCenterView() {
             </>
           )}
         </div>
+        {view?.is_admin && !project && <Help items={[view.notify && [t.tc_notify, t.tc_h_notify], [t.tc_web, t.tc_h_web], [t.tc_people, t.tc_h_people]]} />}
         {now?.error && <p className="ac-bad-text" role="alert">{now.error}</p>}
         {body()}
       </div>

@@ -6,6 +6,7 @@ import { defectNo, downloadTestFile, getTestProject, releaseRound, saveTestSetti
 import { AiResults } from "./AiResults";
 import { DefectCard } from "./DefectCard";
 import { Field, FormDialog } from "./FormDialog";
+import { Help } from "./Help";
 import { ImportDialog } from "./ImportDialog";
 import { ProjectNotifyDialog } from "./NotifyDialog";
 import { suggestVersion } from "./version";
@@ -71,6 +72,7 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack }: { id: string
   const importer = p?.imported && p.can_release && <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" disabled={busy} onClick={() => setImporting(true)}>{t.tc_imp}</button>;
   // 還沒修好的問題不算：要等修好才談得上有沒有自動測試。
   const uncovered = p?.coverage?.items.filter((i) => !i.covered && (i.required || i.refs[0].startsWith("T-"))).sort((a, b) => Number(b.required) - Number(a.required)) ?? [];
+  const can = (...s: string[]) => open.some((d) => d.submitted && s.includes(d.status));
   const latest = p?.rounds.find((r) => r.status !== "cancelled");
   return (
     <>
@@ -81,6 +83,7 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack }: { id: string
         {isAdmin && p?.notify && notify && <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={() => setNotifying(true)}>{t.tc_project_notify}</button>}
         {isAdmin && p && <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={() => setSettings(p.settings)}>{t.tc_project_settings}</button>}
       </div>
+      {isAdmin && p && <Help items={[p.notify && notify && [t.tc_project_notify, t.tc_h_project_notify], [t.tc_project_settings, t.tc_h_project_settings]]} />}
       {error && <p className="ac-bad-text" role="alert">{error}</p>}
       {!p && !error && <p className="rv-empty">{t.ord_loading}</p>}
       {p && (
@@ -95,6 +98,15 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack }: { id: string
               </div>
             )}
             {!canList && importer && <div className="tc-actions">{importer}</div>}
+            <Help items={[
+              ...(canList ? ["zip", "html", "json"].map((f) => [f.toUpperCase(), t.tc_problem_hint(f)] as const) : []),
+              !!importer && [t.tc_imp, t.tc_h_imp],
+              can("open") && [t.tc_start_fix, t.tc_h_start_fix],
+              can("open", "fixing") && [t.tc_report_fix, t.tc_h_report_fix],
+              !!p.ai && can("open", "fixing") && [t.tc_ai_fix, t.tc_h_ai_fix],
+              !!p.triage && open.length > 0 && [t.tc_triage, t.tc_h_triage],
+              can("on_hold", "deferred", "wont_fix") && [t.tc_resume, t.tc_h_resume],
+            ]} />
             {open.length === 0 && <p className="rv-empty">{t.tc_no_problems}</p>}
             {open.map((d) => <DefectCard key={d.id} d={d} hint={suggestVersion(p, d, lastFix)} onReported={setLastFix} ai={p.ai} triage={p.triage?.[d.id]} ext={p.imported?.[d.id]} busy={busy} onStart={() => void act(() => startDefect(d.id))} onChanged={load} />)}
             {p.defects.length > open.length && (
@@ -112,6 +124,11 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack }: { id: string
                 {uncovered.map((i) => <div key={i.refs[0]}>{i.refs.join("、")} {i.title}：{i.required ? t.tc_uncovered_required : t.tc_uncovered_case}{i.ai_missed && `（${t.tc_uncovered_missed}）`}</div>)}
               </details>
             )}
+            <Help items={[
+              ...(p.rounds.some((r) => r.status !== "cancelled" && r.status !== "preparing") ? ["pdf", "html", "json", "zip"].map((f) => [f.toUpperCase(), t.tc_h_report(f)] as const) : []),
+              p.rounds.some((r) => r.source === "external") && [t.tc_ai_open, t.tc_h_ai_open],
+              p.can_release && (latest?.status === "failed" || latest?.status === "known_issues") && [t.tc_release, t.tc_h_release],
+            ]} />
             {p.rounds.length === 0 && <p className="rv-empty">{t.tc_no_rounds}</p>}
             {p.rounds.map((r) => (
               <div key={r.id} className={`rv-row ac-order--${TONE[r.status]}`} data-testid={`round-${r.no}`}>

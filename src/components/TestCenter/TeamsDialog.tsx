@@ -2,6 +2,7 @@ import { useState } from "react";
 
 import { useLocale } from "../../contexts/LocaleContext";
 import { addTester, createTesterLink, removeTestTeam, saveTestTeam, setTesterPerson, testerAction, type TestOverview, type Tester, type TestTeam } from "../../ipc/testing";
+import { Help } from "./Help";
 
 /** 測試帳號與測試組（管理員）。 */
 export function TeamsDialog({ view, onClose, onChanged }: { view: TestOverview; onClose: () => void; onChanged: () => Promise<void> }) {
@@ -76,6 +77,13 @@ export function TeamsDialog({ view, onClose, onChanged }: { view: TestOverview; 
             <span className="task-field-label">{t.tc_accounts}</span>
             <p className="ac-order-hint">{t.tc_accounts_hint}</p>
             {people && <p className="ac-order-hint">{t.tc_person_hint}</p>}
+            <Help items={[
+              testers.some((x) => !x.disabled_at) && [t.tc_make_link, t.tc_h_make_link],
+              testers.some((x) => !x.disabled_at && x.last_seen) && [t.tc_logout_all, t.tc_h_logout_all],
+              testers.some((x) => !x.disabled_at) && [t.tc_disable, t.tc_h_disable],
+              testers.some((x) => x.disabled_at) && [t.tc_enable, t.tc_h_enable],
+              [t.tc_add_team, t.tc_h_add_team],
+            ]} />
             {testers.map((x) => (
               <div key={x.id} className="tc-person" data-testid={`tester-${x.name}`}>
                 <div>

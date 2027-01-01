@@ -153,6 +153,19 @@ describe("測試中心", () => {
     expect(reportDefect).toHaveBeenLastCalledWith("d2", expect.objectContaining({ result: "not_a_bug", version: "" }));
   });
 
+  it("按鈕說明第一次是展開的，收起來以後每一處都收起來", async () => {
+    localStorage.removeItem("aiterm_tc_help");
+    await openProject();
+    const all = () => [...document.querySelectorAll<HTMLDetailsElement>(".tc-help")];
+    expect(all().length).toBeGreaterThan(1);
+    expect(all().every((d) => d.open)).toBe(true);
+    expect(screen.getByText(/告訴大家你正在修這個問題/)).toBeTruthy();
+    fireEvent.click(all()[0].querySelector("summary")!);
+    expect(all().some((d) => d.open)).toBe(false);
+    expect(localStorage.getItem("aiterm_tc_help")).toBe("off");
+    localStorage.removeItem("aiterm_tc_help");
+  });
+
   it("匯入問題清單先預覽，同意了才寫入和結案；匯入的問題顯示對方的編號", async () => {
     const line = (id: string) => ({ id, title: "標題", status: "open" });
     const out = { edition: "UAT", version: "r36", report_at: "2027-01-01", added: [line("BUG-0001")], updated: [], reopened: [], kept: [], missing: [line("BUG-0002")], unregistered: 0, images: { found: 1, missing: 2, failed: [] } };

@@ -15,3 +15,8 @@
 .tc-link { width: 100%; font-family: var(--font-mono, monospace); font-size: 12px; }
 .tc-recent { max-height: 260px; overflow: auto; }
 .tc-notify-to { display: grid; gap: 2px; width: 210px; }
+.tc-help { padding: 6px 12px; border-radius: 6px; background: var(--bg-tertiary); font-size: 13px; color: var(--text-muted); }
+.tc-help summary { cursor: pointer; }
+.tc-help > div { display: flex; flex-wrap: wrap; gap: 4px 24px; margin-top: 6px; }
+.tc-help p { margin: 0; overflow-wrap: anywhere; }
+.tc-help b { margin-right: 8px; color: var(--text-primary); font-weight: 600; }
