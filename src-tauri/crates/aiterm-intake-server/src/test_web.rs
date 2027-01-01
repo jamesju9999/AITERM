@@ -6,7 +6,7 @@ use crate::test_report::{self, shots_dir};
 use crate::tls::PeerAddr;
 use aiterm_core::share::backoff::AuthBackoff;
 use aiterm_intake_core::host::Notifier;
-use aiterm_intake_core::testing::{self, cases, defects, people, rounds, rules::FixReport, shots, Actor, Content, Error};
+use aiterm_intake_core::testing::{self, cases, defects, notify, people, rounds, rules::FixReport, shots, Actor, Content, Error};
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, Request, State};
 use axum::http::{header, request::Parts, HeaderMap, HeaderValue, Method, StatusCode};
@@ -98,6 +98,12 @@ pub async fn save(st: &Arc<AppState>, c: &Config) -> Result<(), String> {
     aiterm_intake_core::store::set_setting(&st.pools.intake, KEY, &serde_json::to_string(c).unwrap_or_default()).await.map_err(|e| e.to_string())?;
     reload(st).await;
     Ok(())
+}
+
+/// 通知裡附的網址；沒有開啟就是空的。
+pub async fn address(st: &AppState) -> String {
+    let c = config(st).await;
+    if c.enabled { check(&c).map(|r| r.origin).unwrap_or_default() } else { String::new() }
 }
 
 /// 測試人員的登入網址。密碼放在 `#` 後面，不會進到任何 server 的紀錄。
@@ -366,15 +372,28 @@ async fn me(State(w): W, Me(me): Me, headers: HeaderMap) -> Result<Response, Fai
     for (pid, role) in people::projects_of(&w.st.pools.intake, &me.id).await? {
         let Some(p) = all.iter().find(|p| p.id == pid) else { continue };
         let list = rounds::list(&w.st.pools.intake, &pid).await?;
-        projects.push(json!({"id": pid, "name": p.name, "role": role, "active": list.iter().find(|r| r.round.active())}));
+        projects.push(json!({"id": pid, "name": p.name, "role": role, "team": people::team_name(&w.st.pools.intake, &pid).await?, "active": list.iter().find(|r| r.round.active())}));
     }
     // 有在使用就重新計算 30 天，不會用到一半被登出。
-    let cookie = w.token(&headers).map(|t| w.cookie(t, people::IDLE));
-    let mut res = Json(json!({"me": me, "projects": projects})).into_response();
+    let token = w.token(&headers);
+    let cookie = token.map(|t| w.cookie(t, people::IDLE));
+    let since = match token { Some(t) => people::session_since(&w.st.pools.intake, t).await?, None => None };
+    let mut res = Json(json!({"me": me, "since": since, "projects": projects})).into_response();
     if let Some(c) = cookie {
         res.headers_mut().insert(header::SET_COOKIE, c);
     }
     Ok(res)
+}
+
+async fn my_notify(State(w): W, Me(me): Me) -> Out {
+    Ok(Json(notify::mine(&crate::integration::hub(&w.st), &me.id).await?))
+}
+
+async fn change_notify(State(w): W, Me(me): Me, Json(b): Json<notify::Mine>) -> Out {
+    let hub = crate::integration::hub(&w.st);
+    let out = crate::integration::relisten(&w.st, notify::change(&hub, &me, b)).await?;
+    w.done(&me, "notify", &me.id).await;
+    Ok(Json(out))
 }
 
 async fn project(State(w): W, Me(me): Me, Path(pid): Path<String>) -> Out {
@@ -390,7 +409,7 @@ async fn round(State(w): W, Me(me): Me, Path(id): Path<String>) -> Out {
     let (r, lead) = w.round(&id, &me).await?;
     let pool = &w.st.pools.intake;
     let set = testing::settings(pool, &r.project_id).await;
-    Ok(Json(json!({"project": w.project_name(&r.project_id).await, "lead": lead, "account_note": set.account_note, "update_note": set.update_note, "round": rounds::view(pool, &id).await?})))
+    Ok(Json(json!({"project": w.project_name(&r.project_id).await, "lead": lead, "account_note": set.account_note, "update_note": set.update_note, "unreachable": notify::unreachable(pool, &r.project_id).await?, "round": rounds::view(pool, &id).await?})))
 }
 
 async fn history(State(w): W, Me(me): Me, Path(id): Path<String>) -> Out {
@@ -635,6 +654,7 @@ fn router(w: Arc<Web>) -> Router {
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
         .route("/api/me", get(me))
+        .route("/api/notify", get(my_notify).post(change_notify))
         .route("/api/projects/{pid}", get(project))
         .route("/api/projects/{pid}/rounds", post(new_round))
         .route("/api/projects/{pid}/intro", post(put_intro))

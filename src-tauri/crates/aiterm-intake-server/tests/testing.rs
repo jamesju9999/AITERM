@@ -373,3 +373,61 @@ async fn an_outside_pipeline_sends_ai_results_and_gets_the_verdict_back() {
     s.v1(Method::POST, "/v1/admin/integrations", json!({"op": "system_update", "id": sys["id"], "name": "建置流程", "enabled": true, "config": {"testing": true, "projects": []}})).await.unwrap();
     assert_eq!(ci.call(Method::GET, &format!("test-rounds/{id}"), Value::Null).await.0, 404);
 }
+
+/// 通知走訊息平台送出；測試人員自己綁定，別人看不到也改不了。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn notices_go_out_through_the_messaging_platform() {
+    use aiterm_intake_core::host::Secrets;
+    use wiremock::matchers::path;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let tg = MockServer::start().await;
+    Mock::given(path("/bot1:x/sendMessage")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": {"message_id": 1}}))).mount(&tg).await;
+    let s = Setup::new().await;
+    *s.srv.state().telegram_api_base.lock() = tg.uri();
+    s.srv.state().secrets.set(aiterm_intake_server::telegram::TOKEN_SECRET, "1:x").unwrap();
+    let (lead_id, amy_id) = (s.tester("組長").await, s.tester("小美").await);
+    s.team(&lead_id, &[&amy_id], &[&s.pid]).await;
+    let (lead, amy) = (s.login(&lead_id).await, s.login(&amy_id).await);
+
+    // 每個人看得到自己是誰、在哪一組、什麼角色。
+    let me = amy.get("/api/me").await.1;
+    assert_eq!((me["me"]["name"].as_str(), me["projects"][0]["role"].as_str(), me["projects"][0]["team"].as_str()), (Some("小美"), Some("tester"), Some("一組")));
+    assert!(me["since"].as_i64().is_some_and(|t| t > 0));
+
+    assert_eq!(amy.get("/api/notify").await.1["enabled"], false);
+    assert_eq!(amy.post("/api/notify", json!({"act": "code"})).await.0, 400, "還沒開啟");
+    let member = s.srv.paired("工程師", Role::Member).await;
+    let on = json!({"enabled": true, "channels": ["telegram"], "line_monthly_cap": 0});
+    assert!(member.request(Method::PUT, "/v1/testing/notify", Some(on.clone())).await.is_err(), "只有管理員可以改");
+    s.v1(Method::PUT, "/v1/testing/notify", on).await.unwrap();
+    let code = amy.ok("/api/notify", json!({"act": "code"})).await;
+    assert!(code["code"].as_str().unwrap().starts_with("AIT-"));
+    let over = s.v1(Method::GET, "/v1/testing/overview", Value::Null).await.unwrap();
+    let person = over["testers"].as_array().unwrap().iter().find(|t| t["name"] == "小美").unwrap()["person_id"].as_str().unwrap().to_string();
+    aiterm_intake_core::integration::store::bind(&s.srv.state().pools.intake, &person, "telegram", "", "55", "code", 1).await.unwrap();
+    assert!(member.request(Method::GET, "/v1/testing/overview", None).await.unwrap()["notify"].is_null());
+
+    let r = lead.ok(&format!("/api/projects/{}/rounds", s.pid), json!({"version": "r1", "url": "https://uat.example.com", "summary": "金額檢查"})).await["id"].as_str().unwrap().to_string();
+    lead.ok(&format!("/api/rounds/{r}/items"), json!({"items": [{"steps": "開首頁", "expected": "有畫面"}]})).await;
+    lead.ok(&format!("/api/rounds/{r}/open"), json!({"version": "r1", "url": "https://uat.example.com", "summary": "金額檢查"})).await;
+    assert_eq!(lead.get(&format!("/api/rounds/{r}")).await.1["unreachable"], json!([lead_id]));
+    let sent = async {
+        loop {
+            let got = tg.received_requests().await.unwrap_or_default();
+            if let Some(q) = got.iter().find(|q| q.url.path().ends_with("sendMessage")) {
+                break q.body_json::<Value>().unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    let m = tokio::time::timeout(std::time::Duration::from_secs(20), sent).await.expect("20 秒內要送出");
+    assert_eq!(m["chat_id"], 55);
+    let text = m["text"].as_str().unwrap();
+    assert!(text.contains("範例系統 r1：可以開始測試") && text.contains(&format!("{}/#/r/{r}", amy.origin)) && !text.contains("login"), "{text}");
+
+    s.v1(Method::PUT, &format!("/v1/testing/projects/{}/notify", s.pid), json!({"off": ["done"]})).await.unwrap();
+    assert_eq!(s.v1(Method::GET, &format!("/v1/testing/projects/{}", s.pid), Value::Null).await.unwrap()["notify"]["off"], json!(["done"]));
+    s.v1(Method::PUT, &format!("/v1/testing/testers/{lead_id}/person"), json!({"person": person})).await.unwrap_err();
+    s.v1(Method::PUT, &format!("/v1/testing/testers/{amy_id}/person"), json!({"person": null})).await.unwrap();
+    assert_eq!(s.blank().get("/api/notify").await.0, 401);
+}

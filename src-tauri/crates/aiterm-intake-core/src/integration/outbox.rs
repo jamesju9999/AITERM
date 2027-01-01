@@ -361,7 +361,7 @@ impl Hub {
                 _ => {}
             }
             // 平台自己發的提示（例如閒置通知）送不到，不必打擾系統。
-            if r.kind != "notice" && !quiet {
+            if r.kind != "notice" && !quiet && r.integration_id != store::TEST_CENTER {
                 events::emit(&mut tx, &r.integration_id, "message.failed", if r.ref_id.is_empty() { &r.id } else { &r.ref_id }, data, now).await?;
             }
         }

@@ -37,6 +37,12 @@ pub enum Op {
 impl Hub {
     pub async fn admin(&self, actor: &str, op: Op) -> Res<Value> {
         let now = self.now();
+        // 內建的系統由測試中心的「通知設定」管理。
+        if let Op::SystemUpdate { id, .. } | Op::SystemRemove { id } | Op::SystemRotateKey { id } | Op::SystemRotateSecret { id } = &op {
+            if id == store::TEST_CENTER {
+                return Err(err(404, "找不到這個整合系統"));
+            }
+        }
         let log = |action: &'static str, system: String, target: String| async move { store::audit(&self.pool, now, &system, actor, action, &target, "").await };
         let out = match op {
             Op::Overview => return self.overview().await,

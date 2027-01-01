@@ -8,7 +8,7 @@ use crate::test_report::{self, shots_dir};
 use crate::test_web::{self, download, fail, ReportQuery};
 use aiterm_intake_core::host::Notifier;
 use aiterm_intake_core::order_store;
-use aiterm_intake_core::testing::{self, defects, people, rounds, rules::FixReport, shots, Actor, Error, Settings};
+use aiterm_intake_core::testing::{self, defects, notify, people, rounds, rules::FixReport, shots, Actor, Error, Settings};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -63,6 +63,7 @@ async fn overview(State(st): St, Extension(me): Extension<Me>) -> Response {
         if admin {
             v["teams"] = json!(teams);
             v["testers"] = json!(people::testers(pool).await?);
+            v["notify"] = notify::overview(pool).await?;
             v["web_config"] = json!(test_web::config(&st).await);
             v["pdf"] = json!(test_report::browser().is_some());
             let dir = shots_dir(&st);
@@ -79,6 +80,39 @@ async fn put_web(State(st): St, Admin(me): Admin, Json(c): Json<test_web::Config
     }
     done(&st, &me, "web", if c.enabled { "on" } else { "off" }).await;
     Json(json!({"error": st.test_web.error()})).into_response()
+}
+
+async fn put_notify(State(st): St, Admin(me): Admin, Json(g): Json<notify::Global>) -> Response {
+    let r = crate::integration::relisten(&st, notify::save_global(&st.pools.intake, &g)).await;
+    if r.is_ok() {
+        done(&st, &me, "notify", if g.enabled { "on" } else { "off" }).await;
+    }
+    reply(r.map(|()| json!({})))
+}
+
+async fn put_project_notify(State(st): St, Admin(me): Admin, Path(pid): Path<String>, Json(p): Json<notify::Project>) -> Response {
+    let r = async {
+        project(&st, &pid).await?;
+        notify::save_project(&st.pools.intake, &pid, &p).await
+    }
+    .await;
+    if r.is_ok() {
+        done(&st, &me, "notify.project", &pid).await;
+    }
+    reply(r.map(|()| json!({})))
+}
+
+#[derive(Deserialize)]
+struct PersonBody {
+    person: Option<String>,
+}
+
+async fn put_person(State(st): St, Admin(me): Admin, Path(id): Path<String>, Json(b): Json<PersonBody>) -> Response {
+    let r = notify::set_person(&st.pools.intake, &id, b.person.as_deref()).await;
+    if r.is_ok() {
+        done(&st, &me, "tester.person", &id).await;
+    }
+    reply(r.map(|()| json!({})))
 }
 
 /// 試產一份 PDF：看得出有沒有瀏覽器、中文字型對不對。
@@ -154,11 +188,15 @@ async fn one_project(State(st): St, Extension(me): Extension<Me>, Path(pid): Pat
     let r = async {
         let p = project(&st, &pid).await?;
         let (missed, people_tested) = rounds::ai_missed(pool, &pid).await?;
-        Ok(json!({
+        let mut v = json!({
             "ai_missed": {"items": missed, "total": people_tested}, "coverage": testing::coverage::list(pool, &pid).await?,
             "id": pid, "name": p.name, "settings": testing::settings(pool, &pid).await, "rounds": rounds::list(pool, &pid).await?, "defects": defects::list(pool, &pid).await?,
             "can_release": can_release(&st, &me, &pid).await,
-        }))
+        });
+        if me.role == Role::Admin {
+            v["notify"] = json!(notify::project(pool, &pid).await);
+        }
+        Ok(v)
     };
     reply(r.await)
 }
@@ -267,6 +305,9 @@ pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/v1/testing/overview", get(overview))
         .route("/v1/testing/web", axum::routing::put(put_web))
+        .route("/v1/testing/notify", axum::routing::put(put_notify))
+        .route("/v1/testing/testers/{id}/person", axum::routing::put(put_person))
+        .route("/v1/testing/projects/{pid}/notify", axum::routing::put(put_project_notify))
         .route("/v1/testing/sample-pdf", get(sample_pdf))
         .route("/v1/testing/teams", post(save_team))
         .route("/v1/testing/teams/{id}", axum::routing::delete(remove_team))

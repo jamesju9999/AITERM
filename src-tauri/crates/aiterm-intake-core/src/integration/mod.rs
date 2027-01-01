@@ -241,7 +241,8 @@ pub async fn wants_teams(pool: &SqlitePool) -> bool {
 
 /// 只用 Email 時也要把確認頁開在公開網址指到的那個埠。
 pub async fn wants_pages(pool: &SqlitePool) -> bool {
-    uses(pool, EMAIL).await && !store::settings(pool).await.public_url.is_empty()
+    let test_center = store::system(pool, store::TEST_CENTER).await.ok().flatten().is_some_and(|s| s.enabled && s.config.allows_channel(EMAIL));
+    (test_center || uses(pool, EMAIL).await) && !store::settings(pool).await.public_url.is_empty()
 }
 
 /// 這個整合需要哪些入站監聽（LINE, Teams, 確認頁）；宿主比對前後有沒有變，決定要不要重開。

@@ -109,8 +109,11 @@ fn system_of(r: SystemRow) -> System {
     System { id: r.0, name: r.1, enabled: r.2, config: serde_json::from_str(&r.3).unwrap_or_default(), created_at: r.4 }
 }
 
+/// 測試中心用的內建系統：沒有可用的金鑰，也不出現在整合系統清單。
+pub const TEST_CENTER: &str = "test-center";
+
 pub async fn systems(pool: &SqlitePool) -> Result<Vec<System>, sqlx::Error> {
-    Ok(sqlx::query_as::<_, SystemRow>(&format!("SELECT {SYSTEM_COLS} FROM integrations ORDER BY name, id")).fetch_all(pool).await?.into_iter().map(system_of).collect())
+    Ok(sqlx::query_as::<_, SystemRow>(&format!("SELECT {SYSTEM_COLS} FROM integrations WHERE id != ? ORDER BY name, id")).bind(TEST_CENTER).fetch_all(pool).await?.into_iter().map(system_of).collect())
 }
 
 pub async fn system(pool: &SqlitePool, id: &str) -> Result<Option<System>, sqlx::Error> {
@@ -151,6 +154,14 @@ pub async fn add_system(pool: &SqlitePool, name: &str, config: SystemConfig, now
         .bind(&id).bind(&name).bind(hash(&key)).bind(command_col(&config)).bind(json(&config)).bind(now)
         .execute(pool).await.map_err(|e| unique(e, "這個指令已經被別的系統使用"))?;
     Ok((System { id, name, enabled: true, config, created_at: now }, key))
+}
+
+/// 測試中心的通知設定存成內建系統。金鑰產生後就丟掉，沒有人能拿它呼叫 API。
+pub async fn save_test_center(c: &mut sqlx::SqliteConnection, enabled: bool, config: SystemConfig, now: i64) -> Res<()> {
+    let config = config.clean()?;
+    sqlx::query("INSERT INTO integrations (id, name, enabled, key_hash, command, config, created_at) VALUES (?,'測試中心',?,?,NULL,?,?) ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, config = excluded.config")
+        .bind(TEST_CENTER).bind(enabled).bind(hash(&new_key())).bind(json(&config)).bind(now).execute(c).await?;
+    Ok(())
 }
 
 pub async fn update_system(pool: &SqlitePool, id: &str, name: &str, enabled: bool, config: SystemConfig) -> Res<System> {

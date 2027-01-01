@@ -63,7 +63,34 @@ pub fn hub(st: &Arc<AppState>) -> Arc<Hub> {
 
 pub fn start(st: &Arc<AppState>) {
     stop(st);
-    *st.integration_tasks.lock() = hub(st).start();
+    let mut tasks = hub(st).start();
+    tasks.push(tokio::spawn(test_notices(Arc::downgrade(st))));
+    *st.integration_tasks.lock() = tasks;
+}
+
+/// 測試中心的通知：把新發生的事交給訊息平台。
+async fn test_notices(st: Weak<AppState>) {
+    loop {
+        {
+            let Some(st) = st.upgrade() else { return };
+            let names = crate::routes_data::project_list(&st).await.into_iter().map(|p| (p.id, p.name)).collect();
+            let web = crate::test_web::address(&st).await;
+            if let Err(e) = aiterm_intake_core::testing::notify::tick(&hub(&st), &names, &web).await {
+                log::warn!("測試中心通知：{e:?}");
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    }
+}
+
+/// 執行會影響收訊的設定；有變才重開，重開會短暫中斷收訊。
+pub async fn relisten<T>(st: &Arc<AppState>, f: impl std::future::Future<Output = T>) -> T {
+    let before = wants_listeners(&st.pools.intake).await;
+    let out = f.await;
+    if wants_listeners(&st.pools.intake).await != before {
+        crate::channels::reload(st).await;
+    }
+    out
 }
 
 pub fn stop(st: &AppState) {
@@ -74,13 +101,8 @@ pub fn stop(st: &AppState) {
 
 async fn admin(State(st): State<Arc<AppState>>, Admin(me): Admin, Json(body): Json<Value>) -> Result<Json<Value>, ApiErr> {
     let op: Op = serde_json::from_value(body).map_err(|e| ApiErr { status: 400, msg: format!("看不懂的操作：{e}") })?;
-    let before = wants_listeners(&st.pools.intake).await;
-    let out = hub(&st).admin(&me.name, op).await?;
-    // 有變才重開：重開會短暫中斷收訊。
-    if wants_listeners(&st.pools.intake).await != before {
-        crate::channels::reload(&st).await;
-    }
-    Ok(Json(out))
+    let hub = hub(&st);
+    Ok(Json(relisten(&st, hub.admin(&me.name, op)).await?))
 }
 
 pub fn routes() -> Router<Arc<AppState>> {

@@ -54,6 +54,8 @@ pub struct Tester {
     pub login_at: Option<i64>,
     pub login_ip: Option<String>,
     pub last_seen: Option<i64>,
+    /// 對應到訊息平台的哪個人員。
+    pub person_id: Option<String>,
 }
 
 fn hash(token: &str) -> String {
@@ -68,7 +70,7 @@ fn random_token() -> Result<String> {
 
 pub async fn testers(pool: &SqlitePool) -> Result<Vec<Tester>> {
     Ok(sqlx::query_as(
-        "SELECT t.id, t.name, t.created_at, t.disabled_at,
+        "SELECT t.id, t.name, t.created_at, t.disabled_at, t.person_id,
             (SELECT MAX(expires_at) FROM tester_logins l WHERE l.tester_id = t.id AND l.used_at IS NULL AND l.expires_at > ?) AS link_expires_at,
             (SELECT MAX(used_at) FROM tester_logins l WHERE l.tester_id = t.id) AS login_at,
             (SELECT used_ip FROM tester_logins l WHERE l.tester_id = t.id AND used_at IS NOT NULL ORDER BY used_at DESC LIMIT 1) AS login_ip,
@@ -162,6 +164,11 @@ pub async fn session(pool: &SqlitePool, token: &str) -> Result<Option<Actor>> {
         sqlx::query("UPDATE tester_sessions SET last_seen = ? WHERE token_hash = ?").bind(now()).bind(&h).execute(pool).await?;
     }
     Ok(Some(Actor { id, name }))
+}
+
+/// 這台裝置什麼時候登入的。
+pub async fn session_since(pool: &SqlitePool, token: &str) -> Result<Option<i64>> {
+    Ok(sqlx::query_scalar("SELECT created_at FROM tester_sessions WHERE token_hash = ?").bind(hash(token)).fetch_optional(pool).await?)
 }
 
 pub async fn logout(pool: &SqlitePool, token: &str) -> Result<()> {

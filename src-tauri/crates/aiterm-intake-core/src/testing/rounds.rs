@@ -820,6 +820,10 @@ pub async fn done(pool: &SqlitePool, round: &str, by: &Actor) -> Result<()> {
     if left > 0 {
         return invalid(format!("你還有 {left} 項沒測"));
     }
+    let again: Option<i64> = sqlx::query_scalar("SELECT 1 FROM test_round_done WHERE round_id = ? AND tester_id = ?").bind(round).bind(&by.id).fetch_optional(&mut *tx).await?;
+    if again.is_none() {
+        log(&mut tx, "round", round, by, "done", "").await?;
+    }
     sqlx::query("INSERT OR REPLACE INTO test_round_done(round_id, tester_id, at) VALUES (?,?,?)").bind(round).bind(&by.id).bind(now()).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(())

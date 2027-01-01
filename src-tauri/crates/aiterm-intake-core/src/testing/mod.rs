@@ -5,6 +5,7 @@ pub mod cases;
 pub mod coverage;
 pub mod defects;
 pub mod external;
+pub mod notify;
 pub mod people;
 pub mod report;
 pub mod rounds;
@@ -199,6 +200,10 @@ pub async fn init_schema(pool: &SqlitePool) -> std::result::Result<(), sqlx::Err
         "CREATE TABLE IF NOT EXISTS test_log (
             id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, target_id TEXT NOT NULL, at INTEGER NOT NULL, by_name TEXT NOT NULL, action TEXT NOT NULL, note TEXT NOT NULL DEFAULT '')",
         "CREATE INDEX IF NOT EXISTS test_log_target ON test_log(target_id)",
+        // 要發的通知。recipient：`person:<id>`、群組代號，空白＝這個人還沒有通知帳號。state：new｜queued｜failed
+        "CREATE TABLE IF NOT EXISTS test_notices (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE, project_id TEXT NOT NULL, event TEXT NOT NULL, recipient TEXT NOT NULL, name TEXT NOT NULL,
+            text TEXT NOT NULL, url TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'new', message_id TEXT, error TEXT, at INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS test_round_done (round_id TEXT NOT NULL, tester_id TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (round_id, tester_id))",
         "CREATE TABLE IF NOT EXISTS test_defects (
             id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL, no INTEGER NOT NULL, round_id TEXT NOT NULL, item_id TEXT, case_id TEXT,
@@ -220,6 +225,10 @@ pub async fn init_schema(pool: &SqlitePool) -> std::result::Result<(), sqlx::Err
     ] {
         let _ = sqlx::query(&format!("ALTER TABLE test_items ADD COLUMN {col}")).execute(pool).await;
     }
+    // person_own：這個人員是測試帳號自己建立的，本人才可以改綁定。
+    for (table, col) in [("test_log", "by_id TEXT NOT NULL DEFAULT ''"), ("testers", "person_id TEXT"), ("testers", "person_own INTEGER NOT NULL DEFAULT 0")] {
+        let _ = sqlx::query(&format!("ALTER TABLE {table} ADD COLUMN {col}")).execute(pool).await;
+    }
     Ok(())
 }
 
@@ -232,7 +241,7 @@ pub struct LogEntry {
 }
 
 pub(crate) async fn log(c: &mut sqlx::SqliteConnection, kind: &str, id: &str, by: &Actor, action: &str, note: &str) -> Result<()> {
-    sqlx::query("INSERT INTO test_log(kind, target_id, at, by_name, action, note) VALUES (?,?,?,?,?,?)").bind(kind).bind(id).bind(now()).bind(&by.name).bind(action).bind(note).execute(c).await?;
+    sqlx::query("INSERT INTO test_log(kind, target_id, at, by_id, by_name, action, note) VALUES (?,?,?,?,?,?,?)").bind(kind).bind(id).bind(now()).bind(&by.id).bind(&by.name).bind(action).bind(note).execute(c).await?;
     Ok(())
 }
 
@@ -258,7 +267,8 @@ pub async fn purge_project(pool: &SqlitePool, pid: &str) -> Result<Vec<String>> 
         "DELETE FROM test_defects WHERE project_id = ?1".into(),
         "DELETE FROM test_cases WHERE project_id = ?1".into(),
         "DELETE FROM test_team_projects WHERE project_id = ?1".into(),
-        "DELETE FROM intake_settings WHERE key = 'testing:' || ?1".into(),
+        "DELETE FROM test_notices WHERE project_id = ?1".into(),
+        "DELETE FROM intake_settings WHERE key IN ('testing:' || ?1, 'testing_notify:' || ?1)".into(),
     ] {
         sqlx::query(&sql).bind(pid).execute(&mut *tx).await?;
     }
