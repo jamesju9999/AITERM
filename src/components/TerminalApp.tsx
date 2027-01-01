@@ -35,6 +35,7 @@ import { MailView } from "./MailView";
 import { IntakeView } from "./IntakeView";
 import { SystemsView } from "./SystemsView";
 import { ReviewView } from "./ReviewView";
+import { TestCenterView } from "./TestCenter";
 import { RemoteTerminalView } from "./RemoteTerminalView";
 import { HomeView } from "./HomeView";
 import { TaskBoardView } from "./TaskBoard";
@@ -421,6 +422,7 @@ export function TerminalApp({ hasUpdate = false, onClaudeDetected }: TerminalApp
     if (type === "intake") title = t.intake_tab;
     if (type === "systems") title = t.systems_tab;
     if (type === "review") title = t.review_tab;
+    if (type === "test-center") title = t.test_center_tab;
     if (type === "agent-canvas") title = t.agent_canvas_tab;
     if (type === "architecture") title = t.arch_tab;
     // 兩種來源要分得出來：選單挑「Claude Code」是使用者當下的意圖，換整顆圖示
@@ -1014,6 +1016,8 @@ export function TerminalApp({ hasUpdate = false, onClaudeDetected }: TerminalApp
                 <IntakeView />
               ) : tab.type === "review" ? (
                 <ReviewView isActive={isActive} onCount={setReviewCount} onOpenProject={openAgentCanvas} />
+              ) : tab.type === "test-center" ? (
+                <TestCenterView />
               ) : tab.type === "systems" ? (
                 <SystemsView />
               ) : tab.type === "mail" ? (

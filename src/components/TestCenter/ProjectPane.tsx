@@ -1,0 +1,117 @@
+import { save } from "@tauri-apps/plugin-dialog";
+import { useCallback, useEffect, useState } from "react";
+
+import { useLocale } from "../../contexts/LocaleContext";
+import { downloadTestFile, getTestProject, releaseRound, saveTestSettings, startDefect, type TestProject, type TestRound, type TestSettings } from "../../ipc/testing";
+import { DefectCard } from "./DefectCard";
+import { Field, FormDialog } from "./FormDialog";
+
+const TONE: Record<string, string> = { preparing: "muted", testing: "work", passed: "ok", failed: "bad", known_issues: "review", released: "bad", cancelled: "muted" };
+
+/** 一個專案：要修的問題在最上面，下面是歷次測試與報告。`stamp` 變了就重讀。 */
+export function ProjectPane({ id, stamp, isAdmin, onBack }: { id: string; stamp: number; isAdmin: boolean; onBack: () => void }) {
+  const { t, locale } = useLocale();
+  const [p, setP] = useState<TestProject | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [closed, setClosed] = useState(false);
+  const [release, setRelease] = useState<{ round: TestRound; reason: string; impact: string } | null>(null);
+  const [settings, setSettings] = useState<TestSettings | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      setP(await getTestProject(id));
+      setError(null);
+    } catch (e) {
+      setError(String(e));
+    }
+  }, [id]);
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    void load();
+  }, [load, stamp]);
+
+  const act = async (f: () => Promise<unknown>) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await f();
+      await load();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const report = (r: TestRound, format: string) =>
+    act(async () => {
+      const dest = await save({ defaultPath: `test-report-${r.version || r.no}.${format}`, filters: [{ name: format.toUpperCase(), extensions: [format] }] });
+      if (dest) await downloadTestFile(`rounds/${r.id}/report?format=${format}&lang=${locale === "en" ? "en" : "zh"}`, dest);
+    });
+
+  const open = p?.defects.filter((d) => d.status !== "closed") ?? [];
+  const latest = p?.rounds.find((r) => r.status !== "cancelled");
+  return (
+    <>
+      <div className="tc-head">
+        <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={onBack}>← {t.tc_back}</button>
+        <h2>{p?.name ?? ""}</h2>
+        <span className="rv-grow" />
+        {isAdmin && p && <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={() => setSettings(p.settings)}>{t.tc_project_settings}</button>}
+      </div>
+      {error && <p className="ac-bad-text" role="alert">{error}</p>}
+      {!p && !error && <p className="rv-empty">{t.ord_loading}</p>}
+      {p && (
+        <>
+          <section>
+            <h3>{t.tc_problems(open.length)}</h3>
+            {open.length === 0 && <p className="rv-empty">{t.tc_no_problems}</p>}
+            {open.map((d) => <DefectCard key={d.id} d={d} busy={busy} onStart={() => void act(() => startDefect(d.id))} onChanged={load} />)}
+            {p.defects.length > open.length && (
+              <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" aria-expanded={closed} onClick={() => setClosed((v) => !v)}>{t.tc_closed(p.defects.length - open.length)}</button>
+            )}
+            {closed && p.defects.filter((d) => d.status === "closed").map((d) => <DefectCard key={d.id} d={d} busy={busy} onStart={() => {}} onChanged={load} />)}
+          </section>
+          <section>
+            <h3>{t.tc_rounds}</h3>
+            {p.rounds.length === 0 && <p className="rv-empty">{t.tc_no_rounds}</p>}
+            {p.rounds.map((r) => (
+              <div key={r.id} className={`rv-row ac-order--${TONE[r.status]}`} data-testid={`round-${r.no}`}>
+                <div className="rv-main">
+                  <div className="rv-title">{t.tc_round(r.no)} {r.version}</div>
+                  {r.summary && <div>{r.summary}</div>}
+                  {r.reason && <div className="tc-note">{t.tc_reason}：{r.reason}</div>}
+                  <div className="rv-meta"><span>{t.tc_counts(r.counts)}</span><span>{new Date((r.ended_at ?? r.created_at) * 1000).toLocaleString(locale)}</span></div>
+                  {r.status !== "cancelled" && r.status !== "preparing" && (
+                    <div className="tc-actions">
+                      {["pdf", "html", "json", "zip"].map((f) => <button key={f} type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" disabled={busy} aria-label={t.tc_report_as(f.toUpperCase())} onClick={() => void report(r, f)}>{f.toUpperCase()}</button>)}
+                      {p.can_release && r === latest && (r.status === "failed" || r.status === "known_issues") && (
+                        <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => setRelease({ round: r, reason: "", impact: "" })}>{t.tc_release}</button>
+                      )}
+                    </div>
+                  )}
+                </div>
+                <span className="ac-order-badge">{t.tc_round_status(r.status)}</span>
+              </div>
+            ))}
+          </section>
+        </>
+      )}
+      {release && (
+        <FormDialog title={`${t.tc_release} ${release.round.version}`} action={t.tc_release} onClose={() => setRelease(null)} onSubmit={async () => { await releaseRound(release.round.id, release.reason, release.impact); await load(); }}>
+          <p className="ac-dialog-desc">{t.tc_release_desc}</p>
+          <div className="tc-note">{open.map((d) => <div key={d.id}>D-{String(d.no).padStart(3, "0")} {d.title}（{t.tc_defect_status(d.status)}）</div>)}</div>
+          <Field area label={t.tc_release_reason} value={release.reason} onChange={(reason) => setRelease({ ...release, reason })} />
+          <Field area label={t.tc_release_impact} value={release.impact} onChange={(impact) => setRelease({ ...release, impact })} />
+        </FormDialog>
+      )}
+      {settings && (
+        <FormDialog title={t.tc_project_settings} action={t.ord_save} onClose={() => setSettings(null)} onSubmit={async () => { await saveTestSettings(id, settings); await load(); }}>
+          <Field label={t.tc_site_url} value={settings.url} onChange={(url) => setSettings({ ...settings, url })} />
+          <Field type="number" label={t.tc_days} hint={t.tc_days_hint} value={String(settings.days)} onChange={(v) => setSettings({ ...settings, days: Number(v) })} />
+          <Field area label={t.tc_account_note} hint={t.tc_account_note_hint} value={settings.account_note} onChange={(account_note) => setSettings({ ...settings, account_note })} />
+        </FormDialog>
+      )}
+    </>
+  );
+}

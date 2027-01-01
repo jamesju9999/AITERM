@@ -157,6 +157,7 @@ use commands::{
         formations_switch, formations_request_switch, formations_cancel_switch, agents_retired,
     },
     orders::{orders_settings_get, orders_settings_set, orders_list, orders_review, orders_new_systems_get, orders_new_systems_set, orders_new_system_create, orders_create, orders_get, orders_open_file, orders_diff, orders_decide, orders_retry, orders_move, orders_cancel},
+    testing::{testing_overview, testing_call, testing_download, testing_shot},
     questions::{questions_answer, questions_list},
     tasks::{
         tasks_list, tasks_token_usage, tasks_get_token_budget, tasks_set_token_budget, tasks_get_project_brief, tasks_set_project_brief, tasks_get_orchestration, tasks_set_orchestration, tasks_get_verify, tasks_set_verify, tasks_retry_verification, verify_deny_global_get, verify_deny_global_set, verify_deny_global_reset, verify_deny_project_get, verify_deny_project_set, tasks_approve_merge, tasks_list_notes, tasks_add_note, tasks_delete_note, tasks_list_fix_choices, tasks_choose_fix, tasks_create, tasks_update, tasks_move, tasks_stop, tasks_continue_chat, tasks_nudge, tasks_list_messages, tasks_delete,
@@ -1091,6 +1092,10 @@ pub fn run() {
             orders_settings_set,
             orders_list,
             orders_review,
+            testing_overview,
+            testing_call,
+            testing_download,
+            testing_shot,
             orders_create,
             orders_new_systems_get,
             orders_new_systems_set,

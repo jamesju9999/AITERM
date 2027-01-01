@@ -27,7 +27,7 @@ pub(crate) async fn settings(api: &Api, pid: &str) -> Result<Option<Value>, Clie
     supported(api.request(Method::GET, &project_path(pid, "/settings"), None).await)
 }
 
-fn supported(r: Result<Value, ClientError>) -> Result<Option<Value>, ClientError> {
+pub(super) fn supported(r: Result<Value, ClientError>) -> Result<Option<Value>, ClientError> {
     match r {
         Ok(v) => Ok(Some(v)),
         Err(ClientError::Server(m)) if m.starts_with("HTTP 404") => Ok(None),

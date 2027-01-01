@@ -1,0 +1,135 @@
+import { invoke } from "@tauri-apps/api/core";
+
+export type RoundStatus = "preparing" | "testing" | "passed" | "failed" | "known_issues" | "released" | "cancelled";
+export type DefectStatus = "open" | "fixing" | "retest" | "on_hold" | "deferred" | "wont_fix" | "closed";
+export type FixResult = "fixed" | "cannot_reproduce" | "not_a_bug" | "on_hold" | "deferred" | "wont_fix";
+
+export interface TestRound {
+  id: string;
+  no: number;
+  version: string;
+  summary: string;
+  status: RoundStatus;
+  deadline: number;
+  created_at: number;
+  ended_at: number | null;
+  reason: string;
+  counts: { total: number; pass: number; fail: number; blocked: number; pending: number; known: number };
+}
+
+export interface FixReport {
+  result: FixResult;
+  reason: string;
+  /** 修正的版本。 */
+  version: string;
+  impact: string;
+  tests: string;
+  wait_for: string;
+  /** YYYY-MM-DD */
+  next_check: string;
+  target_version: string;
+  by?: string;
+}
+
+export interface Defect {
+  id: string;
+  no: number;
+  title: string;
+  steps: string;
+  expected: string;
+  actual: string;
+  status: DefectStatus;
+  resolution: string | null;
+  reported_by: string;
+  handler: string | null;
+  reason: string;
+  wait_for: string;
+  next_check: string;
+  target_version: string;
+  /** 等測試負責人同意的暫緩／延後／不修。 */
+  proposal: FixReport | null;
+  fix: FixReport | null;
+  created_at: number;
+  /** 暫緩到了該檢查的日子。 */
+  due: boolean;
+  files: { id: string; name: string }[];
+  /** 那一輪送出了沒；送出前不能處理。 */
+  submitted: boolean;
+}
+
+export interface TestSettings {
+  days: number;
+  url: string;
+  account_note: string;
+  update_note: string;
+}
+
+export interface TestProject {
+  id: string;
+  name: string;
+  settings: TestSettings;
+  rounds: TestRound[];
+  defects: Defect[];
+  can_release: boolean;
+}
+
+export type TeamRole = "lead" | "tester";
+export interface TestTeam {
+  id: string;
+  name: string;
+  members: { id: string; role: TeamRole }[];
+  projects: string[];
+}
+
+export interface Tester {
+  id: string;
+  name: string;
+  disabled_at: number | null;
+  link_expires_at: number | null;
+  login_at: number | null;
+  login_ip: string | null;
+  last_seen: number | null;
+}
+
+export interface WebConfig {
+  enabled: boolean;
+  bind: string;
+  port: number;
+  public_url: string;
+  proxy: boolean;
+  cert: string;
+  key: string;
+}
+
+export interface TestOverview {
+  projects: { id: string; name: string; team: string | null; latest: TestRound | null; to_fix: number; due: number }[];
+  is_admin: boolean;
+  web: { url: string; running: boolean; error: string | null };
+  /** 以下只有管理員有。 */
+  teams?: TestTeam[];
+  testers?: Tester[];
+  web_config?: WebConfig;
+  /** server 找不找得到可以轉 PDF 的瀏覽器。 */
+  pdf?: boolean;
+  shots_bytes?: number;
+}
+
+const call = <T>(method: "GET" | "POST" | "PUT" | "DELETE", path: string, body?: unknown): Promise<T> => invoke("testing_call", { method, path, body: body ?? null });
+
+/** 沒連 server 或 server 較舊時回 null。 */
+export const getTestOverview = (): Promise<TestOverview | null> => invoke("testing_overview");
+export const getTestProject = (id: string): Promise<TestProject> => call("GET", `projects/${id}`);
+export const saveTestSettings = (id: string, s: TestSettings): Promise<TestSettings> => call("PUT", `projects/${id}/settings`, s);
+export const releaseRound = (id: string, reason: string, impact: string): Promise<void> => call("POST", `rounds/${id}/release`, { reason, impact });
+export const startDefect = (id: string): Promise<void> => call("POST", `defects/${id}/start`, {});
+export const reportDefect = (id: string, fix: FixReport): Promise<void> => call("POST", `defects/${id}/report`, { fix });
+export const resumeDefect = (id: string, reason: string): Promise<void> => call("POST", `defects/${id}/resume`, { reason });
+/** 回傳啟動失敗的原因；正常為 null。 */
+export const saveTestWeb = (c: WebConfig): Promise<{ error: string | null }> => call("PUT", "web", c);
+export const addTester = (name: string): Promise<{ id: string }> => call("POST", "testers", { name });
+export const testerAction = (id: string, action: "disable" | "enable" | "logout"): Promise<void> => call("POST", `testers/${id}/${action}`);
+export const createTesterLink = (id: string): Promise<{ url: string; expires_at: number }> => call("POST", `testers/${id}/link`);
+export const saveTestTeam = (t: TestTeam): Promise<{ id: string }> => call("POST", "teams", t);
+export const removeTestTeam = (id: string): Promise<void> => call("DELETE", `teams/${id}`);
+export const downloadTestFile = (path: string, dest: string): Promise<void> => invoke("testing_download", { path, dest });
+export const getTestShot = (id: string): Promise<string> => invoke("testing_shot", { id });

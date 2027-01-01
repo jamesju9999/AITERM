@@ -1,0 +1,152 @@
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { LocaleProvider } from "../../contexts/LocaleContext";
+import type { Defect, TestOverview, TestProject, TestRound } from "../../ipc/testing";
+
+const env = vi.hoisted(() => ({ remote: { id: "s1", connected: true, online: true, addr: "a:1", name: "", role: "admin" as string | null, error: null }, changed: null as null | (() => void) }));
+vi.mock("../../hooks/useIntakeRemote", () => ({ useIntakeRemote: () => env.remote }));
+vi.mock("../../ipc/tasks", () => ({ onTasksUpdated: (cb: () => void) => { env.changed = cb; return Promise.resolve(() => {}); } }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ save: vi.fn() }));
+vi.mock("../../ipc/testing", () => ({
+  getTestOverview: vi.fn(), getTestProject: vi.fn(), saveTestSettings: vi.fn(), releaseRound: vi.fn(), startDefect: vi.fn(), reportDefect: vi.fn(), resumeDefect: vi.fn(),
+  saveTestWeb: vi.fn(), addTester: vi.fn(), testerAction: vi.fn(), createTesterLink: vi.fn(), saveTestTeam: vi.fn(), removeTestTeam: vi.fn(), downloadTestFile: vi.fn(), getTestShot: vi.fn(),
+}));
+
+import { save } from "@tauri-apps/plugin-dialog";
+import { createTesterLink, downloadTestFile, getTestOverview, getTestProject, getTestShot, releaseRound, reportDefect, saveTestTeam, saveTestWeb } from "../../ipc/testing";
+import { TestCenterView } from ".";
+
+const round = (o: Partial<TestRound> = {}): TestRound => ({ id: "r1", no: 1, version: "r41", summary: "", status: "failed", deadline: 0, created_at: 1, ended_at: 2, reason: "", counts: { total: 3, pass: 2, fail: 1, blocked: 0, pending: 0, known: 0 }, ...o });
+const defect = (o: Partial<Defect> = {}): Defect => ({
+  id: "d1", no: 1, title: "負數存得進去", steps: "輸入 -100", expected: "不能存", actual: "存進去了", status: "open", resolution: null, reported_by: "小美", handler: null, reason: "", wait_for: "", next_check: "", target_version: "",
+  proposal: null, fix: null, created_at: 1, due: false, files: [], submitted: true, ...o,
+});
+const overview = (o: Partial<TestOverview> = {}): TestOverview => ({
+  projects: [{ id: "p1", name: "範例系統", team: "一組", latest: round(), to_fix: 1, due: 0 }], is_admin: true, web: { url: "https://t:8460", running: true, error: null },
+  teams: [{ id: "g1", name: "一組", members: [{ id: "t1", role: "lead" }], projects: ["p1"] }],
+  testers: [{ id: "t1", name: "組長", disabled_at: null, link_expires_at: null, login_at: null, login_ip: null, last_seen: null }, { id: "t2", name: "小美", disabled_at: null, link_expires_at: null, login_at: null, login_ip: null, last_seen: null }],
+  web_config: { enabled: true, bind: "127.0.0.1", port: 8460, public_url: "https://t:8460", proxy: false, cert: "", key: "" }, pdf: true, shots_bytes: 0, ...o,
+});
+const project = (o: Partial<TestProject> = {}): TestProject => ({ id: "p1", name: "範例系統", settings: { days: 3, url: "", account_note: "", update_note: "" }, rounds: [round()], defects: [defect()], can_release: true, ...o });
+
+const mount = async (v: TestOverview | null, p = project()) => {
+  vi.mocked(getTestOverview).mockResolvedValue(v);
+  vi.mocked(getTestProject).mockResolvedValue(p);
+  render(<LocaleProvider><TestCenterView /></LocaleProvider>);
+  await act(async () => {});
+};
+const openProject = async (p?: TestProject, v = overview()) => {
+  await mount(v, p);
+  fireEvent.click(screen.getByRole("button", { name: "範例系統" }));
+  await screen.findByRole("heading", { name: "範例系統" });
+};
+const click = (name: string | RegExp) => fireEvent.click(screen.getByRole("button", { name }));
+
+beforeEach(() => {
+  localStorage.setItem("aiterm_locale", "zh-TW");
+  env.remote = { ...env.remote, connected: true };
+});
+afterEach(() => {
+  cleanup();
+  vi.resetAllMocks();
+});
+
+describe("測試中心", () => {
+  it("沒連 server、server 太舊、測試網頁沒開，各有說明", async () => {
+    env.remote = { ...env.remote, connected: false };
+    await mount(overview());
+    expect(screen.getByText(/要連到公司的 server/)).toBeTruthy();
+    cleanup();
+    env.remote = { ...env.remote, connected: true };
+    await mount(null);
+    expect(screen.getByText(/版本較舊/)).toBeTruthy();
+    cleanup();
+    await mount(overview({ web: { url: "", running: false, error: null } }));
+    expect(screen.getByText(/測試網頁還沒啟用/)).toBeTruthy();
+  });
+
+  it("一般成員看不到帳號與測試網頁設定", async () => {
+    await mount(overview({ is_admin: false, teams: undefined, testers: undefined, web_config: undefined }));
+    expect(screen.queryByRole("button", { name: "測試組與帳號" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "測試網頁設定" })).toBeNull();
+    expect(screen.getByText("1 個問題要修")).toBeTruthy();
+  });
+
+  it("回報修正：送出失敗時填的內容還在", async () => {
+    await openProject();
+    vi.mocked(reportDefect).mockRejectedValueOnce("請寫修正的版本").mockResolvedValueOnce(undefined);
+    click("回報結果");
+    const dialog = screen.getByRole("dialog");
+    fireEvent.change(within(dialog).getByLabelText(/^原因/), { target: { value: "沒檢查負數" } });
+    click("送出");
+    expect(await within(dialog).findByText("請寫修正的版本")).toBeTruthy();
+    expect((within(dialog).getByLabelText(/^原因/) as HTMLTextAreaElement).value).toBe("沒檢查負數");
+    fireEvent.change(within(dialog).getByLabelText(/修正的版本/), { target: { value: "r42" } });
+    click("送出");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(reportDefect).toHaveBeenLastCalledWith("d1", expect.objectContaining({ result: "fixed", reason: "沒檢查負數", version: "r42" }));
+  });
+
+  it("還沒送出的輪次、待重測的缺陷不能處理；截圖看得到", async () => {
+    vi.mocked(getTestShot).mockResolvedValue("data:image/png;base64,AA==");
+    await openProject(project({ defects: [defect({ submitted: false, files: [{ id: "f1", name: "a.png" }] }), defect({ id: "d2", no: 2, status: "retest" }), defect({ id: "d3", no: 3, status: "closed", resolution: "fixed" })] }));
+    expect(screen.queryByRole("button", { name: "回報結果" })).toBeNull();
+    expect(screen.getByText(/結果送出後才能處理/)).toBeTruthy();
+    expect(await screen.findByAltText("a.png")).toBeTruthy();
+    expect(screen.queryByTestId("defect-3")).toBeNull();
+    click("已結案（1）");
+    expect(screen.getByTestId("defect-3")).toBeTruthy();
+  });
+
+  it("下載報告存到選的位置；取消就不下載；失敗說明原因", async () => {
+    await openProject();
+    vi.mocked(save).mockResolvedValueOnce(null).mockResolvedValue("/tmp/a.pdf");
+    click("下載 PDF 報告");
+    await waitFor(() => expect(save).toHaveBeenCalled());
+    await act(async () => {});
+    expect(downloadTestFile).not.toHaveBeenCalled();
+    vi.mocked(downloadTestFile).mockRejectedValue("server 沒有安裝 Chrome 或 Edge");
+    click("下載 PDF 報告");
+    expect(await screen.findByText(/沒有安裝 Chrome/)).toBeTruthy();
+    expect(downloadTestFile).toHaveBeenCalledWith("rounds/r1/report?format=pdf&lang=zh", "/tmp/a.pdf");
+  });
+
+  it("強制放行只在最新一輪沒通過、而且有權限時出現", async () => {
+    await openProject(project({ rounds: [round({ id: "r2", no: 2, status: "known_issues" }), round()] }));
+    expect(screen.getAllByRole("button", { name: "強制放行" })).toHaveLength(1);
+    click("強制放行");
+    const dialog = screen.getByRole("dialog");
+    expect(dialog.textContent).toContain("D-001");
+    fireEvent.change(within(dialog).getByLabelText("放行的理由"), { target: { value: "客戶急用" } });
+    fireEvent.change(within(dialog).getByLabelText("已知影響"), { target: { value: "負數" } });
+    vi.mocked(releaseRound).mockResolvedValue(undefined);
+    fireEvent.click(within(dialog).getByRole("button", { name: "強制放行" }));
+    await waitFor(() => expect(releaseRound).toHaveBeenCalledWith("r2", "客戶急用", "負數"));
+    cleanup();
+    await openProject(project({ can_release: false }));
+    expect(screen.queryByRole("button", { name: "強制放行" })).toBeNull();
+  });
+
+  it("管理員產生登入連結、把人加進測試組", async () => {
+    await mount(overview());
+    vi.mocked(createTesterLink).mockResolvedValue({ url: "https://t:8460/#login=abc", expires_at: 9 });
+    click("測試組與帳號");
+    fireEvent.click(within(screen.getByTestId("tester-小美")).getByRole("button", { name: "產生登入連結" }));
+    expect((await screen.findByLabelText("小美 的登入連結") as HTMLInputElement).value).toContain("#login=abc");
+    click("修改");
+    fireEvent.change(screen.getByRole("combobox", { name: "小美" }), { target: { value: "tester" } });
+    vi.mocked(saveTestTeam).mockResolvedValue({ id: "g1" });
+    click("儲存");
+    await waitFor(() => expect(saveTestTeam).toHaveBeenCalledWith({ id: "g1", name: "一組", members: [{ id: "t1", role: "lead" }, { id: "t2", role: "tester" }], projects: ["p1"] }));
+  });
+
+  it("測試網頁開不起來時，設定視窗留著並說明原因", async () => {
+    await mount(overview());
+    vi.mocked(saveTestWeb).mockResolvedValue({ error: "埠 8460 無法使用" });
+    click("測試網頁設定");
+    click("儲存");
+    expect(await screen.findByText("埠 8460 無法使用")).toBeTruthy();
+    expect(screen.getByRole("dialog")).toBeTruthy();
+  });
+});

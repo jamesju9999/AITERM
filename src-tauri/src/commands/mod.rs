@@ -5,6 +5,7 @@ pub mod appimage;
 pub mod bridge;
 pub mod openai_server;
 pub mod orders;
+pub mod testing;
 pub mod claude_notif;
 pub mod computer;
 pub mod config;

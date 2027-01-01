@@ -87,11 +87,15 @@ impl Api {
 
     /// 下載原始位元組（附件）。
     pub async fn download(&self, path: &str) -> Result<Vec<u8>, ClientError> {
-        let res = self.http.get(format!("{}{}", self.base, path)).bearer_auth(&self.token).send().await.map_err(map_send_error)?;
+        // 測試報告轉 PDF 最久要一分鐘，而且一次只做一份。
+        let res = self.http.get(format!("{}{}", self.base, path)).bearer_auth(&self.token).timeout(Duration::from_secs(150)).send().await.map_err(map_send_error)?;
         match res.status().as_u16() {
             401 => return Err(ClientError::Revoked),
             403 => return Err(ClientError::Forbidden),
-            s if !(200..300).contains(&s) => return Err(ClientError::Server(format!("HTTP {s}"))),
+            s if !(200..300).contains(&s) => {
+                let text = res.text().await.unwrap_or_default();
+                return Err(ClientError::Server(serde_json::from_str::<Value>(&text).ok().and_then(|v| v["error"].as_str().map(str::to_string)).unwrap_or_else(|| format!("HTTP {s}"))));
+            }
             _ => {}
         }
         res.bytes().await.map(|b| b.to_vec()).map_err(|e| ClientError::Offline(e.to_string()))

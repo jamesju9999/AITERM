@@ -1,0 +1,14 @@
+.tc-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.tc-dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 12px; margin: 0; font-size: 13px; }
+.tc-dl dt { color: var(--text-muted); white-space: nowrap; }
+.tc-dl dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.tc-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.tc-shots { display: flex; flex-wrap: wrap; gap: 8px; }
+.tc-shots img { height: 96px; max-width: 200px; object-fit: cover; border: 1px solid var(--border-color); border-radius: 4px; cursor: zoom-in; }
+.tc-full { position: fixed; inset: 0; z-index: 60; display: flex; align-items: center; justify-content: center; padding: 24px; border: 0; background: rgba(0, 0, 0, 0.8); cursor: zoom-out; }
+.tc-full img { max-width: 100%; max-height: 100%; }
+.tc-note { padding: 8px 12px; border: 1px solid var(--border-color); border-radius: 6px; background: var(--bg-tertiary); font-size: 13px; }
+.tc-dialog.task-dialog { width: min(760px, 92vw); }
+.tc-person { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 0; border-bottom: 1px solid var(--border-color); }
+.tc-person > :first-child { flex: 1; min-width: 160px; }
+.tc-link { width: 100%; font-family: var(--font-mono, monospace); font-size: 12px; }

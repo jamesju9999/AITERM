@@ -686,6 +686,26 @@ export function DownloadIcon({ size = 16, ...props }: IconProps) {
   );
 }
 
+// 37c. Check Square Icon（測試中心分頁）
+export function CheckSquareIcon({ size = 16, ...props }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2.2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      {...props}
+    >
+      <polyline points="9 11 12 14 22 4" />
+      <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
+    </svg>
+  );
+}
+
 // 37b. Clipboard List Icon（側邊欄「工作看板」按鈕）
 export function ClipboardListIcon({ size = 16, ...props }: IconProps) {
   return (

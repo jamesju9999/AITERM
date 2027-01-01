@@ -24,13 +24,14 @@ import {
   HomeIcon,
   EyeIcon,
   ClipboardListIcon,
+  CheckSquareIcon,
   WorkflowIcon,
   LayersIcon,
 } from "../Icons";
 import "./index.css";
 import { displayTabTitle } from "../../lib/tabTitle";
 
-export type TabType = "terminal" | "database" | "design" | "cross-db" | "vcs" | "doc-converter" | "api-docs" | "loop-studio" | "code-assistant" | "knowledge-base" | "mail" | "remote-terminal" | "agent-canvas" | "architecture" | "intake" | "systems" | "review";
+export type TabType = "terminal" | "database" | "design" | "cross-db" | "vcs" | "doc-converter" | "api-docs" | "loop-studio" | "code-assistant" | "knowledge-base" | "mail" | "remote-terminal" | "agent-canvas" | "architecture" | "intake" | "systems" | "review" | "test-center";
 
 import type { MilestoneState } from "../../lib/milestones";
 
@@ -162,6 +163,7 @@ function getTabIcon(type: TabType, claudeBridge?: Tab["claudeBridge"], spawnedBy
     case "architecture": return <LayersIcon size={18} />;
     case "systems": return <LinkIcon size={18} />;
     case "review": return <ClipboardListIcon size={18} />;
+    case "test-center": return <CheckSquareIcon size={18} />;
     default: return <FileTextIcon size={18} />;
   }
 }

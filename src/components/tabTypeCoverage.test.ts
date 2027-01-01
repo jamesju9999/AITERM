@@ -104,6 +104,15 @@ describe("intake tab type coverage", () => {
   });
 });
 
+describe("test-center tab type coverage", () => {
+  it("is a member of the TabType union, has an icon, a title and a render branch", () => {
+    expect(tabBarSrc).toMatch(/export type TabType =[^;]*"test-center"/s);
+    expect(tabBarSrc.slice(tabBarSrc.indexOf("function getTabIcon"))).toContain('case "test-center"');
+    expect(terminalAppSrc).toContain('type === "test-center") title = t.test_center_tab');
+    expect(terminalAppSrc).toContain("<TestCenterView");
+  });
+});
+
 describe("review tab type coverage", () => {
   it("is a member of the TabType union, has an icon, a title and a render branch", () => {
     expect(tabBarSrc).toMatch(/export type TabType =[^;]*"review"/s);
