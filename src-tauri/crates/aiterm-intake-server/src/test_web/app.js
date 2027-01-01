@@ -168,7 +168,7 @@ let who = null; // 登入的人：{ me, since, unreachable, projects }
 let here = ""; // 目前畫面屬於哪個專案
 let code = null; // 綁定通知用的代碼：{ code, expires_at, had }
 
-const brand = () => h("a", { class: "brand", href: "#/" }, h("img", { src: "/icon.png", alt: "" }), `AITERM ${t("app")}`);
+const brand = () => h("a", { class: "brand", href: "#/", "aria-label": `AITERM ${t("app")}` }, h("img", { src: "/icon.png", alt: "" }), h("span", null, `AITERM ${t("app")}`));
 
 /** 在專案裡是那個專案的角色；其他頁面列出所有角色。 */
 const rolesOf = () => [...new Set((who?.projects ?? []).filter((p) => !here || p.id === here).map((p) => p.role))].sort();
