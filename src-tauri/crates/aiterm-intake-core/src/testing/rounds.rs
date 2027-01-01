@@ -953,6 +953,38 @@ pub struct ItemView {
     /// 這一項在重測的問題，或還沒處理完的已知問題。
     pub defect: Option<Defect>,
     pub history: Vec<super::LogEntry>,
+    /// 上一次判定是「無法測試」：改判通過前要先確認原因排除了。
+    pub stuck: Option<Stuck>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Stuck {
+    /// 在第幾輪判定的。
+    pub no: i64,
+    pub by: String,
+    pub reason: String,
+}
+
+/// 這個專案先前輪次的判定，新的在前；沿用的不算。
+#[derive(sqlx::FromRow)]
+struct Past {
+    no: i64,
+    case_id: Option<String>,
+    precondition: String,
+    steps: String,
+    expected: String,
+    result: String,
+    judged_by: Option<String>,
+    actual: String,
+}
+
+/// 先看這一輪的歷程（清除判定後也算），這一輪還沒判定過才看先前的輪次。
+fn stuck(i: &Item, no: i64, history: &[super::LogEntry], past: &[Past]) -> Option<Stuck> {
+    if let Some(l) = history.iter().rev().find(|l| matches!(l.action.as_str(), "pass" | "fail" | "blocked")) {
+        return (l.action == "blocked").then(|| Stuck { no, by: l.by_name.clone(), reason: l.note.clone() });
+    }
+    let same = |p: &&Past| if i.case_id.is_some() && p.case_id.is_some() { i.case_id == p.case_id } else { (&i.precondition, &i.steps, &i.expected) == (&p.precondition, &p.steps, &p.expected) };
+    past.iter().find(same).filter(|p| p.result == "blocked").map(|p| Stuck { no: p.no, by: p.judged_by.clone().unwrap_or_default(), reason: p.actual.clone() })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -970,6 +1002,31 @@ pub struct View {
     pub done: Vec<String>,
     /// AI 測試報告給測試人員看的部分；不是匯入的輪次就沒有。
     pub ai: Option<serde_json::Value>,
+    /// 準備中才有：開始測試時版本可以參考哪一輪。
+    pub base: Option<Base>,
+}
+
+/// 上一次測的版本。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Base {
+    pub no: i64,
+    pub version: String,
+    /// 這一輪要重測的問題都沒有改程式（不是缺陷、無法重現），所以還是同一版。
+    pub same: bool,
+}
+
+/// 外部流程送來的版本是固定的，不用參考。
+pub(crate) async fn base(pool: &SqlitePool, round: &str) -> Result<Option<Base>> {
+    let r = find(pool, round).await?;
+    if r.status != "preparing" || r.source == "external" {
+        return Ok(None);
+    }
+    let last: Option<(String, i64, String)> = sqlx::query_as("SELECT id, no, version FROM test_rounds WHERE project_id = ? AND no < ? AND version <> '' AND status NOT IN ('preparing','cancelled') ORDER BY id = ? DESC, no DESC LIMIT 1")
+        .bind(&r.project_id).bind(r.no).bind(&r.parent_id).fetch_optional(pool).await?;
+    let Some((id, no, version)) = last else { return Ok(None) };
+    let fixes: Vec<Option<String>> = sqlx::query_scalar("SELECT json_extract(d.fix, '$.result') FROM test_items i JOIN test_defects d ON d.id = i.defect_id WHERE i.round_id = ? AND i.result = 'pending'").bind(round).fetch_all(pool).await?;
+    let same = r.parent_id.as_deref() == Some(&id) && !fixes.is_empty() && fixes.iter().all(|f| matches!(f.as_deref(), Some("not_a_bug" | "cannot_reproduce")));
+    Ok(Some(Base { no, version, same }))
 }
 
 pub async fn view(pool: &SqlitePool, id: &str) -> Result<View> {
@@ -1004,7 +1061,14 @@ pub async fn view(pool: &SqlitePool, id: &str) -> Result<View> {
     for (target, at, by_name, action, note) in sqlx::query_as::<_, (String, i64, String, String, String)>("SELECT l.target_id, l.at, l.by_name, l.action, l.note FROM test_log l JOIN test_items i ON i.id = l.target_id WHERE i.round_id = ? ORDER BY l.id").bind(id).fetch_all(pool).await? {
         history.entry(target).or_default().push(super::LogEntry { at, by_name, action, note });
     }
-    let items = list.into_iter().map(|item| ItemView { ai_files: ai_files(&item), files: files.remove(&item.id).unwrap_or_default(), history: history.remove(&item.id).unwrap_or_default(), defect: item.defect_id.as_ref().and_then(|d| all.iter().find(|x| x.defect.id == *d)).map(|x| x.defect.clone()), item }).collect();
+    let past: Vec<Past> = if round.status == "testing" {
+        sqlx::query_as("SELECT r.no, i.case_id, i.precondition, i.steps, i.expected, i.result, i.judged_by, i.actual FROM test_items i JOIN test_rounds r ON r.id = i.round_id WHERE r.project_id = ? AND r.no < ? AND i.carried = 0 AND i.result IN ('pass','fail','blocked') ORDER BY r.no DESC LIMIT 5000")
+            .bind(&round.project_id).bind(round.no).fetch_all(pool).await?
+    } else {
+        Vec::new()
+    };
+    let blocked = |i: &Item, h: Option<&Vec<super::LogEntry>>| if round.status == "testing" && !i.carried { stuck(i, round.no, h.map_or(&[], Vec::as_slice), &past) } else { None };
+    let items = list.into_iter().map(|item| ItemView { stuck: blocked(&item, history.get(&item.id)), ai_files: ai_files(&item), files: files.remove(&item.id).unwrap_or_default(), history: history.remove(&item.id).unwrap_or_default(), defect: item.defect_id.as_ref().and_then(|d| all.iter().find(|x| x.defect.id == *d)).map(|x| x.defect.clone()), item }).collect();
     Ok(View {
         ai,
         counts,
@@ -1013,6 +1077,7 @@ pub async fn view(pool: &SqlitePool, id: &str) -> Result<View> {
         unresolved,
         crew: people::crew(pool, &round.project_id).await?,
         done: sqlx::query_scalar("SELECT tester_id FROM test_round_done d WHERE round_id = ? AND NOT EXISTS (SELECT 1 FROM test_items i WHERE i.round_id = d.round_id AND i.assignee_id = d.tester_id AND i.result = 'pending' AND i.skip_by IS NULL)").bind(id).fetch_all(pool).await?,
+        base: base(pool, id).await?,
         round,
     })
 }

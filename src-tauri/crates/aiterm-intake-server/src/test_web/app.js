@@ -431,7 +431,12 @@ function retestStep(d, at, lead, inside) {
 /** 這一輪要重測的已修正問題：開始測試時帶入版本與異動摘要。 */
 const fixedOf = (list) => [...new Map(list.filter((d) => d?.status === "retest" && !d.auto_check && d.fix?.result === "fixed").map((d) => [d.id, d])).values()];
 const fixedVersion = (list) => [...new Set(fixedOf(list).map((d) => d.fix.version.trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b, "en", { numeric: true })).at(-1) ?? "";
-const fixedSummary = (list) => fixedOf(list).slice(0, 20).map((d) => t("fixed_line", `${dno(d)} ${d.title}`)).join("\n");
+/** 異動摘要：修好的，以及沒有改程式、只要再確認的。 */
+const fixedSummary = (list) => {
+  const same = list.filter((d) => d?.status === "retest" && !d.auto_check && ["not_a_bug", "cannot_reproduce"].includes(d.fix?.result));
+  const line = (key) => (d) => t(key, `${dno(d)} ${d.title}`);
+  return [...fixedOf(list).map(line("fixed_line")), ...new Map(same.map((d) => [d.id, line("same_line")(d)])).values()].slice(0, 20).join("\n");
+};
 
 const fixInfo = (f) => dl([t("fix_says"), `${t(`x_${f.result}`)}：${f.reason}`], [t("fixed_in"), f.version], [t("impact"), f.impact]);
 
@@ -518,7 +523,7 @@ function drawRound(v, me) {
   }, "primary");
   const waitsFor = (who) => (i) => i.result === "pending" && !i.skip_by && (i.assignee_id ?? null) === who;
   const DO = {
-    start: () => hbtn("start", () => startRound(r, act), "primary"),
+    start: () => hbtn("start", () => startRound(r, act), "primary"), start_same: () => hbtn("start_same", () => startRound(r, act), "primary"),
     submit: () => hbtn("submit", () => submitRound(r, act), "primary"),
     done: () => hbtn("i_am_done", () => act("done").then(() => toast(t("done_ok"))), "primary"),
     retest: () => hbtn("make_retest", () => retestRound(r, act), "primary"),
@@ -615,14 +620,18 @@ function startRound(r, act) {
   const fixed = r.items.filter((i) => i.result === "pending").map((i) => i.defect);
   // 工程師回報時填過版本，負責人只要確認；外部流程送來的版本不能改。
   const filled = !r.version && !r.ai ? fixedVersion(fixed) : "";
-  const version = r.version || filled;
+  // 沒有改程式就還是上一輪那一版；判斷不出來時只提示上一輪是哪一版。
+  const b = r.base, same = !r.version && !r.ai && !filled && !!b?.same;
+  const version = r.version || filled || (same ? b.version : "");
+  const hint = r.ai ? t("version_fixed") : filled ? t("version_filled") : same ? t("version_same", b.no) : b ? t("version_last", b.no, b.version) : t("version_hint");
+  const go = t(same ? "start_same" : "start");
   const compare = (version) => {
     const other = r.items.filter((i) => i.result === "pending" && i.defect?.fix?.version && i.defect.fix.version !== version.trim()).map((i) => `${dno(i.defect)}（${i.defect.fix.version}）`);
     warn.textContent = t("version_diff", other.join("、"));
     warn.hidden = !version.trim() || other.length === 0;
   };
   compare(version);
-  return dialog(t("start"), [{ key: "version", label: t("version"), required: true, value: version, hint: t(r.ai ? "version_fixed" : filled ? "version_filled" : "version_hint"), readonly: !!r.ai, input: compare }, { key: "url", label: t("url"), type: "url", required: true, value: r.url }, { key: "summary", label: t("summary"), type: "area", value: r.summary || fixedSummary(fixed) }], (f) => act("open", f).then(() => toast(t("started"))), { intro: [h("p", { class: "note" }, t("start_note")), warn], action: t("start") });
+  return dialog(go, [{ key: "version", label: t("version"), required: true, value: version, hint, readonly: !!r.ai, input: compare }, { key: "url", label: t("url"), type: "url", required: true, value: r.url }, { key: "summary", label: t("summary"), type: "area", value: r.summary || fixedSummary(fixed) }], (f) => act("open", f).then(() => toast(t("started"))), { intro: [h("p", { class: "note" }, t(same ? "same_note" : "start_note")), warn], action: go });
 }
 
 function submitRound(r, act) {
@@ -696,6 +705,11 @@ function item(i, v, me, next, then) {
       next(result);
     }, { action: t("save") });
   };
+  // 上次說沒辦法測：先確認原因排除了，才不會把沒測到的記成通過。
+  const s = i.stuck;
+  const said = s && h("p", { class: "pre" }, h("b", null, t("stuck_by", s.no, s.by)), s.reason);
+  const passed = () => act("judge", { result: "pass" }).then(() => next("pass"));
+  const pass = () => (s ? dialog(t("stuck_title"), [], passed, { intro: [h("div", { class: "note" }, said), h("p", null, t("stuck_ask")), dl([t("expected"), i.expected])], action: t("stuck_ok") }) : passed());
   const d = i.defect;
   const key = `i${i.id}`;
   const decided = i.result !== "pending" && !i.carried;
@@ -708,9 +722,10 @@ function item(i, v, me, next, then) {
     i.ai && h("div", { class: "note info" }, h("b", null, `${t("ai_result")}：${t(`a_${i.ai.status}`)}`), dl([t("ai_saw"), i.ai.actual], [t("reason"), i.ai.reason], [t("ai_covers"), (i.ai.covers ?? []).join("、")]), shotsOf(i.ai_files, false)),
     i.skip_by && h("div", { class: "note" }, h("p", { class: "pre" }, `${t("skip_ask", i.skip_by)}：${i.skip_reason}`), i.skip_ok_by && i.skip_ok_by !== i.skip_by && h("p", { class: "muted" }, t("skip_agreed", i.skip_ok_by)),
       !i.skip_ok_by && (lead ? h("div", { class: "row" }, hbtn("agree", () => act("skip-decide", { accept: true }), "pass", "skip_yes"), hbtn("disagree", () => dialog(t("disagree"), [{ key: "reason", label: t("refuse_why"), type: "area", required: true }], (f) => act("skip-decide", { accept: false, reason: f.reason })), "", "skip_no")) : h("p", { class: "muted" }, t("waiting_lead")))),
+    s && can && i.result !== "blocked" && h("div", { class: "note" }, said),
     d && !["closed"].includes(d.status) && r.status !== "failed" && h("div", { class: "note info" }, h("b", null, t("prev_problem", dno(d))), h("p", { class: "pre" }, d.actual), i.result === "known" ? dl([t("c_status"), ["open", "fixing"].includes(d.status) ? t("known_wait") : t(`d_${d.status}`)], [t("reason"), d.reason]) : d.fix && fixInfo(d.fix)),
     shotsOf(i.files, testing && mine),
-    can && h("div", { class: `row judge ${decided ? "decided" : ""}` }, Object.assign(hbtn("pass", () => act("judge", { result: "pass" }).then(() => next("pass")), `pass ${i.result === "pass" && !i.carried ? "on" : ""}`), { disabled: i.result === "pass" && !i.carried }), hbtn("fail", judge("fail", t("actual")), `fail ${i.result === "fail" ? "on" : ""}`), hbtn("blocked", judge("blocked", t("why_blocked")), `blocked ${i.result === "blocked" ? "on" : ""}`)),
+    can && h("div", { class: `row judge ${decided ? "decided" : ""}` }, Object.assign(hbtn("pass", pass, `pass ${i.result === "pass" && !i.carried ? "on" : ""}`), { disabled: i.result === "pass" && !i.carried }), hbtn("fail", judge("fail", t("actual")), `fail ${i.result === "fail" ? "on" : ""}`), hbtn("blocked", judge("blocked", t("why_blocked")), `blocked ${i.result === "blocked" ? "on" : ""}`)),
     can && decided && h("p", { class: "note ok" }, h("b", null, t("judged_as", t(i.result))), t("judged_change"), then && [h("br"), h("b", null, t("next")), then]),
     h("div", { class: "row" },
       testing && byAi && hbtn("add_back", () => act("claim"), "small"),

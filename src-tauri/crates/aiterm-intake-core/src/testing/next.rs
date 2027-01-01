@@ -75,7 +75,8 @@ pub async fn of(pool: &SqlitePool, pid: &str, who: Viewer<'_>) -> Result<Next> {
 
     if let Some(r) = &active {
         if r.status == "preparing" {
-            return Ok(say(if lead { "start" } else { "wait_start" }, lead, 0));
+            let same = lead && rounds::base(pool, &r.id).await?.is_some_and(|b| b.same);
+            return Ok(say(if same { "start_same" } else if lead { "start" } else { "wait_start" }, lead, 0));
         }
         let items: Vec<(String, Option<String>, Option<String>, Option<String>)> = sqlx::query_as("SELECT result, assignee_id, skip_by, skip_ok_by FROM test_items WHERE round_id = ?").bind(&r.id).fetch_all(pool).await?;
         let of = |f: &dyn Fn(&(String, Option<String>, Option<String>, Option<String>)) -> bool| items.iter().filter(|i| f(i)).count() as i64;

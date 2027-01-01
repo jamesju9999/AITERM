@@ -271,6 +271,63 @@ async fn a_problem_is_closed_only_after_it_is_retested() {
     assert_eq!(cases::find(&t.pool, &case).await.unwrap().status, "draft");
 }
 
+/// 工程師沒有改程式，重測的還是上一輪那一版；有一個改過就不能當成同一版。
+#[tokio::test]
+async fn a_retest_without_code_changes_keeps_the_version() {
+    let t = setup().await;
+    let r1 = t.round(&["甲", "乙"]).await;
+    for n in 0..2 {
+        t.judge(&r1, n, "fail", &t.amy).await.unwrap();
+    }
+    assert_eq!(t.view(&r1).await.base, None, "開始以後就不用參考");
+    t.submit(&r1).await.unwrap();
+    let report = |id: String, result: &'static str| {
+        let t = &t;
+        async move { defects::report(&t.pool, &id, &FixReport { result: result.into(), reason: "網址開錯".into(), version: if result == "fixed" { "r2".into() } else { String::new() }, impact: "無".into(), tests: "無".into(), ..Default::default() }, &t.eng).await.unwrap() }
+    };
+    report(t.defect(0).await.id, "not_a_bug").await;
+    let base = |same| Some(rounds::Base { no: 1, version: "r1".into(), same });
+    let code = || async { next::of(&t.pool, P, next::Viewer::Tester { id: &t.lead.id, lead: true }).await.unwrap().code };
+    let r2 = t.retest(&r1).await;
+    assert_eq!((t.view(&r2).await.base, code().await), (base(true), "start_same"));
+    rounds::cancel(&t.pool, &r2, "一起測", &t.lead).await.unwrap();
+    report(t.defect(1).await.id, "fixed").await;
+    let r3 = t.retest(&r1).await;
+    assert_eq!((t.view(&r3).await.base, code().await), (base(false), "start"));
+    rounds::cancel(&t.pool, &r3, "換一輪", &t.lead).await.unwrap();
+    let r4 = rounds::create(&t.pool, P, &NewRound { items: vec![content("丙")], ..Default::default() }, None, &t.lead).await.unwrap();
+    assert_eq!(t.view(&r4).await.base, base(false), "全新的一輪只提示上一次的版本");
+}
+
+/// 上次說沒辦法測的，改判通過前看得到原因；通過以後就不再提醒。
+#[tokio::test]
+async fn an_item_that_could_not_be_tested_keeps_saying_why() {
+    let t = setup().await;
+    let r1 = t.round(&["寄信", "別的"]).await;
+    let of = |r: String, steps: &'static str| {
+        let t = &t;
+        async move { t.view(&r).await.items.into_iter().find(|i| i.item.steps == steps).unwrap().stuck }
+    };
+    assert_eq!(of(r1.clone(), "寄信").await, None);
+    t.judge(&r1, 0, "blocked", &t.amy).await.unwrap();
+    let stuck = |no| Some(rounds::Stuck { no, by: "小美".into(), reason: "畫面空白".into() });
+    assert_eq!(of(r1.clone(), "寄信").await, stuck(1));
+    let i = t.view(&r1).await.items[0].item.clone();
+    rounds::judge(&t.pool, &i.id, i.rev, "pending", "", &t.amy).await.unwrap();
+    assert_eq!(of(r1.clone(), "寄信").await, stuck(1), "清除判定後也要記得");
+    t.judge(&r1, 0, "blocked", &t.amy).await.unwrap();
+    t.judge(&r1, 1, "fail", &t.amy).await.unwrap();
+    t.submit(&r1).await.unwrap();
+    t.fix(&t.defect(0).await.id).await;
+    let r2 = t.retest(&r1).await;
+    t.open(&r2, "r2").await;
+    assert_eq!(of(r2.clone(), "寄信").await, stuck(1), "下一輪也要看得到");
+    assert_eq!(of(r2.clone(), "別的").await, None);
+    let n = t.view(&r2).await.items.iter().position(|i| i.item.steps == "寄信").unwrap();
+    t.judge(&r2, n, "pass", &t.ben).await.unwrap();
+    assert_eq!(of(r2, "寄信").await, None);
+}
+
 /// 從第一輪走到放行，每一步三個角色各看到什麼。
 #[tokio::test]
 async fn everyone_sees_whose_turn_it_is_at_every_step() {
