@@ -37,6 +37,8 @@ pub struct Saved {
     pub external_ref: String,
     pub shots_round: String,
     content: String,
+    /// 有值＝外部系統建立的；負責人建的同版重測沒有。
+    idempotency_key: Option<String>,
 }
 
 impl Saved {
@@ -46,7 +48,7 @@ impl Saved {
 }
 
 pub(crate) async fn saved(c: &mut SqliteConnection, round: &str) -> Result<Option<Saved>> {
-    Ok(sqlx::query_as("SELECT system_id, system, external_ref, shots_round, content FROM test_ai_reports WHERE round_id = ?").bind(round).fetch_optional(c).await?)
+    Ok(sqlx::query_as("SELECT system_id, system, external_ref, shots_round, content, idempotency_key FROM test_ai_reports WHERE round_id = ?").bind(round).fetch_optional(c).await?)
 }
 
 /// 截圖：檔名 → 檔案。
@@ -142,7 +144,10 @@ pub async fn add_shot(pool: &SqlitePool, root: &Path, system: &Actor, id: &str, 
 
 /// 只能取消自己建立、還沒開始測試的。
 pub async fn cancel(pool: &SqlitePool, system: &Actor, id: &str, reason: &str) -> Result<()> {
-    let (r, _) = mine(&mut *pool.acquire().await?, system, id).await?;
+    let (r, s) = mine(&mut *pool.acquire().await?, system, id).await?;
+    if s.idempotency_key.is_none() {
+        return conflict("這一輪是測試負責人建立的，請由負責人取消");
+    }
     if r.status == "testing" {
         return conflict("測試已經開始，要由測試負責人決定是否取消");
     }
@@ -158,6 +163,7 @@ pub async fn status(pool: &SqlitePool, system: &Actor, id: &str) -> Result<Value
     let mut missing: Vec<&str> = ai.declared_shots().into_iter().filter(|n| !have.contains_key(*n)).collect();
     missing.sort_unstable();
     let bound: HashSet<&String> = list.iter().filter_map(|i| i.defect_id.as_ref()).collect();
+    let next: Option<String> = sqlx::query_scalar("SELECT id FROM test_rounds WHERE parent_id = ? AND status <> 'cancelled' ORDER BY no DESC LIMIT 1").bind(id).fetch_optional(&mut *c).await?;
     drop(c);
     let found: Vec<Value> = defects::list(pool, &r.project_id)
         .await?
@@ -172,7 +178,7 @@ pub async fn status(pool: &SqlitePool, system: &Actor, id: &str) -> Result<Value
         })
         .collect();
     Ok(json!({
-        "id": r.id, "no": r.no, "project": r.project_id, "status": r.status, "version": r.version, "subject_hash": r.subject_sha, "external_ref": s.external_ref, "parent": r.parent_id,
+        "id": r.id, "no": r.no, "project": r.project_id, "status": r.status, "version": r.version, "subject_hash": r.subject_sha, "external_ref": s.external_ref, "parent": r.parent_id, "next_round": next,
         "deadline": r.deadline, "overdue": r.active() && r.deadline < super::now(), "opened_at": r.opened_at, "ended_at": r.ended_at, "decided_by": r.ended_by, "reason": r.reason,
         "counts": rounds::count(&list), "missing_shots": missing, "defects": found,
     }))

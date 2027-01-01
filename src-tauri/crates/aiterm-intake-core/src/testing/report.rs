@@ -60,10 +60,12 @@ pub(crate) async fn collect(c: &mut SqliteConnection, id: &str, project: &str, t
     let left: Vec<Value> = defects::unresolved(c, &r.project_id).await?.iter().filter(|d| d.round_id != id && !list.iter().any(|i| i.result != "known" && i.defect_id.as_ref() == Some(&d.id))).map(|d| known(d, at)).collect();
     // AI 說通過、人測不通過的：看得出 AI 的結果準不準。
     let missed: Vec<&str> = list.iter().filter(|i| !i.carried && i.result == "fail" && i.ai_value()["status"] == "pass").map(|i| i.title.as_str()).collect();
+    // 失敗訊息是程式輸出，這份報告測試人員也會下載，只留測試名稱。
     let ai = external::saved(c, id).await?.map(|s| {
         let r = s.report();
+        let suites: Vec<Value> = r.suites.iter().map(|s| json!({"name": s.name, "passed": s.passed, "failed": s.failed, "skipped": s.skipped, "failures": s.failures.iter().map(|f| &f.name).collect::<Vec<_>>()})).collect();
         let checks: Vec<Value> = r.checks.iter().map(|c| json!({"title": c.title, "steps": c.steps, "expected": c.expected, "actual": c.actual, "status": c.status, "reason": c.reason})).collect();
-        json!({"system": s.system, "external_ref": s.external_ref, "confirmed_by": r.confirmed_by, "checks": checks, "suites": r.suites, "untested": r.untested, "missed": missed})
+        json!({"system": s.system, "external_ref": s.external_ref, "confirmed_by": r.confirmed_by, "checks": checks, "suites": suites, "untested": r.untested, "missed": missed})
     });
     Ok(seal(json!({
         "schema_version": SCHEMA_VERSION, "project": project, "team": team, "complete": !r.active(), "conclusion": r.status,

@@ -326,7 +326,7 @@ pub fn plan(r: &AiReport, samples: usize, explore: bool, pick: &mut dyn FnMut(us
     out.sort_by_key(|p| rank(p.level));
     let mut kept: Vec<Planned> = Vec::new();
     for p in out {
-        match kept.iter_mut().find(|k| k.content.steps == p.content.steps && k.content.expected == p.content.expected) {
+        match kept.iter_mut().find(|k| k.content.same(&p.content)) {
             Some(k) => k.ai = k.ai.take().or(p.ai),
             None => kept.push(p),
         }

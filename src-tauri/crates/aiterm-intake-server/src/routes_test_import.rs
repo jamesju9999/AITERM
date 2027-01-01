@@ -108,7 +108,7 @@ async fn add_shot(State(st): St, h: HeaderMap, Path(id): Path<String>, Query(q):
     let _slot = TWO.acquire().await;
     external::add_shot(&st.pools.intake, &shots_dir(&st), &c.by, &id, &q.name, body.to_vec()).await?;
     st.events.changed();
-    Ok(Json(json!({"ok": true})))
+    Ok(Json(json!({"ok": true, "missing_shots": external::status(&st.pools.intake, &c.by, &id).await?["missing_shots"]})))
 }
 
 #[derive(Deserialize)]

@@ -91,6 +91,11 @@ pub struct Content {
 }
 
 impl Content {
+    /// 同一個測試：前置條件不同就是另一個測試。
+    pub(crate) fn same(&self, o: &Content) -> bool {
+        (&self.precondition, &self.steps, &self.expected) == (&o.precondition, &o.steps, &o.expected)
+    }
+
     pub fn clean(&self) -> Result<Self> {
         let steps = required("操作", &self.steps, 4000)?;
         let mut title = text("名稱", &self.title, 200)?;
@@ -209,7 +214,7 @@ pub async fn init_schema(pool: &SqlitePool) -> std::result::Result<(), sqlx::Err
     }
     // 之後才加的欄位；已經有的會失敗，略過即可。
     for col in [
-        "level TEXT NOT NULL DEFAULT 'must'", "code TEXT NOT NULL DEFAULT ''", "why TEXT NOT NULL DEFAULT ''", "ai TEXT", "sampled INTEGER NOT NULL DEFAULT 0",
+        "level TEXT NOT NULL DEFAULT 'must'", "code TEXT NOT NULL DEFAULT ''", "why TEXT NOT NULL DEFAULT ''", "ai TEXT", "sampled INTEGER NOT NULL DEFAULT 0", "by_ai INTEGER NOT NULL DEFAULT 0",
         "skip_by TEXT", "skip_reason TEXT NOT NULL DEFAULT ''", "skip_ok_by TEXT",
     ] {
         let _ = sqlx::query(&format!("ALTER TABLE test_items ADD COLUMN {col}")).execute(pool).await;

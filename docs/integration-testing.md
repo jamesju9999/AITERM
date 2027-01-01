@@ -78,7 +78,7 @@
 | `ai.checks[].evidence` | 文字證據，例如命令輸出；只有工程師看得到 |
 | `ai.checks[].shots` | 截圖檔名，另外上傳 |
 | `ai.suggest` | 建議人工測的項目：`reason` 加上 `check`（checks 的 id），或自己寫 `steps` 與 `expected` |
-| `ai.suites[].failures` | `[{"name": "測試名稱", "message": "原因"}]` |
+| `ai.suites[].failures` | `[{"name": "測試名稱", "message": "原因"}]`；`message` 只有工程師看得到 |
 | `ai.junit` | JUnit XML 的**文字內容**（不是檔名），會自動換算成 `suites` |
 
 `checks` 最多 400 筆、`main_flows` 最多 20 筆。欄位名稱打錯會回 400。
@@ -102,7 +102,7 @@
 
 `POST /v1/integrations/test-rounds/{id}/shots?name=E2E-01.png`，本文是圖片檔的原始內容（PNG、JPEG、WebP，一張最多 10 MB，一輪最多 200 張、共 60 MB）。
 
-檔名要和 `shots` 一致。同名重傳會取代。回應的 `missing_shots` 是空的就表示傳齊了。只有 `preparing` 時可以傳，請在建立後馬上傳完。
+檔名要和 `shots` 一致。同名重傳會取代。回應的 `missing_shots` 是還缺的檔名，空的就表示傳齊了。只有 `preparing` 時可以傳，請在建立後馬上傳完。
 
 ### 查詢結果
 
@@ -120,6 +120,7 @@
 
 - **只有 `passed` 是通過。**`released` 是有人負責的例外，要不要接受由你的上版規則決定，不可以當成通過。
 - 使用結論前，先確認 `subject_hash` 等於現在要上版的內容。
+- `next_round` 有值時，表示這一輪之後又建了新的一輪（例如你回報「不是問題」後，負責人用同一版重測）。**改查那一輪的結論**，一路查到 `next_round` 是 `null` 為止；下一版的 `parent` 也填最後那一輪。
 - `counts.pass` 是人工測試通過的數量，`counts.ai` 是採用 AI 結果、沒有人測的數量。
 - `overdue` 是 `true` 表示超過期限。**逾期不等於通過。**
 - 完整報告：`GET /v1/integrations/test-rounds/{id}/report`（JSON）。
@@ -151,7 +152,7 @@
 
 `POST /v1/integrations/test-rounds/{id}/cancel`，內容 `{"reason": "有更新的版本"}`。只能取消自己建立、還在 `preparing` 的輪次。
 
-一個專案同時只能有一輪。建立時回 409 且說還有未結束的輪次時：自己建立、還沒開始的可以取消後重送；已經開始的請等它結束，不要一直重試。
+一個專案同時只能有一輪。建立時回 409 且說還有未結束的輪次時：自己建立、還沒開始的可以取消後重送（**要換新的 `idempotency_key`**，沿用舊的會拿到已取消的那一輪）；負責人建立的同版重測要請負責人取消；已經開始的請等它結束，不要一直重試。
 
 ## 4. 範例（Node.js 20 以上，不需要安裝套件）
 

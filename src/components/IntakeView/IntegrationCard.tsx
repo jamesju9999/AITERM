@@ -107,15 +107,16 @@ interface SystemForm { id: string | null; name: string; enabled: boolean; config
 /** 測試中心的權限：勾選後逐一選專案，並可複製給 AI 的串接說明（不含金鑰）。 */
 function TestingAccess({ cfg, patch }: { cfg: PlatformConfig; patch: (p: Partial<PlatformConfig>) => void }) {
   const { t } = useLocale();
-  const [all, setAll] = useState<{ id: string; name: string }[] | null>(null);
+  /** undefined＝還在讀；null＝server 太舊，沒有測試中心。 */
+  const [all, setAll] = useState<{ id: string; name: string }[] | null>();
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const on = !!cfg.testing;
   const picked = cfg.projects ?? [];
   useEffect(() => {
-    if (!on) return;
-    getTestOverview().then((v) => setAll(v?.projects ?? [])).catch((e) => setError(errText(e)));
-  }, [on]);
+    getTestOverview().then((v) => setAll(v ? v.projects : null)).catch((e) => setError(errText(e)));
+  }, []);
+  if (all === null) return null;
   const copy = () => {
     const list = picked.map((id) => `- ${all?.find((p) => p.id === id)?.name ?? ""}：\`${id}\``).join("\n");
     void navigator.clipboard.writeText(`${guide}\n\n## ${t.itg_testing_projects}\n\n${list}\n`).then(() => setCopied(true)).catch((e) => setError(errText(e)));
@@ -126,7 +127,7 @@ function TestingAccess({ cfg, patch }: { cfg: PlatformConfig; patch: (p: Partial
       <Check label={t.itg_testing_allow} checked={on} onChange={(testing) => patch({ testing })} />
       {on && all?.map((p) => <Check key={p.id} label={`${p.name}（${p.id}）`} checked={picked.includes(p.id)} onChange={(v) => patch({ projects: v ? [...picked, p.id] : picked.filter((x) => x !== p.id) })} />)}
       {on && all?.length === 0 && <p className="intake__mailcard-hint">{t.itg_testing_none}</p>}
-      {on && error && <p className="intake__error" role="alert">{error}</p>}
+      {error && <p className="intake__error" role="alert">{error}</p>}
       {on && <><p className="intake__mailcard-hint">{t.itg_testing_hint}</p><div className="intake__mailcard-row"><Btn disabled={picked.length === 0} onClick={copy}>{copied ? t.itg_copied : t.itg_testing_copy}</Btn></div></>}
     </div>
   );

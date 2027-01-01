@@ -614,7 +614,7 @@ async fn a_new_version_uses_its_own_ai_results() {
     assert_eq!(t.step(&same, "a ").await.result, "ai_accepted");
     assert!(rounds::open(&t.pool, &same, "r2", "https://x.example", "", &t.lead).await.is_err());
     assert!(matches!(external::status(&t.pool, &actor("s2", "別人"), &same).await, Err(Error::NotFound)));
-    external::cancel(&t.pool, &bot(), &same, "有新版本").await.unwrap();
+    rounds::cancel(&t.pool, &same, "有新版本", &t.lead).await.unwrap();
 
     // 新版本：AI 這次說 a 壞了；修正過的問題一定重測；自由操作做過就不再列。
     let mut ai = ai_body();
@@ -684,4 +684,92 @@ async fn a_version_needs_a_main_flow_walked_by_a_person() {
     let a = t.step(&id, "a ").await;
     rounds::edit_item(&t.pool, &a.id, a.rev, &content("a 新操作"), "講清楚", &t.lead).await.unwrap();
     assert_eq!(t.step(&id, "a ").await.result, "pending");
+}
+
+fn check(id: &str, pre: &str, steps: &str, status: &str) -> serde_json::Value {
+    serde_json::json!({"id": id, "precondition": pre, "steps": steps, "expected": format!("{steps}的結果"), "status": status, "actual": "看到", "evidence": "log"})
+}
+
+fn next(key: &str, version: &str, parent: &str, ai: serde_json::Value) -> serde_json::Value {
+    let mut b = import(key, version, ai);
+    b["parent"] = parent.into();
+    b
+}
+
+#[tokio::test]
+async fn an_old_pass_does_not_hide_a_new_ai_failure() {
+    let t = setup().await;
+    t.samples(0).await;
+    let (r1, _) = t.import(&import("k1", "r1", ai_body())).await.unwrap();
+    rounds::add_items(&t.pool, &r1, &[], &[content("甲"), content("乙"), content("走一遍")], true, &t.lead).await.unwrap();
+    t.open(&r1, "r1").await;
+    for s in ["甲", "走一遍"] {
+        t.mark(&r1, s, "pass").await;
+    }
+    t.mark(&r1, "b ", "fail").await;
+    t.submit(&r1).await.unwrap();
+    // 甲：人測過，但 AI 這一版說壞了；乙：上一輪沒測到，AI 說通過；走一遍：這一版的主要流程。
+    let ai = serde_json::json!({"main_flows": [{"steps": "走一遍", "expected": "走一遍的結果"}], "checks": [check("a", "", "甲", "fail"), check("b", "", "乙", "pass")]});
+    let (r2, _) = t.import(&next("k2", "r2", &r1, ai)).await.unwrap();
+    for s in ["甲", "乙", "走一遍"] {
+        let i = t.step(&r2, s).await;
+        assert_eq!((i.level.as_str(), i.result.as_str(), i.carried), ("must", "pending", false), "{s}");
+    }
+    t.open(&r2, "r2").await;
+    t.mark(&r2, "甲", "fail").await;
+    t.submit(&r2).await.unwrap();
+    // 乙還是沒測：人工加入的不會因為附上過 AI 結果，就變成 AI 的項目。
+    let (r3, _) = t.import(&next("k3", "r3", &r2, serde_json::json!({"checks": [check("b", "", "乙", "pass")]}))).await.unwrap();
+    let i = t.step(&r3, "乙").await;
+    assert_eq!((i.level.as_str(), i.result.as_str()), ("must", "pending"));
+}
+
+#[tokio::test]
+async fn the_same_steps_under_another_condition_are_another_test() {
+    let t = setup().await;
+    t.samples(0).await;
+    let both = |a: &str, b: &str| serde_json::json!({"main_flows": [{"steps": "首頁", "expected": "有"}], "checks": [check("a", "一般帳號", "甲", a), check("b", "主管帳號", "甲", b)]});
+    let (r1, _) = t.import(&import("k1", "r1", both("fail", "fail"))).await.unwrap();
+    let pre = |v: rounds::View| v.items.into_iter().filter(|i| i.item.steps == "甲").map(|i| (i.item.precondition, i.item.result)).collect::<Vec<_>>();
+    assert_eq!(pre(t.view(&r1).await).len(), 2);
+    t.open(&r1, "r1").await;
+    for i in t.view(&r1).await.items.into_iter().filter(|i| i.item.steps == "甲") {
+        let bad = i.item.precondition == "主管帳號";
+        rounds::judge(&t.pool, &i.item.id, i.item.rev, if bad { "fail" } else { "pass" }, if bad { "壞了" } else { "" }, &t.amy).await.unwrap();
+    }
+    t.submit(&r1).await.unwrap();
+    t.fix(&t.defect(0).await.id).await;
+    let (r2, _) = t.import(&next("k2", "r2", &r1, both("pass", "pass"))).await.unwrap();
+    assert_eq!(pre(t.view(&r2).await), [("主管帳號".to_string(), "pending".to_string()), ("一般帳號".into(), "ai_accepted".into())].into_iter().rev().collect::<Vec<_>>(), "重測的是出問題的那個條件");
+}
+
+#[tokio::test]
+async fn a_fixed_main_flow_can_be_tested_again_and_the_next_round_is_findable() {
+    let t = setup().await;
+    t.samples(0).await;
+    let ai = serde_json::json!({"main_flows": [{"steps": "下單", "expected": "看到訂單"}]});
+    let (r1, _) = t.import(&import("k1", "r1", ai.clone())).await.unwrap();
+    t.open(&r1, "r1").await;
+    t.mark(&r1, "下單", "fail").await;
+    t.submit(&r1).await.unwrap();
+    t.fix(&t.defect(0).await.id).await;
+    let same = t.retest(&r1).await;
+    assert_eq!(external::status(&t.pool, &bot(), &r1).await.unwrap()["next_round"], serde_json::json!(same));
+    assert!(matches!(external::cancel(&t.pool, &bot(), &same, "x").await, Err(Error::Conflict(_))), "負責人建的由負責人取消");
+    t.open(&same, "r1").await;
+    t.mark(&same, "下單", "fail").await;
+    t.submit(&same).await.unwrap();
+    t.fix(&t.defect(0).await.id).await;
+    let (r2, _) = t.import(&next("k2", "r2", &same, ai)).await.unwrap();
+    t.open(&r2, "r2").await;
+    t.mark(&r2, "下單", "pass").await;
+}
+
+#[tokio::test]
+async fn the_shared_report_has_no_program_output() {
+    let t = setup().await;
+    t.samples(0).await;
+    let (id, _) = t.import(&import("k", "r1", ai_body())).await.unwrap();
+    let rep = report::load(&t.pool, &id, "x").await.unwrap().to_string();
+    assert!(rep.contains("t1") && !rep.contains("boom"), "只留測試名稱，訊息在桌面版看");
 }
