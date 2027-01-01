@@ -1,11 +1,12 @@
 import { useState } from "react";
 
 import { useLocale } from "../../contexts/LocaleContext";
-import { reportDefect, resumeDefect, type Defect, type FixReport, type FixResult } from "../../ipc/testing";
+import { dispatchDefect, reportDefect, resumeDefect, type AiFix, type Defect, type FixReport, type FixResult } from "../../ipc/testing";
 import { Field, FormDialog } from "./FormDialog";
 import { Shot } from "./Shot";
 
 const HOLDS = ["on_hold", "deferred", "wont_fix"];
+const BLANK: FixReport = { result: "fixed", reason: "", version: "", impact: "", tests: "", wait_for: "", next_check: "", target_version: "" };
 const TONE: Record<string, string> = { open: "bad", fixing: "work", retest: "review", closed: "ok" };
 
 function Rows({ rows }: { rows: [string, string | null | undefined][] }) {
@@ -13,14 +14,28 @@ function Rows({ rows }: { rows: [string, string | null | undefined][] }) {
   return on.length === 0 ? null : <dl className="tc-dl">{on.map(([k, v]) => [<dt key={`t${k}`}>{k}</dt>, <dd key={k}>{v}</dd>])}</dl>;
 }
 
-/** 一個缺陷，以及工程師能做的事：開始處理、回報結果、改回待修正。不能結案。 */
-export function DefectCard({ d, busy, onStart, onChanged }: { d: Defect; busy: boolean; onStart: () => void; onChanged: () => Promise<void> }) {
+/** 一個缺陷，以及工程師能做的事：開始處理、派給 AI、回報結果、改回待修正。不能結案。 */
+export function DefectCard({ d, ai, busy, onStart, onChanged }: { d: Defect; ai?: AiFix; busy: boolean; onStart: () => void; onChanged: () => Promise<void> }) {
   const { t, locale } = useLocale();
-  const [open, setOpen] = useState<"report" | "resume" | null>(null);
-  const [fix, setFix] = useState<FixReport>({ result: "fixed", reason: "", version: "", impact: "", tests: "", wait_for: "", next_check: "", target_version: "" });
+  const [open, setOpen] = useState<"report" | "resume" | "ai" | null>(null);
+  const [fix, setFix] = useState<FixReport>(BLANK);
+  /** 最近一次帶入的內容；和 `fix` 是同一個物件就表示人還沒改過。 */
+  const [filled, setFilled] = useState<FixReport>(BLANK);
+  const [order, setOrder] = useState({ note: "", agent: "" });
   const [why, setWhy] = useState("");
   const set = (k: keyof FixReport) => (v: string) => setFix((f) => ({ ...f, [k]: v }));
   const workable = d.submitted && (d.status === "open" || d.status === "fixing");
+  const work = workable ? ai?.work[d.id] : undefined;
+  const aiBusy = work !== undefined && ["waiting", "working", "reviewing"].includes(work.state);
+  const report = () => {
+    // 人已經動手寫的內容不蓋掉。
+    if (work?.draft && fix === filled) {
+      const next = { ...BLANK, ...work.draft };
+      setFix(next);
+      setFilled(next);
+    }
+    setOpen("report");
+  };
   const no = `D-${String(d.no).padStart(3, "0")}`;
   return (
     <div className={`rv-row ac-order--${TONE[d.status] ?? "muted"}`} data-testid={`defect-${d.no}`}>
@@ -36,15 +51,25 @@ export function DefectCard({ d, busy, onStart, onChanged }: { d: Defect; busy: b
           {d.handler && d.status === "fixing" && <span>{t.tc_handler(d.handler)}</span>}
           {!d.submitted && <span>{t.tc_not_sent}</span>}
         </div>
+        {work && (
+          <div className={work.state === "failed" ? "ac-bad-text" : "tc-note"}>
+            {t.tc_ai_state(work.state, work.who)}{work.note && `：${work.note}`}
+            {work.unmerged && <div>{t.tc_ai_unmerged}</div>}
+          </div>
+        )}
         <div className="tc-actions">
           {workable && d.status === "open" && <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" disabled={busy} onClick={onStart}>{t.tc_start_fix}</button>}
-          {workable && <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => setOpen("report")}>{t.tc_report_fix}</button>}
+          {workable && <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={report}>{t.tc_report_fix}</button>}
+          {workable && ai && !aiBusy && !d.proposal && (
+            <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={() => { setOrder((o) => ({ ...o, agent: ai.agents[0]?.id ?? "" })); setOpen("ai"); }}>{work ? t.tc_ai_again : t.tc_ai_fix}</button>
+          )}
           {HOLDS.includes(d.status) && <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={() => setOpen("resume")}>{t.tc_resume}</button>}
         </div>
       </div>
       <span className="ac-order-badge">{d.due ? `${t.tc_due}・` : ""}{t.tc_defect_status(d.status)}{d.resolution ? `・${t.tc_result(d.resolution)}` : ""}</span>
       {open === "report" && (
         <FormDialog title={`${t.tc_report_fix} ${no}`} action={t.tc_send} onClose={() => setOpen(null)} onSubmit={async () => { await reportDefect(d.id, fix); await onChanged(); }}>
+          {work?.draft && <p className="ac-dialog-desc">{t.tc_ai_draft}{work.unmerged && ` ${t.tc_ai_unmerged}`}</p>}
           <label className="task-field">
             <span className="task-field-label">{t.tc_result_label}</span>
             <select className="task-field-input" value={fix.result} onChange={(e) => set("result")(e.target.value as FixResult)}>
@@ -67,6 +92,21 @@ export function DefectCard({ d, busy, onStart, onChanged }: { d: Defect; busy: b
             </>
           )}
           {fix.result === "deferred" && <Field label={t.tc_target_version} value={fix.target_version} onChange={set("target_version")} />}
+        </FormDialog>
+      )}
+      {open === "ai" && ai && (
+        <FormDialog title={`${t.tc_ai_fix} ${no}`} action={t.tc_ai_send} onClose={() => setOpen(null)} onSubmit={async () => { await dispatchDefect(d.id, order.note, order.agent || null); setOrder({ note: "", agent: "" }); await onChanged(); }}>
+          <p className="ac-dialog-desc">{t.tc_ai_desc}</p>
+          <label className="task-field">
+            <span className="task-field-label">{t.tc_ai_who}</span>
+            <select className="task-field-input" value={order.agent} onChange={(e) => setOrder({ ...order, agent: e.target.value })}>
+              {ai.agents.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+              <option value="">{t.tc_ai_shared}</option>
+            </select>
+            <span className="ac-order-hint">{order.agent ? t.tc_ai_agent_hint : t.tc_ai_shared_hint}</span>
+          </label>
+          {ai.agents.length === 0 && <p className="tc-note">{ai.problem ?? (ai.server_runs ? t.tc_ai_no_agents : t.tc_ai_server_off)}</p>}
+          <Field area label={t.tc_ai_note} hint={t.tc_ai_note_hint} value={order.note} onChange={(note) => setOrder({ ...order, note })} />
         </FormDialog>
       )}
       {open === "resume" && (

@@ -180,6 +180,11 @@ pub(crate) async fn of_defects(pool: &SqlitePool, pid: &str) -> Result<HashMap<S
     Ok(group(sqlx::query_as("SELECT * FROM test_files WHERE owner_id IN (SELECT id FROM test_defects WHERE project_id = ?1 UNION SELECT item_id FROM test_defects WHERE project_id = ?1) ORDER BY at, id").bind(pid).fetch_all(pool).await?))
 }
 
+/// 一個缺陷的截圖：回報時附的，以及測試那一項時附的。
+pub async fn of_defect(pool: &SqlitePool, id: &str) -> Result<Vec<Shot>> {
+    Ok(sqlx::query_as("SELECT * FROM test_files WHERE owner_id = ?1 OR owner_id = (SELECT item_id FROM test_defects WHERE id = ?1) ORDER BY at, id").bind(id).fetch_all(pool).await?)
+}
+
 pub(crate) async fn of_owner(c: &mut sqlx::SqliteConnection, id: &str) -> Result<Vec<Shot>> {
     Ok(sqlx::query_as("SELECT * FROM test_files WHERE owner_id = ? ORDER BY at, id").bind(id).fetch_all(c).await?)
 }

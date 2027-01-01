@@ -3,6 +3,7 @@
 use aiterm_intake_client::api::Api;
 use aiterm_intake_client::ClientError;
 use aiterm_intake_core::api::Role;
+use aiterm_intake_core::board_store as bs;
 use aiterm_intake_server::test_report;
 use aiterm_intake_server::testkit::{free_port, TestServer};
 use reqwest::{Method, StatusCode};
@@ -139,6 +140,27 @@ async fn a_problem_goes_to_the_engineer_and_comes_back_for_a_retest() {
     let shot = eng.download(&format!("/v1/testing/files/{}", d["files"][0]["id"].as_str().unwrap())).await.unwrap();
     assert!(shot.starts_with(&[0x89, b'P', b'N', b'G']));
     let did = d["id"].as_str().unwrap();
+
+    // 派給 AI：沒開 server 執行就放共用看板，截圖跟著過去；做完只有草稿，不會自己回報。
+    let send = |b: Value| {
+        let (eng, url) = (&eng, format!("/v1/testing/defects/{did}/dispatch"));
+        async move { eng.request(Method::POST, &url, Some(b)).await }
+    };
+    assert_eq!(p["ai"]["server_runs"], false);
+    assert!(send(json!({"agent": "x"})).await.is_err());
+    send(json!({"note": "只改後端"})).await.unwrap();
+    assert!(send(json!({})).await.is_err(), "還在做不能再派");
+    let pool = &s.srv.state().pools.intake;
+    let cards = bs::project_cards(pool, &s.pid).await.unwrap();
+    assert_eq!(cards.len(), 1, "派不出去的不留卡片");
+    assert!(cards[0].body.contains("直接存進去了") && cards[0].body.contains("只改後端") && cards[0].status == "queued");
+    assert_eq!(bs::list_attachments(pool, &cards[0].id).await.unwrap().len(), 1);
+    bs::claim_card(pool, &cards[0].id, "w", 10).await.unwrap();
+    bs::finish_claim(pool, &cards[0].id, "w", "success", Some("結果：已修正\n原因：沒檢查負數\n自動測試：有"), None, 20).await.unwrap();
+    let after = eng.request(Method::GET, &format!("/v1/testing/projects/{}", s.pid), None).await.unwrap();
+    assert_eq!((&after["ai"]["work"][did]["draft"]["reason"], &after["defects"][0]["status"]), (&json!("沒檢查負數"), &json!("fixing")));
+    assert_eq!(eng.request(Method::GET, "/v1/testing/overview", None).await.unwrap()["projects"][0]["ai_ready"], 1);
+
     let fix = json!({"fix": {"result": "fixed", "reason": "沒檢查負數", "version": "r2", "tests": "新增負數測試"}});
     eng.request(Method::POST, &format!("/v1/testing/defects/{did}/start"), Some(json!({}))).await.unwrap();
     eng.request(Method::POST, &format!("/v1/testing/defects/{did}/report"), Some(fix)).await.unwrap();

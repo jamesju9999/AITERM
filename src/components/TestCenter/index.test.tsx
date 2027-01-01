@@ -9,13 +9,13 @@ vi.mock("../../hooks/useIntakeRemote", () => ({ useIntakeRemote: () => env.remot
 vi.mock("../../ipc/tasks", () => ({ onTasksUpdated: (cb: () => void) => { env.changed = cb; return Promise.resolve(() => {}); } }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ save: vi.fn() }));
 vi.mock("../../ipc/testing", () => ({
-  getTestOverview: vi.fn(), getTestProject: vi.fn(), saveTestSettings: vi.fn(), releaseRound: vi.fn(), startDefect: vi.fn(), reportDefect: vi.fn(), resumeDefect: vi.fn(),
+  getTestOverview: vi.fn(), getTestProject: vi.fn(), saveTestSettings: vi.fn(), releaseRound: vi.fn(), startDefect: vi.fn(), dispatchDefect: vi.fn(), reportDefect: vi.fn(), resumeDefect: vi.fn(),
   saveTestWeb: vi.fn(), addTester: vi.fn(), testerAction: vi.fn(), createTesterLink: vi.fn(), saveTestTeam: vi.fn(), removeTestTeam: vi.fn(), downloadTestFile: vi.fn(), getTestShot: vi.fn(), getTestAi: vi.fn(),
   saveTestNotify: vi.fn(), saveProjectNotify: vi.fn(), setTesterPerson: vi.fn(), TEST_CHANNELS: ["teams", "line", "telegram", "email"], TEST_EVENTS: ["ready", "assigned", "done", "result", "handled", "due"],
 }));
 
 import { save } from "@tauri-apps/plugin-dialog";
-import { createTesterLink, downloadTestFile, getTestAi, getTestOverview, getTestProject, getTestShot, releaseRound, reportDefect, saveProjectNotify, saveTestNotify, saveTestTeam, saveTestWeb, setTesterPerson } from "../../ipc/testing";
+import { createTesterLink, dispatchDefect, downloadTestFile, getTestAi, getTestOverview, getTestProject, getTestShot, releaseRound, reportDefect, saveProjectNotify, saveTestNotify, saveTestTeam, saveTestWeb, setTesterPerson } from "../../ipc/testing";
 import { TestCenterView } from ".";
 
 const round = (o: Partial<TestRound> = {}): TestRound => ({ id: "r1", no: 1, version: "r41", summary: "", status: "failed", deadline: 0, created_at: 1, ended_at: 2, reason: "", counts: { total: 3, pass: 2, fail: 1, blocked: 0, pending: 0, known: 0 }, ...o });
@@ -91,6 +91,44 @@ describe("測試中心", () => {
     click("送出");
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(reportDefect).toHaveBeenLastCalledWith("d1", expect.objectContaining({ result: "fixed", reason: "沒檢查負數", version: "r42" }));
+  });
+
+  it("派給 AI：選 Agent 與補充說明；還在做不能再派；較舊的 server 沒有這個按鈕", async () => {
+    await openProject();
+    expect(screen.queryByRole("button", { name: "派給 AI 修正" })).toBeNull();
+    cleanup();
+    const ai = { server_runs: true, problem: null, agents: [{ id: "a1", name: "小明" }], work: {} };
+    await openProject(project({ ai }));
+    click("派給 AI 修正");
+    const dialog = screen.getByRole("dialog");
+    fireEvent.change(within(dialog).getByLabelText(/補充說明/), { target: { value: "只改後端" } });
+    vi.mocked(getTestProject).mockResolvedValue(project({ defects: [defect({ status: "fixing" })], ai: { ...ai, work: { d1: { state: "working", who: "小明", note: "", draft: null, unmerged: false } } } }));
+    click("派出去");
+    expect(await screen.findByText("AI 修正中（小明）")).toBeTruthy();
+    expect(dispatchDefect).toHaveBeenCalledWith("d1", "只改後端", "a1");
+    expect(screen.queryByRole("button", { name: /派給 AI/ })).toBeNull();
+    cleanup();
+    await openProject(project({ ai: { ...ai, server_runs: false, agents: [] } }));
+    click("派給 AI 修正");
+    expect(screen.getByText(/請管理員到「Agent 協作」開啟/)).toBeTruthy();
+    click("派出去");
+    await waitFor(() => expect(dispatchDefect).toHaveBeenLastCalledWith("d1", "", null));
+  });
+
+  it("AI 做完只帶入草稿，版本由人填；改過的內容不會被蓋掉", async () => {
+    const draft = { result: "fixed" as const, reason: "少了檢查", version: "", impact: "折扣", tests: "負數測試", wait_for: "", next_check: "", target_version: "" };
+    const ai = { server_runs: true, problem: null, agents: [], work: { d1: { state: "ready" as const, who: "小明", note: "", draft, unmerged: true } } };
+    await openProject(project({ defects: [defect({ status: "fixing" })], ai }));
+    expect(screen.getByText(/改動還沒合併/)).toBeTruthy();
+    click("回報結果");
+    const reason = () => within(screen.getByRole("dialog")).getByLabelText(/^原因/) as HTMLTextAreaElement;
+    expect(reason().value).toBe("少了檢查");
+    expect((screen.getByLabelText(/修正的版本/) as HTMLInputElement).value).toBe("");
+    expect(reportDefect).not.toHaveBeenCalled();
+    fireEvent.change(reason(), { target: { value: "我改寫的" } });
+    click("關閉");
+    click("回報結果");
+    expect(reason().value).toBe("我改寫的");
   });
 
   it("還沒送出的輪次、待重測的缺陷不能處理；截圖看得到", async () => {

@@ -31,6 +31,7 @@ struct Row {
     created_at: i64,
     updated_at: i64,
     held_at: Option<i64>,
+    card_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -67,6 +68,8 @@ pub struct Defect {
     pub held_at: Option<i64>,
     /// 暫緩到了該檢查的日子。
     pub due: bool,
+    /// 派給 AI 修正的看板卡片。
+    pub card_id: Option<String>,
 }
 
 impl From<Row> for Defect {
@@ -75,7 +78,7 @@ impl From<Row> for Defect {
         Self {
             due: rules::hold_due(&r.status, &r.next_check, chrono::Local::now().date_naive()), id: r.id, project_id: r.project_id, no: r.no, round_id: r.round_id, item_id: r.item_id, case_id: r.case_id, title: r.title,
             steps: r.steps, expected: r.expected, actual: r.actual, status: r.status, resolution: r.resolution, reported_by: r.reported_by, handler: r.handler, reason: r.reason, wait_for: r.wait_for,
-            next_check: r.next_check, target_version: r.target_version, proposal: parse(r.proposal), fix: parse(r.fix), previous_id: r.previous_id, created_at: r.created_at, updated_at: r.updated_at, held_at: r.held_at,
+            next_check: r.next_check, target_version: r.target_version, proposal: parse(r.proposal), fix: parse(r.fix), previous_id: r.previous_id, created_at: r.created_at, updated_at: r.updated_at, held_at: r.held_at, card_id: r.card_id,
         }
     }
 }
@@ -212,7 +215,7 @@ pub(crate) async fn settle(c: &mut SqliteConnection, round: &Round, item: &Item,
         }
         ("fail", Some(d)) => {
             set(c, &d.id, "open", None).await?;
-            sqlx::query("UPDATE test_defects SET actual = ?, round_id = ?, item_id = ?, handler = NULL WHERE id = ?").bind(&item.actual).bind(&round.id).bind(&item.id).bind(&d.id).execute(&mut *c).await?;
+            sqlx::query("UPDATE test_defects SET actual = ?, round_id = ?, item_id = ?, handler = NULL, card_id = NULL WHERE id = ?").bind(&item.actual).bind(&round.id).bind(&item.id).bind(&d.id).execute(&mut *c).await?;
             log(c, "defect", &d.id, &who, "reopen", &item.actual).await
         }
         ("fail", None) => {
@@ -255,12 +258,18 @@ async fn workable(c: &mut SqliteConnection, id: &str) -> Result<Defect> {
     Ok(d)
 }
 
-pub async fn start(pool: &SqlitePool, id: &str, by: &Actor) -> Result<()> {
-    let mut tx = begin(pool).await?;
-    let d = workable(&mut tx, id).await?;
+/// 可以處理，而且沒有別人在處理。
+pub(crate) async fn takeable(c: &mut SqliteConnection, id: &str, by: &Actor) -> Result<Defect> {
+    let d = workable(c, id).await?;
     if d.status == "fixing" && d.handler.as_ref().is_some_and(|h| *h != by.name) {
         return conflict(format!("{} 已經在處理", d.handler.unwrap_or_default()));
     }
+    Ok(d)
+}
+
+pub async fn start(pool: &SqlitePool, id: &str, by: &Actor) -> Result<()> {
+    let mut tx = begin(pool).await?;
+    takeable(&mut tx, id, by).await?;
     set(&mut tx, id, "fixing", None).await?;
     sqlx::query("UPDATE test_defects SET handler = ? WHERE id = ?").bind(&by.name).bind(id).execute(&mut *tx).await?;
     log(&mut tx, "defect", id, by, "fixing", "").await?;
@@ -352,7 +361,7 @@ pub async fn resume(pool: &SqlitePool, id: &str, reason: &str, by: &Actor) -> Re
         return conflict("這個缺陷沒有暫緩或延後");
     }
     set(&mut tx, id, "open", None).await?;
-    sqlx::query("UPDATE test_defects SET reason = '', wait_for = '', next_check = '', target_version = '', held_at = NULL, handler = NULL WHERE id = ?").bind(id).execute(&mut *tx).await?;
+    sqlx::query("UPDATE test_defects SET reason = '', wait_for = '', next_check = '', target_version = '', held_at = NULL, handler = NULL, card_id = NULL WHERE id = ?").bind(id).execute(&mut *tx).await?;
     log(&mut tx, "defect", id, by, "resume", &reason).await?;
     tx.commit().await?;
     Ok(())

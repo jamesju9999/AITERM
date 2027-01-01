@@ -974,3 +974,24 @@ async fn real_claude_code_writes_a_spec_the_orchestrator_splits_it_and_coders_bu
     assert!(r.work_path().join("mathx/add.py").exists() && r.work_path().join("mathx/calc.py").exists());
     println!("{}", sh(&r.work_path(), "cat mathx/add.py mathx/calc.py"));
 }
+
+/// 測試中心派來的卡：AI 讀得到截圖，也讀不到機密檔；審查的人也一樣。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_card_from_the_test_center_gives_the_agent_its_screenshots() {
+    use aiterm_intake_core::attach::{save_all_async, Raw};
+    let fake = Fake::new(&["pass"], "0");
+    let r = rig(&fake).await;
+    let c = bs::create_card(r.pool(), NewCard { project_id: &r.pid, title: "D-001", body: "修", parallel_ok: true, interactive: false, label: Some(aiterm_intake_core::testing::ai_fix::LABEL), created_by: "小華" }).await.unwrap();
+    let root = r.srv.state().data_dir.join("board-attachments");
+    save_all_async(&root, &c.id, vec![Raw { name: "a.txt".into(), bytes: b"x".to_vec() }]).await;
+    bs::assign_card(r.pool(), &c.id, c.version, Some(&r.coder.id)).await.unwrap();
+    r.enable().await;
+    r.pump("審查做完", |c| done(c, "review", 1)).await;
+    let dir = root.join(&c.id).display().to_string();
+    assert!(fake.read("coder_prompt_1.txt").contains(&dir));
+    for f in ["coder_args_1.txt", "review_args_1.txt"] {
+        let a = fake.read(f);
+        assert!(a.lines().any(|l| l == dir), "{f}：{a}");
+        assert!(a.contains(".env"), "{f}：{a}");
+    }
+}

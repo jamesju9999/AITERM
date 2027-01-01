@@ -1,6 +1,7 @@
 //! 測試中心：人工測試的案例、輪次、缺陷與報告。桌面版與測試網頁共用這一份邏輯。
 //! 設計：docs/superpowers/specs/2027-01-01-test-center-phase1-design.md
 pub mod ai;
+pub mod ai_fix;
 pub mod cases;
 pub mod coverage;
 pub mod defects;
@@ -226,7 +227,7 @@ pub async fn init_schema(pool: &SqlitePool) -> std::result::Result<(), sqlx::Err
         let _ = sqlx::query(&format!("ALTER TABLE test_items ADD COLUMN {col}")).execute(pool).await;
     }
     // person_own：這個人員是測試帳號自己建立的，本人才可以改綁定。
-    for (table, col) in [("test_log", "by_id TEXT NOT NULL DEFAULT ''"), ("testers", "person_id TEXT"), ("testers", "person_own INTEGER NOT NULL DEFAULT 0")] {
+    for (table, col) in [("test_log", "by_id TEXT NOT NULL DEFAULT ''"), ("testers", "person_id TEXT"), ("testers", "person_own INTEGER NOT NULL DEFAULT 0"), ("test_defects", "card_id TEXT")] {
         let _ = sqlx::query(&format!("ALTER TABLE {table} ADD COLUMN {col}")).execute(pool).await;
     }
     Ok(())

@@ -92,6 +92,24 @@ export interface ProjectNotify {
   off: string[];
 }
 
+/** 派給 AI 修正的進度；draft＝AI 做完後寫的回報草稿，版本是空的。 */
+export interface AiWork {
+  state: "waiting" | "working" | "reviewing" | "ready" | "failed" | "gone";
+  who: string | null;
+  note: string;
+  draft: FixReport | null;
+  /** 改動還沒合併進專案。 */
+  unmerged: boolean;
+}
+export interface AiFix {
+  server_runs: boolean;
+  /** server 不能執行的原因。 */
+  problem: string | null;
+  agents: { id: string; name: string }[];
+  /** 依缺陷 id。 */
+  work: Record<string, AiWork>;
+}
+
 export interface TestProject {
   id: string;
   name: string;
@@ -99,6 +117,8 @@ export interface TestProject {
   rounds: TestRound[];
   defects: Defect[];
   can_release: boolean;
+  /** 較舊的 server 沒有。 */
+  ai?: AiFix;
   /** 只有管理員有；較舊的 server 沒有。 */
   notify?: ProjectNotify;
   /** AI 說通過、人測不通過的項目；total＝AI 說通過而且人測過的總數。 */
@@ -163,7 +183,7 @@ export interface WebConfig {
 }
 
 export interface TestOverview {
-  projects: { id: string; name: string; team: string | null; latest: TestRound | null; to_fix: number; due: number }[];
+  projects: { id: string; name: string; team: string | null; latest: TestRound | null; to_fix: number; due: number; ai_ready?: number }[];
   is_admin: boolean;
   web: { url: string; running: boolean; error: string | null };
   /** 以下只有管理員有。 */
@@ -189,6 +209,7 @@ export const saveProjectNotify = (id: string, n: ProjectNotify): Promise<void> =
 export const setTesterPerson = (id: string, person: string | null): Promise<void> => call("PUT", `testers/${id}/person`, { person });
 export const releaseRound = (id: string, reason: string, impact: string): Promise<void> => call("POST", `rounds/${id}/release`, { reason, impact });
 export const startDefect = (id: string): Promise<void> => call("POST", `defects/${id}/start`, {});
+export const dispatchDefect = (id: string, note: string, agent: string | null): Promise<void> => call("POST", `defects/${id}/dispatch`, { note, agent });
 export const reportDefect = (id: string, fix: FixReport): Promise<void> => call("POST", `defects/${id}/report`, { fix });
 export const resumeDefect = (id: string, reason: string): Promise<void> => call("POST", `defects/${id}/resume`, { reason });
 /** 回傳啟動失敗的原因；正常為 null。 */

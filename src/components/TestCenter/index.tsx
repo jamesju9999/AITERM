@@ -66,7 +66,7 @@ export function TestCenterView() {
                   {p.latest && <span>{t.tc_round(p.latest.no)} {p.latest.version}・{t.tc_round_status(p.latest.status)}・{t.tc_counts(p.latest.counts)}</span>}
                 </div>
               </div>
-              <span className="ac-order-badge">{p.to_fix > 0 && t.tc_to_fix(p.to_fix)}{p.due > 0 && ` ${t.tc_due_count(p.due)}`}</span>
+              <span className="ac-order-badge">{p.to_fix > 0 && t.tc_to_fix(p.to_fix)}{(p.ai_ready ?? 0) > 0 && ` ${t.tc_ai_ready(p.ai_ready!)}`}{p.due > 0 && ` ${t.tc_due_count(p.due)}`}</span>
             </div>
           ))}
         </section>

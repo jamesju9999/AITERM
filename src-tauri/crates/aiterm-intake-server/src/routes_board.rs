@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 type St = State<Arc<AppState>>;
 
-fn attach_root(st: &AppState) -> std::path::PathBuf {
+pub(crate) fn attach_root(st: &AppState) -> std::path::PathBuf {
     st.data_dir.join("board-attachments")
 }
 

@@ -3,12 +3,16 @@
 use crate::members::{Me, Role};
 use crate::routes::{api_error, Admin};
 use crate::routes_data::{project_list, ProjectRow};
+use crate::orchestrator;
+use crate::routes_board::attach_root;
 use crate::state::AppState;
 use crate::test_report::{self, shots_dir};
 use crate::test_web::{self, download, fail, ReportQuery};
+use aiterm_intake_core::attach::{self, Raw};
+use aiterm_intake_core::board_store as bs;
 use aiterm_intake_core::host::Notifier;
 use aiterm_intake_core::order_store;
-use aiterm_intake_core::testing::{self, defects, notify, people, rounds, rules::FixReport, shots, Actor, Error, Settings};
+use aiterm_intake_core::testing::{self, ai_fix, defects, notify, people, rounds, rules::FixReport, shots, Actor, Error, Settings};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -54,9 +58,10 @@ async fn overview(State(st): St, Extension(me): Extension<Me>) -> Response {
             let list = rounds::list(pool, &p.id).await?;
             let defects = defects::list(pool, &p.id).await?;
             let n = |f: &dyn Fn(&defects::Defect) -> bool| defects.iter().filter(|d| d.submitted && f(&d.defect)).count();
+            let drafts = ai_fix::works(pool, &p.id).await?.values().filter(|w| w.draft.is_some()).count();
             projects.push(json!({
                 "id": p.id, "name": p.name, "team": teams.iter().find(|t| t.projects.contains(&p.id)).map(|t| &t.name), "latest": list.iter().find(|r| r.round.status != "cancelled"),
-                "to_fix": n(&|d| matches!(d.status.as_str(), "open" | "fixing")), "due": n(&|d| d.due),
+                "to_fix": n(&|d| matches!(d.status.as_str(), "open" | "fixing")), "due": n(&|d| d.due), "ai_ready": drafts,
             }));
         }
         let mut v = json!({"projects": projects, "is_admin": admin, "web": {"url": test_web::config(&st).await.public_url, "running": st.test_web.running(), "error": st.test_web.error()}});
@@ -189,6 +194,7 @@ async fn one_project(State(st): St, Extension(me): Extension<Me>, Path(pid): Pat
         let p = project(&st, &pid).await?;
         let (missed, people_tested) = rounds::ai_missed(pool, &pid).await?;
         let mut v = json!({
+            "ai": ai_state(&st, &pid).await?,
             "ai_missed": {"items": missed, "total": people_tested}, "coverage": testing::coverage::list(pool, &pid).await?,
             "id": pid, "name": p.name, "settings": testing::settings(pool, &pid).await, "rounds": rounds::list(pool, &pid).await?, "defects": defects::list(pool, &pid).await?,
             "can_release": can_release(&st, &me, &pid).await,
@@ -199,6 +205,15 @@ async fn one_project(State(st): St, Extension(me): Extension<Me>, Path(pid): Pat
         Ok(v)
     };
     reply(r.await)
+}
+
+/// 派給 AI 修正：誰可以做，以及派出去的進度。
+async fn ai_state(st: &AppState, pid: &str) -> Result<Value, Error> {
+    let pool = &st.pools.intake;
+    let on = orchestrator::enabled(pool, pid).await;
+    let problem = if on { orchestrator::work_dir_of(st, pid).await.err() } else { None };
+    let agents: Vec<Value> = if on && problem.is_none() { ai_fix::coders(pool, pid).await?.iter().map(|a| json!({"id": a.id, "name": a.name})).collect() } else { Vec::new() };
+    Ok(json!({"server_runs": on, "problem": problem, "agents": agents, "work": ai_fix::works(pool, pid).await?}))
 }
 
 async fn put_settings(State(st): St, Admin(me): Admin, Path(pid): Path<String>, Json(s): Json<Settings>) -> Response {
@@ -266,6 +281,42 @@ async fn defect(State(st): St, Path(id): Path<String>) -> Response {
 struct DefectBody {
     fix: FixReport,
     reason: String,
+    /// 派給 AI：補充說明與哪一位 Agent；沒有 Agent 就放進共用看板。
+    note: String,
+    agent: Option<String>,
+}
+
+async fn dispatch(st: &AppState, id: &str, b: &DefectBody, by: &Actor) -> Result<(), Error> {
+    let pool = &st.pools.intake;
+    let d = ai_fix::check(pool, id, by).await?;
+    if b.agent.is_some() {
+        if !orchestrator::enabled(pool, &d.project_id).await {
+            return Err(Error::Invalid("這個專案沒有開啟「由 server 執行」，請放進共用看板".into()));
+        }
+        orchestrator::work_dir_of(st, &d.project_id).await.map_err(Error::Invalid)?;
+    }
+    let shots = shots::of_defect(pool, id).await?;
+    let names: Vec<String> = shots.iter().map(|s| s.name.clone()).collect();
+    let card = ai_fix::create_card(pool, &d, &b.note, &names, by).await?;
+    let root = attach_root(st);
+    let sent = async {
+        let mut raws = Vec::new();
+        for s in &shots {
+            let bytes = tokio::fs::read(shots::path(&shots_dir(st), &s.id)).await.map_err(|e| Error::Invalid(format!("讀不到截圖「{}」：{e}", s.name)))?;
+            raws.push(Raw { name: s.name.clone(), bytes });
+        }
+        for s in &attach::save_all_async(&root, &card.id, raws).await.0 {
+            bs::add_attachment(pool, &card.id, s).await?;
+        }
+        ai_fix::launch(pool, &d, &card, b.agent.as_deref(), by).await
+    }
+    .await;
+    if sent.is_err() {
+        // 派不出去就不留沒有人要做的卡片。
+        bs::delete_card(pool, &card.id).await.ok();
+        attach::remove_dir(&root, &card.id);
+    }
+    sent
 }
 
 async fn defect_act(State(st): St, Extension(me): Extension<Me>, Path((id, act)): Path<(String, String)>, Json(b): Json<DefectBody>) -> Response {
@@ -273,6 +324,7 @@ async fn defect_act(State(st): St, Extension(me): Extension<Me>, Path((id, act))
     let r = match act.as_str() {
         "start" => defects::start(pool, &id, &by).await,
         "report" => defects::report(pool, &id, &b.fix, &by).await,
+        "dispatch" => dispatch(&st, &id, &b, &by).await,
         "resume" => defects::resume(pool, &id, &b.reason, &by).await,
         _ => Err(Error::NotFound),
     };

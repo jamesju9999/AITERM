@@ -344,7 +344,7 @@ async fn run_inner(st: &Arc<AppState>, card_id: &str) -> Result<String, String> 
     // Agent 裝了技能：給一份一次性的副本（結束就刪），提示詞附清單。
     let skills = crate::skills::SkillCtx::prepare(st, &agent, card_id).await;
     let docs = crate::order_drop::for_card(st, &card).await;
-    let prompt = format!("{}{}{}{}", orch::work_prompt(&agent, &card), if runs_verify { orch::verify_note(&cfg.verify_command) } else { String::new() }, skills.note(), docs.note);
+    let prompt = format!("{}{}{}{}{}", orch::work_prompt(&agent, &card), if runs_verify { orch::verify_note(&cfg.verify_command) } else { String::new() }, skills.note(), docs.note, defect_shots(st, &card));
     let mut attach = attach_for(st, &card, &skills).await;
     docs.give(&mut attach);
     if let Some(f) = &spec_file {
@@ -417,7 +417,29 @@ async fn attach_for(st: &AppState, card: &BoardCard, skills: &crate::skills::Ski
         }
         attach.disallow.extend(runner::office_deny_for_card(st, item.as_ref()).await);
     }
+    let from_testing = |c: &BoardCard| c.label.as_deref() == Some(aiterm_intake_core::testing::ai_fix::LABEL);
+    if from_testing(card) || module.as_ref().is_some_and(from_testing) {
+        // 問題是測試人員寫的，AI 的說明也會給測試人員看：機密檔一律讀不到。
+        attach.disallow.extend(aiterm_intake_core::confidential::deny_read_rules());
+        if let Some(dir) = shots_of(st, card) {
+            attach.disallow.extend(aiterm_intake_core::reply_attach::outbox_rule(&dir));
+            attach.dirs.push(dir.to_string_lossy().into_owned());
+        }
+    }
     attach
+}
+
+/// 測試中心派來的卡（含它的審查、修正卡）附的截圖資料夾；沒有附件就是 `None`。
+fn shots_of(st: &AppState, card: &BoardCard) -> Option<PathBuf> {
+    let dir = crate::routes_board::attach_root(st).join(card.module_id.as_deref().unwrap_or(&card.id));
+    dir.is_dir().then_some(dir)
+}
+
+fn defect_shots(st: &AppState, card: &BoardCard) -> String {
+    if card.label.as_deref() != Some(aiterm_intake_core::testing::ai_fix::LABEL) {
+        return String::new();
+    }
+    shots_of(st, card).map(|d| format!("\n\n測試人員的截圖在這個資料夾，可以讀來看：{}\n", d.display())).unwrap_or_default()
 }
 
 /// 專屬的 worktree：不存在就從 `base` 開一條新分支；分支已存在（重啟後）就沿用。
