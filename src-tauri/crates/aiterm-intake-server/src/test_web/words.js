@@ -6,6 +6,7 @@ export const WORDS = {
   login_need: ["請向管理員要登入連結", "Ask your administrator for a sign-in link"], login_need_hint: ["用那個連結開啟後，這台裝置就會保持登入。", "Opening that link keeps this device signed in."],
   my_tests: ["我的測試", "My tests"], nothing: ["目前沒有要測的", "Nothing to test right now"], no_project: ["你還沒有被安排到任何專案，請聯絡管理員。", "You haven't been assigned to a project yet. Contact your administrator."],
   lead: ["測試負責人", "Test lead"], tester: ["測試人員", "Tester"], round: ["第 {0} 輪", "Round {0}"], open_project: ["專案與歷次測試", "Project and past rounds"],
+  go_test: ["進入測試", "Open round"], extra_n: ["清單以外的問題", "Other problems"],
   tested: ["已測 {0}／{1}", "{0} of {1} tested"], deadline: ["期限 {0}", "Due {0}"], overdue: ["已逾期（{0}）", "Overdue ({0})"],
   s_preparing: ["準備中", "Preparing"], s_testing: ["測試中", "Testing"], s_passed: ["通過", "Passed"], s_failed: ["不通過", "Failed"], s_known_issues: ["只剩已知問題", "Known issues remain"], s_released: ["強制放行", "Released without passing"], s_cancelled: ["已取消", "Cancelled"],
   r_pending: ["還沒測", "Not tested"], r_pass: ["通過", "Pass"], r_fail: ["不通過", "Fail"], r_blocked: ["無法測試", "Can't test"], r_known: ["已知問題，這一輪不用測", "Known issue, no need to test"],

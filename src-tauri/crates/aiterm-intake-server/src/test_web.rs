@@ -604,6 +604,7 @@ fn router(w: Arc<Web>) -> Router {
         .route("/", get(|| async { asset("text/html; charset=utf-8", include_str!("test_web/index.html")) }))
         .route("/app.js", get(|| async { asset("text/javascript; charset=utf-8", include_str!("test_web/app.js")) }))
         .route("/words.js", get(|| async { asset("text/javascript; charset=utf-8", include_str!("test_web/words.js")) }))
+        .route("/icon.svg", get(|| async { asset("image/svg+xml", include_str!("test_web/icon.svg")) }))
         .route("/app.css", get(|| async { asset("text/css; charset=utf-8", include_str!("test_web/app.css")) }))
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))

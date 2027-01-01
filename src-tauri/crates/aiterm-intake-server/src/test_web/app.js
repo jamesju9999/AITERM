@@ -195,7 +195,7 @@ async function home() {
   return [v, () => frame(t("my_tests"), "", h("h1", null, t("my_tests")), h("p", { class: "muted" }, v.me.name), v.projects.length === 0 && h("div", { class: "card" }, t("no_project")), v.projects.map((p) => {
     const r = p.active;
     return h("div", { class: "card" }, h("div", { class: "row" }, h("h2", { class: "grow" }, p.name), tag(t(p.role))),
-      r ? [h("div", { class: "row" }, tag(t(`s_${r.status}`), tone(r.status)), h("span", null, `${t("round", r.no)}　${r.version}`), h("span", { class: "muted" }, t("tested", testedOf(r.counts), r.counts.total - r.counts.known)), h("span", { class: "muted" }, dueText(r))), h("a", { class: "btn primary", href: `#/r/${r.id}` }, r.status === "testing" ? t("s_testing") : t("s_preparing"))] : h("p", { class: "muted" }, t("nothing")),
+      r ? [h("div", { class: "row" }, tag(t(`s_${r.status}`), tone(r.status)), h("span", null, `${t("round", r.no)}　${r.version}`), h("span", { class: "muted" }, t("tested", testedOf(r.counts), r.counts.total - r.counts.known)), h("span", { class: "muted" }, dueText(r))), h("a", { class: "btn primary", href: `#/r/${r.id}` }, t("go_test"))] : h("p", { class: "muted" }, t("nothing")),
       h("a", { href: `#/p/${p.id}`, class: "btn" }, t("open_project")));
   }))];
 }
@@ -358,8 +358,9 @@ function startRound(r, act) {
 
 function submitRound(r, act) {
   const n = r.counts;
-  const bad = n.fail + r.defects.filter((d) => !d.item_id && d.status === "open").length;
-  const intro = [dl([t("pass"), String(n.pass)], [t("fail"), String(bad)], [t("blocked"), String(n.blocked)], [t("r_pending"), String(n.pending)], [t("d_open"), String(n.known)]), h("p", { class: `note ${bad ? "bad" : r.unresolved ? "" : "ok"}` }, t(bad ? "submit_fail" : r.unresolved ? "submit_known" : "submit_pass")), h("p", { class: "muted" }, t("submit_note"))];
+  const others = r.defects.filter((d) => !d.item_id && d.status === "open").length;
+  const bad = n.fail + others;
+  const intro = [dl([t("pass"), String(n.pass)], [t("fail"), String(n.fail)], [t("extra_n"), others && String(others)], [t("blocked"), String(n.blocked)], [t("r_pending"), String(n.pending)], [t("d_open"), String(n.known)]), h("p", { class: `note ${bad ? "bad" : r.unresolved ? "" : "ok"}` }, t(bad ? "submit_fail" : r.unresolved ? "submit_known" : "submit_pass")), h("p", { class: "muted" }, t("submit_note"))];
   return dialog(t("submit"), [], () => act("submit", { rev: r.rev }), { intro, action: t("submit") });
 }
 
