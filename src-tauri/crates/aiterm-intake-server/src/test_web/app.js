@@ -260,12 +260,32 @@ function notices(n) {
     n.editable && !kinds.length && !n.email && h("p", { class: "muted" }, t("n_nothing")));
 }
 
+/** 這個專案接下來該誰做什麼：[說明, 是不是要這個人動手]。 */
+function nextStep(p) {
+  const lead = p.role === "lead", a = p.active, w = p.waiting, l = p.latest;
+  if (a?.status === "preparing") return lead ? [t("nx_start"), true] : [t("preparing_wait")];
+  if (a) {
+    if (p.mine) return [t("nx_mine", p.mine), true];
+    if (lead && !a.counts.pending && a.counts.blocked) return [t("nx_blocked", a.counts.blocked), true];
+    if (lead && !a.counts.pending) return [t("nx_submit"), true];
+    return [a.counts.pending ? t("nx_others", a.counts.pending) : t("nx_wait_submit")];
+  }
+  if (lead && w.asked) return [t("nx_asked", w.asked), true, "problems"];
+  if (w.to_fix + w.asked) return [t("nx_fix", w.to_fix + w.asked)];
+  if (w.retest) return l?.source === "external" ? [t("nx_retest_auto", w.retest)] : lead ? [t("nx_retest", w.retest), true] : [t("nx_retest_wait", w.retest)];
+  if (l?.status === "known_issues") return [t("nx_known")];
+  if (!l) return lead ? [t("nx_first"), true] : [t("nothing")];
+  return [t("nothing")];
+}
+
 async function home() {
   const v = who;
   return [v, () => frame(t("my_tests"), [], h("h1", null, t("my_tests")), v.unreachable && h("div", { class: "note row" }, h("span", { class: "grow" }, t("n_none")), h("a", { class: "btn small", href: "#/me" }, t("n_setup"))), v.projects.length === 0 && h("div", { class: "list empty" }, t("no_project")), v.projects.map((p) => {
-    const r = p.active;
+    const r = p.active ?? p.latest;
+    const [say, mine, tab] = nextStep(p);
     return h("section", { class: "card" }, h("div", { class: "row" }, h("h2", null, p.name), tag(t(p.role), p.role === "lead" ? "" : "plain"), h("span", { class: "grow" }), h("a", { href: `#/p/${p.id}`, class: "btn small quiet" }, t("open_project"))),
-      r ? [h("div", { class: "row" }, h("b", null, r.version || t("round", r.no)), tag(t(`s_${r.status}`), tone(r.status)), h("span", { class: "muted grow" }, [t("round", r.no), dueText(r)].filter(Boolean).join("・")), h("span", { class: "muted num" }, t("tested", testedOf(r.counts), todoOf(r.counts)))), meter(r.counts), h("a", { class: "btn primary", href: `#/r/${r.id}` }, t("go_test"))] : h("p", { class: "muted" }, t("nothing")));
+      h("p", { class: `note ${mine ? "" : "info"}` }, say, tab && [" ", h("a", { href: `#/p/${p.id}/${tab}` }, t("nx_go"))]),
+      r ? [h("div", { class: "row" }, h("b", null, r.version || t("round", r.no)), tag(t(`s_${r.status}`), tone(r.status)), h("span", { class: "muted grow" }, [!p.active && t("nx_latest"), t("round", r.no), dueText(r)].filter(Boolean).join("・")), h("span", { class: "muted num" }, t("tested", testedOf(r.counts), todoOf(r.counts)))), meter(r.counts), h("a", { class: `btn ${p.active ? "primary" : ""}`, href: `#/r/${r.id}` }, t(p.active ? "go_test" : "nx_result"))] : null);
   }))];
 }
 
@@ -356,6 +376,15 @@ function problem(d, lead, inRound) {
     !inRound && box);
 }
 
+/** 一輪裡的問題只占一行，點開才看內容，測試項目才不會被擠到下面。 */
+function problemLine(d, lead, inRound) {
+  const key = `p${d.id}`;
+  const card = problem(d, lead, inRound);
+  card.firstChild.remove();
+  return h("details", { class: "issue", open: opened.has(key), ontoggle: (e) => (e.target.open ? opened.add(key) : opened.delete(key)) },
+    h("summary", null, h("b", { class: "grow" }, `${dno(d)} ${d.title}`), h("span", { class: "muted" }, t("reported", d.reported_by)), d.due && tag(t("due"), "bad"), tag(t(`d_${d.status}`) + (d.resolution ? `・${t(`x_${d.resolution}`)}` : ""), tone(d.status))), card);
+}
+
 function problemsTab(v, lead) {
   const list = v.defects.filter((d) => closedToo || d.status !== "closed");
   return [v.defects.some((d) => d.status === "closed") && h("div", { class: "row" }, btn(t("show_closed"), () => void (closedToo = !closedToo), closedToo ? "on" : "")), list.length === 0 && h("div", { class: "list empty" }, t("no_problems")), list.length > 0 && h("div", { class: "list" }, list.map((d) => problem(d, lead, false)))];
@@ -376,7 +405,7 @@ function drawRound(v, me) {
   const ended = !testing && !preparing;
   for (const id of picked) if (!r.items.some((i) => i.id === id)) picked.delete(id);
   const head = h("div", { class: "stack" },
-    h("div", { class: "row" }, h("h1", null, `${v.project} ${r.version}`), tag(t(`s_${r.status}`), tone(r.status)), h("span", { class: "grow" }),
+    h("div", { class: "row" }, h("h1", null, `${v.project} ${r.version}`), tag(t(`s_${r.status}`), tone(r.status)), h("span", { class: "grow" }), ended && reports(r),
       lead && !ended && btn(t("extend"), () => dialog(t("extend"), [{ key: "days", label: t("extend_days"), type: "number", min: 1, max: 14, value: 1, required: true }, { key: "reason", label: t("reason"), type: "area", required: true }], (f) => act("extend", f)), "small quiet"),
       lead && !ended && btn(t("cancel_round"), () => dialog(t("cancel_round"), [{ key: "reason", label: t("reason"), type: "area", required: true }], (f) => act("cancel", f), { intro: r.counts.fail > 0 && h("p", { class: "note" }, t("cancel_hint")), cls: "fail", action: t("cancel_round") }), "small quiet"),
       r.url && !ended && h("a", { class: "btn", href: r.url, target: "_blank", rel: "noopener noreferrer" }, `${t("open_site")} ↗`),
@@ -397,11 +426,14 @@ function drawRound(v, me) {
   if (testing) landing ||= first;
   const now = filter || landing || first;
   const list = r.items.filter(views[now]);
+  // 結束後先看有問題的；測試中不換順序，項目才不會跳來跳去。
+  const rank = { fail: 0, blocked: 1, pending: 2 };
+  if (ended) list.sort((a, b) => (rank[a.result] ?? 3) - (rank[b.result] ?? 3));
   const choices = [testing && ["mine", "f_mine"], testing && ["free", "f_free"], testing && ["left", "f_left"], testing && lead && r.items.some(views.skip) && ["skip", "f_skip"], r.ai && ["todo", "f_todo"], r.ai && ["ai", "f_ai"], ["all", "f_all"]].filter(Boolean);
   const tabs = choices.length > 1 && h("nav", { class: "tabs" }, choices.map(([k, l]) => btn(`${t(l)}（${r.items.filter(views[k]).length}）`, () => void (filter = k), k === now ? "on" : "")));
 
   // 一次只看一項：先看還沒測的。
-  const open = chosen === "-" ? null : (list.find((i) => i.id === chosen) ?? list.find((i) => i.result === "pending") ?? list[0]);
+  const open = chosen === "-" ? null : (list.find((i) => i.id === chosen) ?? (ended ? undefined : list.find((i) => i.result === "pending")) ?? list[0]);
   /** 判定後接著看下一個還沒測的；都測完就留在這一項。 */
   const next = (i) => {
     const rest = [...list.slice(list.indexOf(i) + 1), ...list];
@@ -427,9 +459,9 @@ function drawRound(v, me) {
     }, "small"));
 
   const extras = r.defects.filter((d) => ended || !d.item_id);
-  frame(`${v.project} ${r.version}`, [["#/", t("my_tests")], [`#/p/${r.project_id}`, v.project]], head, bar, ended && reports(r), !(preparing && !lead) && r.ai && aiCard(r, lead),
+  frame(`${v.project} ${r.version}`, [["#/", t("my_tests")], [`#/p/${r.project_id}`, v.project]], head, bar, !(preparing && !lead) && r.ai && aiCard(r, lead),
     preparing && !lead ? h("div", { class: "list empty" }, t("preparing_wait")) : [
-      testing && lead && people(r, v.unreachable), extras.length > 0 && [h("h2", null, t("found")), h("div", { class: "list" }, extras.map((d) => problem(d, lead, testing)))], tabs,
+      testing && lead && people(r, v.unreachable), extras.length > 0 && [h("h2", null, t("found")), h("div", { class: "list" }, extras.map((d) => problemLine(d, lead, testing)))], tabs,
       !ended && h("div", { class: "row" }, add, h("span", { class: "grow" }), testing && lead && btn(t("sel_all"), () => void list.forEach((i) => i.result === "pending" && picked.add(i.id)), "small quiet"), testing && lead && picked.size > 0 && btn(t("sel_none"), () => void picked.clear(), "small quiet")),
       work,
     ],
@@ -493,7 +525,7 @@ function reports(r) {
     setTimeout(() => URL.revokeObjectURL(url), 60000);
     document.querySelector(".toast")?.remove();
   };
-  return r.status !== "cancelled" && h("div", { class: "row" }, h("h2", null, t("report")), ["pdf", "html", "json", "zip"].map((f) => btn(f.toUpperCase(), get(f), "small")));
+  return r.status !== "cancelled" && h("div", { class: "row" }, h("span", { class: "muted" }, t("report")), ["pdf", "html", "json", "zip"].map((f) => btn(f.toUpperCase(), get(f), "small")));
 }
 
 function people(r, unreachable) {

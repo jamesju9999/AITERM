@@ -892,6 +892,11 @@ pub struct Summary {
     pub counts: Counts,
 }
 
+/// 這個人在這一輪還有幾項沒測。
+pub async fn left_for(pool: &SqlitePool, round: &str, tester: &str) -> Result<i64> {
+    Ok(sqlx::query_scalar("SELECT COUNT(*) FROM test_items WHERE round_id = ? AND assignee_id = ? AND result = 'pending' AND skip_by IS NULL").bind(round).bind(tester).fetch_one(pool).await?)
+}
+
 pub async fn list(pool: &SqlitePool, pid: &str) -> Result<Vec<Summary>> {
     let rounds: Vec<Round> = sqlx::query_as(&format!("SELECT {COLUMNS} FROM test_rounds WHERE project_id = ? ORDER BY no DESC LIMIT 200")).bind(pid).fetch_all(pool).await?;
     let mut counts: HashMap<String, Counts> = HashMap::new();

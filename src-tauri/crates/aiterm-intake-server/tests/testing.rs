@@ -129,6 +129,8 @@ async fn a_problem_goes_to_the_engineer_and_comes_back_for_a_retest() {
     assert_eq!(amy.post(&format!("/api/items/{id}/retest"), json!({"reason": "x"})).await.0, 403);
     let rev = lead.get(&format!("/api/rounds/{r1}")).await.1["round"]["rev"].clone();
     assert_eq!(lead.ok(&format!("/api/rounds/{r1}/submit"), json!({"rev": rev})).await["conclusion"], "failed");
+    let h = lead.get("/api/me").await.1["projects"][0].clone();
+    assert_eq!((h["active"].clone(), h["latest"]["status"].clone(), h["waiting"].clone()), (Value::Null, json!("failed"), json!({"to_fix": 1, "retest": 0, "asked": 0})), "首頁要能說明卡在哪一步");
 
     // 工程師在桌面版看得到缺陷與截圖，逐項回報。
     let p = eng.request(Method::GET, &format!("/v1/testing/projects/{}", s.pid), None).await.unwrap();

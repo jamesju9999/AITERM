@@ -374,7 +374,10 @@ async fn me(State(w): W, Me(me): Me, headers: HeaderMap) -> Result<Response, Fai
     for (pid, role) in mine {
         let Some(p) = all.iter().find(|p| p.id == pid) else { continue };
         let list = rounds::list(&w.st.pools.intake, &pid).await?;
-        projects.push(json!({"id": pid, "name": p.name, "role": role, "team": people::team_name(&w.st.pools.intake, &pid).await?, "active": list.iter().find(|r| r.round.active())}));
+        let active = list.iter().find(|r| r.round.active());
+        let mine = match active { Some(r) => rounds::left_for(&w.st.pools.intake, &r.round.id, &me.id).await?, None => 0 };
+        let latest = list.iter().find(|r| r.round.status != "cancelled");
+        projects.push(json!({"id": pid, "name": p.name, "role": role, "team": people::team_name(&w.st.pools.intake, &pid).await?, "active": active, "mine": mine, "latest": latest, "waiting": defects::waiting(&w.st.pools.intake, &pid).await?}));
     }
     // 有在使用就重新計算 30 天，不會用到一半被登出。
     let token = w.token(&headers);

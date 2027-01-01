@@ -93,6 +93,21 @@ pub(crate) async fn unresolved(c: &mut SqliteConnection, pid: &str) -> Result<Ve
     Ok(sqlx::query_as::<_, Row>(&format!("SELECT * FROM test_defects WHERE project_id = ? AND status IN {UNRESOLVED} ORDER BY no")).bind(pid).fetch_all(c).await?.into_iter().map(Into::into).collect())
 }
 
+/// 首頁提示用：沒結案的問題各停在哪一步。
+#[derive(Debug, Default, PartialEq, Serialize, sqlx::FromRow)]
+pub struct Waiting {
+    /// 等工程師修正。
+    pub to_fix: i64,
+    /// 已回報，等重測。
+    pub retest: i64,
+    /// 工程師提議暫緩、延後或不修，等負責人決定。
+    pub asked: i64,
+}
+
+pub async fn waiting(pool: &SqlitePool, pid: &str) -> Result<Waiting> {
+    Ok(sqlx::query_as("SELECT COUNT(*) FILTER (WHERE status IN ('open','fixing') AND proposal IS NULL) AS to_fix, COUNT(*) FILTER (WHERE status = 'retest') AS retest, COUNT(*) FILTER (WHERE status IN ('open','fixing') AND proposal IS NOT NULL) AS asked FROM test_defects WHERE project_id = ?").bind(pid).fetch_one(pool).await?)
+}
+
 pub(crate) async fn all(c: &mut SqliteConnection, pid: &str) -> Result<Vec<Defect>> {
     Ok(sqlx::query_as::<_, Row>("SELECT * FROM test_defects WHERE project_id = ? ORDER BY no").bind(pid).fetch_all(c).await?.into_iter().map(Into::into).collect())
 }
