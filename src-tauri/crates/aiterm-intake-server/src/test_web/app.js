@@ -463,7 +463,7 @@ function item(i, v, me) {
         i.carried && btn(t("need_retest"), () => act("retest"), "small"),
         testing && !mine && !i.carried && !["pending", "known", "ai_accepted"].includes(i.result) && btn(t("ask_retest"), () => dialog(t("ask_retest"), [{ key: "reason", label: t("reason"), type: "area", required: true }], (f) => act("retest", f)), "small"),
         btn(t("edit"), () => dialog(t("edit"), [...contentFields(i), { key: "reason", label: t("edit_why"), type: "area", required: testing }], (f) => act("edit", { content: contentOf(f), reason: f.reason })), "small"),
-        r.status === "preparing" && !i.defect_id && !(i.level === "must" && i.code) && btn(t("remove"), () => act("remove"), "small")],
+        r.status === "preparing" && !i.defect_id && !i.code && !i.ai && btn(t("remove"), () => act("remove"), "small")],
       !i.case_id && testing && btn(t("save_case"), () => newCase(r.project_id, lead, i), "small")),
     i.history.length > 1 && h("details", { open: opened.has(key), ontoggle: (e) => (e.target.open ? opened.add(key) : opened.delete(key)) }, h("summary", null, t("history")), historyList(i.history)));
 }

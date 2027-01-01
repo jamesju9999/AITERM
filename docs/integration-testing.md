@@ -17,6 +17,7 @@
 - 位址：`https://<server>:<port>/v1/integrations`
 - 每個請求都要帶 `Authorization: Bearer aitk_…`。金鑰放在流程的機密設定，不要寫進程式碼或記錄檔。
 - 憑證可能是自簽的。請讓程式**信任那張憑證**（Node.js 用環境變數 `NODE_EXTRA_CA_CERTS`），不要關閉憑證檢查。
+- 自簽憑證只認得 `aiterm-intake` 這個名稱，用 IP 或其他主機名稱連會出現「憑證與主機名稱不符」。在執行流程的電腦的 hosts 檔加一行 `<server 的 IP> aiterm-intake`，位址改用 `https://aiterm-intake:<port>`。憑證是 server 資料夾裡的 `tls/cert.pem`（**不要**拿 `key.pem`）。使用正式憑證就不需要這一步。
 - 錯誤一律是 `{"error": "說明"}`：400 內容不對、401 金鑰無效、403 沒有測試中心權限、404 找不到或沒有開放、409 目前狀態不允許、413 內容太大、429 超過每分鐘上限。400 的說明會指出是哪一筆、哪個欄位。
 
 ## 3. 流程
@@ -157,7 +158,7 @@
 ```js
 // send-test-results.mjs
 // 用法：node send-test-results.mjs round.json 截圖資料夾
-// 環境變數：AITERM_URL=https://server:8443  AITERM_KEY=aitk_…  NODE_EXTRA_CA_CERTS=server 憑證.pem
+// 環境變數：AITERM_URL=https://aiterm-intake:8443  AITERM_KEY=aitk_…  NODE_EXTRA_CA_CERTS=server 憑證.pem
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 

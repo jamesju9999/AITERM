@@ -545,6 +545,8 @@ async fn an_import_lists_what_people_must_test() {
     assert!(message(rounds::open(&t.pool, &id, "r9", "https://x.example", "", &t.lead).await).contains("版本不能改"));
     let must = t.step(&id, "d ").await;
     assert!(message(rounds::remove_item(&t.pool, &must.id).await).contains("不能移除"));
+    let suggested = t.step(&id, "b ").await;
+    assert!(message(rounds::remove_item(&t.pool, &suggested.id).await).contains("不用測"), "不能用移除繞過原因");
     t.open(&id, "r1").await;
     for s in ["登入後報價", "d ", "不照步驟", "b "] {
         t.mark(&id, s, "pass").await;

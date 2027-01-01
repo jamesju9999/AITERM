@@ -549,8 +549,8 @@ pub async fn remove_item(pool: &SqlitePool, item: &str) -> Result<()> {
     if i.defect_id.is_some() {
         return invalid("這是還沒解決的問題，不能從清單移除");
     }
-    if i.level == "must" && i.from_ai() {
-        return invalid("這一項必須由人測，不能移除");
+    if i.from_ai() {
+        return invalid(if i.level == "must" { "這一項必須由人測，不能移除" } else { "AI 帶入的項目不能移除；請用「不用測」並寫原因" });
     }
     sqlx::query("DELETE FROM test_items WHERE id = ?").bind(item).execute(&mut *tx).await?;
     touch(&mut tx, &i.round_id).await?;
