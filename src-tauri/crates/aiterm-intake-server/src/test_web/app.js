@@ -543,6 +543,7 @@ async function route() {
 }
 
 window.addEventListener("hashchange", () => {
+  document.querySelectorAll("dialog").forEach((d) => d.close()); // 按上一頁時，視窗不可以留在別的頁面上
   filter = "";
   landing = "";
   chosen = "";
