@@ -115,7 +115,7 @@ describe("測試中心", () => {
     await waitFor(() => expect(dispatchDefect).toHaveBeenLastCalledWith("d1", "", null));
   });
 
-  it("AI 做完只帶入草稿，版本由人填；改過的內容不會被蓋掉", async () => {
+  it("AI 做完只帶入草稿，版本是推算的；改過的內容不會被蓋掉", async () => {
     const draft = { result: "fixed" as const, reason: "少了檢查", version: "", impact: "折扣", tests: "負數測試", wait_for: "", next_check: "", target_version: "" };
     const ai = { server_runs: true, problem: null, agents: [], work: { d1: { state: "ready" as const, who: "小明", note: "", draft, unmerged: true } } };
     await openProject(project({ defects: [defect({ status: "fixing" })], ai }));
@@ -123,12 +123,34 @@ describe("測試中心", () => {
     click("回報結果");
     const reason = () => within(screen.getByRole("dialog")).getByLabelText(/^原因/) as HTMLTextAreaElement;
     expect(reason().value).toBe("少了檢查");
-    expect((screen.getByLabelText(/修正的版本/) as HTMLInputElement).value).toBe("");
+    expect((screen.getByLabelText(/修正的版本/) as HTMLInputElement).value).toBe("r42");
     expect(reportDefect).not.toHaveBeenCalled();
     fireEvent.change(reason(), { target: { value: "我改寫的" } });
     click("關閉");
     click("回報結果");
     expect(reason().value).toBe("我改寫的");
+  });
+
+  it("修正的版本先推算，改過後下一個問題沿用；不是已修正就不送版本", async () => {
+    vi.mocked(reportDefect).mockReset().mockResolvedValue(undefined);
+    await openProject(project({ defects: [defect(), defect({ id: "d2", no: 2 }), defect({ id: "d3", no: 3 })] }));
+    const openFix = (no: number) => fireEvent.click(within(screen.getByTestId(`defect-${no}`)).getByRole("button", { name: "回報結果" }));
+    const version = () => screen.getByLabelText(/修正的版本/) as HTMLInputElement;
+    openFix(1);
+    expect(version().value).toBe("r42");
+    expect(screen.getByText(/依最近測試的 r41 推算/)).toBeTruthy();
+    fireEvent.change(version(), { target: { value: "r45" } });
+    expect(screen.queryByText(/依最近測試的 r41 推算/)).toBeNull();
+    click("送出");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(reportDefect).toHaveBeenLastCalledWith("d1", expect.objectContaining({ version: "r45" }));
+    openFix(2);
+    expect(version().value).toBe("r45");
+    expect(screen.getByText(/同一批修正的版本/)).toBeTruthy();
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "not_a_bug" } });
+    click("送出");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(reportDefect).toHaveBeenLastCalledWith("d2", expect.objectContaining({ result: "not_a_bug", version: "" }));
   });
 
   it("匯入問題清單先預覽，同意了才寫入和結案；匯入的問題顯示對方的編號", async () => {

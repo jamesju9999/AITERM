@@ -8,6 +8,7 @@ import { DefectCard } from "./DefectCard";
 import { Field, FormDialog } from "./FormDialog";
 import { ImportDialog } from "./ImportDialog";
 import { ProjectNotifyDialog } from "./NotifyDialog";
+import { suggestVersion } from "./version";
 
 const TONE: Record<string, string> = { preparing: "muted", testing: "work", passed: "ok", failed: "bad", known_issues: "review", released: "bad", cancelled: "muted" };
 
@@ -22,6 +23,8 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack }: { id: string
   const [ai, setAi] = useState<string | null>(null);
   const [settings, setSettings] = useState<TestSettings | null>(null);
 
+  /** 最近一次回報的修正版本，同一批修正沿用。 */
+  const [lastFix, setLastFix] = useState("");
   const [importing, setImporting] = useState(false);
   const [notifying, setNotifying] = useState(false);
 
@@ -93,7 +96,7 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack }: { id: string
             )}
             {!canList && importer && <div className="tc-actions">{importer}</div>}
             {open.length === 0 && <p className="rv-empty">{t.tc_no_problems}</p>}
-            {open.map((d) => <DefectCard key={d.id} d={d} ai={p.ai} triage={p.triage?.[d.id]} ext={p.imported?.[d.id]} busy={busy} onStart={() => void act(() => startDefect(d.id))} onChanged={load} />)}
+            {open.map((d) => <DefectCard key={d.id} d={d} hint={suggestVersion(p, d, lastFix)} onReported={setLastFix} ai={p.ai} triage={p.triage?.[d.id]} ext={p.imported?.[d.id]} busy={busy} onStart={() => void act(() => startDefect(d.id))} onChanged={load} />)}
             {p.defects.length > open.length && (
               <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" aria-expanded={closed} onClick={() => setClosed((v) => !v)}>{t.tc_closed(p.defects.length - open.length)}</button>
             )}

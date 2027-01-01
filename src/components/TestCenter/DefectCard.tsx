@@ -4,6 +4,7 @@ import { useLocale } from "../../contexts/LocaleContext";
 import { DEFECT_KINDS, defectNo, dispatchDefect, reportDefect, resumeDefect, saveTriage, SEVERITIES, type AiFix, type Defect, type FixReport, type FixResult, type Imported, type Triage } from "../../ipc/testing";
 import { Field, FormDialog } from "./FormDialog";
 import { Shot } from "./Shot";
+import type { VersionHint } from "./version";
 
 const HOLDS = ["on_hold", "deferred", "wont_fix"];
 const BLANK: FixReport = { result: "fixed", reason: "", version: "", impact: "", tests: "", wait_for: "", next_check: "", target_version: "" };
@@ -15,13 +16,15 @@ function Rows({ rows }: { rows: [string, string | null | undefined][] }) {
 }
 
 /** 一個缺陷，以及工程師能做的事：開始處理、派給 AI、回報結果、補充分類與改法、改回待修正。不能結案。 */
-export function DefectCard({ d, ai, triage, ext, busy, onStart, onChanged }: { d: Defect; ai?: AiFix; triage?: Triage; ext?: Imported; busy: boolean; onStart: () => void; onChanged: () => Promise<void> }) {
+export function DefectCard({ d, ai, triage, ext, hint, busy, onStart, onReported, onChanged }: { d: Defect; ai?: AiFix; triage?: Triage; ext?: Imported; hint?: VersionHint | null; busy: boolean; onStart: () => void; onReported?: (version: string) => void; onChanged: () => Promise<void> }) {
   const { t, locale } = useLocale();
   const [open, setOpen] = useState<"report" | "resume" | "ai" | "triage" | null>(null);
   const [tri, setTri] = useState<Triage | null>(null);
   const [fix, setFix] = useState<FixReport>(BLANK);
   /** 最近一次帶入的內容；和 `fix` 是同一個物件就表示人還沒改過。 */
   const [filled, setFilled] = useState<FixReport>(BLANK);
+  /** 打開回報視窗時自動帶入的版本。 */
+  const [auto, setAuto] = useState<VersionHint | null>(null);
   const [order, setOrder] = useState({ note: "", agent: "" });
   const [why, setWhy] = useState("");
   const set = (k: keyof FixReport) => (v: string) => setFix((f) => ({ ...f, [k]: v }));
@@ -29,14 +32,25 @@ export function DefectCard({ d, ai, triage, ext, busy, onStart, onChanged }: { d
   const work = workable ? ai?.work[d.id] : undefined;
   const aiBusy = work !== undefined && ["waiting", "working", "reviewing"].includes(work.state);
   const report = () => {
-    // 人已經動手寫的內容不蓋掉。
-    if (work?.draft && fix === filled) {
-      const next = { ...BLANK, ...work.draft };
-      setFix(next);
-      setFilled(next);
-    }
+    // 人已經動手寫的內容不蓋掉；版本沒改過就換成最新的建議。
+    const clean = fix === filled;
+    const base = clean && work?.draft ? { ...BLANK, ...work.draft } : fix;
+    const next = { ...base, version: !base.version || base.version === auto?.version ? (hint?.version ?? "") : base.version };
+    setFix(next);
+    if (clean) setFilled(next);
+    setAuto(hint ?? null);
     setOpen("report");
   };
+  const send = async () => {
+    // 版本只有「已修正」看得到，其他結果不要把帶入的版本送出去。
+    const version = fix.result === "fixed" ? fix.version.trim() : "";
+    await reportDefect(d.id, { ...fix, version });
+    if (version) onReported?.(version);
+    await onChanged();
+    setFix(BLANK);
+    setFilled(BLANK);
+  };
+  const versionHint = auto && (auto.from === "none" ? t.tc_fix_version_tested(auto.tested) : fix.version !== auto.version ? "" : auto.from === "batch" ? t.tc_fix_version_batch : t.tc_fix_version_next(auto.tested));
   const no = defectNo(d);
   return (
     <div className={`rv-row ac-order--${TONE[d.status] ?? "muted"}`} data-testid={`defect-${d.no}`}>
@@ -73,7 +87,7 @@ export function DefectCard({ d, ai, triage, ext, busy, onStart, onChanged }: { d
       </div>
       <span className="ac-order-badge">{d.due ? `${t.tc_due}・` : ""}{t.tc_defect_status(d.status)}{d.resolution ? `・${t.tc_result(d.resolution)}` : ""}</span>
       {open === "report" && (
-        <FormDialog title={`${t.tc_report_fix} ${no}`} action={t.tc_send} onClose={() => setOpen(null)} onSubmit={async () => { await reportDefect(d.id, fix); await onChanged(); }}>
+        <FormDialog title={`${t.tc_report_fix} ${no}`} action={t.tc_send} onClose={() => setOpen(null)} onSubmit={send}>
           {work?.draft && <p className="ac-dialog-desc">{t.tc_ai_draft}{work.unmerged && ` ${t.tc_ai_unmerged}`}</p>}
           <label className="task-field">
             <span className="task-field-label">{t.tc_result_label}</span>
@@ -85,7 +99,7 @@ export function DefectCard({ d, ai, triage, ext, busy, onStart, onChanged }: { d
           <Field area label={t.tc_reason} hint={t.tc_reason_hint} value={fix.reason} onChange={set("reason")} />
           {fix.result === "fixed" && (
             <>
-              <Field label={t.tc_fix_version} hint={t.tc_fix_version_hint} value={fix.version} onChange={set("version")} />
+              <Field label={t.tc_fix_version} hint={versionHint ? <>{t.tc_fix_version_hint}<br />{versionHint}</> : t.tc_fix_version_hint} value={fix.version} onChange={set("version")} />
               <Field area label={t.tc_impact} hint={t.tc_impact_hint} value={fix.impact} onChange={set("impact")} />
               <Field area label={t.tc_tests} hint={t.tc_tests_hint} value={fix.tests} onChange={set("tests")} />
             </>

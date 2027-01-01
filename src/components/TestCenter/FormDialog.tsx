@@ -35,7 +35,7 @@ export function FormDialog({ title, action, onSubmit, onClose, children }: { tit
   );
 }
 
-export function Field({ label, value, onChange, hint, type = "text", area = false }: { label: string; value: string; onChange: (v: string) => void; hint?: string; type?: string; area?: boolean }) {
+export function Field({ label, value, onChange, hint, type = "text", area = false }: { label: string; value: string; onChange: (v: string) => void; hint?: ReactNode; type?: string; area?: boolean }) {
   return (
     <label className="task-field">
       <span className="task-field-label">{label}</span>
