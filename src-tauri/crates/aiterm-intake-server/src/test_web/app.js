@@ -160,6 +160,7 @@ const app = document.getElementById("app");
 const opened = new Set(); // 展開的歷程
 const picked = new Set(); // 負責人選取要分派的項目
 let filter = "";
+let landing = ""; // 打開這一輪時顯示的清單；測到一半不自動換，項目才不會像是不見了
 let closedToo = false;
 let last = "";
 
@@ -330,7 +331,10 @@ function drawRound(v, me) {
   const bar = h("div", { class: "card" }, h("div", { class: "row" }, h("span", { class: "grow" }, t("tested", testedOf(n), todo)), h("span", { class: "muted" }, `${t("pass")} ${n.pass}・${t("fail")} ${n.fail}・${t("blocked")} ${n.blocked}${n.known ? `・${t("d_open")} ${n.known}` : ""}${n.ai ? `・${t("ai_count")} ${n.ai}` : ""}`)), h("progress", { max: Math.max(todo, 1), value: testedOf(n), "aria-label": t("progress") }));
 
   const views = { mine: (i) => i.assignee_id === me.id, free: (i) => !i.assignee_id && i.result === "pending", left: (i) => i.result === "pending", todo: (i) => i.result !== "ai_accepted", ai: (i) => i.result === "ai_accepted", skip: (i) => i.result === "pending" && !!i.skip_by, all: () => true };
-  const now = filter || (lead || ended || preparing || !r.items.some(views.mine) ? (r.ai ? "todo" : "all") : "mine");
+  if (!testing) landing = "";
+  const first = (lead || ended || preparing || !r.items.some((i) => views.mine(i) && i.result === "pending") ? (r.ai ? "todo" : "all") : "mine");
+  if (testing) landing ||= first;
+  const now = filter || landing || first;
   const list = r.items.filter(views[now]);
   const choices = [testing && ["mine", "f_mine"], testing && ["free", "f_free"], testing && ["left", "f_left"], testing && lead && r.items.some(views.skip) && ["skip", "f_skip"], r.ai && ["todo", "f_todo"], r.ai && ["ai", "f_ai"], ["all", "f_all"]].filter(Boolean);
   const tabs = choices.length > 1 && h("nav", { class: "tabs" }, choices.map(([k, l]) => btn(`${t(l)}（${r.items.filter(views[k]).length}）`, () => void (filter = k), k === now ? "on" : "")));
@@ -393,6 +397,12 @@ function submitRound(r, act) {
   const n = r.counts;
   const others = r.defects.filter((d) => !d.item_id && d.status === "open").length;
   const bad = n.fail + others;
+  // 沒有不通過時要全部測完才能送出：直接帶到還沒測的項目。
+  if (!bad && n.pending > 0) {
+    filter = "left";
+    return toast(t("submit_left", n.pending));
+  }
+  if (!bad && n.blocked > 0) return toast(t("submit_blocked", n.blocked));
   const intro = [dl([t("pass"), String(n.pass)], [t("fail"), String(n.fail)], [t("extra_n"), others && String(others)], [t("ai_count"), n.ai > 0 && String(n.ai)], [t("blocked"), String(n.blocked)], [t("r_pending"), String(n.pending)], [t("d_open"), String(n.known)]), h("p", { class: `note ${bad ? "bad" : r.unresolved ? "" : "ok"}` }, t(bad ? "submit_fail" : r.unresolved ? "submit_known" : "submit_pass")), n.ai > 0 && h("p", { class: "note" }, t("ai_count_note")), h("p", { class: "muted" }, t("submit_note"))];
   return dialog(t("submit"), [], () => act("submit", { rev: r.rev }), { intro, action: t("submit") });
 }
@@ -495,6 +505,7 @@ async function route() {
 
 window.addEventListener("hashchange", () => {
   filter = "";
+  landing = "";
   closedToo = false;
   picked.clear();
   last = "";
