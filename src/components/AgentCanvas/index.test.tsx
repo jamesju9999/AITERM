@@ -1,5 +1,7 @@
+// @ts-expect-error node:fs 沒有型別宣告
+import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { LocaleProvider } from "../../contexts/LocaleContext";
 
@@ -466,20 +468,13 @@ describe("AgentCanvasView", () => {
     await waitFor(() => expect(screen.queryByTestId("fixchoice-bar")).toBeNull());
   });
 
-  /** 實機：選擇列是格線的一個子元素，格線列數沒算它，畫布就被擠到最下面、上面一大片空白。 */
-  it("有修正方式選擇列時，版面的格線要多一列給它，不然畫布會被擠錯位置", async () => {
-    vi.mocked(listAgents).mockResolvedValue([agent()]);
-    vi.mocked(listTasks).mockResolvedValue([]);
-    const rows = () => (document.querySelector(".agent-canvas") as HTMLElement).style.gridTemplateRows.trim().split(/\s+(?![^()]*\))/).length;
-    view();
-    await screen.findByTestId("ac-world");
-    const without = rows();
-
-    vi.mocked(listFixChoices).mockResolvedValue([{ module_id: "m1", module_title: "A 登入", fix_id: "f1", round: 1, can_resume: true, remembered: null }]);
-    cleanup();
-    view();
-    await screen.findByTestId("fixchoice-bar");
-    expect(rows()).toBe(without + 1);
+  /** 實機踩過兩次：格線列數漏算橫幅、樣式載入順序改變，桌布都會被擠扁或留一大片空白。 */
+  it("版面由上往下排，桌布拿剩下的高度：不靠列數，也不靠樣式載入順序", () => {
+    const css = readFileSync("src/components/AgentCanvas/index.css", "utf8");
+    const root = css.match(/\n\.agent-canvas \{[^}]*\}/)![0];
+    expect(root).toContain("flex-direction: column");
+    expect(root).not.toContain("grid");
+    expect(css).toMatch(/\.agent-canvas > \.ac-main,\n\.agent-canvas > \.ac-empty-state \{ flex: 1 1 0;/);
   });
 
   it("模組在「等你選修正方式」時，節點上的狀態標籤也講清楚；選好之後恢復「等待修正」", async () => {

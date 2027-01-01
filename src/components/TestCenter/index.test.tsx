@@ -6,7 +6,7 @@ import type { Defect, TestOverview, TestProject, TestRound } from "../../ipc/tes
 
 const env = vi.hoisted(() => ({ remote: { id: "s1", connected: true, online: true, addr: "a:1", name: "", role: "admin" as string | null, error: null }, changed: null as null | (() => void) }));
 vi.mock("../../hooks/useIntakeRemote", () => ({ useIntakeRemote: () => env.remote }));
-vi.mock("../../ipc/tasks", () => ({ onTasksUpdated: (cb: () => void) => { env.changed = cb; return Promise.resolve(() => {}); } }));
+vi.mock("../../ipc/tasks", () => ({ setOrchestration: vi.fn(() => Promise.resolve()), onTasksUpdated: (cb: () => void) => { env.changed = cb; return Promise.resolve(() => {}); } }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ save: vi.fn(), open: vi.fn() }));
 vi.mock("../../ipc/testing", () => ({
   getTestOverview: vi.fn(), getTestProject: vi.fn(), saveTestSettings: vi.fn(), releaseRound: vi.fn(), startDefect: vi.fn(), dispatchDefect: vi.fn(), reportDefect: vi.fn(), resumeDefect: vi.fn(),
@@ -14,6 +14,11 @@ vi.mock("../../ipc/testing", () => ({
   saveTestNotify: vi.fn(), saveProjectNotify: vi.fn(), setTesterPerson: vi.fn(), TEST_CHANNELS: ["teams", "line", "telegram", "email"], TEST_EVENTS: ["ready", "assigned", "done", "result", "handled", "due"],
 }));
 
+vi.mock("../../ipc/intake", () => ({ intakeBoardClaim: vi.fn(() => Promise.resolve()), intakeServerProjectWorkDir: vi.fn(() => Promise.resolve("")), intakeServerProjectSetWorkDir: vi.fn(() => Promise.resolve(null)) }));
+vi.mock("../TaskBoard/ProjectBoard", () => ({ RemoteMapBar: ({ serverProjectId }: { serverProjectId: string }) => <p>對應 {serverProjectId}</p> }));
+
+import { intakeBoardClaim, intakeServerProjectSetWorkDir } from "../../ipc/intake";
+import { setOrchestration } from "../../ipc/tasks";
 import { open as pick, save } from "@tauri-apps/plugin-dialog";
 import { createTesterLink, dispatchDefect, downloadTestFile, getTestAi, importProblems, getTestOverview, getTestProject, getTestShot, releaseRound, reportDefect, saveProjectNotify, saveTriage, saveTestNotify, saveTestTeam, saveTestWeb, setTesterPerson } from "../../ipc/testing";
 import { TestCenterView } from ".";
@@ -146,6 +151,52 @@ describe("測試中心", () => {
     expect((screen.getByLabelText(/修正的版本/) as HTMLInputElement).value).toBe("r42");
     click("送出");
     await waitFor(() => expect(reportDefect).toHaveBeenCalledWith("d1", expect.objectContaining({ result: "fixed", version: "r42" })));
+  });
+
+  it("沒人領取時講清楚，並可直接在自己的電腦處理", async () => {
+    const work = { state: "waiting" as const, who: null, note: "", draft: null, unmerged: false, card: "c1", unclaimed: true, check: null };
+    await openProject(project({ defects: [defect({ status: "fixing" })], ai: { server_runs: false, problem: null, agents: [], work: { d1: work } } }));
+    expect(screen.getByText(/還沒開始，等人領取/)).toBeTruthy();
+    click("在我的電腦處理");
+    expect(screen.getByText("對應 p1")).toBeTruthy();
+    expect(intakeBoardClaim).not.toHaveBeenCalled();
+    click("開始");
+    await waitFor(() => expect(intakeBoardClaim).toHaveBeenCalledWith("c1"));
+  });
+
+  it("AI 有沒有自己測過分得出來：server 測的、AI 說的、沒測、沒過", async () => {
+    const draft = { result: "fixed" as const, reason: "好了", version: "", impact: "", tests: "", wait_for: "", next_check: "", target_version: "" };
+    for (const [state, check, text] of [
+      ["ready", { state: "passed", by_server: true, note: "" }, /server 執行自動測試通過/],
+      ["ready", { state: "passed", by_server: false, note: "照步驟做過" }, /AI 說自己測過/],
+      ["ready", { state: "none", by_server: false, note: "要正式帳號" }, /沒有自己測過/],
+      ["failed", { state: "failed", by_server: true, note: "" }, /沒有完成/],
+    ] as const) {
+      await openProject(project({ defects: [defect({ status: "fixing" })], ai: { server_runs: true, problem: null, agents: [], work: { d1: { state, who: null, note: "", draft, unmerged: false, check } } } }));
+      expect(screen.getByText(text)).toBeTruthy();
+      if (check.note) expect(screen.getByText(new RegExp(`自我測試：${check.note}`))).toBeTruthy();
+      cleanup();
+    }
+  });
+
+  it("派給 AI：列出還缺什麼，管理員可以從這裡補", async () => {
+    const setup = { work_dir: "這個專案沒有設定工作資料夾", server_runs: false, coder: false, tests: false };
+    const ai = { server_runs: false, problem: null, agents: [], setup, work: {} };
+    await openProject(project({ ai }));
+    click("派給 AI 修正");
+    expect(screen.queryByRole("button", { name: "開啟" })).toBeNull();
+    vi.mocked(getTestProject).mockResolvedValue(project({ ai: { ...ai, setup: { ...setup, work_dir: null } } }));
+    click("前往設定");
+    fireEvent.change(screen.getByLabelText(/完整路徑/), { target: { value: "/srv/app" } });
+    click("儲存");
+    await waitFor(() => expect(intakeServerProjectSetWorkDir).toHaveBeenCalledWith("p1", "/srv/app"));
+    fireEvent.click(await screen.findByRole("button", { name: "開啟" }));
+    await waitFor(() => expect(setOrchestration).toHaveBeenCalledWith("remote:p1", true));
+    cleanup();
+    await openProject(project({ ai }), overview({ is_admin: false }));
+    click("派給 AI 修正");
+    expect(screen.getByText(/請管理員協助設定/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "前往設定" })).toBeNull();
   });
 
   it("修正的版本先推算，改過後下一個問題沿用；不是已修正就不送版本", async () => {

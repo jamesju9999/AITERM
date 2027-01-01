@@ -14,7 +14,7 @@ import { suggestVersion } from "./version";
 const TONE: Record<string, string> = { preparing: "muted", testing: "work", passed: "ok", failed: "bad", known_issues: "review", released: "bad", cancelled: "muted" };
 
 /** 一個專案：要修的問題在最上面，下面是歷次測試與報告。`stamp` 變了就重讀。 */
-export function ProjectPane({ id, stamp, isAdmin, notify, onBack }: { id: string; stamp: number; isAdmin: boolean; notify?: NotifyOverview; onBack: () => void }) {
+export function ProjectPane({ id, stamp, isAdmin, notify, onBack, onOpenCanvas }: { id: string; stamp: number; isAdmin: boolean; notify?: NotifyOverview; onBack: () => void; onOpenCanvas?: (projectId: string, name: string) => void }) {
   const { t, locale } = useLocale();
   const [p, setP] = useState<TestProject | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -104,11 +104,12 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack }: { id: string
               can("open") && [t.tc_start_fix, t.tc_h_start_fix],
               can("open", "fixing") && [t.tc_report_fix, t.tc_h_report_fix],
               !!p.ai && can("open", "fixing") && [t.tc_ai_fix, t.tc_h_ai_fix],
+              open.some((d) => p.ai?.work[d.id]?.unclaimed) && [t.tc_ai_claim, t.tc_h_ai_claim],
               !!p.triage && open.length > 0 && [t.tc_triage, t.tc_h_triage],
               can("on_hold", "deferred", "wont_fix") && [t.tc_resume, t.tc_h_resume],
             ]} />
             {open.length === 0 && <p className="rv-empty">{t.tc_no_problems}</p>}
-            {open.map((d) => <DefectCard key={d.id} d={d} hint={suggestVersion(p, d, lastFix)} onReported={setLastFix} ai={p.ai} triage={p.triage?.[d.id]} ext={p.imported?.[d.id]} busy={busy} onStart={() => void act(() => startDefect(d.id))} onChanged={load} />)}
+            {open.map((d) => <DefectCard key={d.id} d={d} project={id} isAdmin={isAdmin} onOpenCanvas={onOpenCanvas && (() => onOpenCanvas(`remote:${id}`, `🌐 ${p.name}`))} hint={suggestVersion(p, d, lastFix)} onReported={setLastFix} ai={p.ai} triage={p.triage?.[d.id]} ext={p.imported?.[d.id]} busy={busy} onStart={() => void act(() => startDefect(d.id))} onChanged={load} />)}
             {p.defects.length > open.length && (
               <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" aria-expanded={closed} onClick={() => setClosed((v) => !v)}>{t.tc_closed(p.defects.length - open.length)}</button>
             )}

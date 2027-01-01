@@ -15,6 +15,7 @@ use aiterm_intake_core::config;
 use aiterm_intake_core::host::Notifier;
 use aiterm_intake_core::orchestration::{self as orch, ModuleState};
 use aiterm_intake_core::store;
+use aiterm_intake_core::testing::ai_fix;
 use aiterm_intake_core::verify;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -293,6 +294,20 @@ pub(crate) async fn work_dir_of(st: &AppState, project_id: &str) -> Result<PathB
     Ok(p)
 }
 
+/// 工作資料夾能不能讓 server 的 Agent 開工：存在、是 git 程式庫、有提交、在某個分支上。
+pub(crate) async fn work_dir_ready(st: &AppState, project_id: &str) -> Result<PathBuf, String> {
+    let p = work_dir_of(st, project_id).await?;
+    crate::order_git::head(&p).await?;
+    Ok(p)
+}
+
+/// 已經有 Agent 在原本的資料夾開過工（留有工作資料夾）：換掉會讓他們繼續改舊的程式。
+pub(crate) async fn has_worktrees(st: &AppState, project_id: &str) -> bool {
+    let agents = bs::list_agents(&st.pools.intake, project_id).await.unwrap_or_default();
+    let orders: Vec<String> = sqlx::query_scalar("SELECT id FROM board_orders WHERE project_id = ?").bind(project_id).fetch_all(&st.pools.intake).await.unwrap_or_default();
+    agents.iter().any(|a| agent_worktree(st, &a.id).exists() || orders.iter().any(|o| crate::order_git::agent_worktree(st, o, &a.id).exists())) || orders.iter().any(|o| crate::order_git::order_worktree(st, o).exists())
+}
+
 async fn run_inner(st: &Arc<AppState>, card_id: &str) -> Result<String, String> {
     let pool = &st.pools.intake;
     let card = bs::get_card(pool, card_id).await.map_err(|e| e.to_string())?.ok_or("卡片不見了")?;
@@ -352,6 +367,7 @@ async fn run_inner(st: &Arc<AppState>, card_id: &str) -> Result<String, String> 
     }
     let before = if prior.is_some() { Some(start.clone()) } else { verify::snapshot(&wt).await };
     let mut resumed: Option<Result<String, String>> = None;
+    let mut session = prior.as_ref().map(|p| p.session_id.clone());
     if let Some(p) = &prior {
         match runner::exec_claude_attached(&settings, &wt, &mode, &attach, &orch::resume_prompt(&prompt), agent.model.as_deref(), &runner::SessionUse::Resume(p.session_id.clone())).await.map(|r| r.text) {
             // 對話檔不見了：不是任務的問題，改開新的（工作資料夾裡的進度還在，新的對話會自己看）。
@@ -359,18 +375,29 @@ async fn run_inner(st: &Arc<AppState>, card_id: &str) -> Result<String, String> 
             r => resumed = Some(r),
         }
     }
-    let text = match resumed {
+    let mut text = match resumed {
         Some(r) => r?,
         None => {
             let sid = uuid::Uuid::new_v4().to_string();
             bs::set_session(pool, card_id, &sid, Some(&start)).await.map_err(|e| e.to_string())?;
             let first = if prior.is_some() { orch::resume_prompt(&prompt) } else { prompt.clone() };
+            session = Some(sid.clone());
             runner::exec_claude_attached(&settings, &wt, &mode, &attach, &first, agent.model.as_deref(), &runner::SessionUse::New(sid)).await?.text
         }
     };
     // 專案設了驗證指令：Coder 做完由 server 在 worktree 裡實際跑一次（Coder 自己多半沒權限跑），結果交給審查。
     if runs_verify && !cfg.verify_command.trim().is_empty() {
-        let report = verify::verify(&wt, before.as_deref(), &cfg.verify_command, Duration::from_secs(cfg.verify_timeout_secs.clamp(1, 600))).await;
+        let run = || verify::verify(&wt, before.as_deref(), &cfg.verify_command, Duration::from_secs(cfg.verify_timeout_secs.clamp(1, 600)));
+        let mut report = run().await;
+        // 測試中心派來的：測試沒過就把結果交回同一段對話繼續修，總共試 3 次。
+        if of_test_center(st, &card).await {
+            for left in (1..ai_fix::MAX_TRIES).rev() {
+                let Some(sid) = session.clone().filter(|_| report.tests.as_ref().is_some_and(|t| !t.passed)) else { break };
+                let again = ai_fix::retry_prompt(&aiterm_intake_core::filter::redact(&report.text()), left);
+                text = runner::exec_claude_attached(&settings, &wt, &mode, &attach, &again, agent.model.as_deref(), &runner::SessionUse::Resume(sid)).await?.text;
+                report = run().await;
+            }
+        }
         bs::set_verification(pool, card_id, &aiterm_intake_core::filter::redact(&report.text()), report.passed()).await.map_err(|e| e.to_string())?;
     }
     if let Some(spec) = &spec_file {
@@ -427,6 +454,15 @@ async fn attach_for(st: &AppState, card: &BoardCard, skills: &crate::skills::Ski
         }
     }
     attach
+}
+
+/// 測試中心派來的卡，或它的修正卡。
+async fn of_test_center(st: &AppState, card: &BoardCard) -> bool {
+    let ours = |c: &BoardCard| c.label.as_deref() == Some(ai_fix::LABEL);
+    ours(card) || match card.module_id.as_deref() {
+        Some(m) => bs::get_card(&st.pools.intake, m).await.ok().flatten().is_some_and(|m| ours(&m)),
+        None => false,
+    }
 }
 
 /// 測試中心派來的卡（含它的審查、修正卡）附的截圖資料夾；沒有附件就是 `None`。

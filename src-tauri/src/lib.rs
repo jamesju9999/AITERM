@@ -660,6 +660,8 @@ pub fn run() {
             intake::commands::intake_server_telegram_status,
             intake::commands::intake_server_project_create,
             intake::commands::intake_server_project_rename,
+            intake::commands::intake_server_project_work_dir,
+            intake::commands::intake_server_project_set_work_dir,
             intake::commands::intake_server_project_delete,
             intake::commands::intake_server_members,
             intake::commands::intake_server_member_invite,

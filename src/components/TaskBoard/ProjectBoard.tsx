@@ -48,7 +48,7 @@ interface DragState {
  * 連到 server 的共用看板：這位成員「在自己電腦處理」時用哪個本機專案。
  * 只選一個本機專案；執行資料夾就是那個專案的資料夾，不另外填。設好之後預設收起來。
  */
-export function RemoteMapBar({ serverProjectId }: { serverProjectId: string }) {
+export function RemoteMapBar({ serverProjectId, expanded }: { serverProjectId: string; expanded?: boolean }) {
   const { t } = useLocale();
   const [projects, setProjects] = useState<ProjectInfo[]>([]);
   const [boardId, setBoardId] = useState("");
@@ -105,7 +105,7 @@ export function RemoteMapBar({ serverProjectId }: { serverProjectId: string }) {
     <>
     <details
       className="task-board-remote-details"
-      open={userOpen ?? saved === false}
+      open={userOpen ?? (expanded || saved === false)}
       onToggle={(e) => {
         setUserOpen(e.currentTarget.open);
         // 展開時重抓：停在畫面上時別處新增的專案才看得到。

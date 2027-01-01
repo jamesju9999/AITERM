@@ -1152,7 +1152,14 @@ mod tests {
         // 專案沒設工作資料夾：server 拒絕，原因要原樣回來。
         let e = set_orchestration(&admin, &r.pid, true).await.unwrap_err();
         assert!(e.to_string().contains("工作資料夾"), "{e}");
-        sqlx::query("UPDATE projects SET work_dir = ? WHERE id = ?").bind(std::env::temp_dir().to_string_lossy().to_string()).bind(&r.pid).execute(&r.srv.state().pools.server).await.unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        for args in [vec!["init", "-q", "-b", "main"], vec!["-c", "user.email=a@b.c", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init"]] {
+            assert!(std::process::Command::new("git").args(args).current_dir(repo.path()).status().unwrap().success());
+        }
+        let dir = repo.path().to_string_lossy().into_owned();
+        assert!(crate::intake::remote::project_set_work_dir(&r.other, &r.pid, &dir).await.is_err(), "成員不能設定");
+        assert_eq!(crate::intake::remote::project_set_work_dir(&admin, &r.pid, &dir).await.unwrap(), None);
+        assert_eq!(crate::intake::remote::project_work_dir(&admin, &r.pid).await.unwrap(), dir);
         set_orchestration(&admin, &r.pid, true).await.unwrap();
         assert!(orchestration(&r.other, &r.pid).await.unwrap(), "另一位成員也看得到");
         let card0 = create(&admin, &r.rs, &r.pid, fields("先建一張")).await.unwrap();

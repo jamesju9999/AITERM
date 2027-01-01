@@ -1,5 +1,9 @@
 import { useState } from "react";
 
+import { intakeBoardClaim } from "../../ipc/intake";
+import { RemoteMapBar } from "../TaskBoard/ProjectBoard";
+import { AiSetup } from "./AiSetup";
+import { WorkDirDialog } from "./WorkDirDialog";
 import { useLocale } from "../../contexts/LocaleContext";
 import { DEFECT_KINDS, defectNo, dispatchDefect, reportDefect, resumeDefect, saveTriage, SEVERITIES, type AiFix, type Defect, type FixReport, type FixResult, type Imported, type Triage } from "../../ipc/testing";
 import { Field, FormDialog } from "./FormDialog";
@@ -16,9 +20,9 @@ function Rows({ rows }: { rows: [string, string | null | undefined][] }) {
 }
 
 /** 一個缺陷，以及工程師能做的事：開始處理、派給 AI、回報結果、補充分類與改法、改回待修正。不能結案。 */
-export function DefectCard({ d, ai, triage, ext, hint, busy, onStart, onReported, onChanged }: { d: Defect; ai?: AiFix; triage?: Triage; ext?: Imported; hint?: VersionHint | null; busy: boolean; onStart: () => void; onReported?: (version: string) => void; onChanged: () => Promise<void> }) {
+export function DefectCard({ d, ai, triage, ext, hint, busy, project, isAdmin = false, onOpenCanvas, onStart, onReported, onChanged }: { d: Defect; project?: string; isAdmin?: boolean; onOpenCanvas?: () => void; ai?: AiFix; triage?: Triage; ext?: Imported; hint?: VersionHint | null; busy: boolean; onStart: () => void; onReported?: (version: string) => void; onChanged: () => Promise<void> }) {
   const { t, locale } = useLocale();
-  const [open, setOpen] = useState<"report" | "resume" | "ai" | "triage" | null>(null);
+  const [open, setOpen] = useState<"report" | "resume" | "ai" | "triage" | "claim" | "workdir" | null>(null);
   const [tri, setTri] = useState<Triage | null>(null);
   const [fix, setFix] = useState<FixReport>(BLANK);
   /** 最近一次帶入的內容；和 `fix` 是同一個物件就表示人還沒改過。 */
@@ -31,6 +35,11 @@ export function DefectCard({ d, ai, triage, ext, hint, busy, onStart, onReported
   const workable = d.submitted && (d.status === "open" || d.status === "fixing");
   const work = workable ? ai?.work[d.id] : undefined;
   const aiBusy = work !== undefined && ["waiting", "working", "reviewing"].includes(work.state);
+  const check = work?.check;
+  const workText = !work ? "" : work.unclaimed ? t.tc_ai_unclaimed
+    : work.state === "ready" && check?.state === "passed" ? t.tc_ai_tested(work.who, check.by_server)
+    : work.state === "ready" && check?.state === "none" && work.draft?.result === "fixed" ? t.tc_ai_unchecked(work.who)
+    : t.tc_ai_state(work.state, work.who);
   const report = () => {
     // 人已經動手寫的內容不蓋掉；版本沒改過就換成最新的建議。
     const clean = fix === filled;
@@ -72,11 +81,13 @@ export function DefectCard({ d, ai, triage, ext, hint, busy, onStart, onReported
         </div>
         {work && (
           <div className={work.state === "failed" ? "ac-bad-text" : "tc-note"}>
-            {t.tc_ai_state(work.state, work.who)}{work.note && `：${work.note}`}
+            {workText}{work.note && `：${work.note}`}
+            {check?.note && <div>{t.tc_ai_check}：{check.note}</div>}
             {work.unmerged && <div>{t.tc_ai_unmerged}</div>}
           </div>
         )}
         <div className="tc-actions">
+          {work?.unclaimed && work.card && project && <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" onClick={() => setOpen("claim")}>{t.tc_ai_claim}</button>}
           {workable && d.status === "open" && <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" disabled={busy} onClick={onStart}>{t.tc_start_fix}</button>}
           {workable && <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={report}>{t.tc_report_fix}</button>}
           {workable && ai && !aiBusy && !d.proposal && (
@@ -126,8 +137,15 @@ export function DefectCard({ d, ai, triage, ext, hint, busy, onStart, onReported
             </select>
             <span className="ac-order-hint">{order.agent ? t.tc_ai_agent_hint : t.tc_ai_shared_hint}</span>
           </label>
-          {ai.agents.length === 0 && <p className="tc-note">{ai.problem ?? (ai.server_runs ? t.tc_ai_no_agents : t.tc_ai_server_off)}</p>}
+          {ai.setup && project ? <AiSetup projectId={project} setup={ai.setup} isAdmin={isAdmin} onWorkDir={() => setOpen("workdir")} onOpenCanvas={onOpenCanvas} onChanged={onChanged} /> : ai.agents.length === 0 && <p className="tc-note">{ai.problem ?? (ai.server_runs ? t.tc_ai_no_agents : t.tc_ai_server_off)}</p>}
           <Field area label={t.tc_ai_note} hint={t.tc_ai_note_hint} value={order.note} onChange={(note) => setOrder({ ...order, note })} />
+        </FormDialog>
+      )}
+      {open === "workdir" && project && <WorkDirDialog projectId={project} problem={ai?.setup?.work_dir} onClose={() => setOpen("ai")} onSaved={onChanged} />}
+      {open === "claim" && work?.card && project && (
+        <FormDialog title={`${t.tc_ai_claim} ${no}`} action={t.tc_ai_claim_go} onClose={() => setOpen(null)} onSubmit={async () => { await intakeBoardClaim(work.card!); await onChanged(); }}>
+          <p className="ac-dialog-desc">{t.tc_ai_claim_desc}</p>
+          <RemoteMapBar serverProjectId={project} expanded />
         </FormDialog>
       )}
       {open === "triage" && tri && (

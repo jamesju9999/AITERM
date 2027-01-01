@@ -122,6 +122,40 @@ async fn update_project(State(st): St, Admin(me): Admin, Path(pid): Path<String>
     }
 }
 
+#[derive(Deserialize)]
+struct WorkDirBody {
+    work_dir: String,
+}
+
+/// 設定既有專案的工作資料夾。資料夾要存在；回傳 `problem`＝存好了，但還不能讓 Agent 開工的原因（例如不是 git）。
+async fn set_work_dir(State(st): St, Admin(me): Admin, Path(pid): Path<String>, Json(b): Json<WorkDirBody>) -> Response {
+    let old = match sqlx::query_scalar::<_, String>("SELECT work_dir FROM projects WHERE id = ?").bind(&pid).fetch_optional(&st.pools.server).await {
+        Ok(Some(d)) => d,
+        Ok(None) => return not_found(),
+        Err(e) => return internal(e),
+    };
+    let new = b.work_dir.trim();
+    let path = std::path::Path::new(new);
+    if !path.is_absolute() {
+        return bad("請填 server 上的完整路徑");
+    }
+    if !path.is_dir() {
+        return bad("server 上找不到這個資料夾，請確認路徑");
+    }
+    if old.trim() != new {
+        if !old.trim().is_empty() && crate::orchestrator::has_worktrees(&st, &pid).await {
+            return bad("Agent 已經在原本的工作資料夾開工，不能更換。要用別的資料夾請建立新專案。");
+        }
+        if let Err(e) = sqlx::query("UPDATE projects SET work_dir = ? WHERE id = ?").bind(new).bind(&pid).execute(&st.pools.server).await {
+            return internal(e);
+        }
+        crate::audit::record(&st.pools.server, &me.name, "project.work_dir", &pid).await;
+        crate::channels::reload(&st).await;
+        st.events.changed();
+    }
+    Json(serde_json::json!({"problem": crate::orchestrator::work_dir_ready(&st, &pid).await.err()})).into_response()
+}
+
 async fn delete_project(State(st): St, Admin(me): Admin, Path(pid): Path<String>) -> Response {
     match sqlx::query("DELETE FROM projects WHERE id = ?").bind(&pid).execute(&st.pools.server).await {
         Ok(r) if r.rows_affected() == 1 => {
@@ -1027,6 +1061,7 @@ pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/v1/projects", get(list_projects).post(create_project))
         .route("/v1/projects/{pid}", put(update_project).delete(delete_project))
+        .route("/v1/projects/{pid}/work-dir", put(set_work_dir))
         .route("/v1/projects/{pid}/config", get(get_config).put(set_config))
         .route("/v1/projects/{pid}/senders", get(list_senders).put(upsert_sender).delete(delete_sender))
         .route("/v1/projects/{pid}/senders/label", put(set_label))

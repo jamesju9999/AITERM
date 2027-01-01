@@ -1017,7 +1017,7 @@ export function TerminalApp({ hasUpdate = false, onClaudeDetected }: TerminalApp
               ) : tab.type === "review" ? (
                 <ReviewView isActive={isActive} onCount={setReviewCount} onOpenProject={openAgentCanvas} />
               ) : tab.type === "test-center" ? (
-                <TestCenterView />
+                <TestCenterView onOpenCanvas={openAgentCanvas} />
               ) : tab.type === "systems" ? (
                 <SystemsView />
               ) : tab.type === "mail" ? (

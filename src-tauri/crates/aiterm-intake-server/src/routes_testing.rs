@@ -213,9 +213,14 @@ async fn one_project(State(st): St, Extension(me): Extension<Me>, Path(pid): Pat
 async fn ai_state(st: &AppState, pid: &str) -> Result<Value, Error> {
     let pool = &st.pools.intake;
     let on = orchestrator::enabled(pool, pid).await;
-    let problem = if on { orchestrator::work_dir_of(st, pid).await.err() } else { None };
-    let agents: Vec<Value> = if on && problem.is_none() { ai_fix::coders(pool, pid).await?.iter().map(|a| json!({"id": a.id, "name": a.name})).collect() } else { Vec::new() };
-    Ok(json!({"server_runs": on, "problem": problem, "agents": agents, "work": ai_fix::works(pool, pid).await?}))
+    let dir = orchestrator::work_dir_ready(st, pid).await.err();
+    let coders = ai_fix::coders(pool, pid).await?;
+    let problem = if on { dir.clone() } else { None };
+    let agents: Vec<Value> = if on && problem.is_none() { coders.iter().map(|a| json!({"id": a.id, "name": a.name})).collect() } else { Vec::new() };
+    // server 直接執行要具備的條件，畫面列出還缺哪些。
+    let tests = !aiterm_intake_core::config::load(pool, pid).await.verify_command.trim().is_empty();
+    let setup = json!({"work_dir": dir, "server_runs": on, "coder": !coders.is_empty(), "tests": tests});
+    Ok(json!({"server_runs": on, "problem": problem, "agents": agents, "setup": setup, "work": ai_fix::works(pool, pid).await?}))
 }
 
 async fn put_settings(State(st): St, Admin(me): Admin, Path(pid): Path<String>, Json(s): Json<Settings>) -> Response {

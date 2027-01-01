@@ -1224,6 +1224,19 @@ pub async fn intake_server_project_rename(rs: State<'_, Arc<RemoteState>>, proje
     super::remote::project_rename(&api, &project_id, name.trim()).await.map_err(|e| super::remote::fail(&rs, e))
 }
 
+#[tauri::command]
+pub async fn intake_server_project_work_dir(rs: State<'_, Arc<RemoteState>>, project_id: String) -> Result<String, String> {
+    let api = rs.active().ok_or("尚未連到 server")?;
+    super::remote::project_work_dir(&api, &project_id).await.map_err(|e| super::remote::fail(&rs, e))
+}
+
+/// 設定既有專案的工作資料夾（管理員）。回傳存好了但還不能讓 Agent 開工的原因。
+#[tauri::command]
+pub async fn intake_server_project_set_work_dir(rs: State<'_, Arc<RemoteState>>, project_id: String, work_dir: String) -> Result<Option<String>, String> {
+    let api = rs.active().ok_or("尚未連到 server")?;
+    super::remote::project_set_work_dir(&api, &project_id, &work_dir).await.map_err(|e| super::remote::fail(&rs, e))
+}
+
 /// 刪除 server 專案：該專案的題目一併消失，畫面要先確認。
 #[tauri::command]
 pub async fn intake_server_project_delete(rs: State<'_, Arc<RemoteState>>, project_id: String) -> Result<(), String> {

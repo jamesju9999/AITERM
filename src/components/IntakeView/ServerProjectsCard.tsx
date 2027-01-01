@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { intakeProjects, intakeServerProjectCreate, intakeServerProjectDelete, intakeServerProjectRename, type IntakeProject } from "../../ipc/intake";
+import { WorkDirDialog } from "../TestCenter/WorkDirDialog";
 import { useLocale } from "../../contexts/LocaleContext";
 
 function errText(e: unknown): string {
@@ -15,6 +16,7 @@ export function ServerProjectsCard({ onError, onChanged }: { onError: (m: string
   const [editing, setEditing] = useState<{ id: string; name: string } | null>(null);
   const [confirmDel, setConfirmDel] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [dirOf, setDirOf] = useState<string | null>(null);
 
   const load = useCallback(() => {
     intakeProjects()
@@ -61,6 +63,9 @@ export function ServerProjectsCard({ onError, onChanged }: { onError: (m: string
                 <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" disabled={busy} onClick={() => setEditing({ id: p.id, name: p.name })}>
                   {t.intake_srv_rename}
                 </button>
+                <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" disabled={busy} onClick={() => setDirOf(p.id)}>
+                  {t.tc_wd}
+                </button>
                 {confirmDel === p.id ? (
                   <>
                     <span className="intake__mailcard-state" role="alert">{t.intake_srv_project_delete_warn}</span>
@@ -90,6 +95,7 @@ export function ServerProjectsCard({ onError, onChanged }: { onError: (m: string
         </button>
       </div>
       <p className="intake__mailcard-hint">{t.intake_srv_projects_hint}</p>
+      {dirOf && <WorkDirDialog projectId={dirOf} onClose={() => setDirOf(null)} onSaved={onChanged} />}
     </fieldset>
   );
 }

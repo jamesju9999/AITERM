@@ -622,9 +622,8 @@ async fn set_orchestration(State(st): St, Admin(me): Admin, Path(pid): Path<Stri
         return not_found();
     }
     if b.enabled {
-        let wd: String = sqlx::query_scalar("SELECT work_dir FROM projects WHERE id = ?").bind(&pid).fetch_optional(&st.pools.server).await.ok().flatten().unwrap_or_default();
-        if wd.trim().is_empty() {
-            return bad("這個專案還沒設定工作資料夾（work_dir），無法由 server 執行");
+        if let Err(e) = crate::orchestrator::work_dir_ready(&st, &pid).await {
+            return bad(&e);
         }
     }
     match crate::orchestrator::set_enabled(&st.pools.intake, &pid, b.enabled).await {

@@ -872,6 +872,10 @@ export const intakeServerProjectCreate = (name: string, workDir: string) =>
   invoke<IntakeServerProjectRow>("intake_server_project_create", { name, workDir });
 export const intakeServerProjectRename = (projectId: string, name: string) =>
   invoke<void>("intake_server_project_rename", { projectId, name });
+export const intakeServerProjectWorkDir = (projectId: string) => invoke<string>("intake_server_project_work_dir", { projectId });
+/** 回傳存好了但還不能讓 Agent 開工的原因；null＝可以用。 */
+export const intakeServerProjectSetWorkDir = (projectId: string, workDir: string) =>
+  invoke<string | null>("intake_server_project_set_work_dir", { projectId, workDir });
 /** 該專案的題目會一併消失：呼叫前要先讓使用者確認。 */
 export const intakeServerProjectDelete = (projectId: string) => invoke<void>("intake_server_project_delete", { projectId });
 

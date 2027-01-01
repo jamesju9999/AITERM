@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useLocale } from "../../contexts/LocaleContext";
+import { WorkDirDialog } from "../TestCenter/WorkDirDialog";
 import { getOrchestration, setOrchestration } from "../../ipc/tasks";
 
 /**
@@ -17,6 +18,8 @@ export function ServerRunBar({
   const { t } = useLocale();
   const [state, setState] = useState<{ projectId: string; on: boolean | null } | null>(null);
   const [busy, setBusy] = useState(false);
+  /** 開不起來是因為工作資料夾：直接讓使用者在這裡補。 */
+  const [dirProblem, setDirProblem] = useState<string | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -38,7 +41,8 @@ export function ServerRunBar({
       await setOrchestration(projectId, !on);
       setState({ projectId, on: !on });
     } catch (e) {
-      onError(e);
+      if (!on && String(e).includes("工作資料夾")) setDirProblem(String(e));
+      else onError(e);
     } finally {
       setBusy(false);
     }
@@ -62,6 +66,18 @@ export function ServerRunBar({
         </span>
         <span className="ac-sr-short">{on ? t.ac_server_run_on : t.ac_server_run_off}</span>
       </button>
+      {dirProblem && (
+        <WorkDirDialog
+          projectId={projectId.replace(/^remote:/, "")}
+          problem={dirProblem}
+          onClose={() => setDirProblem(null)}
+          onSaved={async () => {
+            // 資料夾可以用就直接完成原本要做的事；還不能用時視窗會說明原因。
+            const ok = await setOrchestration(projectId, true).then(() => true, () => false);
+            if (ok) setState({ projectId, on: true });
+          }}
+        />
+      )}
     </>
   );
 }

@@ -144,12 +144,26 @@ export interface AiWork {
   draft: FixReport | null;
   /** 改動還沒合併進專案。 */
   unmerged: boolean;
+  /** 以下較舊的 server 沒有。卡片 id；unclaimed＝在共用看板等人領取。 */
+  card?: string;
+  unclaimed?: boolean;
+  /** AI 修完後自己測過的結果；by_server＝server 實際執行的，否則只是 AI 說的。 */
+  check?: { state: "passed" | "failed" | "none"; by_server: boolean; note: string } | null;
+}
+/** 讓 server 上的 AI 直接做要具備的條件；work_dir＝工作資料夾的問題，null 表示可以用。 */
+export interface AiSetupState {
+  work_dir: string | null;
+  server_runs: boolean;
+  coder: boolean;
+  tests: boolean;
 }
 export interface AiFix {
   server_runs: boolean;
   /** server 不能執行的原因。 */
   problem: string | null;
   agents: { id: string; name: string }[];
+  /** 較舊的 server 沒有。 */
+  setup?: AiSetupState;
   /** 依缺陷 id。 */
   work: Record<string, AiWork>;
 }

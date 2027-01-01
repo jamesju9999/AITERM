@@ -1524,7 +1524,7 @@ export function AgentCanvasView({
 
   if (projects !== null && projects.length === 0) {
     return (
-      <div className="task-board agent-canvas" style={{ gridTemplateRows: "auto minmax(0, 1fr)" }}>
+      <div className="task-board agent-canvas">
         {/* 新電腦第一次打開還沒有專案，缺工具的提示也要在這裡就看得到。 */}
         {tools && missing.length > 0 ? (
           <ToolsBanner check={tools} missing={missing} busy={toolsBusy} onRecheck={() => void recheckTools()} />
@@ -1543,9 +1543,6 @@ export function AgentCanvasView({
   return (
     <div
       className="task-board agent-canvas"
-      style={{
-        gridTemplateRows: `auto ${mergeCards.length ? "auto " : ""}${showOrders ? "auto " : ""}${missing.length ? "auto " : ""}${movedDirs.length ? "auto " : ""}${fixChoices.length ? "auto " : ""}auto minmax(0, 1fr) ${layout.logCollapsed ? "auto" : `${layout.logHeight}px`}`,
-      }}
     >
       <div className="ac-top">
         <h1 className="ac-title">
@@ -2156,7 +2153,7 @@ export function AgentCanvasView({
         </div>
       </div>
 
-      <div className={`ac-log${layout.logCollapsed ? " ac-log--collapsed" : ""}`} data-guide="log">
+      <div className={`ac-log${layout.logCollapsed ? " ac-log--collapsed" : ""}`} data-guide="log" style={layout.logCollapsed ? undefined : { height: layout.logHeight }}>
         {!layout.logCollapsed && (
           <div
             className="ac-log-resize"

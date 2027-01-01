@@ -9,9 +9,9 @@
   --ac-fail: #ef4444;
   /* 分區靠底色深淺，不靠實線：工具區、模組庫、活動記錄比桌布亮一階，交界只留這條很淡的線。 */
   --ac-edge: rgba(255, 255, 255, 0.05);
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: auto auto minmax(0, 1fr) 120px;
+  /* 由上往下排，桌布（.ac-main）拿剩下的高度：上面多幾條橫幅都不用另外算列數。 */
+  display: flex;
+  flex-direction: column;
   height: 100%;
   min-height: 0;
   background: var(--bg-primary);
@@ -92,6 +92,9 @@
 .ac-pool-hint { margin-left: 6px; color: var(--text-muted); font-size: 11.5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* 主區 */
+.agent-canvas > * { flex: none; }
+.agent-canvas > .ac-main,
+.agent-canvas > .ac-empty-state { flex: 1 1 0; min-height: 0; }
 .ac-main { display: grid; grid-template-columns: 220px minmax(0, 1fr); min-height: 0; }
 .ac-lib {
   display: flex;

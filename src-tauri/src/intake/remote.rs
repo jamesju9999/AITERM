@@ -896,6 +896,18 @@ pub async fn project_rename(api: &Api, pid: &str, name: &str) -> Result<(), Clie
     api.request(Method::PUT, &format!("/v1/projects/{}", enc(pid)), Some(json!({ "name": name, "work_dir": work_dir }))).await.map(|_| ())
 }
 
+/// 目前的工作資料夾。
+pub async fn project_work_dir(api: &Api, pid: &str) -> Result<String, ClientError> {
+    let list: Vec<ServerProjectRow> = api.get("/v1/projects").await?;
+    list.into_iter().find(|p| p.id == pid).map(|p| p.work_dir).ok_or_else(|| ClientError::Server("找不到這個專案".into()))
+}
+
+/// 設定工作資料夾；回傳存好了但還不能開工的原因。
+pub async fn project_set_work_dir(api: &Api, pid: &str, work_dir: &str) -> Result<Option<String>, ClientError> {
+    let v = api.request(Method::PUT, &format!("/v1/projects/{}/work-dir", enc(pid)), Some(json!({ "work_dir": work_dir }))).await?;
+    Ok(v["problem"].as_str().map(str::to_string))
+}
+
 pub async fn project_delete(api: &Api, pid: &str) -> Result<(), ClientError> {
     api.request(Method::DELETE, &format!("/v1/projects/{}", enc(pid)), None).await.map(|_| ())
 }

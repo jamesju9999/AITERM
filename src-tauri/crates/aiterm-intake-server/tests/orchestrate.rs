@@ -975,6 +975,54 @@ async fn real_claude_code_writes_a_spec_the_orchestrator_splits_it_and_coders_bu
     println!("{}", sh(&r.work_path(), "cat mathx/add.py mathx/calc.py"));
 }
 
+/// 測試中心派來的卡：測試沒過就接同一段對話繼續修，最多 3 次；一般的卡維持只測一次。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_card_from_the_test_center_is_retried_until_the_tests_pass_at_most_three_times() {
+    for (cmd, calls, passed) in [("false", 3, false), ("grep -q change work-2.txt", 2, true)] {
+        let fake = Fake::new(&["pass"], "0");
+        let r = rig(&fake).await;
+        set_verify_command(&r, cmd).await;
+        let c = bs::create_card(r.pool(), NewCard { project_id: &r.pid, title: "D-001", body: "修", parallel_ok: true, interactive: false, label: Some(aiterm_intake_core::testing::ai_fix::LABEL), created_by: "小華" }).await.unwrap();
+        bs::assign_card(r.pool(), &c.id, c.version, Some(&r.coder.id)).await.unwrap();
+        r.enable().await;
+        r.pump("審查做完", |c| done(c, "review", 1)).await;
+        let n = (1..9).take_while(|n| fake.dir.path().join(format!("coder_prompt_{n}.txt")).exists()).count();
+        assert_eq!((n, bs::get_verification(r.pool(), &c.id).await.unwrap().unwrap().1), (calls, passed), "{cmd}");
+        let again = fake.read("coder_prompt_2.txt");
+        assert!(again.contains("沒有通過") && again.contains("還可以再測 2 次"), "{again}");
+        assert!(fake.read("coder_args_2.txt").contains("--resume"));
+    }
+}
+
+/// 開啟「由 server 執行」前先確認資料夾；既有專案可以補填，Agent 開工後不能換。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_work_folder_of_an_existing_project_can_be_set_and_is_checked() {
+    let fake = Fake::new(&["pass"], "0");
+    let r = rig(&fake).await;
+    sqlx::query("UPDATE projects SET work_dir = ''").execute(&r.srv.state().pools.server).await.unwrap();
+    let set = |dir: String| {
+        let (api, url) = (&r.admin, format!("/v1/projects/{}/work-dir", r.pid));
+        async move { api.request(Method::PUT, &url, Some(json!({"work_dir": dir}))).await }
+    };
+    let on = || async { r.admin.request(Method::PUT, &format!("/v1/board/projects/{}/orchestration", r.pid), Some(json!({"enabled": true}))).await };
+    assert!(on().await.is_err());
+    for bad in ["", "relative", "/no/such/folder"] {
+        assert!(set(bad.into()).await.is_err(), "{bad}");
+    }
+    let plain = tempfile::tempdir().unwrap();
+    assert!(set(plain.path().display().to_string()).await.unwrap()["problem"].as_str().unwrap().contains("git"), "存得進去，但說明還不能開工");
+    assert!(on().await.is_err(), "不是 git 就不能開");
+    assert!(set(r.work.path().display().to_string()).await.unwrap()["problem"].is_null());
+    let setup = r.admin.request(Method::GET, &format!("/v1/testing/projects/{}", r.pid), None).await.unwrap()["ai"]["setup"].clone();
+    assert_eq!(setup, json!({"work_dir": null, "server_runs": false, "coder": true, "tests": false}));
+    on().await.unwrap();
+    r.module("登入頁", "做").await;
+    r.pump("審查做完", |c| done(c, "review", 1)).await;
+    assert!(set(plain.path().display().to_string()).await.is_err(), "開工後不能換");
+    let member = r.srv.paired("小明", Role::Member).await;
+    assert!(member.request(Method::PUT, &format!("/v1/projects/{}/work-dir", r.pid), Some(json!({"work_dir": "/"}))).await.is_err());
+}
+
 /// 測試中心派來的卡：AI 讀得到截圖，也讀不到機密檔；審查的人也一樣。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_card_from_the_test_center_gives_the_agent_its_screenshots() {

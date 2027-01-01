@@ -17,7 +17,7 @@ import "../ReviewView/index.css";
 import "./index.css";
 
 /** 測試中心：看測試進度、回報缺陷的修正結果；管理員管測試組與測試網頁。測試本身在瀏覽器進行。 */
-export function TestCenterView() {
+export function TestCenterView({ onOpenCanvas }: { onOpenCanvas?: (projectId: string, name: string) => void } = {}) {
   const { t } = useLocale();
   const remote = useIntakeRemote();
   const server = remote.connected ? remote.id || remote.addr : "";
@@ -51,7 +51,7 @@ export function TestCenterView() {
     if (!remote.connected) return <p className="rv-empty">{t.tc_no_server}</p>;
     if (!now) return <p className="rv-empty">{t.ord_loading}</p>;
     if (!view) return now.error ? null : <p className="rv-empty">{t.tc_old_server}</p>;
-    if (project && view.projects.some((p) => p.id === project)) return <ProjectPane key={project} id={project} stamp={stamp} isAdmin={view.is_admin} notify={view.notify} onBack={() => setProject(null)} />;
+    if (project && view.projects.some((p) => p.id === project)) return <ProjectPane key={project} id={project} stamp={stamp} isAdmin={view.is_admin} notify={view.notify} onBack={() => setProject(null)} onOpenCanvas={onOpenCanvas} />;
     return (
       <>
         {view.is_admin && !view.web.running && <p className={view.web.error ? "ac-bad-text" : "tc-note"}>{view.web.error ?? t.tc_web_off}</p>}
