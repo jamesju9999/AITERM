@@ -131,6 +131,23 @@ describe("測試中心", () => {
     expect(reason().value).toBe("我改寫的");
   });
 
+  it("AI 沒說修好就不預選「已修正」，要人選了才能送；AI 沒留說明會講明", async () => {
+    vi.mocked(reportDefect).mockReset().mockResolvedValue(undefined);
+    const draft = { result: "" as const, reason: "", version: "", impact: "", tests: "", wait_for: "", next_check: "", target_version: "" };
+    await openProject(project({ defects: [defect({ status: "fixing" })], ai: { server_runs: true, problem: null, agents: [], work: { d1: { state: "ready", who: "小明", note: "", draft, unmerged: false } } } }));
+    click("回報結果");
+    expect(screen.getByText(/AI 沒有留下說明/)).toBeTruthy();
+    const pick = () => within(screen.getByRole("dialog")).getByRole("combobox") as HTMLSelectElement;
+    expect(pick().value).toBe("");
+    click("送出");
+    await waitFor(() => expect(screen.getByText("請先選處理結果")).toBeTruthy());
+    expect(reportDefect).not.toHaveBeenCalled();
+    fireEvent.change(pick(), { target: { value: "fixed" } });
+    expect((screen.getByLabelText(/修正的版本/) as HTMLInputElement).value).toBe("r42");
+    click("送出");
+    await waitFor(() => expect(reportDefect).toHaveBeenCalledWith("d1", expect.objectContaining({ result: "fixed", version: "r42" })));
+  });
+
   it("修正的版本先推算，改過後下一個問題沿用；不是已修正就不送版本", async () => {
     vi.mocked(reportDefect).mockReset().mockResolvedValue(undefined);
     await openProject(project({ defects: [defect(), defect({ id: "d2", no: 2 }), defect({ id: "d3", no: 3 })] }));

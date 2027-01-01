@@ -112,14 +112,12 @@ fn last_answer_in(jsonl: &str) -> Option<String> {
     None
 }
 
-/// 卡片的對話記錄檔。Codex 卡片會記 `session_path`；Claude 卡片只記 `session_id`，
-/// 檔案在 `~/.claude/projects/<編碼過的目錄>/<session_id>.jsonl`，用 id 去掃（不重建編碼規則）。
+/// 卡片的對話記錄檔。Claude 卡片的原始檔在 `~/.claude/projects/<編碼過的目錄>/<session_id>.jsonl`，
+/// 用 id 去掃（不重建編碼規則）；找不到才用 `session_path`（Codex 的記錄，或結案時複製的那份——
+/// 它是結案當下複製的，可能還缺最後一段回答）。
 fn transcript_of(project_path: &Path, projects_root: Option<&Path>, task: &tasks::TaskRow) -> Option<std::path::PathBuf> {
-    if let Some(p) = task.session_path.as_deref().filter(|p| !p.is_empty()) {
-        return Some(crate::tasks::resolve_stored_path(project_path, p));
-    }
-    let sid = task.session_id.as_deref().filter(|s| !s.is_empty())?;
-    crate::tasks::session_log::find_session_log(projects_root?, sid)
+    let live = task.session_id.as_deref().filter(|s| !s.is_empty()).zip(projects_root).and_then(|(sid, root)| crate::tasks::session_log::find_session_log(root, sid));
+    live.or_else(|| task.session_path.as_deref().filter(|p| !p.is_empty()).map(|p| crate::tasks::resolve_stored_path(project_path, p)))
 }
 
 // ---- Agent 協作桌布 ----
@@ -223,7 +221,7 @@ fn module_verdict(state: ModuleState) -> Option<(&'static str, Option<&'static s
     }
 }
 
-fn transcript_text(handle: &ProjectHandle, task: &tasks::TaskRow) -> Option<String> {
+pub(super) fn transcript_text(handle: &ProjectHandle, task: &tasks::TaskRow) -> Option<String> {
     transcript_of(&handle.path, crate::tasks::session_log::claude_projects_root().as_deref(), task)
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|t| last_answer_in(&t))
@@ -517,6 +515,10 @@ mod tests {
         assert_eq!(dispatcher::last_assistant_text(&path).as_deref(), Some("登入頁已修好"));
         assert!(transcript_of(&h.path, Some(&root), &tasks::TaskRow { session_id: Some("nope".into()), ..card.clone() }).is_none());
         assert!(transcript_of(&h.path, None, &card).is_none());
+        // 結案當下複製的那份可能缺最後一段，原始記錄還在就讀原始的。
+        let copied = tasks::TaskRow { session_path: Some("/copy/session.jsonl".into()), ..card.clone() };
+        assert_eq!(transcript_of(&h.path, Some(&root), &copied).unwrap(), path);
+        assert_eq!(transcript_of(&h.path, None, &copied).unwrap(), std::path::PathBuf::from("/copy/session.jsonl"));
     }
 
     async fn agent(h: &ProjectHandle, kind: &str, name: &str) -> AgentRow {

@@ -39,15 +39,16 @@ pub fn body(d: &Defect, advice: &Advice, note: &str, shots: &[String]) -> String
     s.push_str(
         "\n請先找出真正的原因再修正，補一個能抓到這個問題的自動測試（做得到的話），不要順手改不相關的地方。如果程式其實沒有問題，或找不到出錯的地方，不要硬改，照實說明。\n\n\
          最後請用下面的格式結尾，每一項都要寫。這段會給不看程式的測試人員看，「原因」用白話寫，不要放程式碼或檔名：\n\
-         結果：已修正（或「無法重現」「不是問題」）\n原因：為什麼會這樣、怎麼修的\n可能影響：哪些功能可能受影響，要多測什麼\n自動測試：補了什麼測試；沒有補就寫原因\n",
+         結果：已修正（或「無法重現」「不是問題」；沒有修好就寫「尚未修正」，並在原因說明還缺什麼）\n原因：為什麼會這樣、怎麼修的\n可能影響：哪些功能可能受影響，要多測什麼\n自動測試：補了什麼測試；沒有補就寫原因\n",
     );
     s
 }
 
-/// 從 AI 最後的說明取出回報草稿。沒照格式就整段放進「原因」。版本一律留空給人填。
+/// 從 AI 最後的說明取出回報草稿。沒照格式就整段放進「原因」。
+/// 版本一律留空給人填；AI 沒有明講結果（例如「尚未修正」）時 `result` 也留空，不能替它說成已修正。
 pub fn draft(summary: &str) -> FixReport {
     let all = strip_done_marker(summary);
-    parse(&all).unwrap_or_else(|| FixReport { result: "fixed".into(), reason: all.chars().take(4000).collect(), ..Default::default() })
+    parse(&all).unwrap_or_else(|| FixReport { reason: all.chars().take(4000).collect(), ..Default::default() })
 }
 
 fn parse(s: &str) -> Option<FixReport> {
@@ -84,7 +85,8 @@ fn parse(s: &str) -> Option<FixReport> {
     if reason.is_empty() {
         return None;
     }
-    let result = if result.contains("無法重現") { "cannot_reproduce" } else if result.contains("不是問題") { "not_a_bug" } else { "fixed" };
+    let said = result.trim_start_matches(['「', '*', '"', ' ']);
+    let result = [("已修正", "fixed"), ("無法重現", "cannot_reproduce"), ("不是問題", "not_a_bug")].into_iter().find(|(k, _)| said.starts_with(k)).map_or("", |(_, v)| v);
     let cut = |v: String, n| v.chars().take(n).collect::<String>();
     Some(FixReport { result: result.into(), reason: cut(reason, 4000), impact: cut(impact, 2000), tests: cut(tests, 2000), ..Default::default() })
 }
@@ -266,7 +268,11 @@ mod tests {
         assert_eq!(draft("結果：無法重現\n原因：試了三次都正常").result, "cannot_reproduce");
         assert_eq!(draft("結果：不是問題\n原因：設計如此").result, "not_a_bug");
         let d = draft("改好了，改了 a.rs");
-        assert_eq!((d.result.as_str(), d.reason.as_str()), ("fixed", "改好了，改了 a.rs"));
+        assert_eq!((d.result.as_str(), d.reason.as_str()), ("", "改好了，改了 a.rs"), "沒說結果就留給人選");
+        for s in ["尚未修正（三個選項都不符合：已修正、無法重現、不是問題）", "還沒已修正", "部分修正"] {
+            assert_eq!(draft(&format!("結果：{s}\n原因：測試網站是舊版")).result, "", "{s}");
+        }
+        assert_eq!(draft("結果：「已修正」\n原因：好了").result, "fixed");
     }
 
     #[tokio::test]

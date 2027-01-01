@@ -20,7 +20,8 @@ export interface TestRound {
 }
 
 export interface FixReport {
-  result: FixResult;
+  /** 空的＝AI 沒說修好了沒，要人選。 */
+  result: FixResult | "";
   reason: string;
   /** 修正的版本。 */
   version: string;

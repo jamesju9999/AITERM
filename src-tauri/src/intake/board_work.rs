@@ -92,6 +92,9 @@ pub async fn release<R: Runtime>(app: &AppHandle<R>, card_id: &str) -> Result<()
 /// 處理中每隔多久向 server 續約。
 pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(120);
 
+/// 卡片結束後等幾秒才讀最後的回答：完成標記先出現在畫面上，對話記錄晚一點才寫完。
+const LOG_SETTLE_SECS: i64 = 5;
+
 /// 本機定時掃描：續約、把完成的影子卡片結果回寫 server、發現影子卡片不見或被拖回計畫中就放回。
 pub async fn tick<R: Runtime>(app: &AppHandle<R>, heartbeat_every: Duration) {
     let Some((api, rs)) = remote::active(app) else { return };
@@ -122,10 +125,15 @@ pub async fn tick<R: Runtime>(app: &AppHandle<R>, heartbeat_every: Duration) {
                 touched = true;
             }
             Some(t) if t.status == store::STATUS_DONE => {
+                let noted = t.ai_summary.clone().filter(|s| !s.trim().is_empty());
+                if noted.is_none() && t.session_id.is_some() && t.finished_at.is_some_and(|f| chrono::Utc::now().timestamp() - f < LOG_SETTLE_SECS) {
+                    continue;
+                }
+                let answer = noted.or_else(|| reg.get(&claim.local_project_id).and_then(|h| super::board::transcript_text(&h, &t))).map(|s| aiterm_intake_core::filter::redact(&s));
                 rs.untrack_board_claim(&card_id);
                 let ok = t.outcome.as_deref() == Some("success");
                 let error = if ok { None } else { Some(t.error_message.clone().unwrap_or_else(|| format!("本機處理沒有成功（{}）", t.outcome.clone().unwrap_or_default()))) };
-                if let Err(e) = board_remote::result(&api, &card_id, if ok { "success" } else { "failed" }, t.ai_summary.as_deref(), error.as_deref()).await {
+                if let Err(e) = board_remote::result(&api, &card_id, if ok { "success" } else { "failed" }, answer.as_deref(), error.as_deref()).await {
                     // 常見原因是租約逾期、卡片已被收回；結果不會被採用。
                     log::warn!("board: 交回 server 失敗：{e}");
                     remote::fail(&rs, e);
@@ -284,6 +292,27 @@ mod tests {
         assert_eq!((a.status.as_str(), a.outcome.as_deref(), a.error_message), ("done", Some("success"), None));
         assert_eq!((b.status.as_str(), b.outcome.as_deref(), b.error_message.as_deref()), ("done", Some("failed"), Some("Claude Code 結束了")));
         assert!(r.rs().board_claims().is_empty(), "交回後不再追蹤");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_final_answer_goes_back_with_the_result_once_the_log_has_settled() {
+        let r = rig(true).await;
+        let c = r.queued_card("要回報").await;
+        claim(r.app.handle(), &c.id).await.unwrap();
+        let t = r.shadows().await.remove(0);
+        let log = r.work.path().join("s.jsonl");
+        let line = |s: &str| format!("{}\n", json!({"type": "assistant", "message": {"content": [{"type": "text", "text": s}]}}));
+        std::fs::write(&log, line("先看一下")).unwrap();
+        store::set_session_id(&r.board.pool, &t.id, "no-such-session").await.unwrap();
+        store::set_session_path(&r.board.pool, &t.id, &log.to_string_lossy()).await.unwrap();
+        store::finish_task(&r.board.pool, &t.id, "success", None, None).await.unwrap();
+        tick(r.app.handle(), HEARTBEAT_EVERY).await;
+        assert_eq!(r.server_card(&c.id).await.status, "running", "剛結束時最後一段可能還沒寫進記錄，先不交");
+        std::fs::write(&log, line("先看一下") + &line("結果：已修正\n原因：少了檢查\n<<AITERM_DONE:x>>")).unwrap();
+        sqlx::query("UPDATE tasks SET finished_at = finished_at - 60 WHERE id = ?").bind(&t.id).execute(&r.board.pool).await.unwrap();
+        tick(r.app.handle(), HEARTBEAT_EVERY).await;
+        let s = r.server_card(&c.id).await;
+        assert_eq!((s.status.as_str(), s.ai_summary.as_deref()), ("done", Some("結果：已修正\n原因：少了檢查")));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

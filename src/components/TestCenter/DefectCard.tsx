@@ -42,6 +42,7 @@ export function DefectCard({ d, ai, triage, ext, hint, busy, onStart, onReported
     setOpen("report");
   };
   const send = async () => {
+    if (!fix.result) throw t.tc_result_pick;
     // 版本只有「已修正」看得到，其他結果不要把帶入的版本送出去。
     const version = fix.result === "fixed" ? fix.version.trim() : "";
     await reportDefect(d.id, { ...fix, version });
@@ -88,13 +89,14 @@ export function DefectCard({ d, ai, triage, ext, hint, busy, onStart, onReported
       <span className="ac-order-badge">{d.due ? `${t.tc_due}・` : ""}{t.tc_defect_status(d.status)}{d.resolution ? `・${t.tc_result(d.resolution)}` : ""}</span>
       {open === "report" && (
         <FormDialog title={`${t.tc_report_fix} ${no}`} action={t.tc_send} onClose={() => setOpen(null)} onSubmit={send}>
-          {work?.draft && <p className="ac-dialog-desc">{t.tc_ai_draft}{work.unmerged && ` ${t.tc_ai_unmerged}`}</p>}
+          {work?.draft && <p className="ac-dialog-desc">{work.draft.reason ? t.tc_ai_draft : t.tc_ai_draft_empty}{work.unmerged && ` ${t.tc_ai_unmerged}`}</p>}
           <label className="task-field">
             <span className="task-field-label">{t.tc_result_label}</span>
             <select className="task-field-input" value={fix.result} onChange={(e) => set("result")(e.target.value as FixResult)}>
+              {!fix.result && <option value="">{t.tc_result_none}</option>}
               {(["fixed", "cannot_reproduce", "not_a_bug", "on_hold", "deferred", "wont_fix"] as const).map((r) => <option key={r} value={r}>{t.tc_result(r)}</option>)}
             </select>
-            <span className="ac-order-hint">{HOLDS.includes(fix.result) ? t.tc_hold_hint : t.tc_retest_hint}</span>
+            <span className="ac-order-hint">{!fix.result ? t.tc_result_unsure : HOLDS.includes(fix.result) ? t.tc_hold_hint : t.tc_retest_hint}</span>
           </label>
           <Field area label={t.tc_reason} hint={t.tc_reason_hint} value={fix.reason} onChange={set("reason")} />
           {fix.result === "fixed" && (
