@@ -351,10 +351,23 @@ async fn an_outside_pipeline_sends_ai_results_and_gets_the_verdict_back() {
     assert_eq!((rep["conclusion"].as_str(), rep["ai"]["suites"][0]["passed"].as_i64()), (Some("failed"), Some(1)));
     assert_eq!(ci.raw(Method::GET, &format!("test-files/{shot}"), vec![]).await.status(), 200);
 
+    // 下一次測試前先看清單：這個問題要有自動測試。
+    let want = format!("test-projects/{}/required-tests", s.pid);
+    assert_eq!(mute.call(Method::GET, &want, Value::Null).await.0, 403);
+    assert_eq!(ci.call(Method::GET, &format!("test-projects/{other}/required-tests"), Value::Null).await.0, 404);
+    let v = ci.call(Method::GET, &want, Value::Null).await.1;
+    assert_eq!((v["items"][0]["refs"].clone(), v["items"][0]["required"].as_bool(), v["items"][0]["defects"][0]["actual"].as_str()), (json!(["D-001"]), Some(true), Some("存進去了")), "{v}");
+
     let mut next = body("k2", &s.pid);
     (next["version"], next["parent"]) = (json!("r2"), json!(id));
+    next["ai"]["checks"][0]["covers"] = json!(["D-099"]);
+    let (code, v) = ci.call(Method::POST, "test-rounds", next.clone()).await;
+    assert!(code == 400 && v["error"].as_str().unwrap().contains("D-099"), "{v}");
+    next["ai"]["checks"][0]["covers"] = json!(["D-001"]);
     let (code, v) = ci.call(Method::POST, "test-rounds", next).await;
     assert_eq!((code, v["defects"][0]["status"].as_str()), (201, Some("retest")), "{v}");
+    let v = s.v1(Method::GET, &format!("/v1/testing/projects/{}", s.pid), Value::Null).await.unwrap();
+    assert_eq!((v["coverage"]["based_on"]["version"].as_str(), v["coverage"]["items"][0]["covered_by"].clone()), (Some("r2"), json!(["a"])));
     // 管理員收回專案後馬上失效。
     let sys = s.v1(Method::POST, "/v1/admin/integrations", json!({"op": "overview"})).await.unwrap()["systems"].as_array().unwrap().iter().find(|x| x["name"] == "建置流程").unwrap().clone();
     s.v1(Method::POST, "/v1/admin/integrations", json!({"op": "system_update", "id": sys["id"], "name": "建置流程", "enabled": true, "config": {"testing": true, "projects": []}})).await.unwrap();

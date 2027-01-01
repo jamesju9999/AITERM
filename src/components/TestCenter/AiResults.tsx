@@ -47,6 +47,7 @@ function Check({ c, files }: { c: TestAiCheck; files: { id: string; name: string
             <dt>{t.tc_expected}</dt><dd>{c.expected}</dd>
             {c.actual && <><dt>{t.tc_actual}</dt><dd>{c.actual}</dd></>}
             {c.reason && <><dt>{t.tc_reason}</dt><dd>{c.reason}</dd></>}
+            {(c.covers?.length ?? 0) > 0 && <><dt>{t.tc_ai_covers}</dt><dd>{c.covers!.join("、")}</dd></>}
             {c.evidence && <><dt>{t.tc_ai_evidence}</dt><dd>{c.evidence}</dd></>}
           </dl>
           {files.length > 0 && <div className="tc-shots">{files.map((f) => <Shot key={f.id} {...f} />)}</div>}

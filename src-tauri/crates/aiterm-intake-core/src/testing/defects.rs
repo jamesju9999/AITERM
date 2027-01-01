@@ -93,6 +93,10 @@ pub(crate) async fn unresolved(c: &mut SqliteConnection, pid: &str) -> Result<Ve
     Ok(sqlx::query_as::<_, Row>(&format!("SELECT * FROM test_defects WHERE project_id = ? AND status IN {UNRESOLVED} ORDER BY no")).bind(pid).fetch_all(c).await?.into_iter().map(Into::into).collect())
 }
 
+pub(crate) async fn all(c: &mut SqliteConnection, pid: &str) -> Result<Vec<Defect>> {
+    Ok(sqlx::query_as::<_, Row>("SELECT * FROM test_defects WHERE project_id = ? ORDER BY no").bind(pid).fetch_all(c).await?.into_iter().map(Into::into).collect())
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DefectView {
     #[serde(flatten)]

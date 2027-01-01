@@ -78,6 +78,8 @@ export interface TestProject {
   defects: Defect[];
   can_release: boolean;
   /** AI 說通過、人測不通過的項目；total＝AI 說通過而且人測過的總數。 */
+  /** 案例與修好的問題有沒有自動測試；based_on＝最近一次送來的 AI 結果。較舊的 server 沒有。 */
+  coverage?: { based_on: { no: number; version: string } | null; items: { refs: string[]; title: string; required: boolean; ai_missed: boolean; covered: boolean }[] };
   ai_missed?: { items: { no: number; version: string; title: string }[]; total: number };
 }
 
@@ -91,6 +93,8 @@ export interface TestAiCheck {
   reason: string;
   evidence: string;
   shots: string[];
+  /** AI 說這項檢查對應的案例或問題；較早的結果沒有。 */
+  covers?: string[];
 }
 export interface TestAi {
   system: string;

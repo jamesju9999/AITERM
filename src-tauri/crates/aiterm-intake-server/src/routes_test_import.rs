@@ -6,7 +6,7 @@ use crate::test_report::{self, shots_dir};
 use crate::test_web::{download, fail, shot};
 use aiterm_intake_core::host::Notifier;
 use aiterm_intake_core::integration::{err, http::authorize, store::System, ApiErr};
-use aiterm_intake_core::testing::{defects, external, rules::FixReport, shots, Actor, Error};
+use aiterm_intake_core::testing::{coverage, defects, external, rules::FixReport, shots, Actor, Error};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -73,6 +73,13 @@ impl Caller {
 
 fn parse<T: serde::de::DeserializeOwned>(body: &Bytes) -> Result<T, Fail> {
     serde_json::from_slice(body).map_err(|e| err(400, format!("內容的格式不對：{e}")).into())
+}
+
+/// AI 開始測試前看的：以前的問題與案例。
+async fn wanted(State(st): St, h: HeaderMap, Path(pid): Path<String>) -> Out {
+    let c = Caller::new(&st, &h, false).await?;
+    c.project(&st, &pid).await?;
+    Ok(Json(coverage::list(&st.pools.intake, &pid).await?))
 }
 
 async fn import(State(st): St, h: HeaderMap, body: Bytes) -> Out<Response> {
@@ -151,6 +158,7 @@ async fn file(State(st): St, h: HeaderMap, Path(id): Path<String>) -> Out<Respon
 
 pub fn routes(st: Arc<AppState>) -> Router {
     Router::new()
+        .route("/v1/integrations/test-projects/{id}/required-tests", get(wanted))
         .route("/v1/integrations/test-rounds", post(import).layer(DefaultBodyLimit::max(MAX_BODY)))
         .route("/v1/integrations/test-rounds/{id}", get(status))
         .route("/v1/integrations/test-rounds/{id}/shots", post(add_shot).layer(DefaultBodyLimit::max(shots::MAX_BYTES)))

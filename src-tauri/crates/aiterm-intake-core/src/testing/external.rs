@@ -165,6 +165,7 @@ pub async fn status(pool: &SqlitePool, system: &Actor, id: &str) -> Result<Value
     let bound: HashSet<&String> = list.iter().filter_map(|i| i.defect_id.as_ref()).collect();
     let next: Option<String> = sqlx::query_scalar("SELECT id FROM test_rounds WHERE parent_id = ? AND status <> 'cancelled' ORDER BY no DESC LIMIT 1").bind(id).fetch_optional(&mut *c).await?;
     drop(c);
+    let uncovered: Vec<Value> = list.iter().filter(|i| i.code == rounds::UNCOVERED).map(|i| json!({"refs": i.why.split(rounds::REFS).collect::<Vec<_>>(), "title": i.title})).collect();
     let found: Vec<Value> = defects::list(pool, &r.project_id)
         .await?
         .iter()
@@ -180,7 +181,7 @@ pub async fn status(pool: &SqlitePool, system: &Actor, id: &str) -> Result<Value
     Ok(json!({
         "id": r.id, "no": r.no, "project": r.project_id, "status": r.status, "version": r.version, "subject_hash": r.subject_sha, "external_ref": s.external_ref, "parent": r.parent_id, "next_round": next,
         "deadline": r.deadline, "overdue": r.active() && r.deadline < super::now(), "opened_at": r.opened_at, "ended_at": r.ended_at, "decided_by": r.ended_by, "reason": r.reason,
-        "counts": rounds::count(&list), "missing_shots": missing, "defects": found,
+        "counts": rounds::count(&list), "missing_shots": missing, "uncovered": uncovered, "defects": found,
     }))
 }
 

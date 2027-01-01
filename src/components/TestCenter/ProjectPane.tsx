@@ -52,6 +52,8 @@ export function ProjectPane({ id, stamp, isAdmin, onBack }: { id: string; stamp:
     });
 
   const open = p?.defects.filter((d) => d.status !== "closed") ?? [];
+  // 還沒修好的問題不算：要等修好才談得上有沒有自動測試。
+  const uncovered = p?.coverage?.items.filter((i) => !i.covered && (i.required || i.refs[0].startsWith("T-"))).sort((a, b) => Number(b.required) - Number(a.required)) ?? [];
   const latest = p?.rounds.find((r) => r.status !== "cancelled");
   return (
     <>
@@ -78,6 +80,11 @@ export function ProjectPane({ id, stamp, isAdmin, onBack }: { id: string; stamp:
             <h3>{t.tc_rounds}</h3>
             {(p.ai_missed?.items.length ?? 0) > 0 && (
               <details className="tc-note"><summary>{t.tc_ai_missed(p.ai_missed!.items.length, p.ai_missed!.total)}</summary>{p.ai_missed!.items.map((m, n) => <div key={n}>{t.tc_round(m.no)} {m.version}：{m.title}</div>)}</details>
+            )}
+            {p.coverage?.based_on && uncovered.length > 0 && (
+              <details className="tc-note"><summary>{t.tc_uncovered(uncovered.length, p.coverage.items.length, p.coverage.based_on.version)}</summary>
+                {uncovered.map((i) => <div key={i.refs[0]}>{i.refs.join("、")} {i.title}：{i.required ? t.tc_uncovered_required : t.tc_uncovered_case}{i.ai_missed && `（${t.tc_uncovered_missed}）`}</div>)}
+              </details>
             )}
             {p.rounds.length === 0 && <p className="rv-empty">{t.tc_no_rounds}</p>}
             {p.rounds.map((r) => (

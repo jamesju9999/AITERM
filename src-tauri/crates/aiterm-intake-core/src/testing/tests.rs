@@ -773,3 +773,128 @@ async fn the_shared_report_has_no_program_output() {
     let rep = report::load(&t.pool, &id, "x").await.unwrap().to_string();
     assert!(rep.contains("t1") && !rep.contains("boom"), "只留測試名稱，訊息在桌面版看");
 }
+
+// ---- 人測結果回到 AI 測試 ----
+
+fn covering(id: &str, steps: &str, status: &str, covers: &[&str]) -> serde_json::Value {
+    let mut c = check(id, "", steps, status);
+    c["covers"] = serde_json::json!(covers);
+    c["reason"] = "沒有測試資料".into();
+    c
+}
+
+fn flow(checks: Vec<serde_json::Value>) -> serde_json::Value {
+    serde_json::json!({"main_flows": [{"steps": "首頁", "expected": "有"}], "checks": checks})
+}
+
+impl T {
+    async fn wanted(&self, r: &str) -> serde_json::Value {
+        coverage::list(&self.pool, P).await.unwrap()["items"].as_array().unwrap().iter().find(|i| i["refs"].as_array().unwrap().iter().any(|x| x == r)).cloned().unwrap_or_default()
+    }
+    /// 全部通過並送出。
+    async fn pass_all(&self, id: &str, version: &str) {
+        self.open(id, version).await;
+        for i in self.view(id).await.items.into_iter().filter(|i| i.item.result == "pending") {
+            rounds::judge(&self.pool, &i.item.id, i.item.rev, "pass", "", &self.amy).await.unwrap();
+        }
+        assert_eq!(self.submit(id).await.unwrap(), "passed");
+    }
+    /// 甲壞了（AI 說通過）→ 修好 → r2 重測通過結案。
+    async fn fixed_problem(&self) -> String {
+        self.samples(0).await;
+        let (r1, _) = self.import(&import("k1", "r1", flow(vec![check("a", "", "甲", "pass")]))).await.unwrap();
+        self.open(&r1, "r1").await;
+        let a = self.step(&r1, "甲").await;
+        rounds::claim(&self.pool, &a.id, a.rev, &self.amy).await.unwrap();
+        self.mark(&r1, "甲", "fail").await;
+        assert_eq!(self.wanted("D-001").await, serde_json::Value::Null, "還沒送出的不列");
+        for s in ["首頁", "不照步驟"] {
+            self.mark(&r1, s, "pass").await;
+        }
+        self.submit(&r1).await.unwrap();
+        let d = self.wanted("D-001").await;
+        assert_eq!((d["required"].as_bool(), d["ai_missed"].as_bool(), d["defects"][0]["actual"].as_str()), (Some(false), Some(true), Some("壞了")));
+        self.fix(&self.defect(0).await.id).await;
+        assert_eq!(self.wanted("D-001").await["required"], true);
+        let (r2, _) = self.import(&next("k2", "r2", &r1, flow(vec![]))).await.unwrap();
+        assert_eq!(self.view(&r2).await.items.iter().filter(|i| i.item.steps == "甲").count(), 1, "重測和補測是同一項");
+        self.pass_all(&r2, "r2").await;
+        assert_eq!(self.defect(0).await.status, "closed");
+        r2
+    }
+}
+
+#[tokio::test]
+async fn a_fixed_problem_is_tested_by_people_until_the_ai_covers_it() {
+    let t = setup().await;
+    let r2 = t.fixed_problem().await;
+    // AI 沒有對應：每一版都要人測，不能因為上次通過就沿用，也不能移除。
+    let mut last = r2;
+    for (n, v) in ["r3", "r4"].into_iter().enumerate() {
+        let (id, _) = t.import(&next(v, v, &last, flow(vec![check("x", "", "別的", "pass")]))).await.unwrap();
+        let i = t.step(&id, "甲").await;
+        assert_eq!((i.level.as_str(), i.code.as_str(), i.why.as_str(), i.result.as_str()), ("must", "ai_uncovered", "D-001", "pending"), "第 {n} 次");
+        assert!(rounds::remove_item(&t.pool, &i.id).await.is_err());
+        let s = external::status(&t.pool, &bot(), &id).await.unwrap();
+        assert_eq!(s["uncovered"], serde_json::json!([{"refs": ["D-001"], "title": "甲"}]));
+        t.pass_all(&id, v).await;
+        last = id;
+    }
+    // 沒有真的測：不算涵蓋，但那項檢查本來就要人測，不重複列。
+    let (id, _) = t.import(&next("r5", "r5", &last, flow(vec![covering("n", "甲的自動測試", "skipped", &["D-001"])]))).await.unwrap();
+    let v = t.view(&id).await;
+    assert!(!v.items.iter().any(|i| i.item.steps == "甲"));
+    assert_eq!(v.items.iter().find(|i| i.item.steps == "甲的自動測試").unwrap().item.level, "must");
+    assert_eq!(t.wanted("D-001").await["covered"], false);
+    external::cancel(&t.pool, &bot(), &id, "重送").await.unwrap();
+    // 有對應也有證據：不用再人測。
+    let (id, _) = t.import(&next("r6", "r6", &last, flow(vec![covering("n", "甲的自動測試", "pass", &["d-1"])]))).await.unwrap();
+    assert!(!t.view(&id).await.items.iter().any(|i| i.item.steps == "甲"));
+    assert_eq!(external::status(&t.pool, &bot(), &id).await.unwrap()["uncovered"], serde_json::json!([]));
+    let d = t.wanted("D-001").await;
+    assert_eq!((d["covered"].as_bool(), d["covered_by"].clone()), (Some(true), serde_json::json!(["n"])));
+}
+
+#[tokio::test]
+async fn the_case_library_is_listed_and_a_problem_follows_its_case() {
+    let t = setup().await;
+    let r2 = t.fixed_problem().await;
+    let plain = cases::create(&t.pool, P, &content("丙"), false, true, &t.lead).await.unwrap();
+    let draft = cases::create(&t.pool, P, &content("丁"), false, false, &t.amy).await.unwrap();
+    assert!(!plain.is_empty() && !draft.is_empty());
+    let c = defects::to_case(&t.pool, &t.defect(0).await.id, &t.lead).await.unwrap();
+    assert_eq!(t.wanted("D-001").await["kind"], "defect", "草稿還沒核准，問題照舊");
+    let all = |v: serde_json::Value| v["items"].as_array().unwrap().iter().map(|i| i["refs"].clone()).collect::<Vec<_>>();
+    cases::update(&t.pool, &c, 1, &content("甲改"), false, "active", &t.lead).await.unwrap();
+    assert_eq!(all(coverage::list(&t.pool, P).await.unwrap()), [serde_json::json!(["T-001"]), serde_json::json!(["T-003", "D-001"])]);
+    assert_eq!((t.wanted("T-001").await["required"].as_bool(), t.wanted("T-003").await["required"].as_bool()), (Some(false), Some(true)));
+
+    // 一般案例沒有對應只提醒；修好的問題用案例目前的內容請人測。
+    let (id, _) = t.import(&next("k3", "r3", &r2, flow(vec![]))).await.unwrap();
+    assert!(!t.view(&id).await.items.iter().any(|i| i.item.steps == "丙"));
+    assert_eq!((t.step(&id, "甲改").await.why, t.step(&id, "甲改").await.case_id), ("T-003、D-001".to_string(), Some(c.clone())));
+    external::cancel(&t.pool, &bot(), &id, "重送").await.unwrap();
+    // 停用案例：不再要求。用過的編號仍然可以填。
+    cases::update(&t.pool, &c, 2, &content("甲改"), false, "disabled", &t.lead).await.unwrap();
+    assert_eq!(all(coverage::list(&t.pool, P).await.unwrap()), [serde_json::json!(["T-001"])]);
+    assert!(message(t.import(&next("k4", "r3", &r2, flow(vec![covering("n", "x", "pass", &["D-099"])]))).await).contains("D-099"));
+    let (id, _) = t.import(&next("k5", "r3", &r2, flow(vec![covering("n", "x", "pass", &["D-001", "T-003"])]))).await.unwrap();
+    assert!(!t.view(&id).await.items.iter().any(|i| i.item.code == "ai_uncovered"));
+}
+
+#[tokio::test]
+async fn problems_that_were_not_real_are_not_asked_for() {
+    let t = setup().await;
+    let r1 = t.round(&["乙"]).await;
+    let d = defects::report_extra(&t.pool, &r1, &content("甲"), "怪怪的", &t.amy).await.unwrap();
+    assert_eq!(t.wanted("D-001").await, serde_json::Value::Null, "還沒送出的不列");
+    defects::dismiss(&t.pool, &d, "看錯", &t.lead).await.unwrap();
+    t.judge(&r1, 0, "fail", &t.amy).await.unwrap();
+    t.submit(&r1).await.unwrap();
+    defects::report(&t.pool, &t.defect(1).await.id, &FixReport { result: "not_a_bug".into(), reason: "規格如此".into(), ..Default::default() }, &t.eng).await.unwrap();
+    assert_eq!(t.wanted("D-001").await, serde_json::Value::Null);
+    assert_eq!(t.wanted("D-002").await["required"], false, "沒有修改，不要求補測試");
+    let r2 = t.retest(&r1).await;
+    t.pass_all(&r2, "r1").await;
+    assert_eq!(coverage::list(&t.pool, P).await.unwrap(), serde_json::json!({"project": P, "based_on": null, "items": []}));
+}

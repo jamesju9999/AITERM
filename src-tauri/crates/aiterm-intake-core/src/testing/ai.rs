@@ -29,6 +29,8 @@ pub struct Check {
     pub evidence: String,
     /// 截圖的檔名，另外上傳。
     pub shots: Vec<String>,
+    /// 這項檢查對應的案例（T-001）或問題（D-001）。
+    pub covers: Vec<String>,
 }
 
 /// 建議人工測：指向一個檢查，或自己寫操作與預期。
@@ -114,15 +116,40 @@ impl Check {
         for s in &self.shots {
             shots.push(shot_name(s)?);
         }
+        cap("covers", self.covers.len(), 20)?;
+        let mut covers: Vec<String> = Vec::new();
+        for s in &self.covers {
+            let r = reference(s)?;
+            if !covers.contains(&r) {
+                covers.push(r);
+            }
+        }
         let id = text("id", &self.id, 100)?;
-        Ok(Self { id: if id.is_empty() { format!("#{}", n + 1) } else { id }, title: c.title, precondition: c.precondition, steps: c.steps, expected: c.expected, status: self.status.clone(), actual, reason, evidence: text("evidence", &self.evidence, 8000)?, shots })
+        Ok(Self { id: if id.is_empty() { format!("#{}", n + 1) } else { id }, title: c.title, precondition: c.precondition, steps: c.steps, expected: c.expected, status: self.status.clone(), actual, reason, evidence: text("evidence", &self.evidence, 8000)?, shots, covers })
     }
-    fn content(&self) -> Content {
+    pub(crate) fn content(&self) -> Content {
         Content { title: self.title.clone(), precondition: self.precondition.clone(), steps: self.steps.clone(), expected: self.expected.clone() }
+    }
+    fn no_evidence(&self) -> bool {
+        self.shots.is_empty() && self.evidence.is_empty()
+    }
+    /// 真的測了而且說得出依據。
+    pub(crate) fn is_evidence(&self) -> bool {
+        self.status == "fail" || self.status == "pass" && !self.no_evidence()
     }
     /// 放在清單項目上的摘要。文字證據不放，測試人員看不到命令輸出。
     pub fn brief(&self) -> Value {
-        json!({"check": self.id, "status": self.status, "actual": self.actual, "reason": self.reason, "shots": self.shots, "text_evidence": !self.evidence.is_empty()})
+        json!({"check": self.id, "status": self.status, "actual": self.actual, "reason": self.reason, "shots": self.shots, "covers": self.covers, "text_evidence": !self.evidence.is_empty()})
+    }
+}
+
+/// 案例或問題的編號，寫法統一成 `D-004`。
+fn reference(s: &str) -> Result<String> {
+    let up = s.trim().to_ascii_uppercase();
+    match up.split_once('-').map(|(k, n)| (k, n.parse::<u32>())) {
+        Some(("D", Ok(n))) => Ok(super::report::defect_no(n.into())),
+        Some(("T", Ok(n))) => Ok(super::coverage::case_no(n.into())),
+        _ => invalid(format!("covers 要填案例或問題的編號，例如 T-001、D-004，收到「{}」", s.trim().chars().take(50).collect::<String>())),
     }
 }
 
@@ -301,7 +328,7 @@ pub fn plan(r: &AiReport, samples: usize, explore: bool, pick: &mut dyn FnMut(us
             "fail" => ("must", "ai_fail"),
             "skipped" => ("must", "ai_skipped"),
             "unsure" => ("must", "ai_unsure"),
-            _ if c.shots.is_empty() && c.evidence.is_empty() => ("must", "ai_no_evidence"),
+            _ if c.no_evidence() => ("must", "ai_no_evidence"),
             _ if asked.is_some() => ("suggest", "suggest"),
             _ => ("optional", ""),
         };
@@ -419,6 +446,9 @@ mod tests {
         assert!(one(Check { actual: " ".into(), ..check("b", "pass") }).contains("actual"));
         assert!(one(Check { reason: String::new(), ..check("b", "unsure") }).contains("reason"));
         assert!(one(check("a", "pass")).contains("重複"));
+        assert!(one(Check { covers: vec!["X-1".into()], ..check("b", "pass") }).contains("X-1"));
+        let c = AiReport { checks: vec![Check { covers: vec![" d-4 ".into(), "D-004".into(), "T-12".into()], ..check("b", "pass") }], ..Default::default() }.clean().unwrap();
+        assert_eq!(c.checks[0].covers, ["D-004", "T-012"], "寫法統一、去掉重複");
         assert!(one(Check { shots: vec!["../x.png".into()], ..check("b", "pass") }).contains("路徑"));
         assert!(message(AiReport { suggest: vec![Suggest { check: "zz".into(), reason: "r".into(), ..Default::default() }], ..Default::default() }.clean()).contains("zz"));
         assert!(message(AiReport { checks: vec![check("x", "pass"); MAX_CHECKS + 1], ..Default::default() }.clean()).contains("最多"));

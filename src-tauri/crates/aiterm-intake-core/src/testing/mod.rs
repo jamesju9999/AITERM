@@ -2,6 +2,7 @@
 //! 設計：docs/superpowers/specs/2027-01-01-test-center-phase1-design.md
 pub mod ai;
 pub mod cases;
+pub mod coverage;
 pub mod defects;
 pub mod external;
 pub mod people;

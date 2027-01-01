@@ -155,7 +155,7 @@ async fn one_project(State(st): St, Extension(me): Extension<Me>, Path(pid): Pat
         let p = project(&st, &pid).await?;
         let (missed, people_tested) = rounds::ai_missed(pool, &pid).await?;
         Ok(json!({
-            "ai_missed": {"items": missed, "total": people_tested},
+            "ai_missed": {"items": missed, "total": people_tested}, "coverage": testing::coverage::list(pool, &pid).await?,
             "id": pid, "name": p.name, "settings": testing::settings(pool, &pid).await, "rounds": rounds::list(pool, &pid).await?, "defects": defects::list(pool, &pid).await?,
             "can_release": can_release(&st, &me, &pid).await,
         }))

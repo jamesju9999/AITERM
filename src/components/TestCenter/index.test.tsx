@@ -117,6 +117,18 @@ describe("測試中心", () => {
     expect(getTestShot).not.toHaveBeenCalled();
   });
 
+  it("列出 AI 還沒涵蓋的：修好的問題在前；還沒修好的與已涵蓋的不列；沒送過 AI 結果就不顯示", async () => {
+    const item = (ref: string, more = {}) => ({ refs: [ref], title: ref + "標題", required: false, ai_missed: false, covered: false, ...more });
+    const items = [item("T-001"), item("T-002", { covered: true }), item("D-001", { required: true, ai_missed: true }), item("D-002")];
+    await openProject(project({ defects: [], coverage: { based_on: { no: 2, version: "r42" }, items } }));
+    const box = screen.getByText(/AI 還沒涵蓋：2 項（共 4 項，依 r42/).closest("details")!;
+    expect([...box.querySelectorAll("div")].map((d) => d.textContent!.slice(0, 5))).toEqual(["D-001", "T-001"]);
+    expect(box.textContent).toContain("AI 曾經說通過");
+    cleanup();
+    await openProject(project({ coverage: { based_on: null, items } }));
+    expect(screen.queryByText(/AI 還沒涵蓋/)).toBeNull();
+  });
+
   it("下載報告存到選的位置；取消就不下載；失敗說明原因", async () => {
     await openProject();
     vi.mocked(save).mockResolvedValueOnce(null).mockResolvedValue("/tmp/a.pdf");

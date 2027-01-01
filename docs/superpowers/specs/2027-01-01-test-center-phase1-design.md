@@ -265,6 +265,7 @@ POST /v1/integrations/test-rounds/{id}/cancel           取消自己建立、還
 GET  /v1/integrations/test-rounds/{id}/report           測試報告（JSON）
 POST /v1/integrations/test-defects/{id}/report          回報修正結果，欄位同「修正回報」
 GET  /v1/integrations/test-files/{id}                   截圖
+GET  /v1/integrations/test-projects/{專案代號}/required-tests  以前的問題與案例，見「人測結果回到 AI 測試」
 ```
 
 | 欄位 | 說明 |
@@ -275,7 +276,7 @@ GET  /v1/integrations/test-files/{id}                   截圖
 | `parent` | 上一輪的 id；修正後送新版本時填 |
 | `ai.confirmed_by` | 預期結果由誰確認過。沒填時清單與報告標示「沒有經過需求方確認」 |
 | `ai.intro` | 系統簡介；專案設定已有簡介時以設定為準 |
-| `ai.checks` | E2E 等逐項結果：`id`、`title`、`precondition`、`steps`、`expected`、`status`（`pass`／`fail`／`skipped`／`unsure`）、`actual`、`reason`、`evidence`（文字證據，只給工程師）、`shots`（截圖檔名） |
+| `ai.checks` | E2E 等逐項結果：`id`、`title`、`precondition`、`steps`、`expected`、`status`（`pass`／`fail`／`skipped`／`unsure`）、`actual`、`reason`、`evidence`（文字證據，只給工程師）、`shots`（截圖檔名）、`covers`（對應的案例或問題編號） |
 | `ai.main_flows` | 主要流程的操作與預期 |
 | `ai.suggest` | 建議人工測：`reason`，加上 `check`（指向一個檢查）或完整的操作與預期 |
 | `ai.untested` | 沒測到什麼與原因 |
@@ -297,6 +298,29 @@ GET  /v1/integrations/test-files/{id}                   截圖
 - 負責人在網頁對匯入的輪次按「建立重測」，是**同一版**重測（例如回報「不是問題」），沿用同一份 AI 結果。修正後的新版本要由外部系統送新的結果。
 - 外部系統看不到其他專案，也不能判定項目、同意略過、放行或結案。
 - 目前用查詢取得結果（建議每分鐘一次）；事件通知與練習用金鑰之後再做。
+
+### 人測結果回到 AI 測試
+
+人找到的問題要變成 AI 之後固定測的項目，否則同樣的問題每一版都要靠人重新發現。
+
+**先拿清單**：`GET /v1/integrations/test-projects/{專案代號}/required-tests`，AI 開始測試前查詢。內容是：
+
+- 啟用中的案例，編號 `T-001`。草稿與停用的不列。
+- 回報過的問題，編號 `D-001`：還沒解決的，以及以「已修正」結案的。還沒送出的輪次剛回報的、駁回、不是問題、無法重現與不修結案的不列。
+- 問題已經有對應的啟用案例時，合成一筆，兩個編號都算；對應的案例停用後，結案的問題也不再列。
+- 每筆附：`required`（修好的問題，一定要有自動測試）、`ai_missed`（AI 曾經說通過、人測不通過）、`covered` 與 `covered_by`（最近一次送來的結果有沒有涵蓋）。
+
+**逐項對應**：`checks[].covers` 填這項檢查對應的編號，一項最多 20 個。編號不存在時整份拒絕並說明是哪一個。前置條件、操作、預期都相同的檢查，沒填也算對應。
+
+**算有涵蓋**：對應的檢查是 `fail`，或是有截圖或文字證據的 `pass`。`skipped`、`unsure` 與沒有證據的不算，但那項檢查本來就會交給人測，不再重複列。
+
+**沒有對應的**：匯入時，`required` 的項目沒有任何檢查對應，就自動加入清單，必測，原因是「修好的問題，AI 還沒有對應的自動測試」。之後送來的結果有對應了，就不再列。沒有對應的一般案例只提醒，不強制人測，以免案例庫越大、每一版要人測的越多。
+
+**不再需要測的問題**：負責人把問題加入案例庫、再停用那個案例，就不會再要求。
+
+**看得到的地方**：桌面版專案頁列出「AI 還沒涵蓋」的項目；查詢輪次的回應有 `uncovered`；項目與 AI 測試內容顯示 AI 宣稱對應的編號，讓負責人判斷對應得對不對。系統只看 AI 有沒有宣稱，**不驗證自動測試真的測到那個問題**。
+
+先不做：AI 連續幾版都涵蓋後，把必測降為抽測。
 
 ### 和完整設計的差異（先不做）
 

@@ -64,7 +64,7 @@ pub(crate) async fn collect(c: &mut SqliteConnection, id: &str, project: &str, t
     let ai = external::saved(c, id).await?.map(|s| {
         let r = s.report();
         let suites: Vec<Value> = r.suites.iter().map(|s| json!({"name": s.name, "passed": s.passed, "failed": s.failed, "skipped": s.skipped, "failures": s.failures.iter().map(|f| &f.name).collect::<Vec<_>>()})).collect();
-        let checks: Vec<Value> = r.checks.iter().map(|c| json!({"title": c.title, "steps": c.steps, "expected": c.expected, "actual": c.actual, "status": c.status, "reason": c.reason})).collect();
+        let checks: Vec<Value> = r.checks.iter().map(|c| json!({"title": c.title, "steps": c.steps, "expected": c.expected, "actual": c.actual, "status": c.status, "reason": c.reason, "covers": c.covers})).collect();
         json!({"system": s.system, "external_ref": s.external_ref, "confirmed_by": r.confirmed_by, "checks": checks, "suites": suites, "untested": r.untested, "missed": missed})
     });
     Ok(seal(json!({

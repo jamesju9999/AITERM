@@ -1,12 +1,15 @@
 //! 測試輪次與清單項目。一個專案同時只測一版。
 use super::defects::{self, Defect};
 use super::rules::{self, Counts};
-use super::{ai, begin, cases, conflict, external, invalid, log, new_id, now, people, report, required, shots, text, Actor, Content, Error, Result};
+use super::{ai, begin, cases, conflict, coverage, external, invalid, log, new_id, now, people, report, required, shots, text, Actor, Content, Error, Result};
 use serde::{Deserialize, Serialize};
 use sqlx::{SqliteConnection, SqlitePool};
 use std::collections::HashMap;
 
 pub const MAX_ITEMS: usize = 500;
+/// 修好的問題，AI 還沒有對應的自動測試；`why` 放編號。
+pub(crate) const UNCOVERED: &str = "ai_uncovered";
+pub(crate) const REFS: &str = "、";
 const DAY: i64 = 86_400;
 const COLUMNS: &str = "id, project_id, no, source, subject_sha, version, url, summary, status, parent_id, days, deadline, rev, created_by, created_at, opened_by, opened_at, ended_by, ended_at, reason";
 
@@ -302,7 +305,8 @@ pub(crate) async fn create_from(pool: &SqlitePool, pid: &str, new: &NewRound, pa
         let before = items(&mut tx, parent).await?;
         explore = !had_ai || before.iter().any(|i| i.code == "explore" && i.result != "pass");
         for old in before {
-            if source.is_some() && old.by_ai {
+            // AI 帶入的，以及因為 AI 沒有對應才要測的：依這次的結果重新決定。
+            if source.is_some() && (old.by_ai || old.code == UNCOVERED) {
                 continue;
             }
             let mut i = Item { id: new_id(), round_id: id.clone(), added_late: false, rev: 1, assignee_id: None, assignee: None, ..old };
@@ -353,6 +357,12 @@ pub(crate) async fn create_from(pool: &SqlitePool, pid: &str, new: &NewRound, pa
         }
     }
     bind_defects(&mut tx, pid, &id, &mut list, by).await?;
+    if let Some(s) = source {
+        coverage::check_refs(&mut tx, pid, &s.ai).await?;
+        for e in coverage::unclaimed(&mut tx, pid, &s.ai).await? {
+            require(&mut list, e, &id, by);
+        }
+    }
     let mut seen = std::collections::HashSet::new();
     list.retain(|i| i.defect_id.is_some() || seen.insert((i.precondition.clone(), i.steps.clone(), i.expected.clone())));
     if list.len() > MAX_ITEMS {
@@ -402,6 +412,32 @@ pub(crate) async fn create_from(pool: &SqlitePool, pid: &str, new: &NewRound, pa
     log(&mut tx, "round", &id, by, "create", "").await?;
     tx.commit().await?;
     Ok(id)
+}
+
+/// 修好的問題，AI 沒有對應的自動測試：這一版由人測。
+fn require(list: &mut Vec<Item>, e: coverage::Entry, round: &str, by: &Actor) {
+    let refs = e.refs.join(REFS);
+    let at = list.iter().position(|i| i.defect_id.as_ref().is_some_and(|d| e.defects.iter().any(|x| x.id == *d)) || e.case.as_ref().is_some_and(|k| i.case_id.as_ref() == Some(&k.id)) || i.same(&e.content));
+    let Some(n) = at else {
+        let item = match &e.case {
+            Some(k) => Item::of_case(round, k, by),
+            None => Item::blank(round, e.content, by),
+        };
+        // 算 AI 帶入的：下一版依新的結果重新決定。
+        return list.push(Item { code: UNCOVERED.into(), why: refs, by_ai: true, ..item });
+    };
+    let i = &mut list[n];
+    if i.result == "known" {
+        return;
+    }
+    if i.carried || i.level != "must" {
+        i.raise(UNCOVERED);
+    }
+    if i.code == UNCOVERED && !i.why.is_empty() {
+        i.why = format!("{}{REFS}{refs}", i.why);
+    } else if i.code.is_empty() || i.code == UNCOVERED {
+        (i.code, i.why) = (UNCOVERED.into(), refs);
+    }
 }
 
 /// 專案裡還沒解決的缺陷都要出現在清單上：已回報修正的要重測，其他的標成已知，這一版就不會被當成通過。

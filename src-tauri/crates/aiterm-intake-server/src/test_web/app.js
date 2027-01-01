@@ -447,7 +447,7 @@ function item(i, v, me) {
     i.code && !byAi && h("p", { class: "muted pre" }, [t(`c_${i.code}`), i.why].filter(Boolean).join(" ")),
     i.carried && h("p", { class: "muted" }, t("carried")),
     dl([t("precondition"), i.precondition], [t("steps"), i.steps], [t("expected"), i.expected], i.actual && [t(i.result === "blocked" ? "why_blocked" : "actual"), i.actual]),
-    i.ai && h("div", { class: "note info" }, h("b", null, `${t("ai_result")}：${t(`a_${i.ai.status}`)}`), dl([t("ai_saw"), i.ai.actual], [t("reason"), i.ai.reason]), shotsOf(i.ai_files, false)),
+    i.ai && h("div", { class: "note info" }, h("b", null, `${t("ai_result")}：${t(`a_${i.ai.status}`)}`), dl([t("ai_saw"), i.ai.actual], [t("reason"), i.ai.reason], [t("ai_covers"), (i.ai.covers ?? []).join("、")]), shotsOf(i.ai_files, false)),
     i.skip_by && h("div", { class: "note" }, h("p", { class: "pre" }, `${t("skip_ask", i.skip_by)}：${i.skip_reason}`), i.skip_ok_by && i.skip_ok_by !== i.skip_by && h("p", { class: "muted" }, t("skip_agreed", i.skip_ok_by)),
       !i.skip_ok_by && (lead ? h("div", { class: "row" }, btn(t("agree"), () => act("skip-decide", { accept: true }), "pass"), btn(t("disagree"), () => dialog(t("disagree"), [{ key: "reason", label: t("refuse_why"), type: "area", required: true }], (f) => act("skip-decide", { accept: false, reason: f.reason })))) : h("p", { class: "muted" }, t("waiting_lead")))),
     d && !["closed"].includes(d.status) && r.status !== "failed" && h("div", { class: "note info" }, h("b", null, t("prev_problem", dno(d))), h("p", { class: "pre" }, d.actual), i.result === "known" ? dl([t("c_status"), ["open", "fixing"].includes(d.status) ? t("known_wait") : t(`d_${d.status}`)], [t("reason"), d.reason]) : d.fix && fixInfo(d.fix)),
