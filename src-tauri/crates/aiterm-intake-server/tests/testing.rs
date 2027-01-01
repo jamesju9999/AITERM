@@ -394,12 +394,13 @@ async fn notices_go_out_through_the_messaging_platform() {
     assert_eq!((me["me"]["name"].as_str(), me["projects"][0]["role"].as_str(), me["projects"][0]["team"].as_str()), (Some("小美"), Some("tester"), Some("一組")));
     assert!(me["since"].as_i64().is_some_and(|t| t > 0));
 
-    assert_eq!(amy.get("/api/notify").await.1["enabled"], false);
+    assert_eq!((me["unreachable"].clone(), amy.get("/api/notify").await.1["enabled"].clone()), (json!(false), json!(false)));
     assert_eq!(amy.post("/api/notify", json!({"act": "code"})).await.0, 400, "還沒開啟");
     let member = s.srv.paired("工程師", Role::Member).await;
     let on = json!({"enabled": true, "channels": ["telegram"], "line_monthly_cap": 0});
     assert!(member.request(Method::PUT, "/v1/testing/notify", Some(on.clone())).await.is_err(), "只有管理員可以改");
     s.v1(Method::PUT, "/v1/testing/notify", on).await.unwrap();
+    assert_eq!(amy.get("/api/me").await.1["unreachable"], true, "開啟後提醒還沒設定的人");
     let code = amy.ok("/api/notify", json!({"act": "code"})).await;
     assert!(code["code"].as_str().unwrap().starts_with("AIT-"));
     let over = s.v1(Method::GET, "/v1/testing/overview", Value::Null).await.unwrap();

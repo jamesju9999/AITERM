@@ -369,7 +369,9 @@ async fn logout(State(w): W, headers: HeaderMap) -> Response {
 async fn me(State(w): W, Me(me): Me, headers: HeaderMap) -> Result<Response, Fail> {
     let all = crate::routes_data::project_list(&w.st).await;
     let mut projects = Vec::new();
-    for (pid, role) in people::projects_of(&w.st.pools.intake, &me.id).await? {
+    let mine = people::projects_of(&w.st.pools.intake, &me.id).await?;
+    let unreachable = match mine.first() { Some((pid, _)) => notify::unreachable(&w.st.pools.intake, pid).await?.contains(&me.id), None => false };
+    for (pid, role) in mine {
         let Some(p) = all.iter().find(|p| p.id == pid) else { continue };
         let list = rounds::list(&w.st.pools.intake, &pid).await?;
         projects.push(json!({"id": pid, "name": p.name, "role": role, "team": people::team_name(&w.st.pools.intake, &pid).await?, "active": list.iter().find(|r| r.round.active())}));
@@ -378,7 +380,7 @@ async fn me(State(w): W, Me(me): Me, headers: HeaderMap) -> Result<Response, Fai
     let token = w.token(&headers);
     let cookie = token.map(|t| w.cookie(t, people::IDLE));
     let since = match token { Some(t) => people::session_since(&w.st.pools.intake, t).await?, None => None };
-    let mut res = Json(json!({"me": me, "since": since, "projects": projects})).into_response();
+    let mut res = Json(json!({"me": me, "since": since, "unreachable": unreachable, "projects": projects})).into_response();
     if let Some(c) = cookie {
         res.headers_mut().insert(header::SET_COOKIE, c);
     }

@@ -164,8 +164,17 @@ let chosen = ""; // 右邊正在看的項目；"-"＝窄畫面上收起來
 let landing = ""; // 打開這一輪時顯示的清單；測到一半不自動換，項目才不會像是不見了
 let closedToo = false;
 let last = "";
+let who = null; // 登入的人：{ me, since, unreachable, projects }
+let here = ""; // 目前畫面屬於哪個專案
+let code = null; // 綁定通知用的代碼：{ code, expires_at, had }
 
 const brand = () => h("a", { class: "brand", href: "#/" }, h("img", { src: "/icon.png", alt: "" }), `AITERM ${t("app")}`);
+
+/** 在專案裡是那個專案的角色；其他頁面列出所有角色。 */
+const rolesOf = () => [...new Set((who?.projects ?? []).filter((p) => !here || p.id === here).map((p) => p.role))].sort();
+/** 登入的人與角色，每一頁都看得到。 */
+const identity = () => who && h("a", { class: "who", href: "#/me", title: t("my_account"), "aria-label": `${t("my_account")}：${who.me.name} ${rolesOf().map((r) => t(r)).join("、")}`, "aria-current": location.hash === "#/me" ? "page" : null },
+  h("span", { class: "face", "aria-hidden": "true" }, [...who.me.name][0]), h("span", { class: "who-text" }, h("b", null, who.me.name), h("span", null, rolesOf().map((r) => t(r)).join("、") || t("no_role"))));
 
 /** `crumbs`：上層頁面，[網址, 名稱]。 */
 function frame(title, crumbs, ...kids) {
@@ -174,16 +183,17 @@ function frame(title, crumbs, ...kids) {
   // 重畫後把焦點還給清單上原本那一項，鍵盤操作才不會中斷。
   const at = document.activeElement?.dataset.k;
   app.replaceChildren(
-    h("header", { class: "top" }, h("div", null, brand(), h("nav", { class: "crumbs", "aria-label": t("back") }, crumbs.map(([href, label]) => h("a", { href }, label))), h("button", { type: "button", class: "small quiet", onclick: () => ((zh = !zh), localStorage.setItem("lang", zh ? "zh" : "en"), (last = ""), route()) }, t("other_lang")),
-      !location.hash.startsWith("#login") && btn(t("logout"), async () => (await api("/api/logout", {}), signIn(), false), "small quiet"))),
+    h("header", { class: "top" }, h("div", null, brand(), h("nav", { class: "crumbs", "aria-label": t("back") }, crumbs.map(([href, label]) => h("a", { href }, label))), h("button", { type: "button", class: "small quiet", onclick: () => ((zh = !zh), localStorage.setItem("lang", zh ? "zh" : "en"), (last = ""), route()) }, t("other_lang")), !location.hash.startsWith("#login") && identity())),
     h("main", { class: location.hash.startsWith("#/r/") ? "wide" : "" }, kids),
   );
   if (at) app.querySelector(`[data-k="${at}"]`)?.focus({ preventScroll: true });
 }
 const gate = (...kids) => app.replaceChildren(h("main", { class: "gate" }, h("div", { class: "card" }, brand(), kids)));
 
+const logout = async () => (await api("/api/logout", {}), signIn(), false);
 function signIn() {
   last = "";
+  who = code = null;
   gate(h("h1", null, t("login_need")), h("p", { class: "muted" }, t("login_need_hint")));
 }
 
@@ -220,11 +230,41 @@ function meter(c) {
   return e;
 }
 
+/** 「我的帳號」：我是誰、在每個專案是什麼角色、通知送到哪裡。 */
+async function mePage() {
+  const n = await api("/api/notify");
+  if (code && (n.bindings.length > code.had || code.expires_at * 1000 < Date.now())) code = null;
+  return [[n, code], () => frame(t("my_account"), [["#/", t("my_tests")]], h("h1", null, t("my_account")),
+    h("section", { class: "card" }, h("div", { class: "row" }, h("span", { class: "face big", "aria-hidden": "true" }, [...who.me.name][0]), h("div", { class: "grow" }, h("h2", null, who.me.name), h("p", { class: "muted" }, t("signed_in", date(who.since)))), btn(t("logout"), logout)),
+      who.projects.length === 0 && h("p", { class: "muted" }, t("no_project"))),
+    who.projects.length > 0 && h("section", { class: "stack" }, h("h2", null, t("my_roles")), h("div", { class: "list" }, who.projects.map((p) => h("div", { class: "line" }, h("span", { class: "grow" }, h("h3", null, p.name), h("span", { class: "muted" }, [p.team, t(`can_${p.role}`)].filter(Boolean).join("・"))), tag(t(p.role), p.role === "lead" ? "" : "plain"))))),
+    h("section", { class: "stack" }, h("h2", null, t("notices")), notices(n)))];
+}
+
+const channel = (c) => t(`ch_${c}`);
+function notices(n) {
+  if (!n.enabled) return h("div", { class: "card" }, h("p", { class: "muted" }, t("n_off")));
+  const act = (b) => api("/api/notify", b);
+  const usable = [...new Set(n.bindings.filter((b) => b.usable).map((b) => b.channel))];
+  const kinds = [...new Set(n.bots.map((b) => b.channel))];
+  return h("div", { class: "card" },
+    h("p", { class: usable.length ? "note ok" : "note" }, usable.length ? t("n_goes_to", channel(usable.includes(n.preferred) ? n.preferred : usable[0])) : t("n_none")),
+    !n.editable && h("p", { class: "muted" }, t("n_admin", n.person)),
+    n.bindings.map((b) => h("div", { class: "row" }, h("b", null, channel(b.channel)), h("span", { class: "muted grow" }, [b.address, t("n_since", date(b.at)), !b.usable && t("n_closed")].filter(Boolean).join("・")),
+      n.editable && btn(t("n_unbind"), () => dialog(t("n_unbind"), [], () => act({ act: "unbind", channel: b.channel, bot: b.bot }), { intro: h("p", null, t("n_unbind_sure", channel(b.channel))), action: t("n_unbind"), cls: "fail" }), "small"))),
+    n.editable && usable.length > 1 && h("label", null, t("n_prefer"), h("select", { onchange: (e) => run(e.target, () => act({ act: "prefer", channel: e.target.value })) }, (usable.includes(n.preferred) ? usable : ["", ...usable]).map((c) => h("option", { value: c, selected: c === n.preferred }, c ? channel(c) : t("n_auto"))))),
+    n.editable && code && h("div", { class: "note info" }, h("p", null, t("n_code_how", kinds.map(channel).join("、"))), h("p", { class: "code" }, code.code), h("p", { class: "muted" }, [n.bots.filter((b) => b.name).map((b) => `${channel(b.channel)}：${b.name}`).join("　"), t("n_code_until", date(code.expires_at))].filter(Boolean).join("・"))),
+    n.editable && h("div", { class: "row" },
+      kinds.length > 0 && btn(code ? t("n_code_again") : t("n_bind", kinds.map(channel).join("／")), async () => void (code = { ...(await act({ act: "code" })), had: n.bindings.length }), usable.length || code ? "" : "primary"),
+      n.email && btn(t("n_bind_mail"), () => dialog(t("n_bind_mail"), [{ key: "email", label: t("n_mail"), type: "email", required: true }], (f) => act({ act: "email", email: f.email }).then(() => toast(t("n_mail_sent"))), { action: t("n_send_mail") }))),
+    n.editable && !kinds.length && !n.email && h("p", { class: "muted" }, t("n_nothing")));
+}
+
 async function home() {
-  const v = await api("/api/me");
-  return [v, () => frame(t("my_tests"), [], h("div", { class: "stack" }, h("h1", null, t("my_tests")), h("p", { class: "muted" }, v.me.name)), v.projects.length === 0 && h("div", { class: "list empty" }, t("no_project")), v.projects.map((p) => {
+  const v = who;
+  return [v, () => frame(t("my_tests"), [], h("h1", null, t("my_tests")), v.unreachable && h("div", { class: "note row" }, h("span", { class: "grow" }, t("n_none")), h("a", { class: "btn small", href: "#/me" }, t("n_setup"))), v.projects.length === 0 && h("div", { class: "list empty" }, t("no_project")), v.projects.map((p) => {
     const r = p.active;
-    return h("section", { class: "card" }, h("div", { class: "row" }, h("h2", null, p.name), tag(t(p.role), "plain"), h("span", { class: "grow" }), h("a", { href: `#/p/${p.id}`, class: "btn small quiet" }, t("open_project"))),
+    return h("section", { class: "card" }, h("div", { class: "row" }, h("h2", null, p.name), tag(t(p.role), p.role === "lead" ? "" : "plain"), h("span", { class: "grow" }), h("a", { href: `#/p/${p.id}`, class: "btn small quiet" }, t("open_project"))),
       r ? [h("div", { class: "row" }, h("b", null, r.version || t("round", r.no)), tag(t(`s_${r.status}`), tone(r.status)), h("span", { class: "muted grow" }, [t("round", r.no), dueText(r)].filter(Boolean).join("・")), h("span", { class: "muted num" }, t("tested", testedOf(r.counts), todoOf(r.counts)))), meter(r.counts), h("a", { class: "btn primary", href: `#/r/${r.id}` }, t("go_test"))] : h("p", { class: "muted" }, t("nothing")));
   }))];
 }
@@ -323,8 +363,9 @@ function problemsTab(v, lead) {
 
 // ---- 一輪測試 ----
 async function roundPage(id) {
-  const [v, me] = await Promise.all([api(`/api/rounds/${id}`), api("/api/me")]);
-  return [[v, me.me.id, filter, [...picked], chosen], () => drawRound(v, me.me)];
+  const v = await api(`/api/rounds/${id}`);
+  here = v.round.project_id;
+  return [[v, filter, [...picked], chosen], () => drawRound(v, who.me)];
 }
 
 function drawRound(v, me) {
@@ -388,11 +429,11 @@ function drawRound(v, me) {
   const extras = r.defects.filter((d) => ended || !d.item_id);
   frame(`${v.project} ${r.version}`, [["#/", t("my_tests")], [`#/p/${r.project_id}`, v.project]], head, bar, ended && reports(r), !(preparing && !lead) && r.ai && aiCard(r, lead),
     preparing && !lead ? h("div", { class: "list empty" }, t("preparing_wait")) : [
-      testing && lead && people(r), extras.length > 0 && [h("h2", null, t("found")), h("div", { class: "list" }, extras.map((d) => problem(d, lead, testing)))], tabs,
+      testing && lead && people(r, v.unreachable), extras.length > 0 && [h("h2", null, t("found")), h("div", { class: "list" }, extras.map((d) => problem(d, lead, testing)))], tabs,
       !ended && h("div", { class: "row" }, add, h("span", { class: "grow" }), testing && lead && btn(t("sel_all"), () => void list.forEach((i) => i.result === "pending" && picked.add(i.id)), "small quiet"), testing && lead && picked.size > 0 && btn(t("sel_none"), () => void picked.clear(), "small quiet")),
       work,
     ],
-    testing && lead && picked.size > 0 && h("div", { class: "bar" }, h("span", { class: "grow" }, t("selected", picked.size)), btn(t("assign"), () => dialog(t("assign"), [{ key: "to", label: t("assign_to"), type: "select", options: [...r.crew.map((c) => [c.id, c.name]), ["", t("unassign")]] }, { key: "reason", label: t("reassign_why"), type: "area" }], (f) => act("assign", { item_ids: [...picked], to: f.to || null, reason: f.reason }).then(() => picked.clear())), "primary")));
+    testing && lead && picked.size > 0 && h("div", { class: "bar" }, h("span", { class: "grow" }, t("selected", picked.size)), btn(t("assign"), () => dialog(t("assign"), [{ key: "to", label: t("assign_to"), type: "select", options: [...r.crew.map((c) => [c.id, c.name + (v.unreachable.includes(c.id) ? t("cannot_reach") : "")]), ["", t("unassign")]] }, { key: "reason", label: t("reassign_why"), type: "area" }], (f) => act("assign", { item_ids: [...picked], to: f.to || null, reason: f.reason }).then(() => picked.clear())), "primary")));
 }
 
 /** AI 測試報告：給不熟系統的人看，不放程式用語。內容一律當純文字。 */
@@ -455,11 +496,11 @@ function reports(r) {
   return r.status !== "cancelled" && h("div", { class: "row" }, h("h2", null, t("report")), ["pdf", "html", "json", "zip"].map((f) => btn(f.toUpperCase(), get(f), "small")));
 }
 
-function people(r) {
+function people(r, unreachable) {
   const rows = r.crew.map((c) => ({ c, mine: r.items.filter((i) => i.assignee_id === c.id) })).filter((x) => x.mine.length);
   const count = (l, k) => l.filter((i) => i.result === k).length;
   const key = `w${r.id}`;
-  return rows.length > 0 && h("details", { class: "fold", open: opened.has(key), ontoggle: (e) => (e.target.open ? opened.add(key) : opened.delete(key)) }, h("summary", null, h("b", null, t("progress")), `　${rows.map(({ c, mine }) => `${c.name} ${mine.length - count(mine, "pending")}/${mine.length}`).join("・")}`), h("div", null, h("table", null, h("tr", null, [t("person"), t("left"), t("pass"), t("fail"), t("blocked"), ""].map((x) => h("th", null, x))), rows.map(({ c, mine }) => h("tr", null, h("td", null, c.name), ["pending", "pass", "fail", "blocked"].map((k) => h("td", null, String(count(mine, k)))), h("td", null, r.done.includes(c.id) ? tag(t("finished"), "ok") : ""))))));
+  return rows.length > 0 && h("details", { class: "fold", open: opened.has(key), ontoggle: (e) => (e.target.open ? opened.add(key) : opened.delete(key)) }, h("summary", null, h("b", null, t("progress")), `　${rows.map(({ c, mine }) => `${c.name} ${mine.length - count(mine, "pending")}/${mine.length}`).join("・")}`), h("div", null, h("table", null, h("tr", null, [t("person"), t("left"), t("pass"), t("fail"), t("blocked"), ""].map((x) => h("th", null, x))), rows.map(({ c, mine }) => h("tr", null, h("td", null, c.name, unreachable.includes(c.id) && h("span", { class: "muted" }, t("cannot_reach"))), ["pending", "pass", "fail", "blocked"].map((k) => h("td", null, String(count(mine, k)))), h("td", null, r.done.includes(c.id) ? tag(t("finished"), "ok") : ""))))));
 }
 
 const DOT = { pending: "", pass: "✓", fail: "✕", blocked: "!", known: "–", ai_accepted: "AI" };
@@ -523,9 +564,13 @@ let turn = 0;
 async function show() {
   const mine = ++turn;
   const [, kind, id, tab] = location.hash.split("/");
-  const [data, draw] = await (kind === "r" ? roundPage(id) : kind === "p" ? projectPage(id, tab) : home());
+  const now = await api("/api/me");
   if (mine !== turn) return;
-  const key = JSON.stringify([location.hash, zh, closedToo, filter, [...picked], chosen, narrow.matches, data]);
+  who = now;
+  here = kind === "p" ? id : "";
+  const [data, draw] = await (kind === "me" ? mePage() : kind === "r" ? roundPage(id) : kind === "p" ? projectPage(id, tab) : home());
+  if (mine !== turn) return;
+  const key = JSON.stringify([location.hash, zh, closedToo, filter, [...picked], chosen, narrow.matches, who, data]);
   if (key === last) return;
   last = key;
   draw();
@@ -538,6 +583,7 @@ async function route() {
   } catch (e) {
     if (e instanceof Gone) return signIn();
     last = "";
+    here = "";
     frame(t("app"), [], h("div", { class: "card" }, h("p", { role: "alert" }, e.message), h("button", { type: "button", onclick: route }, t("retry"))));
   }
 }
