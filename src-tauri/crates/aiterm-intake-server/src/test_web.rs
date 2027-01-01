@@ -113,7 +113,9 @@ fn identity(st: &AppState, c: &Config) -> Result<crate::tls::Identity, String> {
     if c.cert.trim().is_empty() {
         return st.identity.get().map(|i| i.duplicate()).ok_or_else(|| "server 還沒有憑證".into());
     }
-    crate::tls::from_files(c.cert.trim().as_ref(), c.key.trim().as_ref()).map_err(|e| format!("憑證讀不到：{e}"))
+    let id = crate::tls::from_files(c.cert.trim().as_ref(), c.key.trim().as_ref()).map_err(|e| format!("憑證讀不到：{e}"))?;
+    id.server_config().map_err(|e| format!("憑證和金鑰無法使用，請確認兩個檔案是同一組：{e}"))?;
+    Ok(id)
 }
 
 #[derive(Default)]
@@ -358,7 +360,7 @@ async fn logout(State(w): W, headers: HeaderMap) -> Response {
 
 // ---- 讀取 ----
 
-async fn me(State(w): W, Me(me): Me) -> Out {
+async fn me(State(w): W, Me(me): Me, headers: HeaderMap) -> Result<Response, Fail> {
     let all = crate::routes_data::project_list(&w.st).await;
     let mut projects = Vec::new();
     for (pid, role) in people::projects_of(&w.st.pools.intake, &me.id).await? {
@@ -366,7 +368,13 @@ async fn me(State(w): W, Me(me): Me) -> Out {
         let list = rounds::list(&w.st.pools.intake, &pid).await?;
         projects.push(json!({"id": pid, "name": p.name, "role": role, "active": list.iter().find(|r| r.round.active())}));
     }
-    Ok(Json(json!({"me": me, "projects": projects})))
+    // 有在使用就重新計算 30 天，不會用到一半被登出。
+    let cookie = w.token(&headers).map(|t| w.cookie(t, people::IDLE));
+    let mut res = Json(json!({"me": me, "projects": projects})).into_response();
+    if let Some(c) = cookie {
+        res.headers_mut().insert(header::SET_COOKIE, c);
+    }
+    Ok(res)
 }
 
 async fn project(State(w): W, Me(me): Me, Path(pid): Path<String>) -> Out {
@@ -382,7 +390,7 @@ async fn round(State(w): W, Me(me): Me, Path(id): Path<String>) -> Out {
     let (r, lead) = w.round(&id, &me).await?;
     let pool = &w.st.pools.intake;
     let set = testing::settings(pool, &r.project_id).await;
-    Ok(Json(json!({"project": w.project_name(&r.project_id).await, "lead": lead, "account_note": set.account_note, "round": rounds::view(pool, &id).await?})))
+    Ok(Json(json!({"project": w.project_name(&r.project_id).await, "lead": lead, "account_note": set.account_note, "update_note": set.update_note, "round": rounds::view(pool, &id).await?})))
 }
 
 async fn history(State(w): W, Me(me): Me, Path(id): Path<String>) -> Out {

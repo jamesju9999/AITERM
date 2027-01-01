@@ -57,7 +57,7 @@ pub(crate) async fn collect(c: &mut SqliteConnection, id: &str, project: &str, t
             "in_list": d.item_id.is_some(), "files": files.iter().map(shot_json).collect::<Vec<_>>(),
         }));
     }
-    let left: Vec<Value> = defects::unresolved(c, &r.project_id).await?.iter().filter(|d| d.round_id != id && d.status != "retest").map(|d| known(d, at)).collect();
+    let left: Vec<Value> = defects::unresolved(c, &r.project_id).await?.iter().filter(|d| d.round_id != id && !list.iter().any(|i| i.result != "known" && i.defect_id.as_ref() == Some(&d.id))).map(|d| known(d, at)).collect();
     Ok(seal(json!({
         "schema_version": SCHEMA_VERSION, "project": project, "team": team, "complete": !r.active(), "conclusion": r.status,
         "round": {"id": r.id, "no": r.no, "source": r.source, "version": r.version, "subject_sha": r.subject_sha, "url": r.url, "summary": r.summary,

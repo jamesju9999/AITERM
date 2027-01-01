@@ -21,17 +21,26 @@ pub struct File {
 pub async fn render(st: &AppState, round: &str, project: &str, format: &str, zh: bool) -> Result<File, Error> {
     let v = report::load(&st.pools.intake, round, project).await?;
     let base = report::file_name(&v);
-    let json = || serde_json::to_vec_pretty(&v).unwrap_or_default();
     if format == "json" {
-        return Ok(File { name: format!("{base}.json"), mime: "application/json", bytes: json() });
+        return Ok(File { name: format!("{base}.json"), mime: "application/json", bytes: serde_json::to_vec_pretty(&v).unwrap_or_default() });
     }
+    // 截圖都在記憶體裡：同時最多做兩份，組合也不佔用處理請求的執行緒。
+    static TWO: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let _slot = TWO.acquire().await;
     let mut images: HashMap<String, Vec<u8>> = HashMap::new();
     for (id, _, _) in report::files(&v) {
         if let Ok(b) = tokio::fs::read(shots::path(&shots_dir(st), &id)).await {
             images.insert(id, b);
         }
     }
-    let html = report::html(&v, zh, crate::db::now(), &|id| images.get(id).cloned());
+    let stopped = |_| Error::Invalid("產生報告時中斷，請再試一次".into());
+    let (v, mut images, html) = tokio::task::spawn_blocking(move || {
+        let html = report::html(&v, zh, crate::db::now(), &|id| images.get(id).cloned());
+        (v, images, html)
+    })
+    .await
+    .map_err(stopped)?;
+    let json = || serde_json::to_vec_pretty(&v).unwrap_or_default();
     match format {
         "html" => Ok(File { name: format!("{base}.html"), mime: "text/html; charset=utf-8", bytes: html.into_bytes() }),
         "pdf" => Ok(File { name: format!("{base}.pdf"), mime: "application/pdf", bytes: pdf(&html).await.map_err(Error::Invalid)? }),
@@ -44,7 +53,7 @@ pub async fn render(st: &AppState, round: &str, project: &str, format: &str, zh:
             }
             entries.push(("report.html".into(), html.into_bytes()));
             entries.extend(report::files(&v).into_iter().filter_map(|(id, _, name)| images.remove(&id).map(|b| (name, b))));
-            let bytes = report::zip(entries).map_err(|e| Error::Invalid(format!("無法產生 ZIP：{e}")))?;
+            let bytes = tokio::task::spawn_blocking(move || report::zip(entries)).await.map_err(stopped)?.map_err(|e| Error::Invalid(format!("無法產生 ZIP：{e}")))?;
             Ok(File { name: format!("{base}.zip"), mime: "application/zip", bytes })
         }
         _ => Err(Error::Invalid("不支援的格式".into())),
@@ -64,7 +73,7 @@ pub fn browser() -> Option<PathBuf> {
                 }
             }
         } else {
-            all.extend(["/usr/bin/microsoft-edge".into(), "/usr/bin/microsoft-edge-stable".into(), "/snap/bin/chromium".into()]);
+            all.extend(["/usr/bin/microsoft-edge".into(), "/usr/bin/microsoft-edge-stable".into()]);
         }
         all.into_iter().find(|p| p.exists())
     })
@@ -104,7 +113,7 @@ pub async fn pdf(html: &str) -> Result<Vec<u8>, String> {
             }
         }
         if ended {
-            break Err("瀏覽器沒有產生 PDF。Linux 上用 root 執行 server 時 Chrome 會拒絕啟動，請改用一般帳號執行，或下載 HTML".to_string());
+            break Err("瀏覽器沒有產生 PDF。Linux 上常見的原因：用 root 執行 server，或安裝的是 Snap 版 Chromium（讀不到暫存檔，請改裝 Google Chrome 或 Edge）。也可以先下載 HTML".to_string());
         }
         if tokio::time::Instant::now() > until {
             break Err("產生 PDF 超過 60 秒，已停止。請下載 HTML".to_string());
@@ -112,5 +121,12 @@ pub async fn pdf(html: &str) -> Result<Vec<u8>, String> {
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     let _ = child.kill().await;
+    // 瀏覽器的輔助程式可能慢一點才放開檔案；報告含截圖，不能留在暫存區。
+    for _ in 0..30 {
+        if !dir.path().exists() || tokio::fs::remove_dir_all(dir.path()).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     result
 }

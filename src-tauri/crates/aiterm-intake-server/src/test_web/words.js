@@ -1,6 +1,7 @@
 // 每個字串：[中文, 英文]
 export const WORDS = {
   app: ["測試中心", "Test Center"], logout: ["登出", "Sign out"], other_lang: ["English", "中文"], back: ["返回", "Back"], cancel: ["取消", "Cancel"], close: ["關閉", "Close"], save: ["儲存", "Save"], ok: ["確定", "OK"],
+  shots_failed: ["內容已經存好，截圖沒有傳上去：{0}。請再按一次重傳，或移除這張圖。", "Your text is saved, but a screenshot wasn't uploaded: {0}. Try again, or remove the image."], expired: ["登入已經失效。請先複製你寫的內容，再向管理員要新的登入連結。", "You've been signed out. Copy your text first, then ask your administrator for a new sign-in link."], update_how: ["更新步驟", "How to update the site"], cancel_hint: ["已經判定「不通過」的項目會保留成問題，交給工程師。", "Items already marked “Fail” are kept as problems for the engineers."],
   offline: ["連不到 server，內容可能不是最新的", "Can't reach the server. This may be out of date."], retry: ["重新整理", "Refresh"], saved: ["已儲存", "Saved"],
   login_as: ["以「{0}」的身分登入", "Sign in as {0}"], login_btn: ["登入", "Sign in"], login_note: ["這個連結只能用一次。如果這不是你，請不要登入，並告訴管理員。", "This link works once. If this isn't you, don't sign in, and tell your administrator."],
   login_need: ["請向管理員要登入連結", "Ask your administrator for a sign-in link"], login_need_hint: ["用那個連結開啟後，這台裝置就會保持登入。", "Opening that link keeps this device signed in."],

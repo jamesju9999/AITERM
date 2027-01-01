@@ -190,6 +190,8 @@ async fn the_two_doors_do_not_open_each_other() {
     }
     assert_eq!(a.post(&format!("/api/rounds/{rid}/cancel"), json!({"reason": "x"})).await.0, 404);
     assert_eq!(a.get("/api/me").await.1["projects"].as_array().unwrap().len(), 1);
+    let again = a.send(Method::GET, "/api/me", None, |r| r).await;
+    assert!(again.headers()["set-cookie"].to_str().unwrap().starts_with(&a.cookie), "有在使用就延長登入");
 
     // 沒登入、別的網站、別的主機名稱、成員的金鑰都進不來；這個埠也沒有 /v1。
     assert_eq!(s.blank().get("/api/me").await.0, 401);
@@ -236,6 +238,14 @@ async fn the_page_can_be_moved_or_closed_without_touching_the_server() {
     assert!(v["error"].as_str().unwrap().contains("無法使用"));
     assert!(s.v1(Method::GET, "/v1/testing/overview", Value::Null).await.unwrap()["web"]["error"].is_string());
     assert!(s.web("http://test.example.com", json!({})).await.is_err(), "不安全的設定存不進去");
+    // 憑證與金鑰不是一對：存的時候就說明，不會看起來成功卻打不開。
+    let dir = tempfile::tempdir().unwrap();
+    let (one, two) = (dir.path().join("1"), dir.path().join("2"));
+    for d in [&one, &two] {
+        aiterm_intake_server::tls::load_or_generate(d, vec![]).unwrap();
+    }
+    let e = s.web("https://localhost", json!({"cert": one.join("tls/cert.pem"), "key": two.join("tls/key.pem")})).await.unwrap_err().to_string();
+    assert!(e.contains("同一組"), "{e}");
     s.v1(Method::PUT, "/v1/testing/web", json!({"enabled": false})).await.unwrap();
     assert!(s.v1(Method::POST, &format!("/v1/testing/testers/{amy}/link"), Value::Null).await.unwrap_err().to_string().contains("啟用"));
 }

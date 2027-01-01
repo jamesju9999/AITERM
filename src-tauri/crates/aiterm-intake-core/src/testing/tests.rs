@@ -409,3 +409,77 @@ async fn the_report_is_frozen_when_sent_and_shows_user_text_as_text() {
         assert!(!h.contains("http-equiv=\"refresh\"") && h.contains(if zh { "不通過" } else { "Failed" }));
     }
 }
+
+// ---- 審查後補上 ----
+
+#[tokio::test]
+async fn nobody_judges_an_item_that_belongs_to_someone_else() {
+    let t = setup().await;
+    let r = t.round(&["一"]).await;
+    let i = t.view(&r).await.items[0].item.clone();
+    rounds::assign(&t.pool, &r, &[i.id.clone()], Some(&t.amy.id), "", &t.lead).await.unwrap();
+    for other in [&t.ben, &t.lead] {
+        assert!(message(t.judge(&r, 0, "pass", other).await).contains("小美"));
+    }
+    t.judge(&r, 0, "pass", &t.amy).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_case_changed_after_it_passed_is_tested_again() {
+    let t = setup().await;
+    let mut ids = Vec::new();
+    for s in ["改內容", "改成每次都測", "停用", "不變"] {
+        ids.push(cases::create(&t.pool, P, &content(s), false, true, &t.lead).await.unwrap());
+    }
+    let r1 = rounds::create(&t.pool, P, &NewRound { case_ids: ids.clone(), items: vec![content("壞的")], ..Default::default() }, None, &t.lead).await.unwrap();
+    t.open(&r1, "r1").await;
+    for n in 0..4 {
+        t.judge(&r1, n, "pass", &t.amy).await.unwrap();
+    }
+    t.judge(&r1, 4, "fail", &t.amy).await.unwrap();
+    assert_eq!(t.submit(&r1).await.unwrap(), "failed");
+    t.fix(&t.defect(0).await.id).await;
+    cases::update(&t.pool, &ids[0], 1, &content("新內容"), false, "active", &t.lead).await.unwrap();
+    cases::update(&t.pool, &ids[1], 1, &content("改成每次都測"), true, "active", &t.lead).await.unwrap();
+    cases::update(&t.pool, &ids[2], 1, &content("停用"), false, "disabled", &t.lead).await.unwrap();
+    let r2 = t.retest(&r1).await;
+    let now: Vec<(String, String)> = t.view(&r2).await.items.iter().map(|i| (i.item.steps.clone(), i.item.result.clone())).collect();
+    let want = [("新內容", "pending"), ("改成每次都測", "pending"), ("不變", "pass"), ("壞的", "pending")];
+    assert_eq!(now, want.map(|(a, b)| (a.to_string(), b.to_string())));
+}
+
+#[tokio::test]
+async fn cancelling_a_round_keeps_the_problems_it_found() {
+    let t = setup().await;
+    let r1 = t.round(&["甲", "乙"]).await;
+    t.judge(&r1, 0, "pass", &t.amy).await.unwrap();
+    t.judge(&r1, 1, "fail", &t.amy).await.unwrap();
+    t.submit(&r1).await.unwrap();
+    t.fix(&t.defect(0).await.id).await;
+    let r2 = t.retest(&r1).await;
+    t.open(&r2, "r2").await;
+    t.judge(&r2, 0, "fail", &t.amy).await.unwrap();
+    t.judge(&r2, 1, "fail", &t.amy).await.unwrap();
+    rounds::cancel(&t.pool, &r2, "裝錯版本", &t.lead).await.unwrap();
+    assert_eq!(t.defect(0).await.status, "open", "重測不通過的要回到待修正");
+    assert_eq!(t.defect(1).await.steps, "甲");
+    let r3 = t.retest(&r1).await;
+    let v = t.view(&r3).await;
+    assert_eq!(v.items.iter().map(|i| i.item.result.as_str()).collect::<Vec<_>>(), ["known", "known"], "沿用的「通過」要換成已知問題");
+    t.open(&r3, "r3").await;
+    assert_eq!(t.submit(&r3).await.unwrap(), "known_issues");
+}
+
+#[tokio::test]
+async fn a_problem_reported_fixed_too_late_still_shows_as_known() {
+    let t = setup().await;
+    let r1 = t.round(&["甲"]).await;
+    t.judge(&r1, 0, "fail", &t.amy).await.unwrap();
+    t.submit(&r1).await.unwrap();
+    let r2 = t.retest(&r1).await;
+    t.open(&r2, "r2").await;
+    t.fix(&t.defect(0).await.id).await;
+    assert_eq!(t.submit(&r2).await.unwrap(), "known_issues");
+    let rep = report::load(&t.pool, &r2, "x").await.unwrap();
+    assert_eq!(rep["known_issues"][0]["no"], "D-001");
+}

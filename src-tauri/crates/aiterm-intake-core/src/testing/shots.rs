@@ -94,9 +94,9 @@ async fn owned(c: &mut sqlx::SqliteConnection, owner: &str, id: &str, by: &Actor
             (round, who.is_none_or(|w| w == by.id) && result != "known")
         }
         "defect" => {
-            let row: Option<(String, String, Option<String>)> = sqlx::query_as("SELECT round_id, reported_by, item_id FROM test_defects WHERE id = ?").bind(id).fetch_optional(&mut *c).await?;
+            let row: Option<(String, String, Option<String>)> = sqlx::query_as("SELECT round_id, reported_by_id, item_id FROM test_defects WHERE id = ?").bind(id).fetch_optional(&mut *c).await?;
             let (round, who, item) = row.ok_or(Error::NotFound)?;
-            (round, who == by.name && item.is_none())
+            (round, who == by.id && item.is_none())
         }
         _ => return Err(Error::NotFound),
     };

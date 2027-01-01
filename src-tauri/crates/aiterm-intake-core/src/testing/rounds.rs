@@ -46,6 +46,8 @@ pub struct Item {
     pub id: String,
     pub round_id: String,
     pub case_id: Option<String>,
+    /// 帶入時案例的版次；案例改過就要重新測。
+    pub case_version: Option<i64>,
     pub sort: i64,
     pub title: String,
     pub precondition: String,
@@ -71,13 +73,13 @@ pub struct Item {
 impl Item {
     fn blank(round_id: &str, content: Content, by: &Actor) -> Self {
         Self {
-            id: new_id(), round_id: round_id.into(), case_id: None, sort: 0, title: content.title, precondition: content.precondition, steps: content.steps, expected: content.expected, every_round: false,
+            id: new_id(), round_id: round_id.into(), case_id: None, case_version: None, sort: 0, title: content.title, precondition: content.precondition, steps: content.steps, expected: content.expected, every_round: false,
             assignee_id: None, assignee: None, result: "pending".into(), actual: String::new(), judged_by: None, judged_by_id: None, judged_at: None, carried: false, added_late: false,
             added_by: by.name.clone(), defect_id: None, rev: 1,
         }
     }
     fn of_case(round_id: &str, case: &cases::Case, by: &Actor) -> Self {
-        Self { case_id: Some(case.id.clone()), every_round: case.every_round, ..Self::blank(round_id, case.content(), by) }
+        Self { case_id: Some(case.id.clone()), case_version: Some(case.version), every_round: case.every_round, ..Self::blank(round_id, case.content(), by) }
     }
     fn reset(&mut self) {
         self.result = "pending".into();
@@ -108,8 +110,8 @@ async fn get_item(c: &mut SqliteConnection, id: &str) -> Result<Item> {
 
 async fn insert_item(c: &mut SqliteConnection, i: &Item) -> Result<()> {
     sqlx::query(
-        "INSERT INTO test_items(id, round_id, case_id, sort, title, precondition, steps, expected, every_round, assignee_id, assignee, result, actual, judged_by, judged_by_id, judged_at, carried, added_late, added_by, defect_id)
-         VALUES (?1,?2,?3,(SELECT COALESCE(MAX(sort),0)+1 FROM test_items WHERE round_id = ?2),?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+        "INSERT INTO test_items(id, round_id, case_id, sort, title, precondition, steps, expected, every_round, assignee_id, assignee, result, actual, judged_by, judged_by_id, judged_at, carried, added_late, added_by, defect_id, case_version)
+         VALUES (?1,?2,?3,(SELECT COALESCE(MAX(sort),0)+1 FROM test_items WHERE round_id = ?2),?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
     )
     .bind(&i.id)
     .bind(&i.round_id)
@@ -130,6 +132,7 @@ async fn insert_item(c: &mut SqliteConnection, i: &Item) -> Result<()> {
     .bind(i.added_late)
     .bind(&i.added_by)
     .bind(&i.defect_id)
+    .bind(i.case_version)
     .execute(c)
     .await?;
     Ok(())
@@ -203,6 +206,7 @@ pub async fn create(pool: &SqlitePool, pid: &str, new: &NewRound, parent: Option
         return conflict(format!("第 {no} 輪還沒結束；同一個專案一次只能測一版"));
     }
     let id = new_id();
+    let active: Vec<cases::Case> = sqlx::query_as("SELECT * FROM test_cases WHERE project_id = ? AND status = 'active' ORDER BY no").bind(pid).fetch_all(&mut *tx).await?;
     let mut list: Vec<Item> = Vec::new();
     if let Some(parent) = parent {
         let p = get(&mut tx, parent).await?;
@@ -214,6 +218,15 @@ pub async fn create(pool: &SqlitePool, pid: &str, new: &NewRound, parent: Option
         }
         for old in items(&mut tx, parent).await? {
             let mut i = Item { id: new_id(), round_id: id.clone(), added_late: false, rev: 1, assignee_id: None, assignee: None, ..old };
+            if let Some(cid) = &i.case_id {
+                // 停用的案例不再測；它還沒解決的問題由 `bind_defects` 帶進來。
+                let Some(case) = active.iter().find(|a| a.id == *cid) else { continue };
+                if i.case_version != Some(case.version) {
+                    // 上一輪通過的是舊的內容，不能沿用。
+                    i = Item { id: i.id, defect_id: i.defect_id, ..Item::of_case(&id, case, by) };
+                }
+                i.every_round = case.every_round;
+            }
             if i.result == "pass" && !i.every_round {
                 i.carried = true;
                 i.defect_id = None;
@@ -223,7 +236,6 @@ pub async fn create(pool: &SqlitePool, pid: &str, new: &NewRound, parent: Option
             list.push(i);
         }
     }
-    let active: Vec<cases::Case> = sqlx::query_as("SELECT * FROM test_cases WHERE project_id = ? AND status = 'active' ORDER BY no").bind(pid).fetch_all(&mut *tx).await?;
     if new.case_ids.iter().any(|c| !active.iter().any(|a| a.id == *c)) {
         return invalid("選到的案例不存在或已停用，請重新整理");
     }
@@ -275,7 +287,7 @@ async fn bind_defects(c: &mut SqliteConnection, pid: &str, round: &str, list: &m
     }
     for d in &open {
         let result = if d.status == "retest" { "pending" } else { "known" };
-        let at = list.iter().position(|i| i.defect_id.as_ref() == Some(&d.id)).or_else(|| list.iter().position(|i| i.defect_id.is_none() && i.case_id.is_some() && i.case_id == d.case_id));
+        let at = list.iter().position(|i| i.defect_id.as_ref() == Some(&d.id)).or_else(|| list.iter().position(|i| i.defect_id.is_none() && (i.case_id.is_some() && i.case_id == d.case_id || i.steps == d.steps && i.expected == d.expected)));
         match at {
             Some(n) => {
                 list[n].reset();
@@ -335,8 +347,13 @@ pub async fn extend(pool: &SqlitePool, id: &str, days: i64, reason: &str, by: &A
 pub async fn cancel(pool: &SqlitePool, id: &str, reason: &str, by: &Actor) -> Result<()> {
     let reason = required("取消的原因", reason, 1000)?;
     let mut tx = begin(pool).await?;
-    if !get(&mut tx, id).await?.active() {
+    let r = get(&mut tx, id).await?;
+    if !r.active() {
         return conflict("這一輪已經結束");
+    }
+    // 已經測出來的問題不能跟著這一輪消失。
+    for i in items(&mut tx, id).await?.iter().filter(|i| i.result == "fail") {
+        defects::settle(&mut tx, &r, i, by).await?;
     }
     sqlx::query("UPDATE test_rounds SET status = 'cancelled', reason = ?, ended_by = ?, ended_at = ?, rev = rev + 1 WHERE id = ?").bind(&reason).bind(&by.name).bind(now()).bind(id).execute(&mut *tx).await?;
     log(&mut tx, "round", id, by, "cancel", &reason).await?;
@@ -502,6 +519,8 @@ pub async fn retest(pool: &SqlitePool, item: &str, rev: i64, reason: &str, by: &
     let note = if i.carried { String::new() } else { format!("{}｜原判定：{} {} {}", required("重測的原因", reason, 1000)?, i.judged_by.as_deref().unwrap_or(""), i.result, i.actual) };
     i.reset();
     save_item(&mut tx, &i).await?;
+    // 原本的人已經停用或離開測試組時，放回沒人負責。
+    people::free_items(&mut tx).await?;
     log(&mut tx, "item", item, by, "retest", &note).await?;
     tx.commit().await?;
     Ok(())

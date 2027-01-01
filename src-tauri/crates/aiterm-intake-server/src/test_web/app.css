@@ -1,6 +1,6 @@
 :root{--bg:#f4f5f7;--card:#fff;--fg:#1f2328;--muted:#5f6773;--line:#d8dce2;--accent:#2563eb;--on:#fff;--ok:#15803d;--okbg:#ecfdf3;--bad:#b91c1c;--badbg:#fef2f2;--warn:#92400e;--warnbg:#fffbeb;--soft:#eef2ff}
 @media(prefers-color-scheme:dark){:root{--bg:#14161a;--card:#1d2026;--fg:#e6e8eb;--muted:#9aa3ae;--line:#323842;--accent:#6ea0ff;--on:#0b1020;--ok:#4ade80;--okbg:#10261a;--bad:#f87171;--badbg:#2b1618;--warn:#fbbf24;--warnbg:#2a2110;--soft:#232a3d}}
-*{box-sizing:border-box}
+*{box-sizing:border-box}[hidden]{display:none!important}
 body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI","PingFang TC","Microsoft JhengHei","Noto Sans TC",sans-serif}
 main{max-width:920px;margin:0 auto;padding:20px 16px 96px;display:grid;grid-template-columns:minmax(0,1fr);gap:14px}
 header.top{display:flex;align-items:center;gap:12px;padding:10px 16px;background:var(--card);border-bottom:1px solid var(--line)}
@@ -21,7 +21,7 @@ button:hover,.btn:hover{border-color:var(--accent)}button:disabled{opacity:.5;cu
 .tag.ok{background:var(--okbg);color:var(--ok)}.tag.bad{background:var(--badbg);color:var(--bad)}.tag.warn{background:var(--warnbg);color:var(--warn)}
 dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 14px;margin:0}dt{color:var(--muted);font-size:14px;white-space:nowrap}dd{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
 .note{padding:10px 12px;border-radius:8px;background:var(--warnbg);color:var(--fg)}.note.bad{background:var(--badbg)}.note.ok{background:var(--okbg)}.note.info{background:var(--soft)}
-.tabs{display:flex;gap:6px;overflow-x:auto}.tabs button{white-space:nowrap}.tabs .on{background:var(--soft);border-color:var(--accent);color:var(--accent);font-weight:600}
+.tabs{display:flex;gap:6px;overflow-x:auto}.tabs button{white-space:nowrap}button.on:not(.pass,.fail,.blocked),.tabs .on{background:var(--soft);border-color:var(--accent);color:var(--accent);font-weight:600}
 .shots{display:flex;flex-wrap:wrap;gap:8px}.shots figure{margin:0;position:relative}.shots img{height:88px;max-width:160px;object-fit:cover;border:1px solid var(--line);border-radius:6px;display:block}
 .shots figure button{position:absolute;top:2px;right:2px;min-height:26px;padding:0 8px;font-size:13px}
 .bar{position:sticky;bottom:0;display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:12px;background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:0 -4px 16px rgba(0,0,0,.08)}

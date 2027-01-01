@@ -79,6 +79,7 @@ function dialog(title, fields, submit, { intro, action = t("ok"), cls = "primary
         const list = h("div", { class: "shots" });
         const add = (more) => {
           for (const x of more) if (files.length < 5 && x.type.startsWith("image/")) files.push(x);
+          files.show = () => add([]);
           list.replaceChildren(...files.map((x, n) => h("figure", null, h("img", { src: URL.createObjectURL(x), alt: x.name }), h("button", { type: "button", "aria-label": t("remove"), onclick: () => (files.splice(n, 1), add([])) }, "✕"))));
         };
         input = h("input", { type: "file", accept: "image/png,image/jpeg,image/webp", multiple: true, onchange: () => (add(input.files), (input.value = "")) });
@@ -105,8 +106,9 @@ function dialog(title, fields, submit, { intro, action = t("ok"), cls = "primary
         await submit(Object.fromEntries(Object.entries(get).map(([k, f]) => [k, f()])));
         box.close("ok");
       } catch (x) {
-        if (x instanceof Gone) return box.close(), signIn();
-        err.textContent = x.message;
+        err.textContent = x instanceof Gone ? t("expired") : x.message;
+        // 文字已經存了，只剩截圖要重傳。
+        if (x.saved) form.querySelectorAll("textarea, input:not([type=file])").forEach((e) => (e.disabled = true));
         err.hidden = false;
       } finally {
         go.disabled = false;
@@ -120,7 +122,16 @@ function dialog(title, fields, submit, { intro, action = t("ok"), cls = "primary
   });
 }
 async function upload(owner, id, files) {
-  for (const f of files) await api(`/api/files?owner=${owner}&id=${id}&name=${encodeURIComponent(f.name || "screenshot.png")}`, f);
+  while (files.length) {
+    const f = files[0];
+    try {
+      await api(`/api/files?owner=${owner}&id=${id}&name=${encodeURIComponent(f.name || "screenshot.png")}`, f);
+    } catch (e) {
+      throw e instanceof Gone ? e : Object.assign(new Error(t("shots_failed", e.message)), { saved: true });
+    }
+    files.shift();
+    files.show?.();
+  }
 }
 
 // ---- 共用的欄位 ----
@@ -310,9 +321,10 @@ function drawRound(v, me) {
     h("p", null, h("b", null, `${t("version")} ${r.version || "—"}`), `　${t("round", r.no)}　`, h("span", { class: "muted" }, dueText(r))),
     r.summary && dl([t("summary"), r.summary]), r.reason && dl([t(r.status === "released" ? "released_by" : "reason"), r.reason]),
     !ended && v.account_note && dl([t("account"), v.account_note]),
+    lead && preparing && v.update_note && dl([t("update_how"), v.update_note]),
     h("div", { class: "row" }, r.url && !ended && h("a", { class: "btn primary", href: r.url, target: "_blank", rel: "noopener noreferrer" }, t("open_site")),
       lead && !ended && btn(t("extend"), () => dialog(t("extend"), [{ key: "days", label: t("extend_days"), type: "number", min: 1, max: 14, value: 1, required: true }, { key: "reason", label: t("reason"), type: "area", required: true }], (f) => act("extend", f)), "small"),
-      lead && !ended && btn(t("cancel_round"), () => dialog(t("cancel_round"), [{ key: "reason", label: t("reason"), type: "area", required: true }], (f) => act("cancel", f), { cls: "fail", action: t("cancel_round") }), "small")));
+      lead && !ended && btn(t("cancel_round"), () => dialog(t("cancel_round"), [{ key: "reason", label: t("reason"), type: "area", required: true }], (f) => act("cancel", f), { intro: r.counts.fail > 0 && h("p", { class: "note" }, t("cancel_hint")), cls: "fail", action: t("cancel_round") }), "small")));
   const n = r.counts;
   const todo = n.total - n.known;
   const bar = h("div", { class: "card" }, h("div", { class: "row" }, h("span", { class: "grow" }, t("tested", testedOf(n), todo)), h("span", { class: "muted" }, `${t("pass")} ${n.pass}・${t("fail")} ${n.fail}・${t("blocked")} ${n.blocked}${n.known ? `・${t("d_open")} ${n.known}` : ""}`)), h("progress", { max: Math.max(todo, 1), value: testedOf(n), "aria-label": t("progress") }));
@@ -327,7 +339,7 @@ function drawRound(v, me) {
       let made;
       return dialog(t("extra"), [...contentFields().slice(0, 2), { key: "actual", label: t("actual"), type: "area", required: true }, { key: "title", label: t("title") }, { key: "files", label: t("shots"), type: "files" }], async (f) => {
         made ??= (await act("defects", { content: { title: f.title, steps: f.steps, expected: f.expected }, actual: f.actual })).id;
-        await upload("defect", made, f.files.splice(0));
+        await upload("defect", made, f.files);
       });
     }),
     (testing || (preparing && lead)) && btn(t("add_item"), () => dialog(t("add_item"), contentFields(), (f) => act("items", { items: [contentOf(f)] }))),
@@ -341,14 +353,14 @@ function drawRound(v, me) {
   frame(`${v.project} ${r.version}`, `#/p/${r.project_id}`, head, ended ? reports(r) : bar,
     preparing && !lead ? h("div", { class: "card muted" }, t("preparing_wait")) : [
       testing && lead && people(r), !ended && add, extras.length > 0 && [h("h2", null, t("found")), extras.map((d) => problem(d, lead, testing))], tabs,
-      testing && lead && h("div", { class: "row" }, btn(t("sel_all"), () => void list.forEach((i) => i.result !== "known" && picked.add(i.id)), "small"), picked.size > 0 && btn(t("sel_none"), () => void picked.clear(), "small")),
+      testing && lead && h("div", { class: "row" }, btn(t("sel_all"), () => void list.forEach((i) => i.result === "pending" && picked.add(i.id)), "small"), picked.size > 0 && btn(t("sel_none"), () => void picked.clear(), "small")),
       list.length === 0 && h("div", { class: "card muted" }, t("empty_filter")), list.map((i) => item(i, v, me)),
     ],
     lead && preparing && h("div", { class: "bar" }, btn(t("start"), () => startRound(r, act), "primary")),
     testing && h("div", { class: "bar" },
       lead && picked.size > 0 ? [h("span", { class: "grow" }, t("selected", picked.size)), btn(t("assign"), () => dialog(t("assign"), [{ key: "to", label: t("assign_to"), type: "select", options: [...r.crew.map((c) => [c.id, c.name]), ["", t("unassign")]] }, { key: "reason", label: t("reassign_why"), type: "area" }], (f) => act("assign", { item_ids: [...picked], to: f.to || null, reason: f.reason }).then(() => picked.clear())), "primary")]
         : [h("span", { class: "grow muted" }, t("tested", testedOf(n), todo)), r.items.some(views.mine) && !r.done.includes(me.id) && btn(t("i_am_done"), () => act("done").then(() => toast(t("done_ok")))), lead && btn(t("submit"), () => submitRound(r, act), "primary")]),
-    ended && lead && r.status !== "cancelled" && h("div", { class: "bar" }, btn(t("make_retest"), () => retestRound(r, act), "primary")));
+    ended && lead && !["cancelled", "passed"].includes(r.status) && h("div", { class: "bar" }, btn(t("make_retest"), () => retestRound(r, act), "primary")));
 }
 
 function startRound(r, act) {
@@ -398,11 +410,14 @@ function item(i, v, me) {
   const testing = r.status === "testing";
   const mine = i.assignee_id === me.id;
   const can = testing && i.result !== "known" && (mine || !i.assignee_id);
-  const judge = (result, label) => () => dialog(t(result), [{ key: "actual", label, type: "area", required: true, value: i.result === result ? i.actual : "" }, { key: "files", label: t("shots"), type: "files" }], async (f) => {
-    if (!judge.done) await act("judge", { result, actual: f.actual });
-    judge.done = true; // 截圖傳失敗再按一次時，不用重新判定
-    await upload("item", i.id, f.files.splice(0));
-  }, { action: t("save") });
+  const judge = (result, label) => () => {
+    let saved = false; // 截圖傳失敗再按一次時，不用重新判定
+    return dialog(t(result), [{ key: "actual", label, type: "area", required: true, value: i.result === result ? i.actual : "" }, { key: "files", label: t("shots"), type: "files" }], async (f) => {
+      if (!saved) await act("judge", { result, actual: f.actual });
+      saved = true;
+      await upload("item", i.id, f.files);
+    }, { action: t("save") });
+  };
   const d = i.defect;
   const key = `i${i.id}`;
   return h("div", { class: `card ${mine && testing ? "mine" : ""} ${picked.has(i.id) ? "sel" : ""}` },

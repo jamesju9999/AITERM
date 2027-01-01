@@ -230,7 +230,7 @@ pub async fn remove_team(pool: &SqlitePool, id: &str) -> Result<()> {
 }
 
 /// 已經不在組裡或停用的人，手上沒測的項目變回未分派；已判定的保留。
-async fn free_items(c: &mut sqlx::SqliteConnection) -> Result<()> {
+pub(crate) async fn free_items(c: &mut sqlx::SqliteConnection) -> Result<()> {
     const GONE: &str = "result = 'pending' AND assignee_id IS NOT NULL AND round_id IN (SELECT id FROM test_rounds WHERE status IN ('preparing','testing'))
         AND NOT EXISTS (SELECT 1 FROM test_rounds r JOIN test_team_projects p ON p.project_id = r.project_id JOIN test_team_members m ON m.team_id = p.team_id JOIN testers t ON t.id = m.tester_id
             WHERE r.id = test_items.round_id AND m.tester_id = test_items.assignee_id AND t.disabled_at IS NULL)";

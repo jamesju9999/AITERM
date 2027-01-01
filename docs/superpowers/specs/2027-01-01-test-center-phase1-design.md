@@ -364,9 +364,8 @@ AI 不能自己決定暫緩、延後或不修，只能提議；等負責人決�
 | `test_case_changes` | 案例、修改建議的內容、提出人、處理結果與理由；也保存舊版次 |
 | `test_rounds` | 專案、`order_id`（可空）、`source`、`subject_sha`、版本標示、網址、摘要、狀態、`parent_id`、期限、各狀態的時間與人員、放行或沿用的理由、`consumed` |
 | `test_items` | 輪次、來源案例、標題、操作、預期、分派給誰、`result`、實際、判定人與時間、是否承接上一輪、是否測試中新增、`rev` |
-| `test_item_log` | 項目每次判定、改派、請求重測的歷程 |
+| `test_log` | 輪次、項目、缺陷、案例共用的歷程：對象、動作、人員、時間、說明 |
 | `test_defects` | 專案、編號、輪次、項目（可空）、操作、預期、實際、狀態、結案原因、回報人、等誰、下次檢查日期、預計版本、`order_id`、`previous_id` |
-| `test_defect_log` | 每次狀態變更、提議與同意、修正回報的歷程 |
 | `test_files` | 所屬項目或缺陷、檔名、種類、大小 |
 | `test_round_done` | 誰已按「我測完了」 |
 | `test_teams`、`test_team_members`、`test_team_projects` | 測試組、成員與角色（`lead`｜`tester`）、負責的專案 |
@@ -401,9 +400,9 @@ preparing → carried（沿用）
 |---|---|
 | core `testing/rules.rs` | 狀態轉換、清單組成、承接規則、權限、期限；純函式 |
 | core `testing/criteria.rs` | 從規格讀驗收條件表格；純函式 |
-| core `testing/store.rs` | 讀寫資料表 |
+| core `testing/{people,cases,rounds,defects,shots}.rs` | 各自的資料表讀寫與規則 |
 | core `testing/report.rs` | 從輪次產生 JSON 與 HTML；純函式 |
-| server `test_pdf.rs` | 用本機的 Chrome／Edge 轉 PDF |
+| server `test_report.rs` | 產生下載的報告；用本機的 Chrome／Edge 轉 PDF |
 | core `orders.rs` | 新增 `HumanTest` 階段與 `StartTest` 動作；人工測試的狀態由 `Ctx` 傳入，不直接依賴測試中心 |
 | server `test_flow.rs` | 每個 tick 開輪次、套用結果、處理逾期與通知 |
 | server `test_hold.rs` | 判斷目前能不能合併，工單與一般卡片的合併共用 |
@@ -417,34 +416,36 @@ preparing → carried（沿用）
 
 ## API
 
-桌面版（成員登入）：
+桌面版（成員登入；標 ● 的只有管理員能用，放行限管理員與工單審核人。標「之後」的隨工單串接一起做）：
 
 ```
-GET/PUT  /v1/testing/projects/{pid}/settings
-GET/POST /v1/testing/projects/{pid}/rounds       GET /v1/testing/rounds/{id}
-POST     /v1/testing/rounds/{id}/open|extend|release|carry|cancel
-GET      /v1/testing/rounds/{id}/report?format=json|html|pdf|zip
-GET      /v1/testing/projects/{pid}/defects      GET /v1/testing/defects/{id}
-POST     /v1/testing/defects/{id}/start|report    開始處理、修正回報（含提議暫緩等）
-GET/POST /v1/testing/teams                       PUT/DELETE /v1/testing/teams/{id}
-GET/POST /v1/testing/testers                     POST /v1/testing/testers/{id}/link|disable|logout
-GET/PUT  /v1/testing/web                         測試網頁的埠、網址與憑證
+GET    /v1/testing/overview                         專案、測試網頁狀態；管理員另有測試組與帳號
+GET    /v1/testing/projects/{pid}                   設定、歷次輪次、缺陷
+PUT    /v1/testing/projects/{pid}/settings ●
+GET    /v1/testing/rounds/{id}、/rounds/{id}/report?format=json|html|pdf|zip&lang=zh|en
+POST   /v1/testing/rounds/{id}/release              carry（之後）
+GET    /v1/testing/defects/{id}                     歷程
+POST   /v1/testing/defects/{id}/start|report|resume 開始處理、修正回報（含提議暫緩等）、改回待修正
+GET    /v1/testing/files/{id}                       截圖
+POST   /v1/testing/teams ●                          DELETE /v1/testing/teams/{id} ●
+POST   /v1/testing/testers ●                        POST /v1/testing/testers/{id}/link|disable|enable|logout ●
+PUT    /v1/testing/web ●                            GET /v1/testing/sample-pdf ●
 ```
 
 測試網頁（只在獨立的埠；標 ◆ 的只有負責人能用）：
 
 ```
-POST /api/login、/api/logout     GET /api/rounds、/api/rounds/{id}
-POST /api/rounds ◆               POST /api/rounds/{id}/open|extend|cancel ◆（限手動輪次）
-POST /api/rounds/{id}/items      加項目
-POST /api/rounds/{id}/assign ◆   POST /api/rounds/{id}/done      我測完了
-POST /api/rounds/{id}/submit ◆   GET  /api/rounds/{id}/report?format=…
-POST /api/items/{id}             {rev, result, actual}
-POST /api/items/{id}/claim       POST /api/items/{id}/retest ◆
-POST /api/rounds/{id}/defects    POST /api/defects/{id}/dismiss|decide|hold|resume|to-case ◆
-POST /api/rounds/{id}/retest-round ◆              建立重測輪次
-GET/POST /api/cases              POST /api/cases/{id}/suggest、/api/cases/{id}/decide ◆
-POST /api/files                  GET  /api/files/{id}
+POST /api/login {token, peek}    POST /api/logout          GET /api/me
+GET  /api/projects/{pid}         POST /api/projects/{pid}/rounds ◆   POST /api/projects/{pid}/cases
+GET  /api/rounds/{id}            GET  /api/rounds/{id}/report?format=…&lang=…
+POST /api/rounds/{id}/open|extend|cancel|submit|assign|retest-round ◆
+POST /api/rounds/{id}/items|defects|done      加項目、回報清單外問題、我測完了
+POST /api/items/{id}/judge|claim               {rev, result, actual}
+POST /api/items/{id}/retest|edit|remove ◆
+GET  /api/defects/{id}           POST /api/defects/{id}/dismiss|decide|hold|resume|to-case ◆
+POST /api/cases/{id}/suggest     POST /api/cases/{id}/update|decide ◆
+POST /api/files?owner=item|defect&id=&name=    原始圖片內容
+GET  /api/files/{id}             POST /api/files/{id}/remove
 ```
 
 ### 為對外 API 預留（第 2 階段最先開放）
@@ -507,7 +508,7 @@ MCP 工具（讓 AI 直接查缺陷、送重測）之後再評估；它適合 AI
 
 ## 備份與容量
 
-測試紀錄在 server 資料夾內，要一併備份。截圖會一直累積，設定畫面顯示目前用量；自動清理不在本階段。刪除專案時一併刪除它的測試資料，並先提示數量。
+測試紀錄在 server 資料夾內，要一併備份。截圖會一直累積，設定畫面顯示目前用量；自動清理不在本階段。刪除專案時一併刪除它的測試資料與截圖，確認訊息會說明。
 
 ## 測試
 

@@ -127,7 +127,7 @@ struct NewDefect<'a> {
     actual: String,
 }
 
-async fn insert(c: &mut SqliteConnection, n: NewDefect<'_>, by: &str) -> Result<String> {
+async fn insert(c: &mut SqliteConnection, n: NewDefect<'_>, by: &Actor) -> Result<String> {
     let id = new_id();
     let case = n.item.and_then(|i| i.case_id.clone());
     // 同一個案例以前結案過又發生：連到舊的。
@@ -136,8 +136,8 @@ async fn insert(c: &mut SqliteConnection, n: NewDefect<'_>, by: &str) -> Result<
         None => None,
     };
     sqlx::query(
-        "INSERT INTO test_defects(id, project_id, no, round_id, item_id, case_id, title, steps, expected, actual, reported_by, previous_id, created_at, updated_at)
-         VALUES (?1,?2,(SELECT COALESCE(MAX(no),0)+1 FROM test_defects WHERE project_id = ?2),?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12)",
+        "INSERT INTO test_defects(id, project_id, no, round_id, item_id, case_id, title, steps, expected, actual, reported_by, previous_id, created_at, updated_at, reported_by_id)
+         VALUES (?1,?2,(SELECT COALESCE(MAX(no),0)+1 FROM test_defects WHERE project_id = ?2),?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12,?13)",
     )
     .bind(&id)
     .bind(&n.round.project_id)
@@ -148,12 +148,13 @@ async fn insert(c: &mut SqliteConnection, n: NewDefect<'_>, by: &str) -> Result<
     .bind(&n.content.steps)
     .bind(&n.content.expected)
     .bind(&n.actual)
-    .bind(by)
+    .bind(&by.name)
     .bind(previous)
     .bind(now())
+    .bind(&by.id)
     .execute(&mut *c)
     .await?;
-    log(c, "defect", &id, &Actor { id: String::new(), name: by.into() }, "open", &n.actual).await?;
+    log(c, "defect", &id, by, "open", &n.actual).await?;
     Ok(id)
 }
 
@@ -166,7 +167,7 @@ pub async fn report_extra(pool: &SqlitePool, round: &str, content: &Content, act
     if r.status != "testing" {
         return conflict("這一輪不在測試中，不能回報問題");
     }
-    let id = insert(&mut tx, NewDefect { round: &r, item: None, content, actual }, &by.name).await?;
+    let id = insert(&mut tx, NewDefect { round: &r, item: None, content, actual }, by).await?;
     rounds::touch(&mut tx, round).await?;
     tx.commit().await?;
     Ok(id)
@@ -179,7 +180,7 @@ async fn set(c: &mut SqliteConnection, id: &str, status: &str, resolution: Optio
 
 /// 送出結果時，依每一項的判定處理缺陷。
 pub(crate) async fn settle(c: &mut SqliteConnection, round: &Round, item: &Item, by: &Actor) -> Result<()> {
-    let who = Actor { id: String::new(), name: item.judged_by.clone().unwrap_or_else(|| by.name.clone()) };
+    let who = Actor { id: item.judged_by_id.clone().unwrap_or_default(), name: item.judged_by.clone().unwrap_or_else(|| by.name.clone()) };
     let bound = match &item.defect_id {
         Some(d) => Some(get(c, d).await?).filter(|d| d.status == "retest"),
         None => None,
@@ -197,7 +198,7 @@ pub(crate) async fn settle(c: &mut SqliteConnection, round: &Round, item: &Item,
         }
         ("fail", None) => {
             let content = Content { title: item.title.clone(), precondition: item.precondition.clone(), steps: item.steps.clone(), expected: item.expected.clone() };
-            let id = insert(c, NewDefect { round, item: Some(item), content, actual: item.actual.clone() }, &who.name).await?;
+            let id = insert(c, NewDefect { round, item: Some(item), content, actual: item.actual.clone() }, &who).await?;
             sqlx::query("UPDATE test_items SET defect_id = ? WHERE id = ?").bind(id).bind(&item.id).execute(c).await?;
             Ok(())
         }

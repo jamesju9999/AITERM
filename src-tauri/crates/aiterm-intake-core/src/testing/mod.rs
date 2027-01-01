@@ -170,7 +170,7 @@ pub async fn init_schema(pool: &SqlitePool) -> std::result::Result<(), sqlx::Err
         // 一個專案同時只有一個沒結束的輪次。
         "CREATE UNIQUE INDEX IF NOT EXISTS test_rounds_active ON test_rounds(project_id) WHERE status IN ('preparing','testing')",
         "CREATE TABLE IF NOT EXISTS test_items (
-            id TEXT PRIMARY KEY NOT NULL, round_id TEXT NOT NULL, case_id TEXT, sort INTEGER NOT NULL, title TEXT NOT NULL, precondition TEXT NOT NULL DEFAULT '',
+            id TEXT PRIMARY KEY NOT NULL, round_id TEXT NOT NULL, case_id TEXT, case_version INTEGER, sort INTEGER NOT NULL, title TEXT NOT NULL, precondition TEXT NOT NULL DEFAULT '',
             steps TEXT NOT NULL, expected TEXT NOT NULL, every_round INTEGER NOT NULL DEFAULT 0, assignee_id TEXT, assignee TEXT,
             result TEXT NOT NULL DEFAULT 'pending', actual TEXT NOT NULL DEFAULT '', judged_by TEXT, judged_by_id TEXT, judged_at INTEGER,
             carried INTEGER NOT NULL DEFAULT 0, added_late INTEGER NOT NULL DEFAULT 0, added_by TEXT NOT NULL DEFAULT '', defect_id TEXT, rev INTEGER NOT NULL DEFAULT 1)",
@@ -182,7 +182,7 @@ pub async fn init_schema(pool: &SqlitePool) -> std::result::Result<(), sqlx::Err
         "CREATE TABLE IF NOT EXISTS test_defects (
             id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL, no INTEGER NOT NULL, round_id TEXT NOT NULL, item_id TEXT, case_id TEXT,
             title TEXT NOT NULL, steps TEXT NOT NULL, expected TEXT NOT NULL, actual TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', resolution TEXT,
-            reported_by TEXT NOT NULL, handler TEXT, reason TEXT NOT NULL DEFAULT '', wait_for TEXT NOT NULL DEFAULT '', next_check TEXT NOT NULL DEFAULT '',
+            reported_by TEXT NOT NULL, reported_by_id TEXT NOT NULL DEFAULT '', handler TEXT, reason TEXT NOT NULL DEFAULT '', wait_for TEXT NOT NULL DEFAULT '', next_check TEXT NOT NULL DEFAULT '',
             target_version TEXT NOT NULL DEFAULT '', proposal TEXT, fix TEXT, order_id TEXT, previous_id TEXT,
             created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, held_at INTEGER, UNIQUE (project_id, no))",
         "CREATE TABLE IF NOT EXISTS test_files (

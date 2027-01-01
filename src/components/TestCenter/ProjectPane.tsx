@@ -45,7 +45,7 @@ export function ProjectPane({ id, stamp, isAdmin, onBack }: { id: string; stamp:
   };
   const report = (r: TestRound, format: string) =>
     act(async () => {
-      const dest = await save({ defaultPath: `test-report-${r.version || r.no}.${format}`, filters: [{ name: format.toUpperCase(), extensions: [format] }] });
+      const dest = await save({ defaultPath: `test-report-${(r.version || String(r.no)).replace(/[^\p{L}\p{N}._-]+/gu, "-")}.${format}`, filters: [{ name: format.toUpperCase(), extensions: [format] }] });
       if (dest) await downloadTestFile(`rounds/${r.id}/report?format=${format}&lang=${locale === "en" ? "en" : "zh"}`, dest);
     });
 
@@ -109,6 +109,7 @@ export function ProjectPane({ id, stamp, isAdmin, onBack }: { id: string; stamp:
         <FormDialog title={t.tc_project_settings} action={t.ord_save} onClose={() => setSettings(null)} onSubmit={async () => { await saveTestSettings(id, settings); await load(); }}>
           <Field label={t.tc_site_url} value={settings.url} onChange={(url) => setSettings({ ...settings, url })} />
           <Field type="number" label={t.tc_days} hint={t.tc_days_hint} value={String(settings.days)} onChange={(v) => setSettings({ ...settings, days: Number(v) })} />
+          <Field area label={t.tc_update_note} hint={t.tc_update_note_hint} value={settings.update_note} onChange={(update_note) => setSettings({ ...settings, update_note })} />
           <Field area label={t.tc_account_note} hint={t.tc_account_note_hint} value={settings.account_note} onChange={(account_note) => setSettings({ ...settings, account_note })} />
         </FormDialog>
       )}

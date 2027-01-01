@@ -29,6 +29,12 @@ impl Identity {
         std::iter::once(&self.cert_der).chain(&self.chain).cloned().collect()
     }
 
+    /// 憑證和金鑰不是一對時，在這裡就會失敗。
+    pub fn server_config(&self) -> Result<rustls::ServerConfig, rustls::Error> {
+        aiterm_core::share::ensure_crypto_provider();
+        rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(self.full_chain(), self.key_der.clone_key())
+    }
+
     pub fn duplicate(&self) -> Self {
         Self { cert_der: self.cert_der.clone(), chain: self.chain.clone(), key_der: self.key_der.clone_key() }
     }
@@ -91,8 +97,7 @@ pub fn load_or_generate(dir: &Path, sans: Vec<String>) -> anyhow::Result<Identit
 /// TLS accept 迴圈：握手後導出配對互證材料，連同對端位址放進每個請求。
 /// 用 `serve_connection_with_upgrades`，WebSocket 才升級得起來。
 pub async fn serve(listener: tokio::net::TcpListener, app: Router, identity: Identity, mut shutdown: tokio::sync::oneshot::Receiver<()>) {
-    aiterm_core::share::ensure_crypto_provider();
-    let config = match rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(identity.full_chain(), identity.key_der.clone_key()) {
+    let config = match identity.server_config() {
         Ok(c) => c,
         Err(e) => {
             log::error!("TLS 設定失敗：{e}");
