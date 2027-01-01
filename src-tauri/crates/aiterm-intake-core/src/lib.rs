@@ -70,3 +70,4 @@ pub mod teams_bots;
 pub mod teams_manifest;
 pub mod teams_sync;
 pub mod integration;
+pub mod testing;
