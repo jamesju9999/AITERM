@@ -455,21 +455,23 @@ pub async fn overview(pool: &SqlitePool) -> Result<Value> {
     let g = global(pool).await?;
     let ok = reachable(pool, &g).await?;
     let people: Vec<Value> = hub_store::people(pool).await?.into_iter().filter(|p| p.active).map(|p| json!({"id": p.id, "name": p.display_name, "reachable": ok.contains(&p.id)})).collect();
-    let groups: Vec<Value> = hub_store::targets(pool).await?.into_iter().map(|t| json!({"alias": t.alias, "label": t.label, "channel": t.dest.channel})).collect();
-    let recent: Vec<Value> = sqlx::query_as::<_, (i64, String, String, String, String, String, Option<String>, Option<String>, Option<String>, Option<String>)>(
-        "SELECT n.at, n.project_id, n.event, n.name, n.text, n.state, n.error, o.state, o.error, o.channel FROM test_notices n LEFT JOIN integration_outbox o ON o.id = n.message_id ORDER BY n.seq DESC LIMIT 50",
+    let targets = hub_store::targets(pool).await?;
+    let labels: HashMap<String, String> = targets.iter().filter(|t| !t.label.is_empty()).map(|t| (t.alias.clone(), t.label.clone())).collect();
+    let groups: Vec<Value> = targets.into_iter().map(|t| json!({"alias": t.alias, "label": t.label, "channel": t.dest.channel})).collect();
+    let recent: Vec<Value> = sqlx::query_as::<_, (i64, String, String, String, String, String, String, Option<String>, Option<String>, Option<String>, Option<String>)>(
+        "SELECT n.at, n.project_id, n.event, n.recipient, n.name, n.text, n.state, n.error, o.state, o.error, o.channel FROM test_notices n LEFT JOIN integration_outbox o ON o.id = n.message_id ORDER BY n.seq DESC LIMIT 50",
     )
     .fetch_all(pool)
     .await?
     .into_iter()
-    .map(|(at, project, event, name, text, state, error, sent, sent_error, channel)| {
+    .map(|(at, project, event, recipient, name, text, state, error, sent, sent_error, channel)| {
         let status = match (state.as_str(), sent.as_deref()) {
             ("failed", _) | (_, Some("failed")) => "failed",
             (_, Some("sent")) => "sent",
             (_, Some("unknown")) => "unknown",
             _ => "waiting",
         };
-        json!({"at": at, "project": project, "event": event, "to": name, "text": text, "status": status, "error": error.or(sent_error), "channel": channel})
+        json!({"at": at, "project": project, "event": event, "to": labels.get(&recipient).unwrap_or(&name), "text": text, "status": status, "error": error.or(sent_error), "channel": channel})
     })
     .collect();
     Ok(json!({"config": g, "people": people, "groups": groups, "recent": recent}))
@@ -756,6 +758,7 @@ mod tests {
         let recent = overview(t.pool()).await.unwrap()["recent"].clone();
         let of = |n: &str| recent.as_array().unwrap().iter().find(|x| x["to"] == n).unwrap().clone();
         assert_eq!((of("小美")["status"].clone(), of("小美")["channel"].clone()), (json!("sent"), json!("email")));
+        assert_eq!(of("測試群")["status"], "sent", "群組要顯示名稱，不是代號");
         assert_eq!((of("阿斌")["status"].clone(), of("阿斌")["error"].clone()), (json!("failed"), json!("還沒有設定通知帳號")));
         t.assign(&r, &[0], &t.amy).await;
         assert_eq!(names(&t.mails().await), ["amy"], "個人的分派不發到群組");
