@@ -29,7 +29,9 @@ export function DefectCard({ d, ai, triage, ext, hint, busy, project, isAdmin = 
   const [filled, setFilled] = useState<FixReport>(BLANK);
   /** 打開回報視窗時自動帶入的版本。 */
   const [auto, setAuto] = useState<VersionHint | null>(null);
-  const [order, setOrder] = useState({ note: "", agent: "" });
+  const [order, setOrder] = useState<{ note: string; agent: string | null }>({ note: "", agent: null });
+  // 還沒選過就跟著目前可派的工程師：在視窗裡把設定補齊後會自動選到，不會停在共用看板。
+  const agent = order.agent ?? ai?.agents[0]?.id ?? "";
   const [why, setWhy] = useState("");
   const set = (k: keyof FixReport) => (v: string) => setFix((f) => ({ ...f, [k]: v }));
   const workable = d.submitted && (d.status === "open" || d.status === "fixing");
@@ -91,7 +93,7 @@ export function DefectCard({ d, ai, triage, ext, hint, busy, project, isAdmin = 
           {workable && d.status === "open" && <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" disabled={busy} onClick={onStart}>{t.tc_start_fix}</button>}
           {workable && <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={report}>{t.tc_report_fix}</button>}
           {workable && ai && !aiBusy && !d.proposal && (
-            <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={() => { setOrder((o) => ({ ...o, agent: ai.agents[0]?.id ?? "" })); setOpen("ai"); }}>{work ? t.tc_ai_again : t.tc_ai_fix}</button>
+            <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={() => { setOrder((o) => ({ ...o, agent: null })); setOpen("ai"); }}>{work ? t.tc_ai_again : t.tc_ai_fix}</button>
           )}
           {triage && d.status !== "closed" && <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={() => { setTri(triage); setOpen("triage"); }}>{t.tc_triage}</button>}
           {HOLDS.includes(d.status) && <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={() => setOpen("resume")}>{t.tc_resume}</button>}
@@ -127,15 +129,15 @@ export function DefectCard({ d, ai, triage, ext, hint, busy, project, isAdmin = 
         </FormDialog>
       )}
       {open === "ai" && ai && (
-        <FormDialog title={`${t.tc_ai_fix} ${no}`} action={t.tc_ai_send} onClose={() => setOpen(null)} onSubmit={async () => { await dispatchDefect(d.id, order.note, order.agent || null); setOrder({ note: "", agent: "" }); await onChanged(); }}>
+        <FormDialog title={`${t.tc_ai_fix} ${no}`} action={t.tc_ai_send} onClose={() => setOpen(null)} onSubmit={async () => { await dispatchDefect(d.id, order.note, agent || null); setOrder({ note: "", agent: null }); await onChanged(); }}>
           <p className="ac-dialog-desc">{t.tc_ai_desc}</p>
           <label className="task-field">
             <span className="task-field-label">{t.tc_ai_who}</span>
-            <select className="task-field-input" value={order.agent} onChange={(e) => setOrder({ ...order, agent: e.target.value })}>
+            <select className="task-field-input" value={agent} onChange={(e) => setOrder({ ...order, agent: e.target.value })}>
               {ai.agents.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
               <option value="">{t.tc_ai_shared}</option>
             </select>
-            <span className="ac-order-hint">{order.agent ? t.tc_ai_agent_hint : t.tc_ai_shared_hint}</span>
+            <span className="ac-order-hint">{agent ? t.tc_ai_agent_hint : t.tc_ai_shared_hint}</span>
           </label>
           {ai.setup && project ? <AiSetup projectId={project} setup={ai.setup} isAdmin={isAdmin} onWorkDir={() => setOpen("workdir")} onOpenCanvas={onOpenCanvas} onChanged={onChanged} /> : ai.agents.length === 0 && <p className="tc-note">{ai.problem ?? (ai.server_runs ? t.tc_ai_no_agents : t.tc_ai_server_off)}</p>}
           <Field area label={t.tc_ai_note} hint={t.tc_ai_note_hint} value={order.note} onChange={(note) => setOrder({ ...order, note })} />

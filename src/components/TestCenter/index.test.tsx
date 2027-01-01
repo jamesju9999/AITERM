@@ -190,8 +190,12 @@ describe("測試中心", () => {
     fireEvent.change(screen.getByLabelText(/完整路徑/), { target: { value: "/srv/app" } });
     click("儲存");
     await waitFor(() => expect(intakeServerProjectSetWorkDir).toHaveBeenCalledWith("p1", "/srv/app"));
-    fireEvent.click(await screen.findByRole("button", { name: "開啟" }));
-    await waitFor(() => expect(setOrchestration).toHaveBeenCalledWith("remote:p1", true));
+    const on = await screen.findByRole("button", { name: "開啟" });
+    vi.mocked(getTestProject).mockResolvedValue(project({ ai: { ...ai, server_runs: true, agents: [{ id: "a1", name: "小明" }], setup: { work_dir: null, server_runs: true, coder: true, tests: true } } }));
+    fireEvent.click(on);
+    await waitFor(() => expect((screen.getByLabelText(/誰來做/) as HTMLSelectElement).value).toBe("a1"));
+    expect(setOrchestration).toHaveBeenCalledWith("remote:p1", true);
+    expect(screen.queryByRole("group", { name: /要讓 server/ })).toBeNull();
     cleanup();
     await openProject(project({ ai }), overview({ is_admin: false }));
     click("派給 AI 修正");
