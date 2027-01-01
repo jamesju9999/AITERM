@@ -126,6 +126,7 @@ async fn delete_project(State(st): St, Admin(me): Admin, Path(pid): Path<String>
     match sqlx::query("DELETE FROM projects WHERE id = ?").bind(&pid).execute(&st.pools.server).await {
         Ok(r) if r.rows_affected() == 1 => {
             crate::audit::record(&st.pools.server, &me.name, "project.delete", &pid).await;
+            crate::routes_testing::purge(&st, &pid).await;
             crate::channels::reload(&st).await;
             st.events.changed();
             StatusCode::NO_CONTENT.into_response()

@@ -20,6 +20,7 @@ impl Running {
         crate::order_drop::stop(&self.state);
         crate::routes_teams_sync::stop(&self.state);
         crate::integration::stop(&self.state);
+        crate::test_web::stop(&self.state).await;
         self.state.mcp.shutdown();
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
@@ -36,7 +37,9 @@ pub async fn start(bind: SocketAddr, state: Arc<AppState>, identity: Identity) -
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let addr = listener.local_addr()?;
     let app = crate::routes::build(state.clone());
+    let _ = state.identity.set(identity.duplicate());
     crate::channels::reload(&state).await;
+    crate::test_web::reload(&state).await;
     crate::channels::start_ticker(&state);
     crate::channels::start_email(&state);
     crate::channels::start_telegram(&state);

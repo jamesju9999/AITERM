@@ -59,6 +59,9 @@ pub mod routes_orders;
 pub mod routes_verify;
 pub mod routes_skills;
 pub mod server;
+pub mod routes_testing;
+pub mod test_report;
+pub mod test_web;
 pub mod service;
 pub mod setup;
 #[doc(hidden)]

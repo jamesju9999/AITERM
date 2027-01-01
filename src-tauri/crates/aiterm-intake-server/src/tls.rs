@@ -14,6 +14,8 @@ use tower_service::Service;
 
 pub struct Identity {
     pub cert_der: CertificateDer<'static>,
+    /// 憑證檔裡其餘的中繼憑證；少了它們，有些瀏覽器會把正式憑證當成不受信任。
+    pub chain: Vec<CertificateDer<'static>>,
     pub key_der: PrivateKeyDer<'static>,
 }
 
@@ -21,6 +23,14 @@ impl Identity {
     /// 憑證指紋（SHA-256，小寫 hex）；Client 配對時釘住它。
     pub fn fingerprint(&self) -> String {
         fingerprint_of(self.cert_der.as_ref())
+    }
+
+    fn full_chain(&self) -> Vec<CertificateDer<'static>> {
+        std::iter::once(&self.cert_der).chain(&self.chain).cloned().collect()
+    }
+
+    pub fn duplicate(&self) -> Self {
+        Self { cert_der: self.cert_der.clone(), chain: self.chain.clone(), key_der: self.key_der.clone_key() }
     }
 }
 
@@ -38,9 +48,13 @@ pub struct PeerAddr(pub SocketAddr);
 fn read_pem(cert: &Path, key: &Path) -> anyhow::Result<Identity> {
     let cert_pem = std::fs::read(cert)?;
     let key_pem = std::fs::read(key)?;
-    let cert_der = rustls_pemfile::certs(&mut cert_pem.as_slice()).next().ok_or_else(|| anyhow::anyhow!("{} 裡沒有憑證", cert.display()))??;
+    let mut chain = rustls_pemfile::certs(&mut cert_pem.as_slice()).collect::<Result<Vec<_>, _>>()?;
+    if chain.is_empty() {
+        anyhow::bail!("{} 裡沒有憑證", cert.display());
+    }
+    let cert_der = chain.remove(0);
     let key_der = rustls_pemfile::private_key(&mut key_pem.as_slice())?.ok_or_else(|| anyhow::anyhow!("{} 裡沒有私鑰", key.display()))?;
-    Ok(Identity { cert_der, key_der })
+    Ok(Identity { cert_der, chain, key_der })
 }
 
 /// 用指定的正式憑證（公開網路）。
@@ -78,7 +92,7 @@ pub fn load_or_generate(dir: &Path, sans: Vec<String>) -> anyhow::Result<Identit
 /// 用 `serve_connection_with_upgrades`，WebSocket 才升級得起來。
 pub async fn serve(listener: tokio::net::TcpListener, app: Router, identity: Identity, mut shutdown: tokio::sync::oneshot::Receiver<()>) {
     aiterm_core::share::ensure_crypto_provider();
-    let config = match rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(vec![identity.cert_der.clone()], identity.key_der.clone_key()) {
+    let config = match rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(identity.full_chain(), identity.key_der.clone_key()) {
         Ok(c) => c,
         Err(e) => {
             log::error!("TLS 設定失敗：{e}");
@@ -136,6 +150,17 @@ mod tests {
             let mode = std::fs::metadata(dir.path().join("tls/key.pem")).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn intermediate_certificates_are_sent_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (load_or_generate(&dir.path().join("a"), vec![]).unwrap(), load_or_generate(&dir.path().join("b"), vec![]).unwrap());
+        let read = |d: &str| std::fs::read_to_string(dir.path().join(d).join("tls/cert.pem")).unwrap();
+        let full = dir.path().join("full.pem");
+        std::fs::write(&full, read("a") + &read("b")).unwrap();
+        let id = from_files(&full, &dir.path().join("a/tls/key.pem")).unwrap();
+        assert_eq!(id.full_chain(), vec![a.cert_der, b.cert_der]);
     }
 
     #[test]

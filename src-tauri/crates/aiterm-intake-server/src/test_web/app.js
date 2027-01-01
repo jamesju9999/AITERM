@@ -1,0 +1,464 @@
+import { WORDS } from "/words.js";
+
+// ---- 語言與小工具 ----
+let zh = (localStorage.getItem("lang") ?? navigator.language ?? "zh").toLowerCase().startsWith("zh");
+const t = (k, ...a) => (WORDS[k]?.[zh ? 0 : 1] ?? k).replace(/\{(\d)\}/g, (_, n) => a[n] ?? "");
+const date = (s) => (s ? new Date(s * 1000).toLocaleString(zh ? "zh-TW" : "en", { dateStyle: "short", timeStyle: "short" }) : "");
+const dno = (d) => `D-${String(d.no).padStart(3, "0")}`;
+const cno = (c) => `T-${String(c.no).padStart(3, "0")}`;
+
+/** 建元素。文字一律當純文字，不會被當成 HTML。 */
+function h(tag, props, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props ?? {})) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k === "class") e.className = v;
+    else if (k in e && typeof v !== "string") e[k] = v;
+    else e.setAttribute(k, v === true ? "" : v);
+  }
+  e.append(...kids.flat(Infinity).filter((x) => x !== null && x !== undefined && x !== false && x !== ""));
+  return e;
+}
+const btn = (label, onclick, cls = "") => h("button", { type: "button", class: cls, onclick: (e) => run(e.currentTarget, onclick) }, label);
+const tag = (label, tone = "") => h("span", { class: `tag ${tone}` }, label);
+const dl = (...rows) => {
+  const on = rows.filter((r) => r && r[1]);
+  return on.length ? h("dl", null, on.map(([k, v]) => [h("dt", null, k), h("dd", null, v)])) : null;
+};
+const TONE = { passed: "ok", pass: "ok", closed: "ok", active: "ok", failed: "bad", fail: "bad", released: "bad", open: "bad", testing: "", retest: "", fixing: "" };
+const tone = (s) => TONE[s] ?? "warn";
+
+function toast(msg) {
+  document.querySelector(".toast")?.remove();
+  const e = h("div", { class: "toast", role: "status" }, msg);
+  document.body.append(e);
+  setTimeout(() => e.remove(), 6000);
+}
+
+class Gone extends Error {}
+async function api(path, body) {
+  let r;
+  try {
+    r = await fetch(path, body === undefined ? {} : { method: "POST", headers: { "Content-Type": body instanceof Blob ? body.type || "application/octet-stream" : "application/json" }, body: body instanceof Blob ? body : JSON.stringify(body) });
+  } catch {
+    throw new Error(t("offline"));
+  }
+  const v = await r.json().catch(() => ({}));
+  if (r.status === 401 && path !== "/api/login") throw new Gone();
+  if (!r.ok) throw new Error(v.error ?? `HTTP ${r.status}`);
+  return v;
+}
+
+/** 執行按鈕的動作：期間不能再按，失敗說明原因，做完重讀畫面。 */
+async function run(el, f) {
+  if (el) el.disabled = true;
+  try {
+    if ((await f()) !== false) await show();
+  } catch (e) {
+    if (e instanceof Gone) return signIn();
+    toast(e.message);
+    await show().catch(() => {});
+  } finally {
+    if (el) el.disabled = false;
+  }
+}
+
+/** 填寫視窗。送出失敗時留在原地，填的內容不會不見。取消回傳 false。 */
+function dialog(title, fields, submit, { intro, action = t("ok"), cls = "primary" } = {}) {
+  const box = h("dialog");
+  return new Promise((resolve) => {
+    const get = {};
+    const files = [];
+    const body = fields.filter(Boolean).map((f) => {
+      let input;
+      if (f.type === "head") return h("b", null, f.label);
+      if (f.type === "area") input = h("textarea", { required: f.required, maxLength: f.max ?? 4000 });
+      else if (f.type === "select") input = h("select", { onchange: () => f.change?.(input.value, box) }, f.options.map(([v, l]) => h("option", { value: v }, l)));
+      else if (f.type === "files") {
+        const list = h("div", { class: "shots" });
+        const add = (more) => {
+          for (const x of more) if (files.length < 5 && x.type.startsWith("image/")) files.push(x);
+          list.replaceChildren(...files.map((x, n) => h("figure", null, h("img", { src: URL.createObjectURL(x), alt: x.name }), h("button", { type: "button", "aria-label": t("remove"), onclick: () => (files.splice(n, 1), add([])) }, "✕"))));
+        };
+        input = h("input", { type: "file", accept: "image/png,image/jpeg,image/webp", multiple: true, onchange: () => (add(input.files), (input.value = "")) });
+        box.addEventListener("paste", (e) => e.clipboardData?.files.length && (e.preventDefault(), add(e.clipboardData.files)));
+        get[f.key] = () => files;
+        return h("label", null, f.label, input, h("span", { class: "muted" }, t("shots_hint")), list);
+      } else if (f.type === "check") {
+        input = h("input", { type: "checkbox" });
+        input.checked = !!f.value;
+        get[f.key] = () => input.checked;
+        return h("label", { class: "check" }, input, h("span", null, f.label));
+      } else input = h("input", { type: f.type ?? "text", required: f.required, min: f.min, max: f.max });
+      input.value = f.value ?? "";
+      get[f.key] = () => (f.type === "number" ? Number(input.value) : input.value);
+      return h("label", { "data-key": f.key }, f.label, input, f.hint && h("span", { class: "muted" }, f.hint));
+    });
+    const err = h("p", { class: "note bad", role: "alert", hidden: true });
+    const go = h("button", { class: cls }, action);
+    const form = h("form", { onsubmit: async (e) => {
+      e.preventDefault();
+      go.disabled = true;
+      err.hidden = true;
+      try {
+        await submit(Object.fromEntries(Object.entries(get).map(([k, f]) => [k, f()])));
+        box.close("ok");
+      } catch (x) {
+        if (x instanceof Gone) return box.close(), signIn();
+        err.textContent = x.message;
+        err.hidden = false;
+      } finally {
+        go.disabled = false;
+      }
+    } }, h("h2", null, title), intro, body, err, h("div", { class: "row" }, go, h("button", { type: "button", onclick: () => box.close() }, t("cancel"))));
+    box.append(form);
+    fields.filter(Boolean).forEach((f) => f.type === "select" && f.change?.(f.value ?? f.options[0][0], box));
+    box.addEventListener("close", () => (box.remove(), resolve(box.returnValue === "ok" ? undefined : false)));
+    document.body.append(box);
+    box.showModal();
+  });
+}
+async function upload(owner, id, files) {
+  for (const f of files) await api(`/api/files?owner=${owner}&id=${id}&name=${encodeURIComponent(f.name || "screenshot.png")}`, f);
+}
+
+// ---- 共用的欄位 ----
+const contentFields = (c = {}) => [
+  { key: "steps", label: t("steps"), type: "area", required: true, value: c.steps },
+  { key: "expected", label: t("expected"), type: "area", required: true, value: c.expected },
+  { key: "precondition", label: t("precondition"), type: "area", max: 2000, value: c.precondition },
+  { key: "title", label: t("title"), value: c.title },
+];
+const contentOf = (v) => ({ title: v.title, steps: v.steps, expected: v.expected, precondition: v.precondition });
+const shotsOf = (files, mine) => files.length > 0 && h("div", { class: "shots" }, files.map((f) => h("figure", null, h("a", { href: `/api/files/${f.id}`, target: "_blank", rel: "noopener" }, h("img", { src: `/api/files/${f.id}`, alt: f.name, loading: "lazy" })), mine && btn("✕", () => api(`/api/files/${f.id}/remove`, {})))));
+
+function noteOf(l) {
+  if (!l.note.startsWith("{")) return WORDS[`x_${l.note}`] ? t(`x_${l.note}`) : l.note;
+  try {
+    const f = JSON.parse(l.note);
+    return [t(`x_${f.result}`), f.reason, f.version].filter(Boolean).join("｜");
+  } catch {
+    return l.note;
+  }
+}
+const historyList = (list) => h("ul", { class: "muted" }, list.map((l) => h("li", { class: "pre" }, `${date(l.at)}　${l.by_name}　${t(`h_${l.action}`)}${l.note ? `：${noteOf(l)}` : ""}`)));
+
+// ---- 畫面 ----
+const app = document.getElementById("app");
+const opened = new Set(); // 展開的歷程
+const picked = new Set(); // 負責人選取要分派的項目
+let filter = "";
+let closedToo = false;
+let last = "";
+
+function frame(title, back, ...kids) {
+  document.documentElement.lang = zh ? "zh-Hant" : "en";
+  document.title = `${title}｜AITERM ${t("app")}`;
+  app.replaceChildren(
+    h("header", { class: "top" }, back ? h("a", { href: back, class: "btn small" }, `← ${t("back")}`) : null, h("b", null, back ? "" : `AITERM ${t("app")}`), h("button", { type: "button", class: "small", onclick: () => ((zh = !zh), localStorage.setItem("lang", zh ? "zh" : "en"), (last = ""), route()) }, t("other_lang")),
+      !location.hash.startsWith("#login") && btn(t("logout"), async () => (await api("/api/logout", {}), signIn(), false), "small")),
+    h("main", null, kids),
+  );
+}
+
+function signIn() {
+  last = "";
+  app.replaceChildren(h("main", null, h("div", { class: "card" }, h("h1", null, t("login_need")), h("p", { class: "muted" }, t("login_need_hint")))));
+}
+
+async function loginPage(token) {
+  // 先顯示身分、按下才兌換：通訊軟體預覽網址時不會把連結用掉。
+  try {
+    const who = await api("/api/login", { token, peek: true });
+    app.replaceChildren(h("main", null, h("div", { class: "card" }, h("h1", null, t("login_as", who.name)), h("p", { class: "muted" }, t("login_note")),
+      h("button", { type: "button", class: "primary", onclick: async (e) => {
+        e.currentTarget.disabled = true;
+        try {
+          await api("/api/login", { token });
+          history.replaceState(null, "", "/");
+          await route();
+        } catch (x) {
+          toast(x.message);
+        }
+      } }, t("login_btn")))));
+  } catch (x) {
+    app.replaceChildren(h("main", null, h("div", { class: "card" }, h("h1", null, t("login_need")), h("p", { class: "note bad", role: "alert" }, x.message))));
+  }
+}
+
+const dueText = (r) => (r.status !== "testing" ? "" : r.deadline * 1000 < Date.now() ? t("overdue", date(r.deadline)) : t("deadline", date(r.deadline)));
+const testedOf = (c) => c.pass + c.fail + c.blocked;
+
+async function home() {
+  const v = await api("/api/me");
+  return [v, () => frame(t("my_tests"), "", h("h1", null, t("my_tests")), h("p", { class: "muted" }, v.me.name), v.projects.length === 0 && h("div", { class: "card" }, t("no_project")), v.projects.map((p) => {
+    const r = p.active;
+    return h("div", { class: "card" }, h("div", { class: "row" }, h("h2", { class: "grow" }, p.name), tag(t(p.role))),
+      r ? [h("div", { class: "row" }, tag(t(`s_${r.status}`), tone(r.status)), h("span", null, `${t("round", r.no)}　${r.version}`), h("span", { class: "muted" }, t("tested", testedOf(r.counts), r.counts.total - r.counts.known)), h("span", { class: "muted" }, dueText(r))), h("a", { class: "btn primary", href: `#/r/${r.id}` }, r.status === "testing" ? t("s_testing") : t("s_preparing"))] : h("p", { class: "muted" }, t("nothing")),
+      h("a", { href: `#/p/${p.id}`, class: "btn" }, t("open_project")));
+  }))];
+}
+
+async function projectPage(pid, tab = "rounds") {
+  const v = await api(`/api/projects/${pid}`);
+  const lead = v.role === "lead";
+  const waiting = lead ? v.cases.filter((c) => c.status === "draft").length + v.changes.filter((c) => c.kind === "suggest" && !c.decision).length : 0;
+  const open = v.defects.filter((d) => d.status !== "closed").length;
+  const tabs = h("nav", { class: "tabs" }, [["rounds", t("rounds")], ["cases", t("cases") + (waiting ? `（${waiting}）` : "")], ["problems", t("problems") + (open ? `（${open}）` : "")]].map(([k, l]) => h("a", { class: `btn ${k === tab ? "on" : ""}`, href: `#/p/${pid}/${k}`, "aria-current": k === tab ? "page" : null }, l)));
+  return [[v, tab, closedToo], () => frame(v.name, "#/", h("h1", null, v.name), tabs, tab === "cases" ? casesTab(v, lead) : tab === "problems" ? problemsTab(v, lead) : roundsTab(v, lead))];
+}
+
+function roundsTab(v, lead) {
+  const busy = v.rounds.some((r) => ["preparing", "testing"].includes(r.status));
+  return [
+    lead && !busy && btn(t("new_round"), () => newRound(v), "primary"),
+    v.rounds.length === 0 && h("div", { class: "card muted" }, t("nothing")),
+    v.rounds.map((r) => h("div", { class: "card" }, h("div", { class: "row" }, h("a", { class: "grow", href: `#/r/${r.id}` }, h("h3", null, `${t("round", r.no)}　${r.version}`)), tag(t(`s_${r.status}`), tone(r.status))), r.summary && h("p", { class: "pre" }, r.summary), h("p", { class: "muted" }, `${date(r.opened_at ?? r.created_at)}　${t("pass")} ${r.counts.pass}・${t("fail")} ${r.counts.fail}・${t("r_pending")} ${r.counts.pending}　${dueText(r)}`))),
+  ];
+}
+
+async function newRound(v) {
+  const cases = v.cases.filter((c) => c.status === "active" && !c.every_round);
+  let id;
+  const r = await dialog(t("new_round"), [
+    { key: "version", label: t("version"), hint: t("version_hint") }, { key: "url", label: t("url"), type: "url", value: v.settings.url }, { key: "summary", label: t("summary"), type: "area" }, { key: "days", label: t("days"), type: "number", min: 1, max: 14, value: v.settings.days }, cases.length > 0 && { type: "head", label: t("pick_cases") },
+    ...cases.map((c) => ({ key: `c:${c.id}`, label: `${cno(c)} ${c.title}`, type: "check" })),
+  ], async (f) => {
+    id = (await api(`/api/projects/${v.id}/rounds`, { version: f.version, url: f.url, summary: f.summary, days: f.days, case_ids: cases.filter((c) => f[`c:${c.id}`]).map((c) => c.id) })).id;
+  }, { intro: h("p", { class: "muted" }, t("new_round_hint")), action: t("new_round") });
+  if (r !== false) location.hash = `#/r/${id}`;
+  return false;
+}
+
+function newCase(pid, lead, c) {
+  return dialog(t("new_case"), [...contentFields(c), lead && { key: "every_round", label: t("every"), type: "check" }], (f) => api(`/api/projects/${pid}/cases`, { content: contentOf(f), every_round: !!f.every_round }).then(() => toast(t("saved"))), { intro: !lead && h("p", { class: "muted" }, t("new_case_draft")), action: t("save") });
+}
+
+function casesTab(v, lead) {
+  const list = v.cases.filter((c) => c.status !== "disabled" || closedToo);
+  const order = { draft: 0, active: 1, disabled: 2 };
+  const refuse = (c, change) => () => dialog(t("refuse"), [{ key: "reason", label: t("reason"), type: "area", required: true }], (f) => api(`/api/cases/${c.id}/decide`, { accept: false, change, reason: f.reason }));
+  const accept = (c, change) => () => api(`/api/cases/${c.id}/decide`, { accept: true, change });
+  return [
+    h("div", { class: "row" }, btn(t("new_case"), () => newCase(v.id, lead), "primary"), v.cases.some((c) => c.status === "disabled") && btn(t("c_disabled"), () => void (closedToo = !closedToo), closedToo ? "on" : "")),
+    list.length === 0 && h("div", { class: "card muted" }, t("no_cases")),
+    list.sort((a, b) => order[a.status] - order[b.status] || a.no - b.no).map((c) => h("div", { class: "card" },
+      h("div", { class: "row" }, h("h3", { class: "grow" }, `${cno(c)} ${c.title}`), c.every_round && tag(t("every")), tag(t(`c_${c.status}`), tone(c.status))),
+      dl([t("precondition"), c.precondition], [t("steps"), c.steps], [t("expected"), c.expected]), h("p", { class: "muted" }, `${t("by_who", c.created_by)}　${t("version_n", c.version)}`),
+      c.status === "draft" && (lead ? h("div", { class: "row note" }, h("span", { class: "grow" }, t("to_review")), btn(t("accept"), accept(c), "pass"), btn(t("refuse"), refuse(c))) : h("p", { class: "muted" }, t("waiting_lead"))),
+      v.changes.filter((x) => x.case_id === c.id && x.kind === "suggest" && !x.decision).map((x) => h("div", { class: "note" }, h("b", null, t("suggested", x.by_name)), dl([t("reason"), x.reason], [t("precondition"), x.content.precondition], [t("steps"), x.content.steps], [t("expected"), x.content.expected]), lead ? h("div", { class: "row" }, btn(t("accept"), accept(c, x.id), "pass"), btn(t("refuse"), refuse(c, x.id))) : h("p", { class: "muted" }, t("waiting_lead")))),
+      h("div", { class: "row" }, lead
+        ? btn(t("edit"), () => dialog(t("edit"), [...contentFields(c), { key: "every_round", label: t("every"), type: "check", value: c.every_round }, { key: "status", label: t("c_status"), type: "select", value: c.status, options: ["draft", "active", "disabled"].map((s) => [s, t(`c_${s}`)]) }], (f) => api(`/api/cases/${c.id}/update`, { content: contentOf(f), every_round: f.every_round, status: f.status, version: c.version }), { action: t("save") }), "small")
+        : btn(t("suggest"), () => dialog(t("suggest"), [...contentFields(c), { key: "reason", label: t("edit_why"), type: "area" }], (f) => api(`/api/cases/${c.id}/suggest`, { content: contentOf(f), reason: f.reason })), "small")))),
+  ];
+}
+
+function holdFields() {
+  const only = { on_hold: ["wait_for", "next_check"], deferred: ["target_version"], wont_fix: [] };
+  return [
+    { key: "result", label: t("hold_kind"), type: "select", options: ["on_hold", "deferred", "wont_fix"].map((k) => [k, t(`x_${k}`)]), change: (v, b) => ["wait_for", "next_check", "target_version"].forEach((k) => b.querySelector(`[data-key=${k}]`) && (b.querySelector(`[data-key=${k}]`).hidden = !only[v].includes(k))) },
+    { key: "reason", label: t("reason"), type: "area", required: true }, { key: "wait_for", label: t("wait_for") }, { key: "next_check", label: t("next_check"), type: "date" }, { key: "target_version", label: t("target_version") },
+  ];
+}
+
+const fixInfo = (f) => dl([t("fix_says"), `${t(`x_${f.result}`)}：${f.reason}`], [t("fixed_in"), f.version], [t("impact"), f.impact]);
+
+function problem(d, lead, inRound) {
+  const act = (a, b = {}) => api(`/api/defects/${d.id}/${a}`, b);
+  const why = (title, a, label = t("reason"), extra = {}) => () => dialog(title, [{ key: "reason", label, type: "area", required: true }], (f) => act(a, { ...extra, reason: f.reason }));
+  const key = `d${d.id}`;
+  const box = h("details", { open: opened.has(key), ontoggle: async (e) => {
+    if (!e.target.open) return void opened.delete(key);
+    opened.add(key);
+    if (e.target.children.length < 2) e.target.append(historyList(await api(`/api/defects/${d.id}`).catch(() => [])));
+  } }, h("summary", null, t("history")));
+  return h("div", { class: "card" },
+    h("div", { class: "row" }, h("h3", { class: "grow" }, `${dno(d)} ${d.title}`), d.due && tag(t("due"), "bad"), tag(t(`d_${d.status}`) + (d.resolution ? `・${t(`x_${d.resolution}`)}` : ""), tone(d.status))),
+    dl([t("steps"), d.steps], [t("expected"), d.expected], [t("actual"), d.actual]), shotsOf(d.files, false), h("p", { class: "muted" }, `${t("reported", d.reported_by)}　${date(d.created_at)}`, d.previous_id && `　${t("previous")}`),
+    !d.submitted && h("p", { class: "muted" }, t("not_sent")), d.fix && fixInfo(d.fix),
+    ["on_hold", "deferred", "wont_fix"].includes(d.status) && dl([t("reason"), d.reason], [t("wait_for"), d.wait_for], [t("next_check"), d.next_check], [t("target_version"), d.target_version]),
+    d.proposal && h("div", { class: "note" }, h("b", null, `${t("proposes")}：${t(`x_${d.proposal.result}`)}`), dl([t("reason"), d.proposal.reason], [t("wait_for"), d.proposal.wait_for], [t("next_check"), d.proposal.next_check], [t("target_version"), d.proposal.target_version]), lead ? [h("p", { class: "muted" }, t("hold_block")), h("div", { class: "row" }, btn(t("agree"), () => act("decide", { accept: true }), "pass"), btn(t("disagree"), why(t("disagree"), "decide")))] : h("p", { class: "muted" }, t("waiting_lead"))),
+    lead && h("div", { class: "row" },
+      inRound && !d.item_id && d.status === "open" && btn(t("dismiss"), why(t("dismiss"), "dismiss"), "small"),
+      !inRound && d.submitted && ["open", "fixing", "on_hold", "deferred", "wont_fix"].includes(d.status) && btn(t("hold"), () => dialog(t("hold"), holdFields(), (f) => act("hold", { hold: f }), { intro: h("p", { class: "muted" }, t("hold_block")) }), "small"),
+      ["on_hold", "deferred", "wont_fix"].includes(d.status) && btn(t("resume"), why(t("resume"), "resume", t("resume_why")), "small"),
+      d.status === "closed" && !d.case_id && d.resolution !== "dismissed" && btn(t("to_case"), () => act("to-case"), "small")),
+    !inRound && box);
+}
+
+function problemsTab(v, lead) {
+  const list = v.defects.filter((d) => closedToo || d.status !== "closed");
+  return [v.defects.some((d) => d.status === "closed") && h("div", { class: "row" }, btn(t("show_closed"), () => void (closedToo = !closedToo), closedToo ? "on" : "")), list.length === 0 && h("div", { class: "card muted" }, t("no_problems")), list.map((d) => problem(d, lead, false))];
+}
+
+// ---- 一輪測試 ----
+async function roundPage(id) {
+  const [v, me] = await Promise.all([api(`/api/rounds/${id}`), api("/api/me")]);
+  return [[v, me.me.id, filter, [...picked]], () => drawRound(v, me.me)];
+}
+
+function drawRound(v, me) {
+  const { round: r, lead } = v;
+  const act = (a, b = {}) => api(`/api/rounds/${r.id}/${a}`, b);
+  const testing = r.status === "testing";
+  const preparing = r.status === "preparing";
+  const ended = !testing && !preparing;
+  for (const id of picked) if (!r.items.some((i) => i.id === id)) picked.delete(id);
+  const head = h("div", { class: "card" },
+    h("div", { class: "row" }, h("h1", { class: "grow" }, v.project), tag(t(`s_${r.status}`), tone(r.status))),
+    h("p", null, h("b", null, `${t("version")} ${r.version || "—"}`), `　${t("round", r.no)}　`, h("span", { class: "muted" }, dueText(r))),
+    r.summary && dl([t("summary"), r.summary]), r.reason && dl([t(r.status === "released" ? "released_by" : "reason"), r.reason]),
+    !ended && v.account_note && dl([t("account"), v.account_note]),
+    h("div", { class: "row" }, r.url && !ended && h("a", { class: "btn primary", href: r.url, target: "_blank", rel: "noopener noreferrer" }, t("open_site")),
+      lead && !ended && btn(t("extend"), () => dialog(t("extend"), [{ key: "days", label: t("extend_days"), type: "number", min: 1, max: 14, value: 1, required: true }, { key: "reason", label: t("reason"), type: "area", required: true }], (f) => act("extend", f)), "small"),
+      lead && !ended && btn(t("cancel_round"), () => dialog(t("cancel_round"), [{ key: "reason", label: t("reason"), type: "area", required: true }], (f) => act("cancel", f), { cls: "fail", action: t("cancel_round") }), "small")));
+  const n = r.counts;
+  const todo = n.total - n.known;
+  const bar = h("div", { class: "card" }, h("div", { class: "row" }, h("span", { class: "grow" }, t("tested", testedOf(n), todo)), h("span", { class: "muted" }, `${t("pass")} ${n.pass}・${t("fail")} ${n.fail}・${t("blocked")} ${n.blocked}${n.known ? `・${t("d_open")} ${n.known}` : ""}`)), h("progress", { max: Math.max(todo, 1), value: testedOf(n), "aria-label": t("progress") }));
+
+  const views = { mine: (i) => i.assignee_id === me.id, free: (i) => !i.assignee_id && i.result === "pending", left: (i) => i.result === "pending", all: () => true };
+  const now = filter || (lead || ended || preparing || !r.items.some(views.mine) ? "all" : "mine");
+  const list = r.items.filter(views[now]);
+  const tabs = testing && h("nav", { class: "tabs" }, [["mine", "f_mine"], ["free", "f_free"], ["left", "f_left"], ["all", "f_all"]].map(([k, l]) => btn(`${t(l)}（${r.items.filter(views[k]).length}）`, () => void (filter = k), k === now ? "on" : "")));
+
+  const add = h("div", { class: "row" },
+    testing && btn(t("extra"), () => {
+      let made;
+      return dialog(t("extra"), [...contentFields().slice(0, 2), { key: "actual", label: t("actual"), type: "area", required: true }, { key: "title", label: t("title") }, { key: "files", label: t("shots"), type: "files" }], async (f) => {
+        made ??= (await act("defects", { content: { title: f.title, steps: f.steps, expected: f.expected }, actual: f.actual })).id;
+        await upload("defect", made, f.files.splice(0));
+      });
+    }),
+    (testing || (preparing && lead)) && btn(t("add_item"), () => dialog(t("add_item"), contentFields(), (f) => act("items", { items: [contentOf(f)] }))),
+    (testing || preparing) && lead && btn(t("add_cases"), async () => {
+      const cases = (await api(`/api/projects/${r.project_id}`)).cases.filter((c) => c.status === "active" && !r.items.some((i) => i.case_id === c.id));
+      if (!cases.length) return toast(t("no_cases"));
+      return dialog(t("add_cases"), cases.map((c) => ({ key: c.id, label: `${cno(c)} ${c.title}`, type: "check" })), (f) => act("items", { case_ids: cases.filter((c) => f[c.id]).map((c) => c.id) }));
+    }));
+
+  const extras = r.defects.filter((d) => ended || !d.item_id);
+  frame(`${v.project} ${r.version}`, `#/p/${r.project_id}`, head, ended ? reports(r) : bar,
+    preparing && !lead ? h("div", { class: "card muted" }, t("preparing_wait")) : [
+      testing && lead && people(r), !ended && add, extras.length > 0 && [h("h2", null, t("found")), extras.map((d) => problem(d, lead, testing))], tabs,
+      testing && lead && h("div", { class: "row" }, btn(t("sel_all"), () => void list.forEach((i) => i.result !== "known" && picked.add(i.id)), "small"), picked.size > 0 && btn(t("sel_none"), () => void picked.clear(), "small")),
+      list.length === 0 && h("div", { class: "card muted" }, t("empty_filter")), list.map((i) => item(i, v, me)),
+    ],
+    lead && preparing && h("div", { class: "bar" }, btn(t("start"), () => startRound(r, act), "primary")),
+    testing && h("div", { class: "bar" },
+      lead && picked.size > 0 ? [h("span", { class: "grow" }, t("selected", picked.size)), btn(t("assign"), () => dialog(t("assign"), [{ key: "to", label: t("assign_to"), type: "select", options: [...r.crew.map((c) => [c.id, c.name]), ["", t("unassign")]] }, { key: "reason", label: t("reassign_why"), type: "area" }], (f) => act("assign", { item_ids: [...picked], to: f.to || null, reason: f.reason }).then(() => picked.clear())), "primary")]
+        : [h("span", { class: "grow muted" }, t("tested", testedOf(n), todo)), r.items.some(views.mine) && !r.done.includes(me.id) && btn(t("i_am_done"), () => act("done").then(() => toast(t("done_ok")))), lead && btn(t("submit"), () => submitRound(r, act), "primary")]),
+    ended && lead && r.status !== "cancelled" && h("div", { class: "bar" }, btn(t("make_retest"), () => retestRound(r, act), "primary")));
+}
+
+function startRound(r, act) {
+  const other = r.items.filter((i) => i.result === "pending" && i.defect?.fix?.version && i.defect.fix.version !== r.version).map((i) => `${dno(i.defect)}（${i.defect.fix.version}）`);
+  return dialog(t("start"), [{ key: "version", label: t("version"), required: true, value: r.version, hint: t("version_hint") }, { key: "url", label: t("url"), type: "url", required: true, value: r.url }, { key: "summary", label: t("summary"), type: "area", value: r.summary }], (f) => act("open", f), { intro: [h("p", { class: "note" }, t("start_note")), other.length > 0 && h("p", { class: "note" }, t("version_diff", other.join("、")))], action: t("start") });
+}
+
+function submitRound(r, act) {
+  const n = r.counts;
+  const bad = n.fail + r.defects.filter((d) => !d.item_id && d.status === "open").length;
+  const intro = [dl([t("pass"), String(n.pass)], [t("fail"), String(bad)], [t("blocked"), String(n.blocked)], [t("r_pending"), String(n.pending)], [t("d_open"), String(n.known)]), h("p", { class: `note ${bad ? "bad" : r.unresolved ? "" : "ok"}` }, t(bad ? "submit_fail" : r.unresolved ? "submit_known" : "submit_pass")), h("p", { class: "muted" }, t("submit_note"))];
+  return dialog(t("submit"), [], () => act("submit", { rev: r.rev }), { intro, action: t("submit") });
+}
+
+async function retestRound(r, act) {
+  const open = (await api(`/api/projects/${r.project_id}`)).defects.filter((d) => ["open", "fixing"].includes(d.status)).length;
+  let id;
+  const x = await dialog(t("make_retest"), [{ key: "summary", label: t("summary"), type: "area" }], async (f) => void (id = (await act("retest-round", f)).id), { intro: [h("p", { class: "muted" }, t("make_retest_hint")), open > 0 && h("p", { class: "note" }, t("not_fixed", open))], action: t("make_retest") });
+  if (x !== false) location.hash = `#/r/${id}`;
+  return false;
+}
+
+function reports(r) {
+  const get = (f) => async () => {
+    toast(t("report_wait"));
+    const res = await fetch(`/api/rounds/${r.id}/report?format=${f}&lang=${zh ? "zh" : "en"}`);
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error ?? `HTTP ${res.status}`);
+    const name = decodeURIComponent(/filename\*=UTF-8''([^;]+)/.exec(res.headers.get("content-disposition") ?? "")?.[1] ?? `report.${f}`);
+    const url = URL.createObjectURL(await res.blob());
+    h("a", { href: url, download: name }).click();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    document.querySelector(".toast")?.remove();
+  };
+  return r.status !== "cancelled" && h("div", { class: "card" }, h("div", { class: "row" }, h("h2", { class: "grow" }, t("report")), ["pdf", "html", "json", "zip"].map((f) => btn(f.toUpperCase(), get(f)))));
+}
+
+function people(r) {
+  const rows = r.crew.map((c) => ({ c, mine: r.items.filter((i) => i.assignee_id === c.id) })).filter((x) => x.mine.length);
+  const count = (l, k) => l.filter((i) => i.result === k).length;
+  return rows.length > 0 && h("div", { class: "card" }, h("h2", null, t("progress")), h("table", null, h("tr", null, [t("person"), t("left"), t("pass"), t("fail"), t("blocked"), ""].map((x) => h("th", null, x))), rows.map(({ c, mine }) => h("tr", null, h("td", null, c.name), ["pending", "pass", "fail", "blocked"].map((k) => h("td", null, String(count(mine, k)))), h("td", null, r.done.includes(c.id) ? tag(t("finished"), "ok") : "")))));
+}
+
+function item(i, v, me) {
+  const { round: r, lead } = v;
+  const act = (a, b = {}) => api(`/api/items/${i.id}/${a}`, { rev: i.rev, ...b });
+  const testing = r.status === "testing";
+  const mine = i.assignee_id === me.id;
+  const can = testing && i.result !== "known" && (mine || !i.assignee_id);
+  const judge = (result, label) => () => dialog(t(result), [{ key: "actual", label, type: "area", required: true, value: i.result === result ? i.actual : "" }, { key: "files", label: t("shots"), type: "files" }], async (f) => {
+    if (!judge.done) await act("judge", { result, actual: f.actual });
+    judge.done = true; // 截圖傳失敗再按一次時，不用重新判定
+    await upload("item", i.id, f.files.splice(0));
+  }, { action: t("save") });
+  const d = i.defect;
+  const key = `i${i.id}`;
+  return h("div", { class: `card ${mine && testing ? "mine" : ""} ${picked.has(i.id) ? "sel" : ""}` },
+    h("div", { class: "row" }, testing && lead && i.result !== "known" && h("input", { type: "checkbox", style: null, "aria-label": i.title, checked: picked.has(i.id), onchange: (e) => (e.target.checked ? picked.add(i.id) : picked.delete(i.id), show()) }), h("h3", { class: "grow" }, i.title), i.added_late && tag(t("late"), "warn"), tag(t(`r_${i.result}`), i.result === "pending" ? "" : tone(i.result))),
+    i.carried && h("p", { class: "muted" }, t("carried")),
+    dl([t("precondition"), i.precondition], [t("steps"), i.steps], [t("expected"), i.expected], i.actual && [t(i.result === "blocked" ? "why_blocked" : "actual"), i.actual]),
+    d && !["closed"].includes(d.status) && r.status !== "failed" && h("div", { class: "note info" }, h("b", null, t("prev_problem", dno(d))), h("p", { class: "pre" }, d.actual), i.result === "known" ? dl([t("c_status"), ["open", "fixing"].includes(d.status) ? t("known_wait") : t(`d_${d.status}`)], [t("reason"), d.reason]) : d.fix && fixInfo(d.fix)),
+    shotsOf(i.files, testing && mine),
+    testing && h("p", { class: "muted" }, i.judged_by && !i.carried ? `${t("by_x", i.judged_by)}　${date(i.judged_at)}` : mine ? t("for_you") : i.assignee ? t("for_x", i.assignee) : i.result === "known" ? "" : t("nobody")),
+    !testing && i.judged_by && h("p", { class: "muted" }, `${t("by_x", i.judged_by)}　${date(i.judged_at)}`),
+    can && h("div", { class: "row judge" }, btn(t("pass"), () => act("judge", { result: "pass" }), `pass ${i.result === "pass" && !i.carried ? "on" : ""}`), btn(t("fail"), judge("fail", t("actual")), `fail ${i.result === "fail" ? "on" : ""}`), btn(t("blocked"), judge("blocked", t("why_blocked")), `blocked ${i.result === "blocked" ? "on" : ""}`)),
+    h("div", { class: "row" },
+      can && !i.assignee_id && i.result === "pending" && btn(t("claim"), () => act("claim"), "small"), can && mine && i.result !== "pending" && btn(t("undo"), () => act("judge", { result: "pending" }), "small"),
+      lead && ["testing", "preparing"].includes(r.status) && [
+        i.carried && btn(t("need_retest"), () => act("retest"), "small"),
+        testing && !mine && !i.carried && !["pending", "known"].includes(i.result) && btn(t("ask_retest"), () => dialog(t("ask_retest"), [{ key: "reason", label: t("reason"), type: "area", required: true }], (f) => act("retest", f)), "small"),
+        btn(t("edit"), () => dialog(t("edit"), [...contentFields(i), { key: "reason", label: t("edit_why"), type: "area", required: testing }], (f) => act("edit", { content: contentOf(f), reason: f.reason })), "small"),
+        r.status === "preparing" && !i.defect_id && btn(t("remove"), () => act("remove"), "small")],
+      !i.case_id && testing && btn(t("save_case"), () => newCase(r.project_id, lead, i), "small")),
+    i.history.length > 1 && h("details", { open: opened.has(key), ontoggle: (e) => (e.target.open ? opened.add(key) : opened.delete(key)) }, h("summary", null, t("history")), historyList(i.history)));
+}
+
+// ---- 導覽與更新 ----
+let turn = 0;
+/** 重讀目前的畫面；內容沒變就不重畫。 */
+async function show() {
+  const mine = ++turn;
+  const [, kind, id, tab] = location.hash.split("/");
+  const [data, draw] = await (kind === "r" ? roundPage(id) : kind === "p" ? projectPage(id, tab) : home());
+  if (mine !== turn) return;
+  const key = JSON.stringify([location.hash, zh, closedToo, filter, [...picked], data]);
+  if (key === last) return;
+  last = key;
+  draw();
+}
+
+async function route() {
+  if (location.hash.startsWith("#login=")) return loginPage(location.hash.slice(7));
+  try {
+    await show();
+  } catch (e) {
+    if (e instanceof Gone) return signIn();
+    last = "";
+    frame(t("app"), "#/", h("div", { class: "card" }, h("p", { role: "alert" }, e.message), h("button", { type: "button", onclick: route }, t("retry"))));
+  }
+}
+
+window.addEventListener("hashchange", () => {
+  filter = "";
+  closedToo = false;
+  picked.clear();
+  last = "";
+  window.scrollTo(0, 0);
+  void route();
+});
+setInterval(() => {
+  if (document.hidden || document.querySelector("dialog") || location.hash.startsWith("#login") || !last) return;
+  show().catch((e) => (e instanceof Gone ? signIn() : toast(e.message)));
+}, 10_000);
+void route();
