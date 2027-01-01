@@ -11,10 +11,11 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({ save: vi.fn() }));
 vi.mock("../../ipc/testing", () => ({
   getTestOverview: vi.fn(), getTestProject: vi.fn(), saveTestSettings: vi.fn(), releaseRound: vi.fn(), startDefect: vi.fn(), reportDefect: vi.fn(), resumeDefect: vi.fn(),
   saveTestWeb: vi.fn(), addTester: vi.fn(), testerAction: vi.fn(), createTesterLink: vi.fn(), saveTestTeam: vi.fn(), removeTestTeam: vi.fn(), downloadTestFile: vi.fn(), getTestShot: vi.fn(), getTestAi: vi.fn(),
+  saveTestNotify: vi.fn(), saveProjectNotify: vi.fn(), setTesterPerson: vi.fn(), TEST_CHANNELS: ["teams", "line", "telegram", "email"], TEST_EVENTS: ["ready", "assigned", "done", "result", "handled", "due"],
 }));
 
 import { save } from "@tauri-apps/plugin-dialog";
-import { createTesterLink, downloadTestFile, getTestAi, getTestOverview, getTestProject, getTestShot, releaseRound, reportDefect, saveTestTeam, saveTestWeb } from "../../ipc/testing";
+import { createTesterLink, downloadTestFile, getTestAi, getTestOverview, getTestProject, getTestShot, releaseRound, reportDefect, saveProjectNotify, saveTestNotify, saveTestTeam, saveTestWeb, setTesterPerson } from "../../ipc/testing";
 import { TestCenterView } from ".";
 
 const round = (o: Partial<TestRound> = {}): TestRound => ({ id: "r1", no: 1, version: "r41", summary: "", status: "failed", deadline: 0, created_at: 1, ended_at: 2, reason: "", counts: { total: 3, pass: 2, fail: 1, blocked: 0, pending: 0, known: 0 }, ...o });
@@ -178,5 +179,47 @@ describe("測試中心", () => {
     click("儲存");
     expect(await screen.findByText("埠 8460 無法使用")).toBeTruthy();
     expect(screen.getByRole("dialog")).toBeTruthy();
+  });
+
+  const notify = (): NonNullable<TestOverview["notify"]> => ({
+    config: { enabled: true, channels: ["teams"], line_monthly_cap: 200 }, people: [{ id: "h1", name: "王工程師", reachable: true }, { id: "h2", name: "小美", reachable: false }], groups: [{ alias: "qa", label: "測試頻道", channel: "line" }],
+    recent: [{ at: 1, project: "p1", event: "ready", to: "小美", text: "範例系統 r1：可以開始測試\n期限", status: "failed", error: "還沒有設定通知帳號", channel: null }],
+  });
+
+  it("通知設定：開放 LINE 才問每月上限；沒送到的看得到原因", async () => {
+    await mount(overview({ notify: notify() }));
+    click("通知設定");
+    const dialog = screen.getByRole("dialog");
+    expect(dialog.textContent).toContain("沒送到");
+    expect(dialog.textContent).toContain("還沒有設定通知帳號");
+    expect(within(dialog).queryByLabelText(/LINE 每月/)).toBeNull();
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: /^LINE/ }));
+    fireEvent.change(within(dialog).getByLabelText(/LINE 每月/), { target: { value: "50" } });
+    click("儲存");
+    await waitFor(() => expect(saveTestNotify).toHaveBeenCalledWith({ enabled: true, channels: ["teams", "line"], line_monthly_cap: 50 }));
+  });
+
+  it("專案通知：選群組、工程師、關掉某一種；已刪除的群組不會存回去", async () => {
+    await openProject(project({ notify: { groups: ["gone"], engineers: [], off: [] } }), overview({ notify: notify() }));
+    click("專案通知");
+    const dialog = screen.getByRole("dialog");
+    expect(dialog.textContent).toContain("這個管道沒有開放");
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: /測試頻道/ }));
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: /王工程師/ }));
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: /有人測完了/ }));
+    click("儲存");
+    await waitFor(() => expect(saveProjectNotify).toHaveBeenCalledWith("p1", { groups: ["qa"], engineers: ["h1"], off: ["done"] }));
+  });
+
+  it("測試帳號對應通知對象；舊 server 沒有通知就不顯示", async () => {
+    await mount(overview({ notify: notify() }));
+    click("測試組與帳號");
+    expect(screen.getByTestId("tester-小美").textContent).toContain("收不到通知");
+    fireEvent.change(screen.getByRole("combobox", { name: "小美 的通知對象" }), { target: { value: "h2" } });
+    await waitFor(() => expect(setTesterPerson).toHaveBeenCalledWith("t2", "h2"));
+    cleanup();
+    await openProject();
+    expect(screen.queryByRole("button", { name: "專案通知" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "通知設定" })).toBeNull();
   });
 });

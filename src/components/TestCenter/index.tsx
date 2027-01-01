@@ -5,6 +5,7 @@ import { useIntakeRemote } from "../../hooks/useIntakeRemote";
 import { onTasksUpdated } from "../../ipc/tasks";
 import { getTestOverview, type TestOverview } from "../../ipc/testing";
 import { unlistenOnCleanup } from "../../lib/eventSubscription";
+import { NotifyDialog } from "./NotifyDialog";
 import { ProjectPane } from "./ProjectPane";
 import { TeamsDialog } from "./TeamsDialog";
 import { WebDialog } from "./WebDialog";
@@ -22,7 +23,7 @@ export function TestCenterView() {
   const [loaded, setLoaded] = useState<{ server: string; view: TestOverview | null; error: string | null } | null>(null);
   const [stamp, setStamp] = useState(0);
   const [project, setProject] = useState<string | null>(null);
-  const [open, setOpen] = useState<"people" | "web" | null>(null);
+  const [open, setOpen] = useState<"people" | "web" | "notify" | null>(null);
 
   const reload = useCallback(async () => {
     if (!server) return;
@@ -49,7 +50,7 @@ export function TestCenterView() {
     if (!remote.connected) return <p className="rv-empty">{t.tc_no_server}</p>;
     if (!now) return <p className="rv-empty">{t.ord_loading}</p>;
     if (!view) return now.error ? null : <p className="rv-empty">{t.tc_old_server}</p>;
-    if (project && view.projects.some((p) => p.id === project)) return <ProjectPane key={project} id={project} stamp={stamp} isAdmin={view.is_admin} onBack={() => setProject(null)} />;
+    if (project && view.projects.some((p) => p.id === project)) return <ProjectPane key={project} id={project} stamp={stamp} isAdmin={view.is_admin} notify={view.notify} onBack={() => setProject(null)} />;
     return (
       <>
         {view.is_admin && !view.web.running && <p className={view.web.error ? "ac-bad-text" : "tc-note"}>{view.web.error ?? t.tc_web_off}</p>}
@@ -80,6 +81,7 @@ export function TestCenterView() {
           <span className="rv-grow" />
           {view?.is_admin && (
             <>
+              {view.notify && <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={() => setOpen("notify")}>{t.tc_notify}</button>}
               <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={() => setOpen("web")}>{t.tc_web}</button>
               <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => setOpen("people")}>{t.tc_people}</button>
             </>
@@ -89,6 +91,7 @@ export function TestCenterView() {
         {body()}
       </div>
       {open === "people" && view && <TeamsDialog view={view} onClose={() => setOpen(null)} onChanged={reload} />}
+      {open === "notify" && view?.notify && <NotifyDialog notify={view.notify} onClose={() => setOpen(null)} onChanged={reload} />}
       {open === "web" && view?.web_config && <WebDialog view={view} onClose={() => setOpen(null)} onChanged={reload} />}
     </div>
   );

@@ -70,6 +70,28 @@ export interface TestSettings {
   samples?: number;
 }
 
+export const TEST_CHANNELS = ["teams", "line", "telegram", "email"];
+export const TEST_EVENTS = ["ready", "assigned", "done", "result", "handled", "due"];
+
+export interface NotifyConfig {
+  enabled: boolean;
+  channels: string[];
+  line_monthly_cap: number;
+}
+export interface NotifyOverview {
+  config: NotifyConfig;
+  /** 訊息平台的人員與群組。reachable＝有綁定可用的管道。 */
+  people: { id: string; name: string; reachable: boolean }[];
+  groups: { alias: string; label: string; channel: string }[];
+  recent: { at: number; project: string; event: string; to: string; text: string; status: "sent" | "failed" | "unknown" | "waiting"; error: string | null; channel: string | null }[];
+}
+export interface ProjectNotify {
+  groups: string[];
+  engineers: string[];
+  /** 關掉的通知。 */
+  off: string[];
+}
+
 export interface TestProject {
   id: string;
   name: string;
@@ -77,6 +99,8 @@ export interface TestProject {
   rounds: TestRound[];
   defects: Defect[];
   can_release: boolean;
+  /** 只有管理員有；較舊的 server 沒有。 */
+  notify?: ProjectNotify;
   /** AI 說通過、人測不通過的項目；total＝AI 說通過而且人測過的總數。 */
   /** 案例與修好的問題有沒有自動測試；based_on＝最近一次送來的 AI 結果。較舊的 server 沒有。 */
   coverage?: { based_on: { no: number; version: string } | null; items: { refs: string[]; title: string; required: boolean; ai_missed: boolean; covered: boolean }[] };
@@ -124,6 +148,8 @@ export interface Tester {
   login_at: number | null;
   login_ip: string | null;
   last_seen: number | null;
+  /** 對應到訊息平台的哪個人員。 */
+  person_id?: string | null;
 }
 
 export interface WebConfig {
@@ -144,6 +170,8 @@ export interface TestOverview {
   teams?: TestTeam[];
   testers?: Tester[];
   web_config?: WebConfig;
+  /** 較舊的 server 沒有。 */
+  notify?: NotifyOverview;
   /** server 找不找得到可以轉 PDF 的瀏覽器。 */
   pdf?: boolean;
   shots_bytes?: number;
@@ -156,6 +184,9 @@ export const getTestOverview = (): Promise<TestOverview | null> => invoke("testi
 export const getTestProject = (id: string): Promise<TestProject> => call("GET", `projects/${id}`);
 export const getTestAi = (round: string): Promise<TestAi | null> => call("GET", `rounds/${round}/ai`);
 export const saveTestSettings = (id: string, s: TestSettings): Promise<TestSettings> => call("PUT", `projects/${id}/settings`, s);
+export const saveTestNotify = (c: NotifyConfig): Promise<void> => call("PUT", "notify", c);
+export const saveProjectNotify = (id: string, n: ProjectNotify): Promise<void> => call("PUT", `projects/${id}/notify`, n);
+export const setTesterPerson = (id: string, person: string | null): Promise<void> => call("PUT", `testers/${id}/person`, { person });
 export const releaseRound = (id: string, reason: string, impact: string): Promise<void> => call("POST", `rounds/${id}/release`, { reason, impact });
 export const startDefect = (id: string): Promise<void> => call("POST", `defects/${id}/start`, {});
 export const reportDefect = (id: string, fix: FixReport): Promise<void> => call("POST", `defects/${id}/report`, { fix });

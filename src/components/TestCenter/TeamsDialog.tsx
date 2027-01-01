@@ -1,7 +1,7 @@
 import { useState } from "react";
 
 import { useLocale } from "../../contexts/LocaleContext";
-import { addTester, createTesterLink, removeTestTeam, saveTestTeam, testerAction, type TestOverview, type Tester, type TestTeam } from "../../ipc/testing";
+import { addTester, createTesterLink, removeTestTeam, saveTestTeam, setTesterPerson, testerAction, type TestOverview, type Tester, type TestTeam } from "../../ipc/testing";
 
 /** 測試帳號與測試組（管理員）。 */
 export function TeamsDialog({ view, onClose, onChanged }: { view: TestOverview; onClose: () => void; onChanged: () => Promise<void> }) {
@@ -13,6 +13,7 @@ export function TeamsDialog({ view, onClose, onChanged }: { view: TestOverview; 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const testers = view.testers ?? [];
+  const people = view.notify?.people;
   const act = async (f: () => Promise<unknown>) => {
     setBusy(true);
     setError(null);
@@ -74,12 +75,22 @@ export function TeamsDialog({ view, onClose, onChanged }: { view: TestOverview; 
           <fieldset className="ac-order-fields" disabled={busy}>
             <span className="task-field-label">{t.tc_accounts}</span>
             <p className="ac-order-hint">{t.tc_accounts_hint}</p>
+            {people && <p className="ac-order-hint">{t.tc_person_hint}</p>}
             {testers.map((x) => (
               <div key={x.id} className="tc-person" data-testid={`tester-${x.name}`}>
                 <div>
                   <div>{x.name}</div>
                   <div className="ac-order-hint">{state(x)}</div>
                 </div>
+                {people && !x.disabled_at && (
+                  <label className="tc-notify-to">
+                    <span className="ac-order-hint">{t.tc_person}{!people.find((p) => p.id === x.person_id)?.reachable && `（${t.tc_unreachable}）`}</span>
+                    <select className="task-field-input" aria-label={t.tc_person_of(x.name)} value={x.person_id ?? ""} onChange={(e) => void act(() => setTesterPerson(x.id, e.target.value || null))}>
+                      <option value="">{t.tc_person_self}</option>
+                      {people.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                    </select>
+                  </label>
+                )}
                 {!x.disabled_at && <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => void act(async () => setLink({ id: x.id, url: (await createTesterLink(x.id)).url, copied: false }))}>{t.tc_make_link}</button>}
                 {!x.disabled_at && x.last_seen && <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={() => void act(() => testerAction(x.id, "logout"))}>{t.tc_logout_all}</button>}
                 <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={() => void act(() => testerAction(x.id, x.disabled_at ? "enable" : "disable"))}>{x.disabled_at ? t.tc_enable : t.tc_disable}</button>

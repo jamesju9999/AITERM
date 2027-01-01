@@ -2,15 +2,16 @@ import { save } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useState } from "react";
 
 import { useLocale } from "../../contexts/LocaleContext";
-import { downloadTestFile, getTestProject, releaseRound, saveTestSettings, startDefect, type TestProject, type TestRound, type TestSettings } from "../../ipc/testing";
+import { downloadTestFile, getTestProject, releaseRound, saveTestSettings, startDefect, type NotifyOverview, type TestProject, type TestRound, type TestSettings } from "../../ipc/testing";
 import { AiResults } from "./AiResults";
 import { DefectCard } from "./DefectCard";
 import { Field, FormDialog } from "./FormDialog";
+import { ProjectNotifyDialog } from "./NotifyDialog";
 
 const TONE: Record<string, string> = { preparing: "muted", testing: "work", passed: "ok", failed: "bad", known_issues: "review", released: "bad", cancelled: "muted" };
 
 /** 一個專案：要修的問題在最上面，下面是歷次測試與報告。`stamp` 變了就重讀。 */
-export function ProjectPane({ id, stamp, isAdmin, onBack }: { id: string; stamp: number; isAdmin: boolean; onBack: () => void }) {
+export function ProjectPane({ id, stamp, isAdmin, notify, onBack }: { id: string; stamp: number; isAdmin: boolean; notify?: NotifyOverview; onBack: () => void }) {
   const { t, locale } = useLocale();
   const [p, setP] = useState<TestProject | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -19,6 +20,8 @@ export function ProjectPane({ id, stamp, isAdmin, onBack }: { id: string; stamp:
   const [release, setRelease] = useState<{ round: TestRound; reason: string; impact: string } | null>(null);
   const [ai, setAi] = useState<string | null>(null);
   const [settings, setSettings] = useState<TestSettings | null>(null);
+
+  const [notifying, setNotifying] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -61,6 +64,7 @@ export function ProjectPane({ id, stamp, isAdmin, onBack }: { id: string; stamp:
         <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={onBack}>← {t.tc_back}</button>
         <h2>{p?.name ?? ""}</h2>
         <span className="rv-grow" />
+        {isAdmin && p?.notify && notify && <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={() => setNotifying(true)}>{t.tc_project_notify}</button>}
         {isAdmin && p && <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={() => setSettings(p.settings)}>{t.tc_project_settings}</button>}
       </div>
       {error && <p className="ac-bad-text" role="alert">{error}</p>}
@@ -121,6 +125,7 @@ export function ProjectPane({ id, stamp, isAdmin, onBack }: { id: string; stamp:
           <Field area label={t.tc_release_impact} value={release.impact} onChange={(impact) => setRelease({ ...release, impact })} />
         </FormDialog>
       )}
+      {notifying && p?.notify && notify && <ProjectNotifyDialog id={id} value={p.notify} notify={notify} onClose={() => setNotifying(false)} onChanged={load} />}
       {settings && (
         <FormDialog title={t.tc_project_settings} action={t.ord_save} onClose={() => setSettings(null)} onSubmit={async () => { await saveTestSettings(id, settings); await load(); }}>
           <Field label={t.tc_site_url} value={settings.url} onChange={(url) => setSettings({ ...settings, url })} />
