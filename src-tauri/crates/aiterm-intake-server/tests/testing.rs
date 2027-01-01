@@ -184,7 +184,12 @@ async fn a_problem_goes_to_the_engineer_and_comes_back_for_a_retest() {
     assert!(eng.request(Method::POST, &format!("/v1/testing/defects/{did}/close"), Some(json!({}))).await.is_err(), "工程師不能結案");
     assert!(matches!(eng.request(Method::POST, &format!("/v1/testing/rounds/{r1}/release"), Some(json!({"reason": "a", "impact": "b"}))).await, Err(ClientError::Forbidden)));
 
+    let waits = amy.get(&format!("/api/rounds/{r1}")).await.1["retest"].clone();
+    assert_eq!((waits["round"].clone(), waits["latest"].as_str(), waits["auto"].clone()), (Value::Null, Some(r1.as_str()), json!(false)), "還沒建立重測：畫面要能說在等負責人");
     let r2 = lead.ok(&format!("/api/rounds/{r1}/retest-round"), json!({"summary": "修負數"})).await["id"].as_str().unwrap().to_string();
+    let now = amy.get(&format!("/api/projects/{}", s.pid)).await.1["retest"].clone();
+    assert_eq!((now["round"]["id"].as_str(), now["round"]["status"].as_str()), (Some(r2.as_str()), Some("preparing")));
+    assert!(now["defects"].as_array().unwrap().contains(&json!(did)), "{now}");
     lead.ok(&format!("/api/rounds/{r2}/open"), json!({"version": "r2", "url": "https://uat.example.com"})).await;
     for steps in ["輸入 -100 按儲存", "開首頁"] {
         let v = amy.get(&format!("/api/rounds/{r2}")).await.1;

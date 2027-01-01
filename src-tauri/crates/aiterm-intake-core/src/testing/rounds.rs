@@ -897,6 +897,35 @@ pub async fn left_for(pool: &SqlitePool, round: &str, tester: &str) -> Result<i6
     Ok(sqlx::query_scalar("SELECT COUNT(*) FROM test_items WHERE round_id = ? AND assignee_id = ? AND result = 'pending' AND skip_by IS NULL").bind(round).bind(tester).fetch_one(pool).await?)
 }
 
+/// 待重測的問題現在等誰：進行中的那一輪與它包含的問題；沒有進行中的就看最近一輪從哪裡來。
+#[derive(Debug, Clone, Serialize)]
+pub struct Retest {
+    pub round: Option<RetestRound>,
+    pub defects: Vec<String>,
+    /// 最近一輪（不算取消的），負責人從這裡建立重測。
+    pub latest: Option<String>,
+    /// 最近一輪是外部流程送來的：新的一版也會由流程送來，不用人建立。
+    pub auto: bool,
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct RetestRound {
+    pub id: String,
+    pub no: i64,
+    pub status: String,
+}
+
+pub async fn retest_state(pool: &SqlitePool, pid: &str) -> Result<Retest> {
+    let round: Option<RetestRound> = sqlx::query_as("SELECT id, no, status FROM test_rounds WHERE project_id = ? AND status IN ('preparing','testing')").bind(pid).fetch_optional(pool).await?;
+    let defects = match &round {
+        Some(r) => sqlx::query_scalar("SELECT defect_id FROM test_items WHERE round_id = ? AND defect_id IS NOT NULL AND result <> 'known'").bind(&r.id).fetch_all(pool).await?,
+        None => Vec::new(),
+    };
+    let latest: Option<(String, String)> = sqlx::query_as("SELECT id, source FROM test_rounds WHERE project_id = ? AND status <> 'cancelled' ORDER BY no DESC LIMIT 1").bind(pid).fetch_optional(pool).await?;
+    let auto = latest.as_ref().is_some_and(|(_, s)| s == "external");
+    Ok(Retest { round, defects, latest: latest.map(|(id, _)| id), auto })
+}
+
 pub async fn list(pool: &SqlitePool, pid: &str) -> Result<Vec<Summary>> {
     let rounds: Vec<Round> = sqlx::query_as(&format!("SELECT {COLUMNS} FROM test_rounds WHERE project_id = ? ORDER BY no DESC LIMIT 200")).bind(pid).fetch_all(pool).await?;
     let mut counts: HashMap<String, Counts> = HashMap::new();

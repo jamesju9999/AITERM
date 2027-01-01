@@ -406,7 +406,7 @@ async fn project(State(w): W, Me(me): Me, Path(pid): Path<String>) -> Out {
     let pool = &w.st.pools.intake;
     Ok(Json(json!({
         "id": pid, "name": w.project_name(&pid).await, "role": role, "settings": testing::settings(pool, &pid).await, "rounds": rounds::list(pool, &pid).await?,
-        "cases": cases::list(pool, &pid).await?, "changes": cases::changes(pool, &pid).await?, "defects": defects::list(pool, &pid).await?,
+        "cases": cases::list(pool, &pid).await?, "changes": cases::changes(pool, &pid).await?, "defects": defects::list(pool, &pid).await?, "retest": rounds::retest_state(pool, &pid).await?,
     })))
 }
 
@@ -414,7 +414,7 @@ async fn round(State(w): W, Me(me): Me, Path(id): Path<String>) -> Out {
     let (r, lead) = w.round(&id, &me).await?;
     let pool = &w.st.pools.intake;
     let set = testing::settings(pool, &r.project_id).await;
-    Ok(Json(json!({"project": w.project_name(&r.project_id).await, "lead": lead, "account_note": set.account_note, "update_note": set.update_note, "unreachable": notify::unreachable(pool, &r.project_id).await?, "round": rounds::view(pool, &id).await?})))
+    Ok(Json(json!({"project": w.project_name(&r.project_id).await, "lead": lead, "account_note": set.account_note, "update_note": set.update_note, "unreachable": notify::unreachable(pool, &r.project_id).await?, "round": rounds::view(pool, &id).await?, "retest": rounds::retest_state(pool, &r.project_id).await?})))
 }
 
 async fn history(State(w): W, Me(me): Me, Path(id): Path<String>) -> Out {

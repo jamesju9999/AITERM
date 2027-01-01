@@ -422,11 +422,27 @@ function holdFields() {
   ];
 }
 
+/** 待重測的問題現在等誰、下一步做什麼：[說明, 要去的輪次]。`inside` 是正在看的輪次，不用再連過去。 */
+function retestStep(d, at, lead, inside) {
+  if (d.status !== "retest" || d.auto_check || !at) return null;
+  const go = (id) => (id && id !== inside ? id : null);
+  const r = at.round;
+  if (!r) return at.auto ? [t("rt_auto")] : [t(lead ? "rt_make" : "rt_wait"), lead && go(at.latest)];
+  if (!at.defects.includes(d.id)) return [t("rt_later", r.no)];
+  return [t(r.status === "testing" ? "rt_now" : lead ? "rt_start" : "rt_start_wait", r.no), go(r.id)];
+}
+
+/** 這一輪要重測的已修正問題：開始測試時帶入版本與異動摘要。 */
+const fixedOf = (list) => [...new Map(list.filter((d) => d?.status === "retest" && !d.auto_check && d.fix?.result === "fixed").map((d) => [d.id, d])).values()];
+const fixedVersion = (list) => [...new Set(fixedOf(list).map((d) => d.fix.version.trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b, "en", { numeric: true })).at(-1) ?? "";
+const fixedSummary = (list) => fixedOf(list).slice(0, 20).map((d) => t("fixed_line", `${dno(d)} ${d.title}`)).join("\n");
+
 const fixInfo = (f) => dl([t("fix_says"), `${t(`x_${f.result}`)}：${f.reason}`], [t("fixed_in"), f.version], [t("impact"), f.impact]);
 
-function problem(d, lead, inRound) {
+function problem(d, lead, inRound, at, inside) {
   const act = (a, b = {}) => api(`/api/defects/${d.id}/${a}`, b);
   const why = (title, a, label = t("reason"), extra = {}) => () => dialog(title, [{ key: "reason", label, type: "area", required: true }], (f) => act(a, { ...extra, reason: f.reason }));
+  const step = retestStep(d, at, lead, inside);
   const key = `d${d.id}`;
   const box = h("details", { open: opened.has(key), ontoggle: async (e) => {
     if (!e.target.open) return void opened.delete(key);
@@ -437,6 +453,7 @@ function problem(d, lead, inRound) {
     h("div", { class: "row" }, h("h3", { class: "grow" }, `${dno(d)} ${d.title}`), d.due && tag(t("due"), "bad"), tag(t(`d_${d.status}`) + (d.resolution ? `・${t(`x_${d.resolution}`)}` : ""), tone(d.status))),
     dl([t("steps"), d.steps], [t("expected"), d.expected], [t("actual"), d.actual]), shotsOf(d.files, false), h("p", { class: "muted" }, `${t("reported", d.reported_by)}　${date(d.created_at)}`, d.previous_id && `　${t("previous")}`),
     !d.submitted && h("p", { class: "muted" }, t("not_sent")), d.auto_check && d.status !== "closed" && h("p", { class: "muted" }, t("auto_check")), d.fix && fixInfo(d.fix),
+    step && h("p", { class: `note ${lead && !at.round && !at.auto ? "" : "info"}` }, h("b", null, t("next")), step[0], step[1] && [" ", h("a", { href: `#/r/${step[1]}` }, t("nx_go"))]),
     ["on_hold", "deferred", "wont_fix"].includes(d.status) && dl([t("reason"), d.reason], [t("wait_for"), d.wait_for], [t("next_check"), d.next_check], [t("target_version"), d.target_version]),
     d.proposal && h("div", { class: "note" }, h("b", null, `${t("proposes")}：${t(`x_${d.proposal.result}`)}`), dl([t("reason"), d.proposal.reason], [t("wait_for"), d.proposal.wait_for], [t("next_check"), d.proposal.next_check], [t("target_version"), d.proposal.target_version]), lead ? [h("p", { class: "muted" }, t("hold_block")), h("div", { class: "row" }, hbtn("agree", () => act("decide", { accept: true }), "pass", "hold_yes"), hbtn("disagree", why(t("disagree"), "decide"), "", "hold_no"))] : h("p", { class: "muted" }, t("waiting_lead"))),
     lead && h("div", { class: "row" },
@@ -448,13 +465,14 @@ function problem(d, lead, inRound) {
 }
 
 /** 一輪裡的問題只占一行，點開才看內容，測試項目才不會被擠到下面。 */
-function problemLine(d, lead, inRound) {
+function problemLine(d, lead, inRound, at, inside) {
   const key = `p${d.id}`;
-  const card = problem(d, lead, inRound);
+  const card = problem(d, lead, inRound, at, inside);
+  const step = retestStep(d, at, lead, inside);
   card.firstChild.remove();
   card.append(...[help(card)].filter(Boolean));
   return h("details", { class: "issue", open: opened.has(key), ontoggle: (e) => (e.target.open ? opened.add(key) : opened.delete(key)) },
-    h("summary", null, h("b", { class: "grow" }, `${dno(d)} ${d.title}`), h("span", { class: "muted" }, t("reported", d.reported_by)), d.due && tag(t("due"), "bad"), tag(t(`d_${d.status}`) + (d.resolution ? `・${t(`x_${d.resolution}`)}` : ""), tone(d.status))), card);
+    h("summary", null, h("b", { class: "grow" }, `${dno(d)} ${d.title}`), h("span", { class: step ? "muted step" : "muted" }, step ? step[0] : t("reported", d.reported_by)), d.due && tag(t("due"), "bad"), tag(t(`d_${d.status}`) + (d.resolution ? `・${t(`x_${d.resolution}`)}` : ""), tone(d.status))), card);
 }
 
 const PARKED = ["on_hold", "deferred", "wont_fix"];
@@ -475,7 +493,7 @@ function problemsTab(v, lead) {
     return h("div", { class: `pick ${d === open ? "sel" : ""}` }, h("button", { type: "button", "data-k": d.id, "aria-current": d === open ? "true" : null, onclick: () => ((chosen = d === open && narrow.matches ? "-" : d.id), show()) },
       h("span", { class: `dot ${cls}`, "aria-hidden": "true" }, mark), h("span", null, `${dno(d)} ${d.title}`, h("span", { class: "muted" }, [t(`d_${d.status}`), d.proposal && t("proposes"), d.due && t("due"), t("reported", d.reported_by)].filter(Boolean).join("・")))));
   };
-  const detail = open && problem(open, lead, false);
+  const detail = open && problem(open, lead, false, v.retest);
   detail?.classList.add("detail");
   detail?.append(...[help(detail)].filter(Boolean));
   return [tabs, list.length === 0 ? h("div", { class: "list empty" }, t(now === "now" ? "no_open" : "empty_filter")) : h("div", { class: "work" }, h("div", { class: "list" }, list.map((d) => [row(d), narrow.matches && d === open && detail])), !narrow.matches && detail)];
@@ -502,7 +520,7 @@ function drawRound(v, me) {
       testing && r.items.some((i) => i.assignee_id === me.id) && !r.done.includes(me.id) && hbtn("i_am_done", () => act("done").then(() => toast(t("done_ok")))),
       testing && lead && hbtn("submit", () => submitRound(r, act), "primary"),
       preparing && lead && hbtn("start", () => startRound(r, act), "primary"),
-      ended && lead && !["cancelled", "passed"].includes(r.status) && hbtn("make_retest", () => retestRound(r, act), "primary"));
+      ended && lead && !["cancelled", "passed"].includes(r.status) && !v.retest?.round && hbtn("make_retest", () => retestRound(r, act), "primary"));
   const head = h("div", { class: "stack" }, headRow,
     h("p", { class: "muted" }, [t("round", r.no), dueText(r)].filter(Boolean).join("・")),
     dl([t("summary"), r.summary], r.reason && [t(r.status === "released" ? "released_by" : "reason"), r.reason], !ended && [t("account"), v.account_note], lead && preparing && [t("update_how"), v.update_note]), help(headRow));
@@ -553,7 +571,7 @@ function drawRound(v, me) {
   const extras = r.defects.filter((d) => ended || !d.item_id);
   frame(`${v.project} ${r.version}`, [["#/", t("my_tests")], [`#/p/${r.project_id}`, v.project]], head, bar, !(preparing && !lead) && r.ai && aiCard(r, lead),
     preparing && !lead ? h("div", { class: "list empty" }, t("preparing_wait")) : [
-      testing && lead && people(r, v.unreachable), extras.length > 0 && [h("h2", null, t("found")), h("div", { class: "list" }, extras.map((d) => problemLine(d, lead, testing)))], tabs,
+      testing && lead && people(r, v.unreachable), extras.length > 0 && [h("h2", null, t("found")), h("div", { class: "list" }, extras.map((d) => problemLine(d, lead, testing, v.retest, r.id)))], tabs,
       !ended && (tools = h("div", { class: "row" }, add, h("span", { class: "grow" }), testing && lead && hbtn("sel_all", () => void list.forEach((i) => i.result === "pending" && picked.add(i.id)), "small quiet"), testing && lead && picked.size > 0 && hbtn("sel_none", () => void picked.clear(), "small quiet"))),
       tools && help(tools), work,
     ],
@@ -575,13 +593,17 @@ function aiCard(r, lead) {
 
 function startRound(r, act) {
   const warn = h("p", { class: "note" });
+  const fixed = r.items.filter((i) => i.result === "pending").map((i) => i.defect);
+  // 工程師回報時填過版本，負責人只要確認；外部流程送來的版本不能改。
+  const filled = !r.version && !r.ai ? fixedVersion(fixed) : "";
+  const version = r.version || filled;
   const compare = (version) => {
     const other = r.items.filter((i) => i.result === "pending" && i.defect?.fix?.version && i.defect.fix.version !== version.trim()).map((i) => `${dno(i.defect)}（${i.defect.fix.version}）`);
     warn.textContent = t("version_diff", other.join("、"));
     warn.hidden = !version.trim() || other.length === 0;
   };
-  compare(r.version);
-  return dialog(t("start"), [{ key: "version", label: t("version"), required: true, value: r.version, hint: t(r.ai ? "version_fixed" : "version_hint"), readonly: !!r.ai, input: compare }, { key: "url", label: t("url"), type: "url", required: true, value: r.url }, { key: "summary", label: t("summary"), type: "area", value: r.summary }], (f) => act("open", f), { intro: [h("p", { class: "note" }, t("start_note")), warn], action: t("start") });
+  compare(version);
+  return dialog(t("start"), [{ key: "version", label: t("version"), required: true, value: version, hint: t(r.ai ? "version_fixed" : filled ? "version_filled" : "version_hint"), readonly: !!r.ai, input: compare }, { key: "url", label: t("url"), type: "url", required: true, value: r.url }, { key: "summary", label: t("summary"), type: "area", value: r.summary || fixedSummary(fixed) }], (f) => act("open", f), { intro: [h("p", { class: "note" }, t("start_note")), warn], action: t("start") });
 }
 
 function submitRound(r, act) {
@@ -599,9 +621,10 @@ function submitRound(r, act) {
 }
 
 async function retestRound(r, act) {
-  const open = (await api(`/api/projects/${r.project_id}`)).defects.filter((d) => ["open", "fixing"].includes(d.status)).length;
+  const all = (await api(`/api/projects/${r.project_id}`)).defects;
+  const open = all.filter((d) => ["open", "fixing"].includes(d.status)).length;
   let id;
-  const x = await dialog(t("make_retest"), [{ key: "summary", label: t("summary"), type: "area" }], async (f) => void (id = (await act("retest-round", f)).id), { intro: [h("p", { class: "muted" }, t("make_retest_hint")), r.ai && h("p", { class: "note" }, t("retest_same")), open > 0 && h("p", { class: "note" }, t("not_fixed", open))], action: t("make_retest") });
+  const x = await dialog(t("make_retest"), [{ key: "summary", label: t("summary"), type: "area", value: fixedSummary(all) }], async (f) => void (id = (await act("retest-round", f)).id), { intro: [h("p", { class: "muted" }, t("make_retest_hint")), r.ai && h("p", { class: "note" }, t("retest_same")), open > 0 && h("p", { class: "note" }, t("not_fixed", open))], action: t("make_retest") });
   if (x !== false) location.hash = `#/r/${id}`;
   return false;
 }
