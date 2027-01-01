@@ -1,6 +1,7 @@
 import { useState } from "react";
 
 import { intakeBoardClaim } from "../../ipc/intake";
+import { approveMerge } from "../../ipc/tasks";
 import { RemoteMapBar } from "../TaskBoard/ProjectBoard";
 import { AiSetup } from "./AiSetup";
 import { WorkDirDialog } from "./WorkDirDialog";
@@ -22,7 +23,7 @@ function Rows({ rows }: { rows: [string, string | null | undefined][] }) {
 /** 一個缺陷，以及工程師能做的事：開始處理、派給 AI、回報結果、補充分類與改法、改回待修正。不能結案。 */
 export function DefectCard({ d, ai, triage, ext, hint, busy, project, isAdmin = false, onOpenCanvas, onStart, onReported, onChanged }: { d: Defect; project?: string; isAdmin?: boolean; onOpenCanvas?: () => void; ai?: AiFix; triage?: Triage; ext?: Imported; hint?: VersionHint | null; busy: boolean; onStart: () => void; onReported?: (version: string) => void; onChanged: () => Promise<void> }) {
   const { t, locale } = useLocale();
-  const [open, setOpen] = useState<"report" | "resume" | "ai" | "triage" | "claim" | "workdir" | null>(null);
+  const [open, setOpen] = useState<"report" | "resume" | "ai" | "triage" | "claim" | "workdir" | "merge" | null>(null);
   const [tri, setTri] = useState<Triage | null>(null);
   const [fix, setFix] = useState<FixReport>(BLANK);
   /** 最近一次帶入的內容；和 `fix` 是同一個物件就表示人還沒改過。 */
@@ -42,6 +43,9 @@ export function DefectCard({ d, ai, triage, ext, hint, busy, project, isAdmin = 
     : work.state === "ready" && check?.state === "passed" ? t.tc_ai_tested(work.who, check.by_server)
     : work.state === "ready" && check?.state === "none" && work.draft?.result === "fixed" ? t.tc_ai_unchecked(work.who)
     : t.tc_ai_state(work.state, work.who);
+  // AI 改好以後人要做的下一步；沒完成的由狀態文字說明，不叫人去合併。
+  const nextStep = work?.state !== "ready" ? "" : !work.unmerged ? (work.merged ? t.tc_ai_merged : t.tc_ai_next_report)
+    : work.merge === undefined ? t.tc_ai_unmerged : !work.merge ? t.tc_ai_merge_wait : isAdmin ? t.tc_ai_merge_next : t.tc_ai_merge_admin;
   const report = () => {
     // 人已經動手寫的內容不蓋掉；版本沒改過就換成最新的建議。
     const clean = fix === filled;
@@ -85,13 +89,14 @@ export function DefectCard({ d, ai, triage, ext, hint, busy, project, isAdmin = 
           <div className={work.state === "failed" ? "ac-bad-text" : "tc-note"}>
             {workText}{work.note && `：${work.note}`}
             {check?.note && <div>{t.tc_ai_check}：{check.note}</div>}
-            {work.unmerged && <div>{t.tc_ai_unmerged}</div>}
+            {nextStep && <div><b>{t.tc_ai_next}</b>{nextStep}</div>}
           </div>
         )}
         <div className="tc-actions">
           {work?.unclaimed && work.card && project && <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" onClick={() => setOpen("claim")}>{t.tc_ai_claim}</button>}
+          {work?.merge && isAdmin && <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" onClick={() => setOpen("merge")}>{t.ac_merge_approve}</button>}
           {workable && d.status === "open" && <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" disabled={busy} onClick={onStart}>{t.tc_start_fix}</button>}
-          {workable && <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={report}>{t.tc_report_fix}</button>}
+          {workable && <button type="button" className={`aiterm-btn aiterm-btn--${work?.unmerged ? "ghost" : "secondary"} aiterm-btn--sm`} onClick={report}>{t.tc_report_fix}</button>}
           {workable && ai && !aiBusy && !d.proposal && (
             <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={() => { setOrder((o) => ({ ...o, agent: null })); setOpen("ai"); }}>{work ? t.tc_ai_again : t.tc_ai_fix}</button>
           )}
@@ -134,7 +139,7 @@ export function DefectCard({ d, ai, triage, ext, hint, busy, project, isAdmin = 
           <label className="task-field">
             <span className="task-field-label">{t.tc_ai_who}</span>
             <select className="task-field-input" value={agent} onChange={(e) => setOrder({ ...order, agent: e.target.value })}>
-              {ai.agents.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+              {ai.agents.map((a) => <option key={a.id} value={a.id}>{t.tc_ai_agent(a.name)}</option>)}
               <option value="">{t.tc_ai_shared}</option>
             </select>
             <span className="ac-order-hint">{agent ? t.tc_ai_agent_hint : t.tc_ai_shared_hint}</span>
@@ -144,6 +149,12 @@ export function DefectCard({ d, ai, triage, ext, hint, busy, project, isAdmin = 
         </FormDialog>
       )}
       {open === "workdir" && project && <WorkDirDialog projectId={project} problem={ai?.setup?.work_dir} onClose={() => setOpen("ai")} onSaved={onChanged} />}
+      {open === "merge" && work?.merge && (
+        <FormDialog title={`${t.ac_merge_approve} ${no}`} action={t.ac_merge_approve} onClose={() => setOpen(null)} onSubmit={async () => { await approveMerge(work.merge!.card); await onChanged(); }}>
+          <p className="ac-dialog-desc">{t.tc_ai_merge_desc}</p>
+          {work.merge.also.length > 0 && <div className="tc-note">{t.tc_ai_merge_also}<ul>{work.merge.also.map((x, n) => <li key={n}>{x}</li>)}</ul></div>}
+        </FormDialog>
+      )}
       {open === "claim" && work?.card && project && (
         <FormDialog title={`${t.tc_ai_claim} ${no}`} action={t.tc_ai_claim_go} onClose={() => setOpen(null)} onSubmit={async () => { await intakeBoardClaim(work.card!); await onChanged(); }}>
           <p className="ac-dialog-desc">{t.tc_ai_claim_desc}</p>

@@ -145,6 +145,10 @@ pub struct Work {
     pub draft: Option<FixReport>,
     /// 改動還在 Agent 的分支，沒有合併進專案。
     pub unmerged: bool,
+    /// 改動已經核准合併進專案。
+    pub merged: bool,
+    /// 還沒合併、而且已經可以核准時才有。
+    pub merge: Option<PendingMerge>,
     /// 卡片 id，組員可以直接領取。
     pub card: String,
     /// 放在共用看板、還沒有人領取：沒有人領就不會開始。
@@ -153,9 +157,31 @@ pub struct Work {
     pub check: Option<SelfCheck>,
 }
 
+/// 等管理員核准的合併。合併是整個專案一起，所以列出會一起進去的其他工作。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PendingMerge {
+    pub card: String,
+    pub also: Vec<String>,
+}
+
+async fn pending_merge(pool: &SqlitePool, pid: &str, card_id: &str, all: &[BoardCard]) -> Result<Option<PendingMerge>> {
+    let Some(m) = all.iter().find(|c| c.card_kind == "merge" && c.status != DONE) else { return Ok(None) };
+    let last = all.iter().filter(|c| c.card_kind == "merge" && c.status == DONE).filter_map(|c| c.finished_at).max().unwrap_or(0);
+    let others: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, title FROM board_cards WHERE project_id = ?1 AND id <> ?2 AND COALESCE(module_id, '') <> ?2 AND agent_id IS NOT NULL AND order_id IS NULL AND card_kind NOT IN ('merge','review') AND status = ?3 AND end_sha IS NOT NULL AND end_sha <> COALESCE(start_sha, '') AND finished_at > ?4 ORDER BY finished_at",
+    )
+    .bind(pid).bind(card_id).bind(DONE).bind(last).fetch_all(pool).await?;
+    let mut also = Vec::new();
+    for (id, title) in others {
+        let failed = matches!(bs::get_verification(pool, &id).await?, Some((_, false)));
+        also.push(if failed { format!("{title}（自動測試沒有通過）") } else { title });
+    }
+    Ok(Some(PendingMerge { card: m.id.clone(), also }))
+}
+
 impl Work {
     fn new(state: &'static str, who: Option<String>, note: impl Into<String>) -> Self {
-        Self { state, who, note: note.into(), draft: None, unmerged: false, card: String::new(), unclaimed: false, check: None }
+        Self { state, who, note: note.into(), draft: None, unmerged: false, merged: false, merge: None, card: String::new(), unclaimed: false, check: None }
     }
     pub fn busy(&self) -> bool {
         matches!(self.state, "waiting" | "working" | "reviewing")
@@ -203,7 +229,9 @@ async fn progress(pool: &SqlitePool, card_id: &str) -> Result<Work> {
                 d.tests = format!("{}\n{}", d.tests, check.line()).trim().chars().take(2000).collect();
             }
             let note = if failed { "自己測試沒有通過，需要人處理" } else { "" };
-            Work { draft: Some(d), unmerged: agent.is_some() && changed && !merged, check: Some(check), ..Work::new(if failed { "failed" } else { "ready" }, who, note) }
+            let (unmerged, merged) = (agent.is_some() && changed && !merged, agent.is_some() && changed && merged);
+            let merge = if unmerged && !failed { pending_merge(pool, &card.project_id, card_id, &all).await? } else { None };
+            Work { draft: Some(d), unmerged, merged, merge, check: Some(check), ..Work::new(if failed { "failed" } else { "ready" }, who, note) }
         }
         ModuleState::Exhausted => Work::new("failed", who, "審查多次不通過，需要人工處理"),
         ModuleState::Stuck(why) => Work::new("failed", who, if card.status == DONE && card.outcome.as_deref() != Some("success") { card.error_message.clone().unwrap_or(why) } else { why }),
@@ -440,9 +468,16 @@ mod tests {
         bs::set_verdict(&p, &rv.id, "pass", &[]).await.unwrap();
         let w = state().await;
         assert_eq!((w.state, w.who.as_deref(), w.unmerged, w.draft.unwrap().reason.as_str()), ("ready", Some("小明"), true, "少了檢查"));
+        assert_eq!(w.merge, None, "合併卡還沒建，代表還不能核准");
+        // 別的工作也會一起合併進去，要讓核准的人看到。
+        let other = bs::create_workflow_card(&p, bs::NewWorkflowCard { title: "另一項工作", ..wf("work", Some(&coder.id), None, None, QUEUED) }).await.unwrap();
+        finish(&p, &other.id, true, "好了").await;
+        bs::set_shas(&p, &other.id, Some("b"), Some("c")).await.unwrap();
         let m = bs::create_workflow_card(&p, wf("merge", None, None, None, bs::PLANNING)).await.unwrap();
+        assert_eq!(state().await.merge, Some(PendingMerge { card: m.id.clone(), also: vec!["另一項工作".into()] }));
         bs::complete_card(&p, &m.id, "success", "已合併").await.unwrap();
-        assert!(!state().await.unmerged);
+        let w = state().await;
+        assert!(!w.unmerged && w.merged && w.merge.is_none());
     }
 
     #[tokio::test]

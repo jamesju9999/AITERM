@@ -104,6 +104,7 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack, onOpenCanvas }
               can("open") && [t.tc_start_fix, t.tc_h_start_fix],
               can("open", "fixing") && [t.tc_report_fix, t.tc_h_report_fix],
               !!p.ai && can("open", "fixing") && [t.tc_ai_fix, t.tc_h_ai_fix],
+              isAdmin && open.some((d) => p.ai?.work[d.id]?.merge) && [t.ac_merge_approve, t.tc_h_ai_merge],
               open.some((d) => p.ai?.work[d.id]?.unclaimed) && [t.tc_ai_claim, t.tc_h_ai_claim],
               !!p.triage && open.length > 0 && [t.tc_triage, t.tc_h_triage],
               can("on_hold", "deferred", "wont_fix") && [t.tc_resume, t.tc_h_resume],

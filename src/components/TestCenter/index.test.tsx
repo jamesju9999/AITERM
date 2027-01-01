@@ -6,7 +6,7 @@ import type { Defect, TestOverview, TestProject, TestRound } from "../../ipc/tes
 
 const env = vi.hoisted(() => ({ remote: { id: "s1", connected: true, online: true, addr: "a:1", name: "", role: "admin" as string | null, error: null }, changed: null as null | (() => void) }));
 vi.mock("../../hooks/useIntakeRemote", () => ({ useIntakeRemote: () => env.remote }));
-vi.mock("../../ipc/tasks", () => ({ setOrchestration: vi.fn(() => Promise.resolve()), onTasksUpdated: (cb: () => void) => { env.changed = cb; return Promise.resolve(() => {}); } }));
+vi.mock("../../ipc/tasks", () => ({ approveMerge: vi.fn(() => Promise.resolve("已合併")), setOrchestration: vi.fn(() => Promise.resolve()), onTasksUpdated: (cb: () => void) => { env.changed = cb; return Promise.resolve(() => {}); } }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ save: vi.fn(), open: vi.fn() }));
 vi.mock("../../ipc/testing", () => ({
   getTestOverview: vi.fn(), getTestProject: vi.fn(), saveTestSettings: vi.fn(), releaseRound: vi.fn(), startDefect: vi.fn(), dispatchDefect: vi.fn(), reportDefect: vi.fn(), resumeDefect: vi.fn(),
@@ -18,7 +18,7 @@ vi.mock("../../ipc/intake", () => ({ intakeBoardClaim: vi.fn(() => Promise.resol
 vi.mock("../TaskBoard/ProjectBoard", () => ({ RemoteMapBar: ({ serverProjectId }: { serverProjectId: string }) => <p>對應 {serverProjectId}</p> }));
 
 import { intakeBoardClaim, intakeServerProjectSetWorkDir } from "../../ipc/intake";
-import { setOrchestration } from "../../ipc/tasks";
+import { approveMerge, setOrchestration } from "../../ipc/tasks";
 import { open as pick, save } from "@tauri-apps/plugin-dialog";
 import { createTesterLink, dispatchDefect, downloadTestFile, getTestAi, importProblems, getTestOverview, getTestProject, getTestShot, releaseRound, reportDefect, saveProjectNotify, saveTriage, saveTestNotify, saveTestTeam, saveTestWeb, setTesterPerson } from "../../ipc/testing";
 import { TestCenterView } from ".";
@@ -151,6 +151,28 @@ describe("測試中心", () => {
     expect((screen.getByLabelText(/修正的版本/) as HTMLInputElement).value).toBe("r42");
     click("送出");
     await waitFor(() => expect(reportDefect).toHaveBeenCalledWith("d1", expect.objectContaining({ result: "fixed", version: "r42" })));
+  });
+
+  it("還沒合併：管理員直接在這裡核准，看得到會一起合併的工作；合併後才提示回報", async () => {
+    const draft = { result: "fixed" as const, reason: "好了", version: "", impact: "", tests: "", wait_for: "", next_check: "", target_version: "" };
+    const at = (w: object) => project({ defects: [defect({ status: "fixing" })], ai: { server_runs: true, problem: null, agents: [], work: { d1: { state: "ready", who: "小明", note: "", draft, unmerged: true, merged: false, merge: { card: "m1", also: ["另一項工作"] }, ...w } } } });
+    await openProject(at({}));
+    expect(screen.getByText(/測試人員測到的還是舊版/)).toBeTruthy();
+    click("核准合併");
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.getByText("另一項工作")).toBeTruthy();
+    expect(approveMerge).not.toHaveBeenCalled();
+    vi.mocked(getTestProject).mockResolvedValue(at({ unmerged: false, merged: true, merge: null }));
+    fireEvent.click(dialog.getByRole("button", { name: "核准合併" }));
+    expect(await screen.findByText(/改動已合併/)).toBeTruthy();
+    expect(approveMerge).toHaveBeenCalledWith("m1");
+    expect(screen.queryByRole("button", { name: "核准合併" })).toBeNull();
+    for (const [w, admin, text] of [[{}, false, /請管理員核准合併/], [{ merge: null }, true, /其他 AI 工作完成/]] as const) {
+      cleanup();
+      await openProject(at(w), overview({ is_admin: admin }));
+      expect(screen.getByText(text)).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "核准合併" })).toBeNull();
+    }
   });
 
   it("沒人領取時講清楚，並可直接在自己的電腦處理", async () => {

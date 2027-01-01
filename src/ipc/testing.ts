@@ -144,7 +144,10 @@ export interface AiWork {
   draft: FixReport | null;
   /** 改動還沒合併進專案。 */
   unmerged: boolean;
-  /** 以下較舊的 server 沒有。卡片 id；unclaimed＝在共用看板等人領取。 */
+  /** 以下較舊的 server 沒有。merged＝已核准合併；merge＝可以核准的合併卡，also 是會一起合併進去的其他工作。 */
+  merged?: boolean;
+  merge?: { card: string; also: string[] } | null;
+  /** 卡片 id；unclaimed＝在共用看板等人領取。 */
   card?: string;
   unclaimed?: boolean;
   /** AI 修完後自己測過的結果；by_server＝server 實際執行的，否則只是 AI 說的。 */
