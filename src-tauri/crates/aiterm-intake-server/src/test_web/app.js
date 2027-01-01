@@ -142,7 +142,29 @@ const contentFields = (c = {}) => [
   { key: "title", label: t("title"), value: c.title },
 ];
 const contentOf = (v) => ({ title: v.title, steps: v.steps, expected: v.expected, precondition: v.precondition });
-const shotsOf = (files, mine) => files.length > 0 && h("div", { class: "shots" }, files.map((f) => h("figure", null, h("a", { href: `/api/files/${f.id}`, target: "_blank", rel: "noopener" }, h("img", { src: `/api/files/${f.id}`, alt: f.name, loading: "lazy" })), mine && btn("✕", () => api(`/api/files/${f.id}/remove`, {})))));
+const shotsOf = (files, mine) => files.length > 0 && h("div", { class: "shots" }, files.map((f) => h("figure", null, h("a", { href: `/api/files/${f.id}`, target: "_blank", rel: "noopener", "aria-label": t("zoom", f.name), onclick: (e) => e.metaKey || e.ctrlKey || e.shiftKey || (e.preventDefault(), viewer(files, files.indexOf(f))) }, h("img", { src: `/api/files/${f.id}`, alt: f.name, loading: "lazy" })), mine && btn("✕", () => api(`/api/files/${f.id}/remove`, {})))));
+
+/** 在原頁放大截圖：左右鍵切換，Esc、按空白處或「關閉」離開。 */
+function viewer(files, at) {
+  const img = h("img"), name = h("span", { class: "grow" }), raw = h("a", { class: "btn small", target: "_blank", rel: "noopener" }, `${t("open_raw")} ↗`);
+  const go = (step) => {
+    at = (at + step + files.length) % files.length;
+    const f = files[at];
+    img.src = raw.href = `/api/files/${f.id}`;
+    img.alt = f.name;
+    name.textContent = files.length > 1 ? `${at + 1} / ${files.length}　${f.name}` : f.name;
+  };
+  const many = files.length > 1;
+  const box = h("dialog", { class: "viewer", "aria-label": t("shots"), onclick: (e) => [box, stage].includes(e.target) && box.close(), onclose: () => box.remove(),
+    onkeydown: (e) => many && { ArrowLeft: 1, ArrowRight: 1 }[e.key] && (e.preventDefault(), go(e.key === "ArrowLeft" ? -1 : 1)) });
+  const stage = h("div", { class: "stage" }, img);
+  const close = h("button", { type: "button", class: "small", onclick: () => box.close() }, t("close"));
+  box.append(h("div", { class: "row" }, name, many && h("button", { type: "button", class: "small", "aria-label": t("prev"), onclick: () => go(-1) }, "←"), many && h("button", { type: "button", class: "small", "aria-label": t("nxt"), onclick: () => go(1) }, "→"), raw, close), stage);
+  go(0);
+  document.body.append(box);
+  box.showModal();
+  close.focus();
+}
 
 function noteOf(l) {
   if (!l.note.startsWith("{")) return WORDS[`x_${l.note}`] ? t(`x_${l.note}`) : l.note;
@@ -163,6 +185,7 @@ let filter = "";
 let chosen = ""; // 右邊正在看的項目；"-"＝窄畫面上收起來
 let landing = ""; // 打開這一輪時顯示的清單；測到一半不自動換，項目才不會像是不見了
 let closedToo = false;
+const find = {}; // 每個專案的輪次搜尋字；看完一輪回來還在
 let last = "";
 let who = null; // 登入的人：{ me, since, unreachable, projects }
 let here = ""; // 目前畫面屬於哪個專案
@@ -181,12 +204,14 @@ function frame(title, crumbs, ...kids) {
   document.documentElement.lang = zh ? "zh-Hant" : "en";
   document.title = `${title}｜AITERM ${t("app")}`;
   // 重畫後把焦點還給清單上原本那一項，鍵盤操作才不會中斷。
-  const at = document.activeElement?.dataset.k;
+  const at = document.activeElement?.dataset.k, caret = at === "find" ? document.activeElement.selectionStart : null;
   app.replaceChildren(
     h("header", { class: "top" }, h("div", null, brand(), h("nav", { class: "crumbs", "aria-label": t("back") }, crumbs.map(([href, label]) => h("a", { href }, label))), h("button", { type: "button", class: "small quiet", onclick: () => ((zh = !zh), localStorage.setItem("lang", zh ? "zh" : "en"), (last = ""), route()) }, t("other_lang")), !location.hash.startsWith("#login") && identity())),
-    h("main", { class: location.hash.startsWith("#/r/") ? "wide" : "" }, kids),
+    h("main", { class: /^#\/[rp]\//.test(location.hash) ? "wide" : "" }, kids),
   );
-  if (at) app.querySelector(`[data-k="${at}"]`)?.focus({ preventScroll: true });
+  const back = at && app.querySelector(`[data-k="${at}"]`);
+  back?.focus({ preventScroll: true });
+  if (caret != null) back?.setSelectionRange?.(caret, caret);
 }
 const gate = (...kids) => app.replaceChildren(h("main", { class: "gate" }, h("div", { class: "card" }, brand(), kids)));
 
@@ -299,11 +324,36 @@ async function projectPage(pid, tab = "rounds") {
 }
 
 function roundsTab(v, lead) {
-  const busy = v.rounds.some((r) => ["preparing", "testing"].includes(r.status));
+  const create = lead && !v.rounds.some((r) => ["preparing", "testing"].includes(r.status)) && btn(t("new_round"), () => newRound(v), "primary");
   return [
-    lead && !busy && btn(t("new_round"), () => newRound(v), "primary"),
+    v.rounds.length === 0 && create,
     v.rounds.length === 0 && h("div", { class: "list empty" }, t("nothing")),
-    v.rounds.length > 0 && h("div", { class: "list" }, v.rounds.map((r) => h("a", { class: "line", href: `#/r/${r.id}` }, h("span", { class: "grow" }, h("h3", null, r.version || t("round", r.no)), r.summary && h("span", { class: "pre" }, r.summary), h("span", { class: "muted num" }, [t("round", r.no), date(r.opened_at ?? r.created_at), `${t("pass")} ${r.counts.pass}`, `${t("fail")} ${r.counts.fail}`, r.counts.pending > 0 && `${t("r_pending")} ${r.counts.pending}`, dueText(r)].filter(Boolean).join("・"))), tag(t(`s_${r.status}`), tone(r.status))))),
+    v.rounds.length > 0 && roundList(v, create),
+  ];
+}
+
+/** 一輪一列。搜尋時直接藏起不符合的列，不重讀畫面，打字才不會中斷。 */
+function roundList(v, create) {
+  const gone = v.rounds.filter((r) => r.status === "cancelled").length;
+  const rows = v.rounds.map((r) => {
+    const c = r.counts;
+    const el = h("a", { class: "line round", href: `#/r/${r.id}` }, h("b", null, r.version || t("round", r.no)), h("span", { class: "sum", title: r.summary }, r.summary),
+      h("span", { class: "muted num" }, [t("round", r.no), date(r.opened_at ?? r.created_at), `${t("pass")} ${c.pass}`, c.fail > 0 && `${t("fail")} ${c.fail}`, r.status !== "cancelled" && c.pending > 0 && `${t("r_pending")} ${c.pending}`, dueText(r)].filter(Boolean).join("・")), tag(t(`s_${r.status}`), tone(r.status)));
+    return { el, off: r.status === "cancelled", text: [r.version, r.summary, t("round", r.no), t(`s_${r.status}`)].join(" ").toLowerCase() };
+  });
+  const none = h("div", { class: "empty" }, t("no_match"));
+  // 搜尋時連已取消的一起找，才不會以為那一版不存在。
+  const sift = () => {
+    const words = (find[v.id] ?? "").toLowerCase().split(/\s+/).filter(Boolean);
+    for (const x of rows) x.el.hidden = words.length ? !words.every((w) => x.text.includes(w)) : x.off && !closedToo;
+    none.hidden = rows.some((x) => !x.el.hidden);
+    none.textContent = t(words.length ? "no_match" : "all_cancelled");
+  };
+  sift();
+  return [
+    h("div", { class: "row" }, h("input", { type: "search", class: "find", "data-k": "find", placeholder: t("find_round"), "aria-label": t("find_round"), value: find[v.id] ?? "", oninput: (e) => ((find[v.id] = e.target.value), sift()) }),
+      gone > 0 && btn(t("show_cancelled", gone), () => void (closedToo = !closedToo), closedToo ? "on" : ""), h("span", { class: "grow" }), create),
+    h("div", { class: "list" }, rows.map((x) => x.el), none),
   ];
 }
 
@@ -385,9 +435,27 @@ function problemLine(d, lead, inRound) {
     h("summary", null, h("b", { class: "grow" }, `${dno(d)} ${d.title}`), h("span", { class: "muted" }, t("reported", d.reported_by)), d.due && tag(t("due"), "bad"), tag(t(`d_${d.status}`) + (d.resolution ? `・${t(`x_${d.resolution}`)}` : ""), tone(d.status))), card);
 }
 
+const PARKED = ["on_hold", "deferred", "wont_fix"];
+const DSTATE = { open: ["fail", "✕"], fixing: ["fail", "✕"], retest: ["blocked", "↻"], closed: ["pass", "✓"] };
+/** 左邊清單、右邊一個問題；窄畫面在清單裡展開。 */
 function problemsTab(v, lead) {
-  const list = v.defects.filter((d) => closedToo || d.status !== "closed");
-  return [v.defects.some((d) => d.status === "closed") && h("div", { class: "row" }, btn(t("show_closed"), () => void (closedToo = !closedToo), closedToo ? "on" : "")), list.length === 0 && h("div", { class: "list empty" }, t("no_problems")), list.length > 0 && h("div", { class: "list" }, list.map((d) => problem(d, lead, false)))];
+  if (!v.defects.length) return h("div", { class: "list empty" }, t("no_problems"));
+  const views = { now: (d) => d.status !== "closed", fix: (d) => ["open", "fixing"].includes(d.status), retest: (d) => d.status === "retest", parked: (d) => PARKED.includes(d.status), closed: (d) => d.status === "closed" };
+  const now = filter || "now";
+  const n = (k) => v.defects.filter(views[k]).length;
+  const tabs = h("nav", { class: "row", "aria-label": t("p_filter") }, [["now", "p_now"], ["fix", "d_open"], ["retest", "d_retest"], ["parked", "p_parked"], ["closed", "d_closed"]].filter(([k]) => k === "now" || k === now || n(k)).map(([k, l]) => btn(`${t(l)}（${n(k)}）`, () => void ((filter = k), (chosen = "")), `small ${k === now ? "on" : ""}`)));
+  // 等人決定、該檢查的排前面。
+  const urgent = (d) => (d.proposal || d.due ? 0 : 1);
+  const list = v.defects.filter(views[now]).sort((a, b) => urgent(a) - urgent(b));
+  const open = chosen === "-" ? null : (list.find((d) => d.id === chosen) ?? list[0]);
+  const row = (d) => {
+    const [cls, mark] = DSTATE[d.status] ?? ["known", "–"];
+    return h("div", { class: `pick ${d === open ? "sel" : ""}` }, h("button", { type: "button", "data-k": d.id, "aria-current": d === open ? "true" : null, onclick: () => ((chosen = d === open && narrow.matches ? "-" : d.id), show()) },
+      h("span", { class: `dot ${cls}`, "aria-hidden": "true" }, mark), h("span", null, `${dno(d)} ${d.title}`, h("span", { class: "muted" }, [t(`d_${d.status}`), d.proposal && t("proposes"), d.due && t("due"), t("reported", d.reported_by)].filter(Boolean).join("・")))));
+  };
+  const detail = open && problem(open, lead, false);
+  detail?.classList.add("detail");
+  return [tabs, list.length === 0 ? h("div", { class: "list empty" }, t(now === "now" ? "no_open" : "empty_filter")) : h("div", { class: "work" }, h("div", { class: "list" }, list.map((d) => [row(d), narrow.matches && d === open && detail])), !narrow.matches && detail)];
 }
 
 // ---- 一輪測試 ----
