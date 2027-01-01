@@ -799,6 +799,10 @@ pub async fn judge(pool: &SqlitePool, item: &str, rev: i64, result: &str, actual
     if !i.carried && i.judged_by_id.as_ref().is_some_and(|j| *j != by.id) {
         return conflict(format!("這一項已由 {} 判定", i.judged_by.as_deref().unwrap_or("別人")));
     }
+    // 重按同一個結果：已經記錄了，不重複寫進歷程。
+    if !i.carried && i.judged_by_id.as_deref() == Some(by.id.as_str()) && i.result == result && i.actual == actual {
+        return Ok(());
+    }
     i.reset();
     if result != "pending" {
         i.result = result.into();

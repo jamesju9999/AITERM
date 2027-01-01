@@ -23,7 +23,7 @@ button:hover,.btn:hover{background:var(--sub)}button:disabled{opacity:.5;cursor:
 .primary{background:var(--accent);border-color:var(--accent);color:var(--on)}.primary:hover{background:var(--hover);border-color:var(--hover)}
 .small{min-height:30px;padding:2px 10px;font-size:13px}.quiet{border-color:transparent;background:none;color:var(--muted)}.quiet:hover{color:var(--fg)}
 .pass{color:var(--ok);border-color:var(--ok)}.fail{color:var(--bad);border-color:var(--bad)}.pass:hover{background:var(--okbg)}.fail:hover{background:var(--badbg)}
-.judge button{min-height:42px;padding:6px 20px;font-size:15px;font-weight:600}.judge .on.pass,.judge:not(.decided) .pass{background:var(--ok);border-color:var(--ok);color:var(--card)}.judge.decided button:not(.on){font-weight:500}.judge .on.fail{background:var(--bad);border-color:var(--bad);color:var(--card)}.judge .on.blocked{background:var(--warnbg);border-color:var(--warn);color:var(--warn)}
+.judge .on:disabled{opacity:1}.judge button{min-height:42px;padding:6px 20px;font-size:15px;font-weight:600}.judge .on.pass,.judge:not(.decided) .pass{background:var(--ok);border-color:var(--ok);color:var(--card)}.judge.decided button:not(.on){font-weight:500}.judge .on.fail{background:var(--bad);border-color:var(--bad);color:var(--card)}.judge .on.blocked{background:var(--warnbg);border-color:var(--warn);color:var(--warn)}
 /* 標籤 */
 .tag{padding:1px 8px;border-radius:4px;font-size:12px;font-weight:600;line-height:1.7;background:var(--soft);color:var(--accent);white-space:nowrap}
 .tag.ok{background:var(--okbg);color:var(--ok)}.tag.bad{background:var(--badbg);color:var(--bad)}.tag.warn{background:var(--warnbg);color:var(--warn)}.tag.plain{background:var(--sub);color:var(--muted)}

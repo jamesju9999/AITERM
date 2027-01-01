@@ -543,13 +543,24 @@ function drawRound(v, me) {
 
   // 一次只看一項：先看還沒測的。
   const open = chosen === "-" ? null : (list.find((i) => i.id === chosen) ?? (ended ? undefined : list.find((i) => i.result === "pending")) ?? list[0]);
-  /** 判定後接著看下一個還沒測的；都測完就留在這一項。 */
-  const next = (i) => {
+  /** 都測完以後該做什麼；還有自己能測的就回空字串。`i` 剛判成 `result`，畫面還沒重讀。 */
+  const after = (i, result) => {
+    const now = r.items.map((x) => (x === i ? { ...x, result } : x));
+    const left = now.filter((x) => x.result === "pending");
+    if (left.some((x) => !x.assignee_id || x.assignee_id === me.id)) return "";
+    if (!lead) return t(r.done.includes(me.id) ? "after_wait" : "after_done");
+    const has = (k) => now.filter((x) => x.result === k).length;
+    return left.length ? t("nx_others", left.length) : has("blocked") && !has("fail") ? t("nx_blocked", has("blocked")) : t("after_submit");
+  };
+  /** 判定後接著看下一個還沒測的；都測完就留在這一項。每次都說一聲，才知道有記錄到。 */
+  const next = (i, result) => {
     const rest = [...list.slice(list.indexOf(i) + 1), ...list];
     chosen = (rest.find((x) => x !== i && x.result === "pending" && (!x.assignee_id || x.assignee_id === me.id)) ?? i).id;
+    const to = list.find((x) => x.id === chosen);
+    toast(`${t("judged", i.title, t(result))}${to && to !== i ? t("judged_next", to.title) : after(i, result)}`);
     requestAnimationFrame(() => setTimeout(() => app.querySelector(".pick.sel")?.scrollIntoView({ block: "nearest" }), 50));
   };
-  const detail = open && item(open, v, me, () => next(open));
+  const detail = open && item(open, v, me, (result) => next(open, result), after(open, open.result));
   const work = list.length === 0 ? h("div", { class: "list empty" }, t("empty_filter")) : h("div", { class: "work" }, h("div", { class: "list" }, list.map((i) => [pickRow(i, i === open, lead && testing, r), narrow.matches && i === open && detail])), !narrow.matches && detail);
 
   const add = h("div", { class: "row" },
@@ -661,7 +672,7 @@ function pickRow(i, on, canPick, r) {
 }
 
 /** 一項的內容與判定。`next`：判定後看下一項。 */
-function item(i, v, me, next) {
+function item(i, v, me, next, then) {
   const { round: r, lead } = v;
   const act = (a, b = {}) => api(`/api/items/${i.id}/${a}`, { rev: i.rev, ...b });
   const testing = r.status === "testing";
@@ -674,7 +685,7 @@ function item(i, v, me, next) {
       if (!saved) await act("judge", { result, actual: f.actual });
       saved = true;
       await upload("item", i.id, f.files);
-      next();
+      next(result);
     }, { action: t("save") });
   };
   const d = i.defect;
@@ -691,11 +702,12 @@ function item(i, v, me, next) {
       !i.skip_ok_by && (lead ? h("div", { class: "row" }, hbtn("agree", () => act("skip-decide", { accept: true }), "pass", "skip_yes"), hbtn("disagree", () => dialog(t("disagree"), [{ key: "reason", label: t("refuse_why"), type: "area", required: true }], (f) => act("skip-decide", { accept: false, reason: f.reason })), "", "skip_no")) : h("p", { class: "muted" }, t("waiting_lead")))),
     d && !["closed"].includes(d.status) && r.status !== "failed" && h("div", { class: "note info" }, h("b", null, t("prev_problem", dno(d))), h("p", { class: "pre" }, d.actual), i.result === "known" ? dl([t("c_status"), ["open", "fixing"].includes(d.status) ? t("known_wait") : t(`d_${d.status}`)], [t("reason"), d.reason]) : d.fix && fixInfo(d.fix)),
     shotsOf(i.files, testing && mine),
-    can && h("div", { class: `row judge ${decided ? "decided" : ""}` }, hbtn("pass", () => act("judge", { result: "pass" }).then(next), `pass ${i.result === "pass" && !i.carried ? "on" : ""}`), hbtn("fail", judge("fail", t("actual")), `fail ${i.result === "fail" ? "on" : ""}`), hbtn("blocked", judge("blocked", t("why_blocked")), `blocked ${i.result === "blocked" ? "on" : ""}`)),
+    can && h("div", { class: `row judge ${decided ? "decided" : ""}` }, Object.assign(hbtn("pass", () => act("judge", { result: "pass" }).then(() => next("pass")), `pass ${i.result === "pass" && !i.carried ? "on" : ""}`), { disabled: i.result === "pass" && !i.carried }), hbtn("fail", judge("fail", t("actual")), `fail ${i.result === "fail" ? "on" : ""}`), hbtn("blocked", judge("blocked", t("why_blocked")), `blocked ${i.result === "blocked" ? "on" : ""}`)),
+    can && decided && h("p", { class: "note ok" }, h("b", null, t("judged_as", t(i.result))), t("judged_change"), then && [h("br"), h("b", null, t("next")), then]),
     h("div", { class: "row" },
       testing && byAi && hbtn("add_back", () => act("claim"), "small"),
       (can || (lead && ["testing", "preparing"].includes(r.status))) && i.level !== "must" && i.result === "pending" && !i.skip_by && hbtn("skip", () => dialog(t("skip"), [{ key: "reason", label: t("skip_why"), type: "area", required: true }], (f) => act("skip", { reason: f.reason }), { intro: [h("p", { class: "muted" }, t("skip_hint")), !lead && h("p", { class: "note" }, t("skip_hint_tester"))] }), "small"),
-      can && !i.assignee_id && i.result === "pending" && hbtn("claim", () => act("claim"), "small"), can && mine && i.result !== "pending" && hbtn("undo", () => act("judge", { result: "pending" }), "small"),
+      can && !i.assignee_id && i.result === "pending" && hbtn("claim", () => act("claim"), "small"), can && mine && i.result !== "pending" && hbtn("undo", () => act("judge", { result: "pending" }).then(() => toast(t("cleared"))), "small"),
       lead && ["testing", "preparing"].includes(r.status) && [
         i.carried && hbtn("need_retest", () => act("retest"), "small"),
         testing && !mine && !i.carried && !["pending", "known", "ai_accepted"].includes(i.result) && hbtn("ask_retest", () => dialog(t("ask_retest"), [{ key: "reason", label: t("reason"), type: "area", required: true }], (f) => act("retest", f)), "small"),

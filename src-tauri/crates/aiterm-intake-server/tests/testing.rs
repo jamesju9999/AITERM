@@ -198,6 +198,12 @@ async fn a_problem_goes_to_the_engineer_and_comes_back_for_a_retest() {
             assert_eq!(i["defect"]["fix"]["reason"], "沒檢查負數", "測試人員看得到工程師的說明");
         }
         amy.ok(&format!("/api/items/{}/judge", i["id"].as_str().unwrap()), json!({"rev": i["rev"], "result": "pass"})).await;
+        // 重按同一個結果不會在歷程多一筆。
+        let v = amy.get(&format!("/api/rounds/{r2}")).await.1;
+        let (again, url) = (item(&v, steps), format!("/api/items/{}", i["id"].as_str().unwrap()));
+        amy.ok(&format!("{url}/judge"), json!({"rev": again["rev"], "result": "pass"})).await;
+        let v = amy.get(&format!("/api/rounds/{r2}")).await.1;
+        assert_eq!(item(&v, steps)["history"].as_array().unwrap().iter().filter(|l| l["action"] == "pass").count(), 1);
     }
     let rev = lead.get(&format!("/api/rounds/{r2}")).await.1["round"]["rev"].clone();
     assert_eq!(lead.ok(&format!("/api/rounds/{r2}/submit"), json!({"rev": rev})).await["conclusion"], "passed");
