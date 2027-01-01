@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 
-import guide from "../../../docs/integration-testing.md?raw";
 import { useLocale } from "../../contexts/LocaleContext";
 import {
   PLATFORM_CHANNELS,
@@ -15,6 +14,7 @@ import {
   type PlatformSystem,
 } from "../../ipc/integration";
 import { getTestOverview } from "../../ipc/testing";
+import { integrationPrompt, promptBlocker } from "../../lib/integrationPrompt";
 import "./index.css";
 
 const errText = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : JSON.stringify(e));
@@ -104,23 +104,18 @@ function RemoveButton({ name, warn, busy, onRemove }: { name: string; warn: stri
 
 interface SystemForm { id: string | null; name: string; enabled: boolean; config: PlatformConfig; people: string }
 
-/** 測試中心的權限：勾選後逐一選專案，並可複製給 AI 的串接說明（不含金鑰）。 */
-function TestingAccess({ cfg, patch }: { cfg: PlatformConfig; patch: (p: Partial<PlatformConfig>) => void }) {
+type TestProjects = { id: string; name: string }[];
+
+/** 測試中心的權限：勾選後逐一選專案。`all`：undefined＝還在讀；null＝server 太舊，沒有測試中心。 */
+function TestingAccess({ cfg, patch, all, setAll }: { cfg: PlatformConfig; patch: (p: Partial<PlatformConfig>) => void; all: TestProjects | null | undefined; setAll: (v: TestProjects | null) => void }) {
   const { t } = useLocale();
-  /** undefined＝還在讀；null＝server 太舊，沒有測試中心。 */
-  const [all, setAll] = useState<{ id: string; name: string }[] | null>();
   const [error, setError] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
   const on = !!cfg.testing;
   const picked = cfg.projects ?? [];
   useEffect(() => {
     getTestOverview().then((v) => setAll(v ? v.projects : null)).catch((e) => setError(errText(e)));
-  }, []);
+  }, [setAll]);
   if (all === null) return null;
-  const copy = () => {
-    const list = picked.map((id) => `- ${all?.find((p) => p.id === id)?.name ?? ""}：\`${id}\``).join("\n");
-    void navigator.clipboard.writeText(`${guide}\n\n## ${t.itg_testing_projects}\n\n${list}\n`).then(() => setCopied(true)).catch((e) => setError(errText(e)));
-  };
   return (
     <div className="intake__itg-group" role="group" aria-label={t.itg_testing}>
       <span className="intake__group-title">{t.itg_testing}</span>
@@ -128,13 +123,45 @@ function TestingAccess({ cfg, patch }: { cfg: PlatformConfig; patch: (p: Partial
       {on && all?.map((p) => <Check key={p.id} label={`${p.name}（${p.id}）`} checked={picked.includes(p.id)} onChange={(v) => patch({ projects: v ? [...picked, p.id] : picked.filter((x) => x !== p.id) })} />)}
       {on && all?.length === 0 && <p className="intake__mailcard-hint">{t.itg_testing_none}</p>}
       {error && <p className="intake__error" role="alert">{error}</p>}
-      {on && <><p className="intake__mailcard-hint">{t.itg_testing_hint}</p><div className="intake__mailcard-row"><Btn disabled={picked.length === 0} onClick={copy}>{copied ? t.itg_copied : t.itg_testing_copy}</Btn></div></>}
+      {on && <p className="intake__mailcard-hint">{t.itg_testing_hint}</p>}
     </div>
   );
 }
 
-function SystemsCard({ data, busy, run, reload, remote }: Shared & { remote: boolean }) {
+/** 依畫面上目前的勾選產生給 AI 的整合提示詞（不含金鑰）。 */
+function AiPrompt({ make, blocked }: { make: (wish: string) => string; blocked: string | null }) {
   const { t } = useLocale();
+  const [wish, setWish] = useState("");
+  const [copied, setCopied] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const text = blocked ? "" : make(wish);
+  return (
+    <div className="intake__itg-group" role="group" aria-label={t.itg_prompt}>
+      <span className="intake__group-title">{t.itg_prompt}</span>
+      <p className="intake__mailcard-hint">{t.itg_prompt_hint}</p>
+      {blocked ? <p className="intake__mailcard-state">{blocked}</p> : (
+        <>
+          <label className="intake__itg-area">
+            {t.itg_prompt_wish}
+            <textarea aria-label={t.itg_prompt_wish} rows={3} placeholder={t.itg_prompt_wish_ph} value={wish} onChange={(e) => setWish(e.target.value)} />
+          </label>
+          <div className="intake__mailcard-row">
+            <Btn onClick={() => void navigator.clipboard.writeText(text).then(() => { setCopied(text); setError(null); }, (e) => setError(errText(e)))}>{copied === text ? t.itg_copied : t.itg_prompt_copy}</Btn>
+          </div>
+          <details>
+            <summary>{t.itg_prompt_view}</summary>
+            <label className="intake__itg-area"><textarea aria-label={t.itg_prompt_view} readOnly rows={14} value={text} /></label>
+          </details>
+        </>
+      )}
+      {error && <p className="intake__error" role="alert">{error}</p>}
+    </div>
+  );
+}
+
+function SystemsCard({ data, busy, run, reload, remote, addr }: Shared & { remote: boolean; addr: string }) {
+  const { t, locale } = useLocale();
+  const [projects, setProjects] = useState<TestProjects | null>();
   const [form, setForm] = useState<SystemForm | null>(null);
   const [secrets, setSecrets] = useState<Secret[]>([]);
   const cfg = form?.config;
@@ -148,11 +175,25 @@ function SystemsCard({ data, busy, run, reload, remote }: Shared & { remote: boo
     });
   };
 
+  const configOf = (f: SystemForm): PlatformConfig => {
+    const people = f.people.split("\n").map((x) => x.trim()).filter(Boolean).map((x) => `person:${x}`);
+    return { ...f.config, targets: [...f.config.targets.filter((x) => x === ALL_PEOPLE || !x.startsWith("person:")), ...people] };
+  };
+  const prompt = (f: SystemForm) => {
+    // 單機模式沒有測試中心；較舊的 server 也沒有。
+    const config = { ...configOf(f), testing: remote && projects !== null && !!f.config.testing };
+    const why = promptBlocker(config);
+    const make = (wish: string) => integrationPrompt({
+      system: f.name, config, wish, projects: projects ?? [], groups: data.targets, english: locale === "en",
+      url: remote ? `https://${addr}` : `https://localhost:${data.settings.desktop_port}`, certPath: remote ? null : data.desktop?.cert_path,
+    });
+    return <AiPrompt key={f.id ?? "new"} make={make} blocked={why && t.itg_prompt_blocked(why)} />;
+  };
+
   const save = () =>
     run(async () => {
       if (!form) return;
-      const people = form.people.split("\n").map((x) => x.trim()).filter(Boolean).map((x) => `person:${x}`);
-      const config = { ...form.config, targets: [...form.config.targets.filter((x) => x === ALL_PEOPLE || !x.startsWith("person:")), ...people] };
+      const config = configOf(form);
       if (form.id === null) {
         const made = await platformOp<{ key: string; webhook_secret: string }>("system_add", { name: form.name, config });
         setSecrets([{ label: t.itg_key, value: made.key }, { label: t.itg_secret, value: made.webhook_secret }]);
@@ -229,9 +270,10 @@ function SystemsCard({ data, busy, run, reload, remote }: Shared & { remote: boo
               <p className="intake__mailcard-hint">{t.itg_email_answers_hint}</p>
             </>
           )}
-          {remote && <TestingAccess cfg={cfg} patch={patch} />}
+          {remote && <TestingAccess cfg={cfg} patch={patch} all={projects} setAll={setProjects} />}
           <Text label={t.itg_webhook} hint={t.itg_webhook_hint} placeholder="https://" value={cfg.webhook_url} onChange={(webhook_url) => patch({ webhook_url })} />
           <Text label={t.itg_rate} type="number" value={cfg.rate_per_min} onChange={(v) => patch({ rate_per_min: Number(v) })} />
+          {prompt(form)}
           <div className="intake__mailcard-row">
             <Btn kind="primary" disabled={busy || !form.name.trim()} onClick={() => void save()}>{t.save}</Btn>
             <Btn disabled={busy} onClick={() => setForm(null)}>{t.cancel}</Btn>
@@ -698,8 +740,10 @@ function EventsCard({ data, busy, run, reload, setError }: Shared & { setError: 
 }
 
 /** 訊息平台的設定：整合系統、人員、群組、共用設定、未送達事件。本機與 server 共用同一個畫面。 */
-export function IntegrationCard({ remote, accounts, version = 0, ...bots }: Bots & {
+export function IntegrationCard({ remote, addr = "", accounts, version = 0, ...bots }: Bots & {
   remote: boolean;
+  /** 連到的 server（主機:埠）。 */
+  addr?: string;
   accounts: { id: string; email: string }[];
   /** 機器人設定改過就會變，用來重讀總覽與可選的群組、帳號。 */
   version?: number;
@@ -745,7 +789,7 @@ export function IntegrationCard({ remote, accounts, version = 0, ...bots }: Bots
           <StepsCard data={shared.data} remote={remote} accounts={accounts} {...bots} onOpen={refresh} />
           <PeopleCard {...shared} candidates={candidates} reading={reading} refresh={refresh} />
           <TargetsCard {...shared} candidates={candidates} refresh={refresh} />
-          <SystemsCard {...shared} remote={remote} />
+          <SystemsCard {...shared} remote={remote} addr={addr} />
           <SettingsCard {...shared} remote={remote} accounts={accounts} />
           <EventsCard {...shared} setError={setError} />
         </>

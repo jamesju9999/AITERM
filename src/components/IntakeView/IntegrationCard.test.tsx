@@ -34,7 +34,7 @@ beforeEach(() => {
   op.mockImplementation((name: string) => (replies[name] instanceof Error ? Promise.reject((replies[name] as Error).message) : Promise.resolve(name === "overview" ? data : (replies[name] ?? {}))));
 });
 const mount = async (remote = false) => {
-  render(<LocaleProvider><IntegrationCard remote={remote} accounts={[{ id: "m1", email: "desk@example.com" }]} bots={{}} setup={{}} setupError={null} onOpenMail={() => {}} /></LocaleProvider>);
+  render(<LocaleProvider><IntegrationCard remote={remote} addr="srv:8443" accounts={[{ id: "m1", email: "desk@example.com" }]} bots={{}} setup={{}} setupError={null} onOpenMail={() => {}} /></LocaleProvider>);
   await screen.findByText(t.itg_systems);
 };
 const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
@@ -69,9 +69,11 @@ describe("IntegrationCard", () => {
     click(`${t.itg_edit} 發布平台`);
     fireEvent.click(screen.getByLabelText(t.itg_testing_allow));
     fireEvent.click(await screen.findByLabelText("請假（p2）"));
-    click(t.itg_testing_copy);
+    fill(t.itg_prompt_wish, "上版前請主管核准");
+    click(t.itg_prompt_copy);
     await waitFor(() => expect(writeText).toHaveBeenCalled());
-    expect(writeText.mock.calls[0][0]).toMatch(/test-rounds[\s\S]*`p2`/);
+    const text: string = writeText.mock.calls[0][0];
+    for (const s of ["https://srv:8443", "請假：`p2`", "test-rounds", "integrations/questions", "`person:alice`", "`ops`（維運群組）", "上版前請主管核准"]) expect(text).toContain(s);
     fireEvent.click(screen.getAllByRole("button", { name: t.save })[0]);
     await waitFor(() => expect(op).toHaveBeenCalledWith("system_update", expect.objectContaining({ config: expect.objectContaining({ testing: true, projects: ["p2"] }) })));
   });

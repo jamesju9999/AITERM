@@ -71,7 +71,7 @@ export function MessagingPage({ onOpenTab }: { onOpenTab: (tab: "mail") => void 
           <div className="messaging-scope">{remote.connected ? t.itg_managing_server(remote.addr) : t.itg_managing_local}</div>
           {/* 欄位樣式掛在 .intake__settings 底下，與共用 server 頁一樣沿用。 */}
           <div className="intake__settings">
-            <IntegrationCard key={remote.connected ? remote.addr : "local"} remote={remote.connected} accounts={accounts} bots={bots}
+            <IntegrationCard key={remote.connected ? remote.addr : "local"} remote={remote.connected} addr={remote.addr} accounts={accounts} bots={bots}
               setup={setup} setupError={error} version={version} onOpenMail={() => onOpenTab("mail")} />
           </div>
         </>
