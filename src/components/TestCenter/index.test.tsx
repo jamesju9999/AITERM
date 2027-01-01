@@ -82,7 +82,11 @@ describe("測試中心", () => {
     click("送出");
     expect(await within(dialog).findByText("請寫修正的版本")).toBeTruthy();
     expect((within(dialog).getByLabelText(/^原因/) as HTMLTextAreaElement).value).toBe("沒檢查負數");
-    fireEvent.change(within(dialog).getByLabelText(/修正的版本/), { target: { value: "r42" } });
+    const version = within(dialog).getByLabelText(/修正的版本/);
+    // macOS 會把 r42 改成 R42，版本就對不上。
+    expect(version.getAttribute("autocapitalize")).toBe("off");
+    expect(version.getAttribute("autocorrect")).toBe("off");
+    fireEvent.change(version, { target: { value: "r42" } });
     click("送出");
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(reportDefect).toHaveBeenLastCalledWith("d1", expect.objectContaining({ result: "fixed", reason: "沒檢查負數", version: "r42" }));

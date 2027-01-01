@@ -42,7 +42,7 @@ export function Field({ label, value, onChange, hint, type = "text", area = fals
       {area ? (
         <textarea className="task-field-input task-field-textarea" value={value} onChange={(e) => onChange(e.target.value)} />
       ) : (
-        <input className="task-field-input" type={type} value={value} onChange={(e) => onChange(e.target.value)} />
+        <input className="task-field-input" type={type} autoCapitalize="off" autoCorrect="off" spellCheck={false} value={value} onChange={(e) => onChange(e.target.value)} />
       )}
       {hint && <span className="ac-order-hint">{hint}</span>}
     </label>

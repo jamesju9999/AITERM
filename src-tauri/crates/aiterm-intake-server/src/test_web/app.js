@@ -91,7 +91,7 @@ function dialog(title, fields, submit, { intro, action = t("ok"), cls = "primary
         input.checked = !!f.value;
         get[f.key] = () => input.checked;
         return h("label", { class: "check" }, input, h("span", null, f.label));
-      } else input = h("input", { type: f.type ?? "text", required: f.required, min: f.min, max: f.max });
+      } else input = h("input", { type: f.type ?? "text", required: f.required, min: f.min, max: f.max, autocapitalize: "off", autocorrect: "off", spellcheck: "false", oninput: () => f.input?.(input.value) });
       input.value = f.value ?? "";
       get[f.key] = () => (f.type === "number" ? Number(input.value) : input.value);
       return h("label", { "data-key": f.key }, f.label, input, f.hint && h("span", { class: "muted" }, f.hint));
@@ -364,8 +364,14 @@ function drawRound(v, me) {
 }
 
 function startRound(r, act) {
-  const other = r.items.filter((i) => i.result === "pending" && i.defect?.fix?.version && i.defect.fix.version !== r.version).map((i) => `${dno(i.defect)}（${i.defect.fix.version}）`);
-  return dialog(t("start"), [{ key: "version", label: t("version"), required: true, value: r.version, hint: t("version_hint") }, { key: "url", label: t("url"), type: "url", required: true, value: r.url }, { key: "summary", label: t("summary"), type: "area", value: r.summary }], (f) => act("open", f), { intro: [h("p", { class: "note" }, t("start_note")), other.length > 0 && h("p", { class: "note" }, t("version_diff", other.join("、")))], action: t("start") });
+  const warn = h("p", { class: "note" });
+  const compare = (version) => {
+    const other = r.items.filter((i) => i.result === "pending" && i.defect?.fix?.version && i.defect.fix.version !== version.trim()).map((i) => `${dno(i.defect)}（${i.defect.fix.version}）`);
+    warn.textContent = t("version_diff", other.join("、"));
+    warn.hidden = !version.trim() || other.length === 0;
+  };
+  compare(r.version);
+  return dialog(t("start"), [{ key: "version", label: t("version"), required: true, value: r.version, hint: t("version_hint"), input: compare }, { key: "url", label: t("url"), type: "url", required: true, value: r.url }, { key: "summary", label: t("summary"), type: "area", value: r.summary }], (f) => act("open", f), { intro: [h("p", { class: "note" }, t("start_note")), warn], action: t("start") });
 }
 
 function submitRound(r, act) {
