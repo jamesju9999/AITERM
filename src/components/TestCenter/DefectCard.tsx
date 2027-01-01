@@ -1,30 +1,12 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
 import { useLocale } from "../../contexts/LocaleContext";
-import { getTestShot, reportDefect, resumeDefect, type Defect, type FixReport, type FixResult } from "../../ipc/testing";
+import { reportDefect, resumeDefect, type Defect, type FixReport, type FixResult } from "../../ipc/testing";
 import { Field, FormDialog } from "./FormDialog";
+import { Shot } from "./Shot";
 
 const HOLDS = ["on_hold", "deferred", "wont_fix"];
 const TONE: Record<string, string> = { open: "bad", fixing: "work", retest: "review", closed: "ok" };
-
-function Shot({ id, name }: { id: string; name: string }) {
-  const [src, setSrc] = useState<string | null>(null);
-  const [full, setFull] = useState(false);
-  useEffect(() => {
-    let alive = true;
-    getTestShot(id).then((s) => alive && setSrc(s)).catch(() => {});
-    return () => {
-      alive = false;
-    };
-  }, [id]);
-  if (!src) return <span className="ac-order-hint">{name}</span>;
-  return (
-    <>
-      <img src={src} alt={name} onClick={() => setFull(true)} />
-      {full && <button type="button" className="tc-full" aria-label={name} onClick={() => setFull(false)}><img src={src} alt={name} /></button>}
-    </>
-  );
-}
 
 function Rows({ rows }: { rows: [string, string | null | undefined][] }) {
   const on = rows.filter(([, v]) => v);

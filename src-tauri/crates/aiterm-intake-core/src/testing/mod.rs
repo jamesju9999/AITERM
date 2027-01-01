@@ -1,7 +1,9 @@
 //! 測試中心：人工測試的案例、輪次、缺陷與報告。桌面版與測試網頁共用這一份邏輯。
 //! 設計：docs/superpowers/specs/2027-01-01-test-center-phase1-design.md
+pub mod ai;
 pub mod cases;
 pub mod defects;
+pub mod external;
 pub mod people;
 pub mod report;
 pub mod rounds;
@@ -78,7 +80,9 @@ pub(crate) fn required(label: &str, v: &str, max: usize) -> Result<String> {
 
 /// 一項測試的內容；案例、清單項目共用。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Content {
+    #[serde(default)]
     pub title: String,
     #[serde(default)]
     pub precondition: String,
@@ -109,11 +113,15 @@ pub struct Settings {
     pub account_note: String,
     /// 怎麼更新測試網站。
     pub update_note: String,
+    /// 系統簡介：做什麼、誰在用。測試人員對系統不熟。
+    pub intro: String,
+    /// 每輪從 AI 已通過的項目抽幾項給人測。
+    pub samples: i64,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { days: 3, url: String::new(), account_note: String::new(), update_note: String::new() }
+        Self { days: 3, url: String::new(), account_note: String::new(), update_note: String::new(), intro: String::new(), samples: 2 }
     }
 }
 
@@ -137,7 +145,10 @@ pub async fn settings(pool: &SqlitePool, pid: &str) -> Settings {
 }
 
 pub async fn save_settings(pool: &SqlitePool, pid: &str, s: &Settings) -> Result<Settings> {
-    let s = Settings { days: check_days(s.days)?, url: check_url(&s.url)?, account_note: text("測試帳號說明", &s.account_note, 2000)?, update_note: text("更新步驟說明", &s.update_note, 4000)? };
+    if !(0..=10).contains(&s.samples) {
+        return invalid("抽測數量要在 0 到 10 之間");
+    }
+    let s = Settings { intro: text("系統簡介", &s.intro, 4000)?, samples: s.samples, days: check_days(s.days)?, url: check_url(&s.url)?, account_note: text("測試帳號說明", &s.account_note, 2000)?, update_note: text("更新步驟說明", &s.update_note, 4000)? };
     crate::store::set_setting(pool, &format!("testing:{pid}"), &serde_json::to_string(&s).unwrap_or_default()).await?;
     Ok(s)
 }
@@ -174,6 +185,10 @@ pub async fn init_schema(pool: &SqlitePool) -> std::result::Result<(), sqlx::Err
             steps TEXT NOT NULL, expected TEXT NOT NULL, every_round INTEGER NOT NULL DEFAULT 0, assignee_id TEXT, assignee TEXT,
             result TEXT NOT NULL DEFAULT 'pending', actual TEXT NOT NULL DEFAULT '', judged_by TEXT, judged_by_id TEXT, judged_at INTEGER,
             carried INTEGER NOT NULL DEFAULT 0, added_late INTEGER NOT NULL DEFAULT 0, added_by TEXT NOT NULL DEFAULT '', defect_id TEXT, rev INTEGER NOT NULL DEFAULT 1)",
+        // 外部流程送來的 AI 測試結果。shots_round：截圖掛在哪一輪（同一版重測時沿用）。
+        "CREATE TABLE IF NOT EXISTS test_ai_reports (
+            round_id TEXT PRIMARY KEY NOT NULL, system_id TEXT NOT NULL, system TEXT NOT NULL, external_ref TEXT NOT NULL DEFAULT '', idempotency_key TEXT, body_hash TEXT NOT NULL DEFAULT '',
+            shots_round TEXT NOT NULL, content TEXT NOT NULL, at INTEGER NOT NULL, UNIQUE (system_id, idempotency_key))",
         "CREATE INDEX IF NOT EXISTS test_items_round ON test_items(round_id)",
         "CREATE TABLE IF NOT EXISTS test_log (
             id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, target_id TEXT NOT NULL, at INTEGER NOT NULL, by_name TEXT NOT NULL, action TEXT NOT NULL, note TEXT NOT NULL DEFAULT '')",
@@ -191,6 +206,13 @@ pub async fn init_schema(pool: &SqlitePool) -> std::result::Result<(), sqlx::Err
         "CREATE INDEX IF NOT EXISTS test_files_owner ON test_files(owner_id)",
     ] {
         sqlx::query(sql).execute(pool).await?;
+    }
+    // 之後才加的欄位；已經有的會失敗，略過即可。
+    for col in [
+        "level TEXT NOT NULL DEFAULT 'must'", "code TEXT NOT NULL DEFAULT ''", "why TEXT NOT NULL DEFAULT ''", "ai TEXT", "sampled INTEGER NOT NULL DEFAULT 0",
+        "skip_by TEXT", "skip_reason TEXT NOT NULL DEFAULT ''", "skip_ok_by TEXT",
+    ] {
+        let _ = sqlx::query(&format!("ALTER TABLE test_items ADD COLUMN {col}")).execute(pool).await;
     }
     Ok(())
 }
@@ -217,13 +239,14 @@ pub async fn purge_project(pool: &SqlitePool, pid: &str) -> Result<Vec<String>> 
     let mut tx = begin(pool).await?;
     const ITEMS: &str = "SELECT i.id FROM test_items i JOIN test_rounds r ON r.id = i.round_id WHERE r.project_id = ?1";
     const DEFECTS: &str = "SELECT id FROM test_defects WHERE project_id = ?1";
-    let owned = format!("owner_id IN ({ITEMS}) OR owner_id IN ({DEFECTS})");
+    let owned = format!("owner_id IN ({ITEMS}) OR owner_id IN ({DEFECTS}) OR owner_id IN (SELECT id FROM test_rounds WHERE project_id = ?1)");
     let files = sqlx::query_scalar(&format!("SELECT id FROM test_files WHERE {owned}")).bind(pid).fetch_all(&mut *tx).await?;
     for sql in [
         format!("DELETE FROM test_files WHERE {owned}"),
         format!("DELETE FROM test_log WHERE target_id IN ({ITEMS}) OR target_id IN ({DEFECTS}) OR target_id IN (SELECT id FROM test_rounds WHERE project_id = ?1) OR target_id IN (SELECT id FROM test_cases WHERE project_id = ?1)"),
         "DELETE FROM test_items WHERE round_id IN (SELECT id FROM test_rounds WHERE project_id = ?1)".into(),
         "DELETE FROM test_round_done WHERE round_id IN (SELECT id FROM test_rounds WHERE project_id = ?1)".into(),
+        "DELETE FROM test_ai_reports WHERE round_id IN (SELECT id FROM test_rounds WHERE project_id = ?1)".into(),
         "DELETE FROM test_case_changes WHERE case_id IN (SELECT id FROM test_cases WHERE project_id = ?1)".into(),
         "DELETE FROM test_rounds WHERE project_id = ?1".into(),
         "DELETE FROM test_defects WHERE project_id = ?1".into(),

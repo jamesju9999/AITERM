@@ -1,7 +1,7 @@
 //! 測試輪次與清單項目。一個專案同時只測一版。
 use super::defects::{self, Defect};
 use super::rules::{self, Counts};
-use super::{begin, cases, conflict, invalid, log, new_id, now, people, report, required, shots, text, Actor, Content, Error, Result};
+use super::{ai, begin, cases, conflict, external, invalid, log, new_id, now, people, report, required, shots, text, Actor, Content, Error, Result};
 use serde::{Deserialize, Serialize};
 use sqlx::{SqliteConnection, SqlitePool};
 use std::collections::HashMap;
@@ -56,7 +56,7 @@ pub struct Item {
     pub every_round: bool,
     pub assignee_id: Option<String>,
     pub assignee: Option<String>,
-    /// pending｜pass｜fail｜blocked｜known
+    /// pending｜pass｜fail｜blocked｜known｜ai_accepted（採用 AI 結果，沒有人測）
     pub result: String,
     pub actual: String,
     pub judged_by: Option<String>,
@@ -68,6 +68,25 @@ pub struct Item {
     pub added_by: String,
     pub defect_id: Option<String>,
     pub rev: i64,
+    /// must（一定要人測）｜suggest（建議測，可略過）｜optional（AI 已測過）
+    pub level: String,
+    /// 為什麼是這個級別。
+    pub code: String,
+    /// AI 建議人測的原因。
+    pub why: String,
+    /// 這一項的 AI 結果。
+    #[serde(serialize_with = "raw_json")]
+    pub ai: Option<String>,
+    /// 從 AI 已通過的項目抽出來的。
+    pub sampled: bool,
+    /// 提議不用測的人、原因與同意的人。
+    pub skip_by: Option<String>,
+    pub skip_reason: String,
+    pub skip_ok_by: Option<String>,
+}
+
+fn raw_json<S: serde::Serializer>(v: &Option<String>, s: S) -> std::result::Result<S::Ok, S::Error> {
+    v.as_deref().and_then(|v| serde_json::from_str::<serde_json::Value>(v).ok()).serialize(s)
 }
 
 impl Item {
@@ -75,13 +94,30 @@ impl Item {
         Self {
             id: new_id(), round_id: round_id.into(), case_id: None, case_version: None, sort: 0, title: content.title, precondition: content.precondition, steps: content.steps, expected: content.expected, every_round: false,
             assignee_id: None, assignee: None, result: "pending".into(), actual: String::new(), judged_by: None, judged_by_id: None, judged_at: None, carried: false, added_late: false,
-            added_by: by.name.clone(), defect_id: None, rev: 1,
+            added_by: by.name.clone(), defect_id: None, rev: 1, level: "must".into(), code: String::new(), why: String::new(), ai: None, sampled: false, skip_by: None, skip_reason: String::new(), skip_ok_by: None,
         }
     }
     fn of_case(round_id: &str, case: &cases::Case, by: &Actor) -> Self {
         Self { case_id: Some(case.id.clone()), case_version: Some(case.version), every_round: case.every_round, ..Self::blank(round_id, case.content(), by) }
     }
+    fn planned(round_id: &str, p: ai::Planned, by: &Actor) -> Self {
+        let result = if p.level == "optional" { "ai_accepted" } else { "pending" };
+        Self { level: p.level.into(), code: p.code.into(), why: p.why, ai: p.ai.map(|v| v.to_string()), sampled: p.sampled, result: result.into(), ..Self::blank(round_id, p.content, by) }
+    }
+    /// AI 帶入的；下一版會有新的結果，不承接。
+    fn from_ai(&self) -> bool {
+        self.ai.is_some() || !self.code.is_empty()
+    }
+    pub fn ai_value(&self) -> serde_json::Value {
+        self.ai.as_deref().and_then(|v| serde_json::from_str(v).ok()).unwrap_or_default()
+    }
+    fn raise(&mut self, code: &str) {
+        self.reset();
+        (self.level, self.code, self.sampled) = ("must".into(), code.into(), false);
+    }
     fn reset(&mut self) {
+        (self.skip_by, self.skip_ok_by) = (None, None);
+        self.skip_reason.clear();
         self.result = "pending".into();
         self.actual.clear();
         (self.judged_by, self.judged_by_id, self.judged_at, self.carried) = (None, None, None, false);
@@ -110,8 +146,8 @@ async fn get_item(c: &mut SqliteConnection, id: &str) -> Result<Item> {
 
 async fn insert_item(c: &mut SqliteConnection, i: &Item) -> Result<()> {
     sqlx::query(
-        "INSERT INTO test_items(id, round_id, case_id, sort, title, precondition, steps, expected, every_round, assignee_id, assignee, result, actual, judged_by, judged_by_id, judged_at, carried, added_late, added_by, defect_id, case_version)
-         VALUES (?1,?2,?3,(SELECT COALESCE(MAX(sort),0)+1 FROM test_items WHERE round_id = ?2),?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+        "INSERT INTO test_items(id, round_id, case_id, sort, title, precondition, steps, expected, every_round, assignee_id, assignee, result, actual, judged_by, judged_by_id, judged_at, carried, added_late, added_by, defect_id, case_version, level, code, why, ai, sampled, skip_by, skip_reason, skip_ok_by)
+         VALUES (?1,?2,?3,(SELECT COALESCE(MAX(sort),0)+1 FROM test_items WHERE round_id = ?2),?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28)",
     )
     .bind(&i.id)
     .bind(&i.round_id)
@@ -133,13 +169,21 @@ async fn insert_item(c: &mut SqliteConnection, i: &Item) -> Result<()> {
     .bind(&i.added_by)
     .bind(&i.defect_id)
     .bind(i.case_version)
+    .bind(&i.level)
+    .bind(&i.code)
+    .bind(&i.why)
+    .bind(&i.ai)
+    .bind(i.sampled)
+    .bind(&i.skip_by)
+    .bind(&i.skip_reason)
+    .bind(&i.skip_ok_by)
     .execute(c)
     .await?;
     Ok(())
 }
 
 async fn save_item(c: &mut SqliteConnection, i: &Item) -> Result<()> {
-    sqlx::query("UPDATE test_items SET title = ?, precondition = ?, steps = ?, expected = ?, assignee_id = ?, assignee = ?, result = ?, actual = ?, judged_by = ?, judged_by_id = ?, judged_at = ?, carried = ?, defect_id = ?, rev = rev + 1 WHERE id = ?")
+    sqlx::query("UPDATE test_items SET title = ?, precondition = ?, steps = ?, expected = ?, assignee_id = ?, assignee = ?, result = ?, actual = ?, judged_by = ?, judged_by_id = ?, judged_at = ?, carried = ?, defect_id = ?, level = ?, code = ?, ai = ?, sampled = ?, skip_by = ?, skip_reason = ?, skip_ok_by = ?, rev = rev + 1 WHERE id = ?")
         .bind(&i.title)
         .bind(&i.precondition)
         .bind(&i.steps)
@@ -153,6 +197,13 @@ async fn save_item(c: &mut SqliteConnection, i: &Item) -> Result<()> {
         .bind(i.judged_at)
         .bind(i.carried)
         .bind(&i.defect_id)
+        .bind(&i.level)
+        .bind(&i.code)
+        .bind(&i.ai)
+        .bind(i.sampled)
+        .bind(&i.skip_by)
+        .bind(&i.skip_reason)
+        .bind(&i.skip_ok_by)
         .bind(&i.id)
         .execute(&mut *c)
         .await?;
@@ -194,11 +245,29 @@ async fn latest(c: &mut SqliteConnection, pid: &str) -> Result<Option<Round>> {
     Ok(sqlx::query_as(&format!("SELECT {COLUMNS} FROM test_rounds WHERE project_id = ? AND status <> 'cancelled' ORDER BY no DESC LIMIT 1")).bind(pid).fetch_optional(c).await?)
 }
 
+/// 外部流程送來的 AI 測試結果。
+pub(crate) struct Source<'a> {
+    pub system: &'a Actor,
+    pub external_ref: String,
+    pub key: String,
+    pub body_hash: String,
+    pub subject_hash: String,
+    pub ai: ai::AiReport,
+}
+
 /// 建立手動輪次（準備中）。`parent`＝重測：帶入上一輪的清單，通過的沿用。
 pub async fn create(pool: &SqlitePool, pid: &str, new: &NewRound, parent: Option<&str>, by: &Actor) -> Result<String> {
+    create_from(pool, pid, new, parent, None, by).await
+}
+
+pub(crate) async fn create_from(pool: &SqlitePool, pid: &str, new: &NewRound, parent: Option<&str>, source: Option<&Source<'_>>, by: &Actor) -> Result<String> {
     let set = super::settings(pool, pid).await;
     let days = super::check_days(new.days.unwrap_or(set.days))?;
-    let version = text("版本", &new.version, 100)?;
+    let mut version = text("版本", &new.version, 100)?;
+    let mut subject = source.map(|s| s.subject_hash.clone()).unwrap_or_default();
+    // 沒有新的 AI 結果、又接在匯入的輪次後面：同一版重測，沿用同一份 AI 結果。
+    let mut same_ai = false;
+    let mut explore = true;
     let summary = text("異動摘要", &new.summary, 4000)?;
     let url = super::check_url(if new.url.trim().is_empty() { &set.url } else { &new.url })?;
     let mut tx = begin(pool).await?;
@@ -216,7 +285,15 @@ pub async fn create(pool: &SqlitePool, pid: &str, new: &NewRound, parent: Option
         if latest(&mut tx, pid).await?.is_none_or(|l| l.id != p.id) {
             return conflict("只能從最近一輪建立重測");
         }
-        for old in items(&mut tx, parent).await? {
+        if source.is_none() && external::saved(&mut tx, parent).await?.is_some() {
+            (same_ai, version, subject) = (true, p.version.clone(), p.subject_sha.clone());
+        }
+        let before = items(&mut tx, parent).await?;
+        explore = before.iter().any(|i| i.code == "explore" && i.result != "pass");
+        for old in before {
+            if source.is_some() && old.from_ai() {
+                continue;
+            }
             let mut i = Item { id: new_id(), round_id: id.clone(), added_late: false, rev: 1, assignee_id: None, assignee: None, ..old };
             if let Some(cid) = &i.case_id {
                 // 停用的案例不再測；它還沒解決的問題由 `bind_defects` 帶進來。
@@ -227,7 +304,9 @@ pub async fn create(pool: &SqlitePool, pid: &str, new: &NewRound, parent: Option
                 }
                 i.every_round = case.every_round;
             }
-            if i.result == "pass" && !i.every_round {
+            if same_ai && i.result == "ai_accepted" {
+                // 同一版：AI 的結果仍然有效。
+            } else if i.result == "pass" && !i.every_round && i.code != "main_flow" {
                 i.carried = true;
                 i.defect_id = None;
             } else {
@@ -247,6 +326,16 @@ pub async fn create(pool: &SqlitePool, pid: &str, new: &NewRound, parent: Option
     for c in &new.items {
         list.push(Item::blank(&id, c.clean()?, by));
     }
+    if let Some(s) = source {
+        let mut pick = |n: usize| (uuid::Uuid::new_v4().as_u128() % n.max(1) as u128) as usize;
+        for p in ai::plan(&s.ai, usize::try_from(set.samples).unwrap_or(0), explore, &mut pick) {
+            match list.iter_mut().find(|i| i.steps == p.content.steps && i.expected == p.content.expected) {
+                // 案例庫或人工加入的已經有這一項：留著它，只附上 AI 的結果。
+                Some(i) => i.ai = p.ai.map(|v| v.to_string()),
+                None => list.push(Item::planned(&id, p, by)),
+            }
+        }
+    }
     bind_defects(&mut tx, pid, &id, &mut list, by).await?;
     let mut seen = std::collections::HashSet::new();
     list.retain(|i| i.defect_id.is_some() || seen.insert((i.steps.clone(), i.expected.clone())));
@@ -254,8 +343,8 @@ pub async fn create(pool: &SqlitePool, pid: &str, new: &NewRound, parent: Option
         return invalid(format!("一輪最多 {MAX_ITEMS} 項"));
     }
     sqlx::query(
-        "INSERT INTO test_rounds(id, project_id, no, version, url, summary, status, parent_id, days, deadline, created_by, created_at)
-         VALUES (?1,?2,(SELECT COALESCE(MAX(no),0)+1 FROM test_rounds WHERE project_id = ?2),?3,?4,?5,'preparing',?6,?7,?8,?9,?10)",
+        "INSERT INTO test_rounds(id, project_id, no, version, url, summary, status, parent_id, days, deadline, created_by, created_at, source, subject_sha)
+         VALUES (?1,?2,(SELECT COALESCE(MAX(no),0)+1 FROM test_rounds WHERE project_id = ?2),?3,?4,?5,'preparing',?6,?7,?8,?9,?10,?11,?12)",
     )
     .bind(&id)
     .bind(pid)
@@ -267,8 +356,30 @@ pub async fn create(pool: &SqlitePool, pid: &str, new: &NewRound, parent: Option
     .bind(now() + days * DAY)
     .bind(&by.name)
     .bind(now())
+    .bind(if source.is_some() || same_ai { "external" } else { "manual" })
+    .bind(subject)
     .execute(&mut *tx)
     .await?;
+    if let Some(s) = source {
+        sqlx::query("INSERT INTO test_ai_reports(round_id, system_id, system, external_ref, idempotency_key, body_hash, shots_round, content, at) VALUES (?1,?2,?3,?4,?5,?6,?1,?7,?8)")
+            .bind(&id)
+            .bind(&s.system.id)
+            .bind(&s.system.name)
+            .bind(&s.external_ref)
+            .bind(&s.key)
+            .bind(&s.body_hash)
+            .bind(serde_json::to_string(&s.ai).unwrap_or_default())
+            .bind(now())
+            .execute(&mut *tx)
+            .await?;
+    } else if same_ai {
+        sqlx::query("INSERT INTO test_ai_reports(round_id, system_id, system, external_ref, shots_round, content, at) SELECT ?1, system_id, system, external_ref, shots_round, content, ?2 FROM test_ai_reports WHERE round_id = ?3")
+            .bind(&id)
+            .bind(now())
+            .bind(parent)
+            .execute(&mut *tx)
+            .await?;
+    }
     for i in &list {
         insert_item(&mut tx, i).await?;
     }
@@ -291,6 +402,7 @@ async fn bind_defects(c: &mut SqliteConnection, pid: &str, round: &str, list: &m
         match at {
             Some(n) => {
                 list[n].reset();
+                list[n].level = "must".into();
                 list[n].result = result.into();
                 list[n].defect_id = Some(d.id.clone());
             }
@@ -311,8 +423,25 @@ pub async fn open(pool: &SqlitePool, id: &str, version: &str, url: &str, summary
     let mut tx = begin(pool).await?;
     let r = get(&mut tx, id).await?;
     need(&r, "preparing")?;
-    if items(&mut tx, id).await?.is_empty() {
+    let list = items(&mut tx, id).await?;
+    if list.is_empty() {
         return invalid("清單是空的，請先加入要測的項目");
+    }
+    if let Some(s) = external::saved(&mut tx, id).await? {
+        if version != r.version {
+            return invalid(format!("這一輪的 AI 測試結果是 {} 的，版本不能改。要測別的版本，請由 {} 送新的結果", r.version, s.system));
+        }
+        // 每一版都要有人走過主要流程。
+        if !list.iter().any(|i| i.defect_id.is_none() && !i.carried && (i.every_round || i.code == "main_flow" || !i.from_ai())) {
+            return invalid("還沒有主要流程。請用「加一項來測」加入，或在案例庫勾選「每次都測」");
+        }
+        let have = external::pictures(&mut tx, &s).await?;
+        for mut i in list.into_iter().filter(|i| i.level != "must") {
+            if i.ai_value()["shots"].as_array().into_iter().flatten().any(|n| !have.contains_key(n.as_str().unwrap_or(""))) {
+                i.raise("ai_missing_shots");
+                save_item(&mut tx, &i).await?;
+            }
+        }
     }
     sqlx::query("UPDATE test_rounds SET status = 'testing', version = ?, url = ?, summary = ?, opened_by = ?, opened_at = ?, deadline = ?, rev = rev + 1 WHERE id = ?")
         .bind(&version)
@@ -345,11 +474,16 @@ pub async fn extend(pool: &SqlitePool, id: &str, days: i64, reason: &str, by: &A
 }
 
 pub async fn cancel(pool: &SqlitePool, id: &str, reason: &str, by: &Actor) -> Result<()> {
+    cancel_if(pool, id, reason, None, by).await
+}
+
+/// `only`＝只有在這個狀態才取消。
+pub(crate) async fn cancel_if(pool: &SqlitePool, id: &str, reason: &str, only: Option<&str>, by: &Actor) -> Result<()> {
     let reason = required("取消的原因", reason, 1000)?;
     let mut tx = begin(pool).await?;
     let r = get(&mut tx, id).await?;
-    if !r.active() {
-        return conflict("這一輪已經結束");
+    if !r.active() || only.is_some_and(|o| o != r.status) {
+        return conflict(if r.active() { "測試已經開始" } else { "這一輪已經結束" });
     }
     // 已經測出來的問題不能跟著這一輪消失。
     for i in items(&mut tx, id).await?.iter().filter(|i| i.result == "fail") {
@@ -415,6 +549,9 @@ pub async fn remove_item(pool: &SqlitePool, item: &str) -> Result<()> {
     if i.defect_id.is_some() {
         return invalid("這是還沒解決的問題，不能從清單移除");
     }
+    if i.level == "must" && i.from_ai() {
+        return invalid("這一項必須由人測，不能移除");
+    }
     sqlx::query("DELETE FROM test_items WHERE id = ?").bind(item).execute(&mut *tx).await?;
     touch(&mut tx, &i.round_id).await?;
     tx.commit().await?;
@@ -429,6 +566,12 @@ pub async fn edit_item(pool: &SqlitePool, item: &str, rev: i64, content: &Conten
     let reason = if r.status == "testing" { required("修改的原因", reason, 1000)? } else { text("修改的原因", reason, 1000)? };
     if i.result != "known" {
         i.reset();
+    }
+    if i.from_ai() && (&i.steps, &i.expected, &i.precondition) != (&content.steps, &content.expected, &content.precondition) {
+        // 內容不同了，AI 測的不是這個。
+        i.ai = None;
+        let code = if i.code.is_empty() || i.sampled { "edited".to_string() } else { i.code.clone() };
+        (i.level, i.code, i.sampled) = ("must".into(), code, false);
     }
     (i.title, i.precondition, i.steps, i.expected) = (content.title, content.precondition, content.steps, content.expected);
     save_item(&mut tx, &i).await?;
@@ -454,11 +597,14 @@ async fn fresh(c: &mut SqliteConnection, item: &str, rev: i64) -> Result<(Item, 
     Ok((i, r))
 }
 
+/// 認領，或把「採用 AI 結果」的項目加回來自己測。
 pub async fn claim(pool: &SqlitePool, item: &str, rev: i64, by: &Actor) -> Result<()> {
     let mut tx = begin(pool).await?;
     let (mut i, r) = fresh(&mut tx, item, rev).await?;
     need(&r, "testing")?;
-    if i.result != "pending" || i.assignee_id.is_some() {
+    if i.result == "ai_accepted" {
+        i.reset();
+    } else if i.result != "pending" || i.assignee_id.is_some() {
         return conflict("這一項已經有人負責或判定了");
     }
     (i.assignee_id, i.assignee) = (Some(by.id.clone()), Some(by.name.clone()));
@@ -496,7 +642,7 @@ pub async fn assign(pool: &SqlitePool, round: &str, ids: &[String], to: Option<&
         }
         let mut note = reason.trim().to_string();
         if i.result != "pending" && !(who.is_some() && i.judged_by_id == who.as_ref().map(|w| w.0.clone()) && !i.carried) {
-            if !i.carried {
+            if !i.carried && i.result != "ai_accepted" {
                 note = format!("{}｜原判定：{} {} {}", required("重新判定的原因", reason, 1000)?, i.judged_by.as_deref().unwrap_or(""), i.result, i.actual);
             }
             i.reset();
@@ -516,12 +662,64 @@ pub async fn retest(pool: &SqlitePool, item: &str, rev: i64, reason: &str, by: &
     if matches!(i.result.as_str(), "pending" | "known") {
         return conflict("這一項還沒有判定");
     }
-    let note = if i.carried { String::new() } else { format!("{}｜原判定：{} {} {}", required("重測的原因", reason, 1000)?, i.judged_by.as_deref().unwrap_or(""), i.result, i.actual) };
+    let note = if i.carried || i.result == "ai_accepted" { String::new() } else { format!("{}｜原判定：{} {} {}", required("重測的原因", reason, 1000)?, i.judged_by.as_deref().unwrap_or(""), i.result, i.actual) };
     i.reset();
     save_item(&mut tx, &i).await?;
     // 原本的人已經停用或離開測試組時，放回沒人負責。
     people::free_items(&mut tx).await?;
     log(&mut tx, "item", item, by, "retest", &note).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// 這一項不用人測，採用 AI 的結果。負責人直接生效，其他人要等負責人同意。
+pub async fn skip(pool: &SqlitePool, item: &str, rev: i64, reason: &str, lead: bool, by: &Actor) -> Result<()> {
+    let reason = required("不用測的原因", reason, 1000)?;
+    let mut tx = begin(pool).await?;
+    let (mut i, r) = fresh(&mut tx, item, rev).await?;
+    if !lead {
+        need(&r, "testing")?;
+    }
+    if i.level == "must" {
+        return invalid("這一項必須由人測，不能略過");
+    }
+    if i.result != "pending" {
+        return conflict("這一項已經判定了");
+    }
+    if !lead && i.assignee_id.as_ref().is_some_and(|a| *a != by.id) {
+        return conflict(format!("這一項由 {} 負責", i.assignee.as_deref().unwrap_or("別人")));
+    }
+    (i.skip_by, i.skip_reason) = (Some(by.name.clone()), reason.clone());
+    if lead {
+        adopt(&mut i, by);
+    }
+    save_item(&mut tx, &i).await?;
+    log(&mut tx, "item", item, by, if lead { "skip_ok" } else { "skip" }, &reason).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+fn adopt(i: &mut Item, by: &Actor) {
+    i.result = "ai_accepted".into();
+    i.skip_ok_by = Some(by.name.clone());
+    (i.assignee_id, i.assignee) = (None, None);
+}
+
+/// 負責人同意或退回「不用測」的提議。
+pub async fn decide_skip(pool: &SqlitePool, item: &str, rev: i64, accept: bool, note: &str, by: &Actor) -> Result<()> {
+    let mut tx = begin(pool).await?;
+    let (mut i, _) = fresh(&mut tx, item, rev).await?;
+    if i.skip_by.is_none() || i.result != "pending" {
+        return conflict("沒有等你決定的提議");
+    }
+    let note = if accept { text("說明", note, 1000)? } else { required("要測的原因", note, 1000)? };
+    if accept {
+        adopt(&mut i, by);
+    } else {
+        i.reset();
+    }
+    save_item(&mut tx, &i).await?;
+    log(&mut tx, "item", item, by, if accept { "skip_ok" } else { "skip_refuse" }, &note).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -564,7 +762,7 @@ pub async fn judge(pool: &SqlitePool, item: &str, rev: i64, result: &str, actual
 pub async fn done(pool: &SqlitePool, round: &str, by: &Actor) -> Result<()> {
     let mut tx = begin(pool).await?;
     need(&get(&mut tx, round).await?, "testing")?;
-    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM test_items WHERE round_id = ? AND assignee_id = ? AND result = 'pending'").bind(round).bind(&by.id).fetch_one(&mut *tx).await?;
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM test_items WHERE round_id = ? AND assignee_id = ? AND result = 'pending' AND skip_by IS NULL").bind(round).bind(&by.id).fetch_one(&mut *tx).await?;
     if left > 0 {
         return invalid(format!("你還有 {left} 項沒測"));
     }
@@ -577,7 +775,7 @@ pub async fn done(pool: &SqlitePool, round: &str, by: &Actor) -> Result<()> {
 
 pub(crate) fn count(items: &[Item]) -> Counts {
     let n = |r: &str| items.iter().filter(|i| i.result == r).count() as i64;
-    Counts { total: items.len() as i64, pass: n("pass"), fail: n("fail"), blocked: n("blocked"), pending: n("pending"), known: n("known") }
+    Counts { total: items.len() as i64, pass: n("pass"), fail: n("fail"), blocked: n("blocked"), pending: n("pending"), known: n("known"), ai: n("ai_accepted") }
 }
 
 /// 負責人送出整輪結果。`rev` 是摘要畫面上的版本；之後又有變動就拒絕，請他重新看一次。
@@ -647,6 +845,7 @@ pub async fn list(pool: &SqlitePool, pid: &str) -> Result<Vec<Summary>> {
             "fail" => c.fail = n,
             "blocked" => c.blocked = n,
             "known" => c.known = n,
+            "ai_accepted" => c.ai = n,
             _ => c.pending = n,
         }
     }
@@ -658,6 +857,8 @@ pub struct ItemView {
     #[serde(flatten)]
     pub item: Item,
     pub files: Vec<shots::Shot>,
+    /// AI 測這一項時的截圖。
+    pub ai_files: Vec<shots::Shot>,
     /// 這一項在重測的問題，或還沒處理完的已知問題。
     pub defect: Option<Defect>,
     pub history: Vec<super::LogEntry>,
@@ -676,6 +877,8 @@ pub struct View {
     pub crew: Vec<people::Colleague>,
     /// 按過「我測完了」的人。
     pub done: Vec<String>,
+    /// AI 測試報告給測試人員看的部分；不是匯入的輪次就沒有。
+    pub ai: Option<serde_json::Value>,
 }
 
 pub async fn view(pool: &SqlitePool, id: &str) -> Result<View> {
@@ -684,7 +887,25 @@ pub async fn view(pool: &SqlitePool, id: &str) -> Result<View> {
     let list = items(&mut c, id).await?;
     let counts = count(&list);
     let open = defects::unresolved(&mut c, &round.project_id).await?;
+    let saved = external::saved(&mut c, id).await?;
+    let shots_by_name = match &saved {
+        Some(s) => external::pictures(&mut c, s).await?,
+        None => HashMap::new(),
+    };
     drop(c);
+    let ai = match saved {
+        Some(s) => {
+            let mut v = s.report().for_testers();
+            v["system"] = s.system.into();
+            let intro = super::settings(pool, &round.project_id).await.intro;
+            if !intro.is_empty() {
+                v["intro"] = intro.into();
+            }
+            Some(v)
+        }
+        None => None,
+    };
+    let ai_files = |i: &Item| i.ai_value()["shots"].as_array().into_iter().flatten().filter_map(|n| shots_by_name.get(n.as_str()?).cloned()).collect();
     let unresolved = open.iter().filter(|d| !list.iter().any(|i| i.result == "pass" && i.defect_id.as_ref() == Some(&d.id))).count() as i64;
     let all = defects::list(pool, &round.project_id).await?;
     let mut files = shots::of_round(pool, id).await?;
@@ -692,14 +913,31 @@ pub async fn view(pool: &SqlitePool, id: &str) -> Result<View> {
     for (target, at, by_name, action, note) in sqlx::query_as::<_, (String, i64, String, String, String)>("SELECT l.target_id, l.at, l.by_name, l.action, l.note FROM test_log l JOIN test_items i ON i.id = l.target_id WHERE i.round_id = ? ORDER BY l.id").bind(id).fetch_all(pool).await? {
         history.entry(target).or_default().push(super::LogEntry { at, by_name, action, note });
     }
-    let items = list.into_iter().map(|item| ItemView { files: files.remove(&item.id).unwrap_or_default(), history: history.remove(&item.id).unwrap_or_default(), defect: item.defect_id.as_ref().and_then(|d| all.iter().find(|x| x.defect.id == *d)).map(|x| x.defect.clone()), item }).collect();
+    let items = list.into_iter().map(|item| ItemView { ai_files: ai_files(&item), files: files.remove(&item.id).unwrap_or_default(), history: history.remove(&item.id).unwrap_or_default(), defect: item.defect_id.as_ref().and_then(|d| all.iter().find(|x| x.defect.id == *d)).map(|x| x.defect.clone()), item }).collect();
     Ok(View {
+        ai,
         counts,
         items,
         defects: all.into_iter().filter(|d| d.defect.round_id == id).collect(),
         unresolved,
         crew: people::crew(pool, &round.project_id).await?,
-        done: sqlx::query_scalar("SELECT tester_id FROM test_round_done d WHERE round_id = ? AND NOT EXISTS (SELECT 1 FROM test_items i WHERE i.round_id = d.round_id AND i.assignee_id = d.tester_id AND i.result = 'pending')").bind(id).fetch_all(pool).await?,
+        done: sqlx::query_scalar("SELECT tester_id FROM test_round_done d WHERE round_id = ? AND NOT EXISTS (SELECT 1 FROM test_items i WHERE i.round_id = d.round_id AND i.assignee_id = d.tester_id AND i.result = 'pending' AND i.skip_by IS NULL)").bind(id).fetch_all(pool).await?,
         round,
     })
+}
+
+/// AI 說通過、人測卻不通過的項目：用來判斷 AI 的結果準不準。
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct Missed {
+    pub no: i64,
+    pub version: String,
+    pub title: String,
+}
+
+/// 回傳（不通過的項目，AI 通過而且人真的測過的總數）。
+pub async fn ai_missed(pool: &SqlitePool, pid: &str) -> Result<(Vec<Missed>, i64)> {
+    const FROM: &str = "FROM test_items i JOIN test_rounds r ON r.id = i.round_id WHERE r.project_id = ? AND r.status NOT IN ('preparing','testing') AND i.carried = 0 AND json_extract(i.ai, '$.status') = 'pass'";
+    let list = sqlx::query_as(&format!("SELECT r.no, r.version, i.title {FROM} AND i.result = 'fail' ORDER BY r.no DESC, i.sort LIMIT 100")).bind(pid).fetch_all(pool).await?;
+    let all = sqlx::query_scalar(&format!("SELECT COUNT(*) {FROM} AND i.result IN ('pass','fail')")).bind(pid).fetch_one(pool).await?;
+    Ok((list, all))
 }

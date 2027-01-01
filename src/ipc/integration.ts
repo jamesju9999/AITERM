@@ -16,6 +16,9 @@ export interface PlatformConfig {
   webhook_url: string;
   email_answers: boolean;
   reply_timeout_secs: number;
+  /** 測試中心；只有 server 提供，較舊的 server 沒有這兩欄。 */
+  testing?: boolean;
+  projects?: string[];
 }
 
 export interface PlatformSystem {

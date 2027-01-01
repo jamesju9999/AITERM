@@ -153,7 +153,9 @@ async fn one_project(State(st): St, Extension(me): Extension<Me>, Path(pid): Pat
     let pool = &st.pools.intake;
     let r = async {
         let p = project(&st, &pid).await?;
+        let (missed, people_tested) = rounds::ai_missed(pool, &pid).await?;
         Ok(json!({
+            "ai_missed": {"items": missed, "total": people_tested},
             "id": pid, "name": p.name, "settings": testing::settings(pool, &pid).await, "rounds": rounds::list(pool, &pid).await?, "defects": defects::list(pool, &pid).await?,
             "can_release": can_release(&st, &me, &pid).await,
         }))
@@ -175,6 +177,11 @@ async fn put_settings(State(st): St, Admin(me): Admin, Path(pid): Path<String>, 
 
 async fn round(State(st): St, Path(id): Path<String>) -> Response {
     reply(rounds::view(&st.pools.intake, &id).await.map(|v| json!(v)))
+}
+
+/// AI 測試的完整內容，含給工程師看的文字證據。
+async fn ai(State(st): St, Path(id): Path<String>) -> Response {
+    reply(testing::external::full(&st.pools.intake, &id).await)
 }
 
 async fn report(State(st): St, Path(id): Path<String>, Query(q): Query<ReportQuery>) -> Response {
@@ -268,6 +275,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/v1/testing/projects/{pid}", get(one_project))
         .route("/v1/testing/projects/{pid}/settings", axum::routing::put(put_settings))
         .route("/v1/testing/rounds/{id}", get(round))
+        .route("/v1/testing/rounds/{id}/ai", get(ai))
         .route("/v1/testing/rounds/{id}/report", get(report))
         .route("/v1/testing/rounds/{id}/release", post(release))
         .route("/v1/testing/defects/{id}", get(defect))

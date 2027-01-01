@@ -14,7 +14,9 @@ export interface TestRound {
   created_at: number;
   ended_at: number | null;
   reason: string;
-  counts: { total: number; pass: number; fail: number; blocked: number; pending: number; known: number };
+  counts: { total: number; pass: number; fail: number; blocked: number; pending: number; known: number; ai?: number };
+  /** external＝外部流程送來的，有 AI 測試結果。 */
+  source?: string;
 }
 
 export interface FixReport {
@@ -62,6 +64,10 @@ export interface TestSettings {
   url: string;
   account_note: string;
   update_note: string;
+  /** 系統簡介；較舊的 server 沒有。 */
+  intro?: string;
+  /** 每輪抽幾項 AI 已通過的給人測。 */
+  samples?: number;
 }
 
 export interface TestProject {
@@ -71,6 +77,31 @@ export interface TestProject {
   rounds: TestRound[];
   defects: Defect[];
   can_release: boolean;
+  /** AI 說通過、人測不通過的項目；total＝AI 說通過而且人測過的總數。 */
+  ai_missed?: { items: { no: number; version: string; title: string }[]; total: number };
+}
+
+export interface TestAiCheck {
+  id: string;
+  title: string;
+  steps: string;
+  expected: string;
+  status: "pass" | "fail" | "skipped" | "unsure";
+  actual: string;
+  reason: string;
+  evidence: string;
+  shots: string[];
+}
+export interface TestAi {
+  system: string;
+  external_ref: string;
+  files: { id: string; name: string }[];
+  report: {
+    confirmed_by: string;
+    checks: TestAiCheck[];
+    untested: { title: string; reason: string }[];
+    suites: { name: string; passed: number; failed: number; skipped: number; failures: { name: string; message: string }[] }[];
+  };
 }
 
 export type TeamRole = "lead" | "tester";
@@ -119,6 +150,7 @@ const call = <T>(method: "GET" | "POST" | "PUT" | "DELETE", path: string, body?:
 /** 沒連 server 或 server 較舊時回 null。 */
 export const getTestOverview = (): Promise<TestOverview | null> => invoke("testing_overview");
 export const getTestProject = (id: string): Promise<TestProject> => call("GET", `projects/${id}`);
+export const getTestAi = (round: string): Promise<TestAi | null> => call("GET", `rounds/${round}/ai`);
 export const saveTestSettings = (id: string, s: TestSettings): Promise<TestSettings> => call("PUT", `projects/${id}/settings`, s);
 export const releaseRound = (id: string, reason: string, impact: string): Promise<void> => call("POST", `rounds/${id}/release`, { reason, impact });
 export const startDefect = (id: string): Promise<void> => call("POST", `defects/${id}/start`, {});

@@ -264,3 +264,99 @@ async fn the_installed_browser_prints_a_pdf() {
         Err(e) => panic!("{e}"),
     }
 }
+
+/// 外部流程：只有自己的金鑰。
+struct Ci<'a> {
+    s: &'a Setup,
+    http: reqwest::Client,
+    key: String,
+}
+
+impl Ci<'_> {
+    async fn raw(&self, m: Method, path: &str, body: Vec<u8>) -> reqwest::Response {
+        self.http.request(m, format!("https://{}/v1/integrations/{path}", self.s.srv.addr())).bearer_auth(&self.key).body(body).send().await.unwrap()
+    }
+    async fn call(&self, m: Method, path: &str, body: Value) -> (u16, Value) {
+        let r = self.raw(m, path, if body.is_null() { vec![] } else { body.to_string().into_bytes() }).await;
+        (r.status().as_u16(), r.json().await.unwrap_or_default())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_outside_pipeline_sends_ai_results_and_gets_the_verdict_back() {
+    let s = Setup::new().await;
+    let other = s.srv.project("沒開放的").await;
+    let (lead, amy) = (s.tester("組長").await, s.tester("小美").await);
+    s.team(&lead, &[&amy], &[&s.pid, &other]).await;
+    let (lead, amy) = (s.login(&lead).await, s.login(&amy).await);
+    let system = |name: &'static str, cfg: Value| async move { (name, cfg) };
+    let mut keys = Vec::new();
+    for (name, cfg) in [system("建置流程", json!({"testing": true, "projects": [s.pid], "rate_per_min": 100})).await, system("只發通知", json!({"notify": true, "projects": [s.pid]})).await] {
+        keys.push(s.v1(Method::POST, "/v1/admin/integrations", json!({"op": "system_add", "name": name, "config": cfg})).await.unwrap()["key"].as_str().unwrap().to_string());
+    }
+    let http = reqwest::Client::builder().danger_accept_invalid_certs(true).build().unwrap();
+    let ci = Ci { s: &s, http: http.clone(), key: keys[0].clone() };
+    let mute = Ci { s: &s, http, key: keys[1].clone() };
+
+    s.v1(Method::PUT, &format!("/v1/testing/projects/{}/settings", s.pid), json!({"samples": 0})).await.unwrap();
+    let body = |key: &str, project: &str| json!({
+        "project": project, "version": "r1", "subject_hash": "abc123", "url": "https://uat.example.com", "idempotency_key": key,
+        "ai": {
+            "main_flows": [{"steps": "登入後報價", "expected": "看到報價單"}],
+            "checks": [{"id": "a", "steps": "開首頁", "expected": "有畫面", "status": "pass", "actual": "有畫面", "shots": ["home.png"]}, {"id": "b", "steps": "輸入 -100", "expected": "顯示錯誤", "status": "unsure", "reason": "看不出來", "evidence": "SECRET-LOG"}],
+            "junit": ["<testsuite name=\"u\"><testcase name=\"t\"/></testsuite>"],
+        },
+    });
+    assert_eq!(mute.call(Method::POST, "test-rounds", body("k", &s.pid)).await.0, 403, "沒開權限");
+    assert_eq!(ci.call(Method::POST, "test-rounds", body("k", &other)).await.0, 404, "沒開放的專案");
+    let mut typo = body("k", &s.pid);
+    typo["ai"]["check"] = json!([]);
+    let (code, v) = ci.call(Method::POST, "test-rounds", typo).await;
+    assert!(code == 400 && v["error"].as_str().unwrap().contains("`check`"), "{v}");
+
+    let (code, v) = ci.call(Method::POST, "test-rounds", body("k", &s.pid)).await;
+    assert_eq!((code, v["missing_shots"].clone()), (201, json!(["home.png"])), "{v}");
+    let id = v["id"].as_str().unwrap().to_string();
+    assert_eq!(ci.call(Method::POST, "test-rounds", body("k", &s.pid)).await.0, 200);
+    assert_eq!(ci.raw(Method::POST, &format!("test-rounds/{id}/shots?name=home.png"), png()).await.status(), 200);
+    assert_eq!(ci.call(Method::GET, &format!("test-rounds/{id}"), Value::Null).await.1["missing_shots"], json!([]));
+    assert_eq!(mute.call(Method::GET, &format!("test-rounds/{id}"), Value::Null).await.0, 403);
+
+    // 工程師看得到命令輸出，測試人員看不到；截圖兩邊都看得到。
+    lead.ok(&format!("/api/projects/{}/intro", s.pid), json!({"intro": "給業務用的報價系統"})).await;
+    assert_eq!(amy.post(&format!("/api/projects/{}/intro", s.pid), json!({"intro": "x"})).await.0, 403);
+    let v = amy.get(&format!("/api/rounds/{id}")).await.1;
+    assert!(v["round"]["ai"]["intro"] == "給業務用的報價系統" && !v.to_string().contains("SECRET-LOG"));
+    let shot = item(&v, "開首頁")["ai_files"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(amy.get(&format!("/api/files/{shot}")).await.0, 200);
+    assert!(s.v1(Method::GET, &format!("/v1/testing/rounds/{id}/ai"), Value::Null).await.unwrap().to_string().contains("SECRET-LOG"));
+
+    lead.ok(&format!("/api/rounds/{id}/open"), json!({"version": "r1", "url": "https://uat.example.com"})).await;
+    let must = item(&lead.get(&format!("/api/rounds/{id}")).await.1, "登入後報價").clone();
+    assert_eq!(lead.post(&format!("/api/items/{}/skip", must["id"].as_str().unwrap()), json!({"rev": must["rev"], "reason": "x"})).await.0, 400);
+    assert_eq!(amy.post(&format!("/api/items/{}/skip-decide", must["id"].as_str().unwrap()), json!({"rev": must["rev"], "accept": true})).await.0, 403);
+    let bad = item(&amy.get(&format!("/api/rounds/{id}")).await.1, "輸入 -100").clone();
+    amy.ok(&format!("/api/items/{}/judge", bad["id"].as_str().unwrap()), json!({"rev": bad["rev"], "result": "fail", "actual": "存進去了"})).await;
+    assert_eq!(ci.call(Method::POST, &format!("test-rounds/{id}/cancel"), json!({"reason": "x"})).await.0, 409, "開始後不能由外部取消");
+    let rev = lead.get(&format!("/api/rounds/{id}")).await.1["round"]["rev"].clone();
+    lead.ok(&format!("/api/rounds/{id}/submit"), json!({"rev": rev})).await;
+
+    let v = ci.call(Method::GET, &format!("test-rounds/{id}"), Value::Null).await.1;
+    assert_eq!((v["status"].as_str(), v["decided_by"].as_str(), v["counts"]["ai"].as_i64()), (Some("failed"), Some("組長"), Some(1)));
+    let d = v["defects"][0]["id"].as_str().unwrap();
+    let fix = json!({"result": "fixed", "reason": "沒檢查負數", "version": "r2", "tests": "新增負數測試"});
+    assert_eq!(mute.call(Method::POST, &format!("test-defects/{d}/report"), fix.clone()).await.0, 403);
+    assert_eq!(ci.call(Method::POST, &format!("test-defects/{d}/report"), fix).await.0, 200);
+    let rep = ci.call(Method::GET, &format!("test-rounds/{id}/report"), Value::Null).await.1;
+    assert_eq!((rep["conclusion"].as_str(), rep["ai"]["suites"][0]["passed"].as_i64()), (Some("failed"), Some(1)));
+    assert_eq!(ci.raw(Method::GET, &format!("test-files/{shot}"), vec![]).await.status(), 200);
+
+    let mut next = body("k2", &s.pid);
+    (next["version"], next["parent"]) = (json!("r2"), json!(id));
+    let (code, v) = ci.call(Method::POST, "test-rounds", next).await;
+    assert_eq!((code, v["defects"][0]["status"].as_str()), (201, Some("retest")), "{v}");
+    // 管理員收回專案後馬上失效。
+    let sys = s.v1(Method::POST, "/v1/admin/integrations", json!({"op": "overview"})).await.unwrap()["systems"].as_array().unwrap().iter().find(|x| x["name"] == "建置流程").unwrap().clone();
+    s.v1(Method::POST, "/v1/admin/integrations", json!({"op": "system_update", "id": sys["id"], "name": "建置流程", "enabled": true, "config": {"testing": true, "projects": []}})).await.unwrap();
+    assert_eq!(ci.call(Method::GET, &format!("test-rounds/{id}"), Value::Null).await.0, 404);
+}

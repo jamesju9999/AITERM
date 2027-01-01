@@ -27,15 +27,22 @@ pub struct SystemConfig {
     pub email_answers: bool,
     /// 使用者發言後多久沒回應就告知使用者。
     pub reply_timeout_secs: i64,
+    /// 測試中心：可以送 AI 測試結果、查狀態與回報修正。只有 server 提供。
+    pub testing: bool,
+    /// 測試中心可以用的專案；逐一指定，空的就是都不行。
+    pub projects: Vec<String>,
 }
 
 impl Default for SystemConfig {
     fn default() -> Self {
-        Self { notify: false, ask: false, converse: false, link: false, channels: vec![], targets: vec![], rate_per_min: 30, line_monthly_cap: 0, command: String::new(), webhook_url: String::new(), email_answers: false, reply_timeout_secs: 120 }
+        Self { notify: false, ask: false, converse: false, link: false, channels: vec![], targets: vec![], rate_per_min: 30, line_monthly_cap: 0, command: String::new(), webhook_url: String::new(), email_answers: false, reply_timeout_secs: 120, testing: false, projects: vec![] }
     }
 }
 
 impl SystemConfig {
+    pub fn allows_project(&self, pid: &str) -> bool {
+        self.testing && self.projects.iter().any(|p| p == pid)
+    }
     pub fn allows_channel(&self, c: &str) -> bool {
         self.channels.iter().any(|x| x == c)
     }

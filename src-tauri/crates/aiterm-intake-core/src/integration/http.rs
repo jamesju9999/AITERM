@@ -31,6 +31,16 @@ impl FromRequestParts<Arc<Hub>> for Caller {
     }
 }
 
+/// 給宿主另外掛的 `/v1/integrations/…` 端點用：驗證金鑰。`write`＝計入每分鐘上限。
+pub async fn authorize(hub: &Hub, h: &axum::http::HeaderMap, write: bool) -> Res<System> {
+    let key = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
+    let s = store::system_by_key(&hub.pool, key).await?.ok_or_else(|| err(401, "unauthorized"))?;
+    if write {
+        limited(hub, &s)?;
+    }
+    Ok(s)
+}
+
 /// JSON 本文；格式不對時回看得懂的 400。
 struct Body<T>(T);
 impl<T: serde::de::DeserializeOwned> axum::extract::FromRequest<Arc<Hub>> for Body<T> {

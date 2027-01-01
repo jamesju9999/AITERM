@@ -10,11 +10,11 @@ vi.mock("../../ipc/tasks", () => ({ onTasksUpdated: (cb: () => void) => { env.ch
 vi.mock("@tauri-apps/plugin-dialog", () => ({ save: vi.fn() }));
 vi.mock("../../ipc/testing", () => ({
   getTestOverview: vi.fn(), getTestProject: vi.fn(), saveTestSettings: vi.fn(), releaseRound: vi.fn(), startDefect: vi.fn(), reportDefect: vi.fn(), resumeDefect: vi.fn(),
-  saveTestWeb: vi.fn(), addTester: vi.fn(), testerAction: vi.fn(), createTesterLink: vi.fn(), saveTestTeam: vi.fn(), removeTestTeam: vi.fn(), downloadTestFile: vi.fn(), getTestShot: vi.fn(),
+  saveTestWeb: vi.fn(), addTester: vi.fn(), testerAction: vi.fn(), createTesterLink: vi.fn(), saveTestTeam: vi.fn(), removeTestTeam: vi.fn(), downloadTestFile: vi.fn(), getTestShot: vi.fn(), getTestAi: vi.fn(),
 }));
 
 import { save } from "@tauri-apps/plugin-dialog";
-import { createTesterLink, downloadTestFile, getTestOverview, getTestProject, getTestShot, releaseRound, reportDefect, saveTestTeam, saveTestWeb } from "../../ipc/testing";
+import { createTesterLink, downloadTestFile, getTestAi, getTestOverview, getTestProject, getTestShot, releaseRound, reportDefect, saveTestTeam, saveTestWeb } from "../../ipc/testing";
 import { TestCenterView } from ".";
 
 const round = (o: Partial<TestRound> = {}): TestRound => ({ id: "r1", no: 1, version: "r41", summary: "", status: "failed", deadline: 0, created_at: 1, ended_at: 2, reason: "", counts: { total: 3, pass: 2, fail: 1, blocked: 0, pending: 0, known: 0 }, ...o });
@@ -101,6 +101,20 @@ describe("測試中心", () => {
     expect(screen.queryByTestId("defect-3")).toBeNull();
     click("已結案（1）");
     expect(screen.getByTestId("defect-3")).toBeTruthy();
+  });
+
+  it("匯入的輪次看得到 AI 測試內容與 AI 看漏的項目；手動的沒有", async () => {
+    vi.mocked(getTestAi).mockResolvedValue({ system: "建置流程", external_ref: "b1", files: [{ id: "f1", name: "a.png" }], report: { confirmed_by: "", untested: [{ title: "寄信", reason: "沒有信箱" }], suites: [{ name: "單元", passed: 9, failed: 1, skipped: 0, failures: [{ name: "t1", message: "boom" }] }],
+      checks: [{ id: "a", title: "開首頁", steps: "s", expected: "e", status: "pass", actual: "ok", reason: "", evidence: "", shots: ["a.png"] }, { id: "b", title: "負數", steps: "s2", expected: "e2", status: "fail", actual: "x", reason: "", evidence: "HTTP 500", shots: [] }] } });
+    vi.mocked(getTestShot).mockResolvedValue("data:image/png;base64,AA==");
+    await openProject(project({ rounds: [round({ source: "external", counts: { total: 4, pass: 2, fail: 1, blocked: 0, pending: 0, known: 0, ai: 1 } }), round({ id: "r0", no: 0 })], ai_missed: { items: [{ no: 1, version: "r41", title: "負數" }], total: 3 } }));
+    expect(screen.getByText(/採用 AI 結果 1/)).toBeTruthy();
+    expect(screen.getByText(/人工測試卻不通過：1 項/)).toBeTruthy();
+    click("AI 測試內容");
+    expect(await screen.findByText("HTTP 500")).toBeTruthy();
+    expect(screen.getByText("沒有經過需求方確認")).toBeTruthy();
+    expect(screen.getByText(/boom/)).toBeTruthy();
+    expect(getTestShot).not.toHaveBeenCalled();
   });
 
   it("下載報告存到選的位置；取消就不下載；失敗說明原因", async () => {

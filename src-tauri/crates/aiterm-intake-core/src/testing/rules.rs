@@ -11,6 +11,9 @@ pub struct Counts {
     pub blocked: i64,
     pub pending: i64,
     pub known: i64,
+    /// 採用 AI 結果，沒有經過人測。
+    #[serde(default)]
+    pub ai: i64,
 }
 
 /// 送出後的結論。`extra`＝這一輪回報、清單以外的問題數；`unresolved`＝專案裡還沒解決的缺陷數。
@@ -28,6 +31,9 @@ pub fn conclude(c: &Counts, extra: i64, unresolved: i64) -> Result<&'static str>
     if c.pending > 0 {
         return invalid(format!("還有 {} 項沒測", c.pending));
     }
+    if c.ai > 0 && c.pass == 0 {
+        return invalid("至少要有一項由人測過，不能全部採用 AI 的結果");
+    }
     Ok(if c.known + unresolved > 0 { "known_issues" } else { "passed" })
 }
 
@@ -40,7 +46,7 @@ pub fn is_hold(status: &str) -> bool {
 
 /// 修正回報，或暫緩／延後／不修的內容。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct FixReport {
     /// fixed｜cannot_reproduce｜not_a_bug｜on_hold｜deferred｜wont_fix
     pub result: String,
@@ -95,7 +101,7 @@ mod tests {
     use super::*;
 
     fn c(pass: i64, fail: i64, blocked: i64, pending: i64, known: i64) -> Counts {
-        Counts { total: pass + fail + blocked + pending + known, pass, fail, blocked, pending, known }
+        Counts { total: pass + fail + blocked + pending + known, pass, fail, blocked, pending, known, ai: 0 }
     }
 
     #[test]
@@ -106,6 +112,9 @@ mod tests {
         assert!(conclude(&c(0, 0, 0, 0, 0), 0, 0).is_err(), "空清單不算通過");
         assert!(conclude(&c(2, 0, 0, 1, 0), 0, 0).is_err());
         assert!(conclude(&c(2, 0, 1, 0, 0), 0, 0).is_err());
+        let ai = |pass| Counts { total: pass + 5, pass, ai: 5, ..Default::default() };
+        assert_eq!(conclude(&ai(1), 0, 0).unwrap(), "passed");
+        assert!(conclude(&ai(0), 0, 0).is_err(), "沒有人測過就不能通過");
     }
 
     #[test]

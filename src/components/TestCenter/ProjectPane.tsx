@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from "react";
 
 import { useLocale } from "../../contexts/LocaleContext";
 import { downloadTestFile, getTestProject, releaseRound, saveTestSettings, startDefect, type TestProject, type TestRound, type TestSettings } from "../../ipc/testing";
+import { AiResults } from "./AiResults";
 import { DefectCard } from "./DefectCard";
 import { Field, FormDialog } from "./FormDialog";
 
@@ -16,6 +17,7 @@ export function ProjectPane({ id, stamp, isAdmin, onBack }: { id: string; stamp:
   const [busy, setBusy] = useState(false);
   const [closed, setClosed] = useState(false);
   const [release, setRelease] = useState<{ round: TestRound; reason: string; impact: string } | null>(null);
+  const [ai, setAi] = useState<string | null>(null);
   const [settings, setSettings] = useState<TestSettings | null>(null);
 
   const load = useCallback(async () => {
@@ -74,6 +76,9 @@ export function ProjectPane({ id, stamp, isAdmin, onBack }: { id: string; stamp:
           </section>
           <section>
             <h3>{t.tc_rounds}</h3>
+            {(p.ai_missed?.items.length ?? 0) > 0 && (
+              <details className="tc-note"><summary>{t.tc_ai_missed(p.ai_missed!.items.length, p.ai_missed!.total)}</summary>{p.ai_missed!.items.map((m, n) => <div key={n}>{t.tc_round(m.no)} {m.version}：{m.title}</div>)}</details>
+            )}
             {p.rounds.length === 0 && <p className="rv-empty">{t.tc_no_rounds}</p>}
             {p.rounds.map((r) => (
               <div key={r.id} className={`rv-row ac-order--${TONE[r.status]}`} data-testid={`round-${r.no}`}>
@@ -82,6 +87,10 @@ export function ProjectPane({ id, stamp, isAdmin, onBack }: { id: string; stamp:
                   {r.summary && <div>{r.summary}</div>}
                   {r.reason && <div className="tc-note">{t.tc_reason}：{r.reason}</div>}
                   <div className="rv-meta"><span>{t.tc_counts(r.counts)}</span><span>{new Date((r.ended_at ?? r.created_at) * 1000).toLocaleString(locale)}</span></div>
+                  {r.source === "external" && (
+                    <div className="tc-actions"><button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" aria-expanded={ai === r.id} onClick={() => setAi(ai === r.id ? null : r.id)}>{t.tc_ai_open}</button></div>
+                  )}
+                  {ai === r.id && <AiResults round={r.id} />}
                   {r.status !== "cancelled" && r.status !== "preparing" && (
                     <div className="tc-actions">
                       {["pdf", "html", "json", "zip"].map((f) => <button key={f} type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" disabled={busy} aria-label={t.tc_report_as(f.toUpperCase())} onClick={() => void report(r, f)}>{f.toUpperCase()}</button>)}
@@ -109,6 +118,8 @@ export function ProjectPane({ id, stamp, isAdmin, onBack }: { id: string; stamp:
         <FormDialog title={t.tc_project_settings} action={t.ord_save} onClose={() => setSettings(null)} onSubmit={async () => { await saveTestSettings(id, settings); await load(); }}>
           <Field label={t.tc_site_url} value={settings.url} onChange={(url) => setSettings({ ...settings, url })} />
           <Field type="number" label={t.tc_days} hint={t.tc_days_hint} value={String(settings.days)} onChange={(v) => setSettings({ ...settings, days: Number(v) })} />
+          {settings.samples !== undefined && <Field type="number" label={t.tc_samples} hint={t.tc_samples_hint} value={String(settings.samples)} onChange={(v) => setSettings({ ...settings, samples: Number(v) })} />}
+          {settings.intro !== undefined && <Field area label={t.tc_intro} hint={t.tc_intro_hint} value={settings.intro} onChange={(intro) => setSettings({ ...settings, intro })} />}
           <Field area label={t.tc_update_note} hint={t.tc_update_note_hint} value={settings.update_note} onChange={(update_note) => setSettings({ ...settings, update_note })} />
           <Field area label={t.tc_account_note} hint={t.tc_account_note_hint} value={settings.account_note} onChange={(account_note) => setSettings({ ...settings, account_note })} />
         </FormDialog>

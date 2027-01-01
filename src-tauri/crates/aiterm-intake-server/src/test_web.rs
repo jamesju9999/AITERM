@@ -440,6 +440,21 @@ async fn new_round(State(w): W, Me(me): Me, Path(pid): Path<String>, Json(b): Js
     Ok(Json(json!({"id": id})))
 }
 
+#[derive(Deserialize)]
+struct Intro {
+    intro: String,
+}
+
+/// 負責人修改系統簡介；其他設定只有管理員能改。
+async fn put_intro(State(w): W, Me(me): Me, Path(pid): Path<String>, Json(b): Json<Intro>) -> Out {
+    w.lead(&pid, &me).await?;
+    let pool = &w.st.pools.intake;
+    let set = testing::Settings { intro: b.intro, ..testing::settings(pool, &pid).await };
+    testing::save_settings(pool, &pid, &set).await?;
+    w.done(&me, "intro", &pid).await;
+    ok()
+}
+
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct RoundBody {
@@ -486,6 +501,7 @@ async fn round_act(State(w): W, Me(me): Me, Path((id, act)): Path<(String, Strin
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct ItemBody {
+    accept: bool,
     rev: i64,
     result: String,
     actual: String,
@@ -498,10 +514,12 @@ async fn item_act(State(w): W, Me(me): Me, Path((id, act)): Path<(String, String
     let pool = &w.st.pools.intake;
     match act.as_str() {
         "judge" => rounds::judge(pool, &id, b.rev, &b.result, &b.actual, &me).await?,
+        "skip" => rounds::skip(pool, &id, b.rev, &b.reason, lead, &me).await?,
         "claim" => rounds::claim(pool, &id, b.rev, &me).await?,
-        "retest" | "edit" | "remove" if !lead => return Err(Fail(Error::Forbidden)),
+        "retest" | "edit" | "remove" | "skip-decide" if !lead => return Err(Fail(Error::Forbidden)),
         "retest" => rounds::retest(pool, &id, b.rev, &b.reason, &me).await?,
         "edit" => rounds::edit_item(pool, &id, b.rev, &b.content, &b.reason, &me).await?,
+        "skip-decide" => rounds::decide_skip(pool, &id, b.rev, b.accept, &b.reason, &me).await?,
         "remove" => rounds::remove_item(pool, &id).await?,
         _ => return Err(Fail(Error::NotFound)),
     }
@@ -619,6 +637,7 @@ fn router(w: Arc<Web>) -> Router {
         .route("/api/me", get(me))
         .route("/api/projects/{pid}", get(project))
         .route("/api/projects/{pid}/rounds", post(new_round))
+        .route("/api/projects/{pid}/intro", post(put_intro))
         .route("/api/projects/{pid}/cases", post(new_case))
         .route("/api/rounds/{id}", get(round))
         .route("/api/rounds/{id}/report", get(report))

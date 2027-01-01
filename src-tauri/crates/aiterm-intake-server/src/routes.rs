@@ -55,8 +55,9 @@ fn protected() -> Router<Arc<AppState>> {
 
 pub fn build(state: Arc<AppState>) -> Router {
     let hub = crate::integration::hub(&state);
+    let tests = crate::routes_test_import::routes(state.clone());
     let guarded = protected().layer(middleware::from_fn_with_state(state.clone(), require_member));
     Router::new().route("/v1/hello", get(hello)).route("/v1/pair", post(crate::pairing::pair)).merge(guarded).with_state(state)
         // 內部系統用自己的金鑰，不是成員；確認頁靠一次性連結。
-        .merge(aiterm_intake_core::integration::http::api(hub.clone())).merge(aiterm_intake_core::integration::http::public(hub))
+        .merge(aiterm_intake_core::integration::http::api(hub.clone())).merge(tests).merge(aiterm_intake_core::integration::http::public(hub))
 }

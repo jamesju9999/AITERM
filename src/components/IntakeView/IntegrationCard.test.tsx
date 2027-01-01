@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { LocaleProvider } from "../../contexts/LocaleContext";
 import { translations } from "../../lib/i18n";
@@ -7,6 +7,8 @@ import { IntegrationCard } from "./IntegrationCard";
 
 const op = vi.hoisted(() => vi.fn());
 vi.mock("../../ipc/integration", async (orig) => ({ ...(await orig<typeof import("../../ipc/integration")>()), platformOp: op }));
+
+vi.mock("../../ipc/testing", () => ({ getTestOverview: vi.fn(async () => ({ projects: [{ id: "p1", name: "報價" }, { id: "p2", name: "請假" }] })) }));
 
 const t = translations["zh-TW"];
 const system: PlatformSystem = {
@@ -54,6 +56,24 @@ describe("IntegrationCard", () => {
     click(t.itg_close);
     expect(screen.queryByText("aitk_K")).toBeNull();
     expect(screen.queryByText("W")).toBeNull();
+  });
+
+  it("opens the Test Center per project, only on a server", async () => {
+    await mount();
+    click(`${t.itg_edit} 發布平台`);
+    expect(screen.queryByLabelText(t.itg_testing_allow)).toBeNull();
+    cleanup();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.assign(navigator, { clipboard: { writeText } });
+    await mount(true);
+    click(`${t.itg_edit} 發布平台`);
+    fireEvent.click(screen.getByLabelText(t.itg_testing_allow));
+    fireEvent.click(await screen.findByLabelText("請假（p2）"));
+    click(t.itg_testing_copy);
+    await waitFor(() => expect(writeText).toHaveBeenCalled());
+    expect(writeText.mock.calls[0][0]).toMatch(/test-rounds[\s\S]*`p2`/);
+    fireEvent.click(screen.getAllByRole("button", { name: t.save })[0]);
+    await waitFor(() => expect(op).toHaveBeenCalledWith("system_update", expect.objectContaining({ config: expect.objectContaining({ testing: true, projects: ["p2"] }) })));
   });
 
   it("keeps people and groups when an existing system is edited", async () => {

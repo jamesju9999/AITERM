@@ -1,7 +1,7 @@
 //! 測試報告：JSON 是唯一的內容來源，HTML、PDF 都由它產生。
 use super::defects::{self, Defect};
 use super::rounds::{self, Item};
-use super::{shots, Result};
+use super::{external, shots, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{SqliteConnection, SqlitePool};
@@ -58,17 +58,25 @@ pub(crate) async fn collect(c: &mut SqliteConnection, id: &str, project: &str, t
         }));
     }
     let left: Vec<Value> = defects::unresolved(c, &r.project_id).await?.iter().filter(|d| d.round_id != id && !list.iter().any(|i| i.result != "known" && i.defect_id.as_ref() == Some(&d.id))).map(|d| known(d, at)).collect();
+    // AI 說通過、人測不通過的：看得出 AI 的結果準不準。
+    let missed: Vec<&str> = list.iter().filter(|i| !i.carried && i.result == "fail" && i.ai_value()["status"] == "pass").map(|i| i.title.as_str()).collect();
+    let ai = external::saved(c, id).await?.map(|s| {
+        let r = s.report();
+        let checks: Vec<Value> = r.checks.iter().map(|c| json!({"title": c.title, "steps": c.steps, "expected": c.expected, "actual": c.actual, "status": c.status, "reason": c.reason})).collect();
+        json!({"system": s.system, "external_ref": s.external_ref, "confirmed_by": r.confirmed_by, "checks": checks, "suites": r.suites, "untested": r.untested, "missed": missed})
+    });
     Ok(seal(json!({
         "schema_version": SCHEMA_VERSION, "project": project, "team": team, "complete": !r.active(), "conclusion": r.status,
         "round": {"id": r.id, "no": r.no, "source": r.source, "version": r.version, "subject_sha": r.subject_sha, "url": r.url, "summary": r.summary,
             "created_by": r.created_by, "opened_at": r.opened_at, "deadline": r.deadline, "ended_at": r.ended_at, "ended_by": r.ended_by, "reason": r.reason},
-        "release": null, "testers": people, "counts": rounds::count(&list), "items": items, "defects": found, "retested": retested, "known_issues": left,
+        "release": null, "testers": people, "counts": rounds::count(&list), "ai": ai, "items": items, "defects": found, "retested": retested, "known_issues": left,
     })))
 }
 
 fn item_json(i: &Item, bound: Option<&Defect>, files: Vec<shots::Shot>) -> Value {
     json!({
         "title": i.title, "precondition": i.precondition, "steps": i.steps, "expected": i.expected, "result": i.result, "actual": i.actual, "assignee": i.assignee, "judged_by": i.judged_by, "judged_at": i.judged_at,
+        "level": i.level, "code": i.code, "why": i.why, "skip_by": i.skip_by, "skip_reason": i.skip_reason, "skip_ok_by": i.skip_ok_by,
         "carried": i.carried, "added_late": i.added_late, "added_by": i.added_by, "defect": bound.map(|d| defect_no(d.no)), "files": files.iter().map(shot_json).collect::<Vec<_>>(),
     })
 }
@@ -152,6 +160,9 @@ impl Words {
             "pending" => self.t("沒有測", "Not tested"),
             "known" | "known_issues" => if c == "known" { self.t("已知問題，這一輪沒測", "Known issue, not tested") } else { self.t("只剩已知問題", "Known issues remain") },
             "released" => self.t("強制放行（沒有通過測試）", "Released without passing"),
+            "ai_accepted" => self.t("採用 AI 結果，沒有經過人工測試", "AI result used, not tested by a person"),
+            "skipped" => self.t("略過", "Skipped"),
+            "unsure" => self.t("不確定", "Unsure"),
             "carried" => self.t("沿用上一版的結果", "Carried over"),
             "cancelled" => self.t("已取消", "Cancelled"),
             "open" => self.t("待修正", "To fix"),
@@ -176,7 +187,7 @@ fn when(v: &Value) -> String {
 }
 
 const CSS: &str = "*{box-sizing:border-box}body{margin:0 auto;max-width:900px;padding:32px 24px;color:#1f2328;background:#fff;font:14px/1.6 system-ui,-apple-system,'Segoe UI','PingFang TC','Microsoft JhengHei','Noto Sans TC','Noto Sans CJK TC',sans-serif}\
-h1{font-size:24px;margin:0 0 4px}h2{font-size:17px;margin:28px 0 10px;padding-bottom:4px;border-bottom:1px solid #d8dce2;break-after:avoid-page}.muted{color:#6b7280}.end{margin:16px 0;padding:12px 16px;border-radius:8px;border:1px solid;font-size:18px;font-weight:700}\
+h1{font-size:24px;margin:0 0 4px}h3{font-size:14px;margin:14px 0 6px}h2{font-size:17px;margin:28px 0 10px;padding-bottom:4px;border-bottom:1px solid #d8dce2;break-after:avoid-page}.muted{color:#6b7280}.end{margin:16px 0;padding:12px 16px;border-radius:8px;border:1px solid;font-size:18px;font-weight:700}\
 .end p{margin:6px 0 0;font-size:14px;font-weight:400;white-space:pre-wrap}.ok{color:#15803d;background:#ecfdf3}.bad{color:#b91c1c;background:#fef2f2}.warn{color:#92400e;background:#fffbeb}\
 table{width:100%;border-collapse:collapse}th,td{padding:5px 8px;border:1px solid #d8dce2;text-align:left;vertical-align:top;overflow-wrap:anywhere}th{background:#f4f5f7;font-weight:600;white-space:nowrap}\
 .it{margin:0 0 12px;padding:12px 14px;border:1px solid #d8dce2;border-radius:8px;break-inside:avoid-page}.it h3{margin:0 0 6px;font-size:15px}.tag{display:inline-block;margin-right:6px;padding:0 8px;border-radius:999px;border:1px solid;font-size:12px;font-weight:600}\
@@ -186,6 +197,39 @@ footer{margin-top:28px;font-size:12px;color:#6b7280;overflow-wrap:anywhere}@page
 fn dl(rows: &[(&str, String)]) -> String {
     let body: String = rows.iter().filter(|(_, v)| !v.trim().is_empty() && v != "—").map(|(k, v)| format!("<dt>{k}</dt><dd>{v}</dd>")).collect();
     if body.is_empty() { String::new() } else { format!("<dl>{body}</dl>") }
+}
+
+/// AI 與自動測試的摘要。逐項結果只放在 JSON，這裡列出人要知道的。
+fn ai_part(w: &Words, a: &Value, items: &[Value]) -> String {
+    let s = |v: &Value| esc(v.as_str().unwrap_or(""));
+    if a.is_null() {
+        return format!("<p>{}</p>", w.t("這一輪沒有收到 AI 或自動測試的結果。", "No AI or automated test results were received for this round."));
+    }
+    let rows = |k: &str| a[k].as_array().cloned().unwrap_or_default();
+    let (checks, suites) = (rows("checks"), rows("suites"));
+    let n = |k: &str| checks.iter().filter(|c| c["status"] == k).count();
+    let sum = |k: &str| suites.iter().filter_map(|x| x[k].as_u64()).sum::<u64>();
+    let line = |p: u64, f: u64, k: u64| format!("{} {p}・{} {f}・{} {k}", w.code("pass"), w.code("fail"), w.code("skipped"));
+    let unsure = if n("unsure") > 0 { format!("・{} {}", w.code("unsure"), n("unsure")) } else { String::new() };
+    let confirmed = s(&a["confirmed_by"]);
+    let mut h = dl(&[
+        (w.t("來源", "Source"), [s(&a["system"]), s(&a["external_ref"])].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("　")),
+        (w.t("AI 逐項檢查", "AI checks"), if checks.is_empty() { w.t("沒有", "None").into() } else { line(n("pass") as u64, n("fail") as u64, n("skipped") as u64) + &unsure }),
+        (w.t("自動測試", "Automated tests"), if suites.is_empty() { w.t("沒有", "None").into() } else { line(sum("passed"), sum("failed"), sum("skipped")) }),
+        (w.t("預期結果的確認", "Expected results confirmed by"), if confirmed.is_empty() { w.t("沒有經過需求方確認", "Not confirmed by the requester").into() } else { confirmed }),
+    ]);
+    let mut table = |name: &str, head: [&str; 2], rows: Vec<[String; 2]>| {
+        if !rows.is_empty() {
+            let _ = write!(h, "<h3>{name}</h3><table><tr><th>{}</th><th>{}</th></tr>{}</table>", head[0], head[1], rows.iter().map(|r| format!("<tr><td>{}</td><td>{}</td></tr>", r[0], r[1])).collect::<String>());
+        }
+    };
+    let (item, why) = (w.t("項目", "Item"), w.t("原因", "Reason"));
+    table(w.t("AI 說通過，但人工測試不通過", "Passed by AI but failed by a person"), [item, ""], rows("missed").iter().map(|m| [s(m), String::new()]).collect());
+    table(w.t("沒有測到的範圍", "Not covered"), [item, why], rows("untested").iter().map(|u| [s(&u["title"]), s(&u["reason"])]).collect());
+    table(&w.code("ai_accepted"), [item, w.t("略過的原因與同意的人", "Reason and who agreed")], items.iter().filter(|i| i["result"] == "ai_accepted").map(|i| {
+        [s(&i["title"]), [s(&i["skip_reason"]), s(&i["skip_ok_by"])].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("　")]
+    }).collect());
+    h
 }
 
 fn tone(code: &str) -> &'static str {
@@ -236,8 +280,8 @@ pub fn html(v: &Value, zh: bool, made_at: i64, image: &dyn Fn(&str) -> Option<Ve
         (w.t("送出結果", "Submitted by"), s(&r["ended_by"])),
     ]));
     let c = &v["counts"];
-    let _ = write!(h, "<h2>{}</h2><table><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr><tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr></table>",
-        w.t("統計", "Summary"), w.t("總數", "Total"), w.code("pass"), w.code("fail"), w.code("blocked"), w.code("pending"), w.t("已知問題", "Known issues"), c["total"], c["pass"], c["fail"], c["blocked"], c["pending"], c["known"]);
+    let _ = write!(h, "<h2>{}</h2><table><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr><tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr></table>",
+        w.t("統計", "Summary"), w.t("總數", "Total"), w.t("人工測試通過", "Passed by people"), w.code("fail"), w.code("blocked"), w.code("pending"), w.t("已知問題", "Known issues"), w.t("採用 AI 結果", "AI result used"), c["total"], c["pass"], c["fail"], c["blocked"], c["pending"], c["known"], c["ai"].as_i64().unwrap_or(0));
     let card = |code: &str, head: String, extra: &str, body: String, pics: String| format!("<div class=it><h3><span class=\"tag {}\">{}</span>{head}</h3>{extra}{body}{pics}</div>", tone(code), w.code(code));
     let section = |h: &mut String, name: &str, body: String| {
         if !body.is_empty() {
@@ -255,7 +299,8 @@ pub fn html(v: &Value, zh: bool, made_at: i64, image: &dyn Fn(&str) -> Option<Ve
     section(&mut h, w.t("已知問題", "Known issues"), list("known_issues").iter().map(|d| {
         card(d["status"].as_str().unwrap_or(""), format!("{} {}", s(&d["no"]), s(&d["title"])), "", dl(&[(w.t("現象", "Problem"), s(&d["actual"])), (w.t("原因", "Reason"), s(&d["reason"])), (w.t("等誰", "Waiting for"), s(&d["wait_for"])), (w.t("下次檢查", "Next check"), s(&d["next_check"])), (w.t("預計版本", "Planned for"), s(&d["target_version"])), (w.t("已經多久", "Open for"), if zh { format!("{} 天", d["open_days"]) } else { format!("{} days", d["open_days"]) })]), String::new())
     }).collect());
-    section(&mut h, w.t("測試項目", "Test items"), list("items").iter().map(|i| {
+    section(&mut h, w.t("AI 與自動測試", "AI and automated tests"), ai_part(&w, &v["ai"], &list("items")));
+    section(&mut h, w.t("測試項目", "Test items"), list("items").iter().filter(|i| i["result"] != "ai_accepted").map(|i| {
         let mut extra = String::new();
         for (on, text) in [(i["carried"].as_bool() == Some(true), w.t("上一輪通過，這一輪沒有重測", "Passed last round, not retested")), (i["added_late"].as_bool() == Some(true), w.t("測試中新增", "Added during testing"))] {
             if on {

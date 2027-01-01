@@ -91,7 +91,7 @@ function dialog(title, fields, submit, { intro, action = t("ok"), cls = "primary
         input.checked = !!f.value;
         get[f.key] = () => input.checked;
         return h("label", { class: "check" }, input, h("span", null, f.label));
-      } else input = h("input", { type: f.type ?? "text", required: f.required, min: f.min, max: f.max, autocapitalize: "off", autocorrect: "off", spellcheck: "false", oninput: () => f.input?.(input.value) });
+      } else input = h("input", { type: f.type ?? "text", required: f.required, readOnly: f.readonly, min: f.min, max: f.max, autocapitalize: "off", autocorrect: "off", spellcheck: "false", oninput: () => f.input?.(input.value) });
       input.value = f.value ?? "";
       get[f.key] = () => (f.type === "number" ? Number(input.value) : input.value);
       return h("label", { "data-key": f.key }, f.label, input, f.hint && h("span", { class: "muted" }, f.hint));
@@ -206,7 +206,7 @@ async function home() {
   return [v, () => frame(t("my_tests"), "", h("h1", null, t("my_tests")), h("p", { class: "muted" }, v.me.name), v.projects.length === 0 && h("div", { class: "card" }, t("no_project")), v.projects.map((p) => {
     const r = p.active;
     return h("div", { class: "card" }, h("div", { class: "row" }, h("h2", { class: "grow" }, p.name), tag(t(p.role))),
-      r ? [h("div", { class: "row" }, tag(t(`s_${r.status}`), tone(r.status)), h("span", null, `${t("round", r.no)}　${r.version}`), h("span", { class: "muted" }, t("tested", testedOf(r.counts), r.counts.total - r.counts.known)), h("span", { class: "muted" }, dueText(r))), h("a", { class: "btn primary", href: `#/r/${r.id}` }, t("go_test"))] : h("p", { class: "muted" }, t("nothing")),
+      r ? [h("div", { class: "row" }, tag(t(`s_${r.status}`), tone(r.status)), h("span", null, `${t("round", r.no)}　${r.version}`), h("span", { class: "muted" }, t("tested", testedOf(r.counts), r.counts.total - r.counts.known - r.counts.ai)), h("span", { class: "muted" }, dueText(r))), h("a", { class: "btn primary", href: `#/r/${r.id}` }, t("go_test"))] : h("p", { class: "muted" }, t("nothing")),
       h("a", { href: `#/p/${p.id}`, class: "btn" }, t("open_project")));
   }))];
 }
@@ -326,13 +326,14 @@ function drawRound(v, me) {
       lead && !ended && btn(t("extend"), () => dialog(t("extend"), [{ key: "days", label: t("extend_days"), type: "number", min: 1, max: 14, value: 1, required: true }, { key: "reason", label: t("reason"), type: "area", required: true }], (f) => act("extend", f)), "small"),
       lead && !ended && btn(t("cancel_round"), () => dialog(t("cancel_round"), [{ key: "reason", label: t("reason"), type: "area", required: true }], (f) => act("cancel", f), { intro: r.counts.fail > 0 && h("p", { class: "note" }, t("cancel_hint")), cls: "fail", action: t("cancel_round") }), "small")));
   const n = r.counts;
-  const todo = n.total - n.known;
-  const bar = h("div", { class: "card" }, h("div", { class: "row" }, h("span", { class: "grow" }, t("tested", testedOf(n), todo)), h("span", { class: "muted" }, `${t("pass")} ${n.pass}・${t("fail")} ${n.fail}・${t("blocked")} ${n.blocked}${n.known ? `・${t("d_open")} ${n.known}` : ""}`)), h("progress", { max: Math.max(todo, 1), value: testedOf(n), "aria-label": t("progress") }));
+  const todo = n.total - n.known - n.ai;
+  const bar = h("div", { class: "card" }, h("div", { class: "row" }, h("span", { class: "grow" }, t("tested", testedOf(n), todo)), h("span", { class: "muted" }, `${t("pass")} ${n.pass}・${t("fail")} ${n.fail}・${t("blocked")} ${n.blocked}${n.known ? `・${t("d_open")} ${n.known}` : ""}${n.ai ? `・${t("ai_count")} ${n.ai}` : ""}`)), h("progress", { max: Math.max(todo, 1), value: testedOf(n), "aria-label": t("progress") }));
 
-  const views = { mine: (i) => i.assignee_id === me.id, free: (i) => !i.assignee_id && i.result === "pending", left: (i) => i.result === "pending", all: () => true };
-  const now = filter || (lead || ended || preparing || !r.items.some(views.mine) ? "all" : "mine");
+  const views = { mine: (i) => i.assignee_id === me.id, free: (i) => !i.assignee_id && i.result === "pending", left: (i) => i.result === "pending", todo: (i) => i.result !== "ai_accepted", ai: (i) => i.result === "ai_accepted", skip: (i) => i.result === "pending" && !!i.skip_by, all: () => true };
+  const now = filter || (lead || ended || preparing || !r.items.some(views.mine) ? (r.ai ? "todo" : "all") : "mine");
   const list = r.items.filter(views[now]);
-  const tabs = testing && h("nav", { class: "tabs" }, [["mine", "f_mine"], ["free", "f_free"], ["left", "f_left"], ["all", "f_all"]].map(([k, l]) => btn(`${t(l)}（${r.items.filter(views[k]).length}）`, () => void (filter = k), k === now ? "on" : "")));
+  const choices = [testing && ["mine", "f_mine"], testing && ["free", "f_free"], testing && ["left", "f_left"], testing && lead && r.items.some(views.skip) && ["skip", "f_skip"], r.ai && ["todo", "f_todo"], r.ai && ["ai", "f_ai"], ["all", "f_all"]].filter(Boolean);
+  const tabs = choices.length > 1 && h("nav", { class: "tabs" }, choices.map(([k, l]) => btn(`${t(l)}（${r.items.filter(views[k]).length}）`, () => void (filter = k), k === now ? "on" : "")));
 
   const add = h("div", { class: "row" },
     testing && btn(t("extra"), () => {
@@ -350,7 +351,7 @@ function drawRound(v, me) {
     }));
 
   const extras = r.defects.filter((d) => ended || !d.item_id);
-  frame(`${v.project} ${r.version}`, `#/p/${r.project_id}`, head, ended ? reports(r) : bar,
+  frame(`${v.project} ${r.version}`, `#/p/${r.project_id}`, head, ended ? reports(r) : bar, !(preparing && !lead) && r.ai && aiCard(r, lead),
     preparing && !lead ? h("div", { class: "card muted" }, t("preparing_wait")) : [
       testing && lead && people(r), !ended && add, extras.length > 0 && [h("h2", null, t("found")), extras.map((d) => problem(d, lead, testing))], tabs,
       testing && lead && h("div", { class: "row" }, btn(t("sel_all"), () => void list.forEach((i) => i.result === "pending" && picked.add(i.id)), "small"), picked.size > 0 && btn(t("sel_none"), () => void picked.clear(), "small")),
@@ -363,6 +364,20 @@ function drawRound(v, me) {
     ended && lead && !["cancelled", "passed"].includes(r.status) && h("div", { class: "bar" }, btn(t("make_retest"), () => retestRound(r, act), "primary")));
 }
 
+/** AI 測試報告：給不熟系統的人看，不放程式用語。內容一律當純文字。 */
+function aiCard(r, lead) {
+  const a = r.ai;
+  const n = (f) => r.items.filter(f).length;
+  const people = (i) => !["ai_accepted", "known"].includes(i.result);
+  const key = `ai${r.id}`;
+  return h("div", { class: "card" }, h("h2", null, t("ai_report")),
+    h("p", null, t("ai_need", n(people), n((i) => people(i) && i.level === "must"), n((i) => people(i) && i.level === "suggest"), r.counts.ai)),
+    dl([t("ai_intro"), a.intro], a.auto.any && [t("ai_auto"), t("ai_auto_n", a.auto.passed, a.auto.failed, a.auto.skipped)]),
+    a.confirmed_by ? h("p", { class: "muted" }, t("ai_confirmed", a.confirmed_by)) : h("p", { class: "note" }, t("ai_unconfirmed")),
+    a.untested.length > 0 && h("details", { open: !opened.has(key), ontoggle: (e) => (e.target.open ? opened.delete(key) : opened.add(key)) }, h("summary", null, `${t("ai_untested")}（${a.untested.length}）`), h("ul", null, a.untested.map((u) => h("li", { class: "pre" }, `${u.title}：${u.reason}`)))),
+    lead && h("div", { class: "row" }, btn(t("edit_intro"), () => dialog(t("ai_intro"), [{ key: "intro", label: t("ai_intro"), type: "area", value: a.intro }], (f) => api(`/api/projects/${r.project_id}/intro`, { intro: f.intro }), { action: t("save") }), "small")));
+}
+
 function startRound(r, act) {
   const warn = h("p", { class: "note" });
   const compare = (version) => {
@@ -371,21 +386,21 @@ function startRound(r, act) {
     warn.hidden = !version.trim() || other.length === 0;
   };
   compare(r.version);
-  return dialog(t("start"), [{ key: "version", label: t("version"), required: true, value: r.version, hint: t("version_hint"), input: compare }, { key: "url", label: t("url"), type: "url", required: true, value: r.url }, { key: "summary", label: t("summary"), type: "area", value: r.summary }], (f) => act("open", f), { intro: [h("p", { class: "note" }, t("start_note")), warn], action: t("start") });
+  return dialog(t("start"), [{ key: "version", label: t("version"), required: true, value: r.version, hint: t(r.ai ? "version_fixed" : "version_hint"), readonly: !!r.ai, input: compare }, { key: "url", label: t("url"), type: "url", required: true, value: r.url }, { key: "summary", label: t("summary"), type: "area", value: r.summary }], (f) => act("open", f), { intro: [h("p", { class: "note" }, t("start_note")), warn], action: t("start") });
 }
 
 function submitRound(r, act) {
   const n = r.counts;
   const others = r.defects.filter((d) => !d.item_id && d.status === "open").length;
   const bad = n.fail + others;
-  const intro = [dl([t("pass"), String(n.pass)], [t("fail"), String(n.fail)], [t("extra_n"), others && String(others)], [t("blocked"), String(n.blocked)], [t("r_pending"), String(n.pending)], [t("d_open"), String(n.known)]), h("p", { class: `note ${bad ? "bad" : r.unresolved ? "" : "ok"}` }, t(bad ? "submit_fail" : r.unresolved ? "submit_known" : "submit_pass")), h("p", { class: "muted" }, t("submit_note"))];
+  const intro = [dl([t("pass"), String(n.pass)], [t("fail"), String(n.fail)], [t("extra_n"), others && String(others)], [t("ai_count"), n.ai > 0 && String(n.ai)], [t("blocked"), String(n.blocked)], [t("r_pending"), String(n.pending)], [t("d_open"), String(n.known)]), h("p", { class: `note ${bad ? "bad" : r.unresolved ? "" : "ok"}` }, t(bad ? "submit_fail" : r.unresolved ? "submit_known" : "submit_pass")), n.ai > 0 && h("p", { class: "note" }, t("ai_count_note")), h("p", { class: "muted" }, t("submit_note"))];
   return dialog(t("submit"), [], () => act("submit", { rev: r.rev }), { intro, action: t("submit") });
 }
 
 async function retestRound(r, act) {
   const open = (await api(`/api/projects/${r.project_id}`)).defects.filter((d) => ["open", "fixing"].includes(d.status)).length;
   let id;
-  const x = await dialog(t("make_retest"), [{ key: "summary", label: t("summary"), type: "area" }], async (f) => void (id = (await act("retest-round", f)).id), { intro: [h("p", { class: "muted" }, t("make_retest_hint")), open > 0 && h("p", { class: "note" }, t("not_fixed", open))], action: t("make_retest") });
+  const x = await dialog(t("make_retest"), [{ key: "summary", label: t("summary"), type: "area" }], async (f) => void (id = (await act("retest-round", f)).id), { intro: [h("p", { class: "muted" }, t("make_retest_hint")), r.ai && h("p", { class: "note" }, t("retest_same")), open > 0 && h("p", { class: "note" }, t("not_fixed", open))], action: t("make_retest") });
   if (x !== false) location.hash = `#/r/${id}`;
   return false;
 }
@@ -415,7 +430,8 @@ function item(i, v, me) {
   const act = (a, b = {}) => api(`/api/items/${i.id}/${a}`, { rev: i.rev, ...b });
   const testing = r.status === "testing";
   const mine = i.assignee_id === me.id;
-  const can = testing && i.result !== "known" && (mine || !i.assignee_id);
+  const byAi = i.result === "ai_accepted";
+  const can = testing && i.result !== "known" && !byAi && (mine || !i.assignee_id);
   const judge = (result, label) => () => {
     let saved = false; // 截圖傳失敗再按一次時，不用重新判定
     return dialog(t(result), [{ key: "actual", label, type: "area", required: true, value: i.result === result ? i.actual : "" }, { key: "files", label: t("shots"), type: "files" }], async (f) => {
@@ -427,21 +443,27 @@ function item(i, v, me) {
   const d = i.defect;
   const key = `i${i.id}`;
   return h("div", { class: `card ${mine && testing ? "mine" : ""} ${picked.has(i.id) ? "sel" : ""}` },
-    h("div", { class: "row" }, testing && lead && i.result !== "known" && h("input", { type: "checkbox", style: null, "aria-label": i.title, checked: picked.has(i.id), onchange: (e) => (e.target.checked ? picked.add(i.id) : picked.delete(i.id), show()) }), h("h3", { class: "grow" }, i.title), i.added_late && tag(t("late"), "warn"), tag(t(`r_${i.result}`), i.result === "pending" ? "" : tone(i.result))),
+    h("div", { class: "row" }, testing && lead && !["known", "ai_accepted"].includes(i.result) && h("input", { type: "checkbox", style: null, "aria-label": i.title, checked: picked.has(i.id), onchange: (e) => (e.target.checked ? picked.add(i.id) : picked.delete(i.id), show()) }), h("h3", { class: "grow" }, i.title), i.added_late && tag(t("late"), "warn"), r.ai && i.result === "pending" && i.level !== "optional" && tag(t(`l_${i.level}`), i.level === "must" ? "warn" : ""), tag(t(`r_${i.result}`), ["pending", "ai_accepted"].includes(i.result) ? "" : tone(i.result))),
+    i.code && !byAi && h("p", { class: "muted pre" }, [t(`c_${i.code}`), i.why].filter(Boolean).join(" ")),
     i.carried && h("p", { class: "muted" }, t("carried")),
     dl([t("precondition"), i.precondition], [t("steps"), i.steps], [t("expected"), i.expected], i.actual && [t(i.result === "blocked" ? "why_blocked" : "actual"), i.actual]),
+    i.ai && h("div", { class: "note info" }, h("b", null, `${t("ai_result")}：${t(`a_${i.ai.status}`)}`), dl([t("ai_saw"), i.ai.actual], [t("reason"), i.ai.reason]), shotsOf(i.ai_files, false)),
+    i.skip_by && h("div", { class: "note" }, h("p", { class: "pre" }, `${t("skip_ask", i.skip_by)}：${i.skip_reason}`), i.skip_ok_by && i.skip_ok_by !== i.skip_by && h("p", { class: "muted" }, t("skip_agreed", i.skip_ok_by)),
+      !i.skip_ok_by && (lead ? h("div", { class: "row" }, btn(t("agree"), () => act("skip-decide", { accept: true }), "pass"), btn(t("disagree"), () => dialog(t("disagree"), [{ key: "reason", label: t("refuse_why"), type: "area", required: true }], (f) => act("skip-decide", { accept: false, reason: f.reason })))) : h("p", { class: "muted" }, t("waiting_lead")))),
     d && !["closed"].includes(d.status) && r.status !== "failed" && h("div", { class: "note info" }, h("b", null, t("prev_problem", dno(d))), h("p", { class: "pre" }, d.actual), i.result === "known" ? dl([t("c_status"), ["open", "fixing"].includes(d.status) ? t("known_wait") : t(`d_${d.status}`)], [t("reason"), d.reason]) : d.fix && fixInfo(d.fix)),
     shotsOf(i.files, testing && mine),
-    testing && h("p", { class: "muted" }, i.judged_by && !i.carried ? `${t("by_x", i.judged_by)}　${date(i.judged_at)}` : mine ? t("for_you") : i.assignee ? t("for_x", i.assignee) : i.result === "known" ? "" : t("nobody")),
+    testing && h("p", { class: "muted" }, i.judged_by && !i.carried ? `${t("by_x", i.judged_by)}　${date(i.judged_at)}` : mine ? t("for_you") : i.assignee ? t("for_x", i.assignee) : i.result === "known" || byAi ? "" : t("nobody")),
     !testing && i.judged_by && h("p", { class: "muted" }, `${t("by_x", i.judged_by)}　${date(i.judged_at)}`),
     can && h("div", { class: "row judge" }, btn(t("pass"), () => act("judge", { result: "pass" }), `pass ${i.result === "pass" && !i.carried ? "on" : ""}`), btn(t("fail"), judge("fail", t("actual")), `fail ${i.result === "fail" ? "on" : ""}`), btn(t("blocked"), judge("blocked", t("why_blocked")), `blocked ${i.result === "blocked" ? "on" : ""}`)),
     h("div", { class: "row" },
+      testing && byAi && btn(t("add_back"), () => act("claim"), "small"),
+      (can || (lead && ["testing", "preparing"].includes(r.status))) && i.level !== "must" && i.result === "pending" && !i.skip_by && btn(t("skip"), () => dialog(t("skip"), [{ key: "reason", label: t("skip_why"), type: "area", required: true }], (f) => act("skip", { reason: f.reason }), { intro: [h("p", { class: "muted" }, t("skip_hint")), !lead && h("p", { class: "note" }, t("skip_hint_tester"))] }), "small"),
       can && !i.assignee_id && i.result === "pending" && btn(t("claim"), () => act("claim"), "small"), can && mine && i.result !== "pending" && btn(t("undo"), () => act("judge", { result: "pending" }), "small"),
       lead && ["testing", "preparing"].includes(r.status) && [
         i.carried && btn(t("need_retest"), () => act("retest"), "small"),
-        testing && !mine && !i.carried && !["pending", "known"].includes(i.result) && btn(t("ask_retest"), () => dialog(t("ask_retest"), [{ key: "reason", label: t("reason"), type: "area", required: true }], (f) => act("retest", f)), "small"),
+        testing && !mine && !i.carried && !["pending", "known", "ai_accepted"].includes(i.result) && btn(t("ask_retest"), () => dialog(t("ask_retest"), [{ key: "reason", label: t("reason"), type: "area", required: true }], (f) => act("retest", f)), "small"),
         btn(t("edit"), () => dialog(t("edit"), [...contentFields(i), { key: "reason", label: t("edit_why"), type: "area", required: testing }], (f) => act("edit", { content: contentOf(f), reason: f.reason })), "small"),
-        r.status === "preparing" && !i.defect_id && btn(t("remove"), () => act("remove"), "small")],
+        r.status === "preparing" && !i.defect_id && !(i.level === "must" && i.code) && btn(t("remove"), () => act("remove"), "small")],
       !i.case_id && testing && btn(t("save_case"), () => newCase(r.project_id, lead, i), "small")),
     i.history.length > 1 && h("details", { open: opened.has(key), ontoggle: (e) => (e.target.open ? opened.add(key) : opened.delete(key)) }, h("summary", null, t("history")), historyList(i.history)));
 }

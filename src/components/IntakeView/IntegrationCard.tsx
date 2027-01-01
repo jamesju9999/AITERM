@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 
+import guide from "../../../docs/integration-testing.md?raw";
 import { useLocale } from "../../contexts/LocaleContext";
 import {
   PLATFORM_CHANNELS,
@@ -13,6 +14,7 @@ import {
   type PlatformSettings,
   type PlatformSystem,
 } from "../../ipc/integration";
+import { getTestOverview } from "../../ipc/testing";
 import "./index.css";
 
 const errText = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : JSON.stringify(e));
@@ -102,7 +104,35 @@ function RemoveButton({ name, warn, busy, onRemove }: { name: string; warn: stri
 
 interface SystemForm { id: string | null; name: string; enabled: boolean; config: PlatformConfig; people: string }
 
-function SystemsCard({ data, busy, run, reload }: Shared) {
+/** 測試中心的權限：勾選後逐一選專案，並可複製給 AI 的串接說明（不含金鑰）。 */
+function TestingAccess({ cfg, patch }: { cfg: PlatformConfig; patch: (p: Partial<PlatformConfig>) => void }) {
+  const { t } = useLocale();
+  const [all, setAll] = useState<{ id: string; name: string }[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const on = !!cfg.testing;
+  const picked = cfg.projects ?? [];
+  useEffect(() => {
+    if (!on) return;
+    getTestOverview().then((v) => setAll(v?.projects ?? [])).catch((e) => setError(errText(e)));
+  }, [on]);
+  const copy = () => {
+    const list = picked.map((id) => `- ${all?.find((p) => p.id === id)?.name ?? ""}：\`${id}\``).join("\n");
+    void navigator.clipboard.writeText(`${guide}\n\n## ${t.itg_testing_projects}\n\n${list}\n`).then(() => setCopied(true)).catch((e) => setError(errText(e)));
+  };
+  return (
+    <div className="intake__itg-group" role="group" aria-label={t.itg_testing}>
+      <span className="intake__group-title">{t.itg_testing}</span>
+      <Check label={t.itg_testing_allow} checked={on} onChange={(testing) => patch({ testing })} />
+      {on && all?.map((p) => <Check key={p.id} label={`${p.name}（${p.id}）`} checked={picked.includes(p.id)} onChange={(v) => patch({ projects: v ? [...picked, p.id] : picked.filter((x) => x !== p.id) })} />)}
+      {on && all?.length === 0 && <p className="intake__mailcard-hint">{t.itg_testing_none}</p>}
+      {on && error && <p className="intake__error" role="alert">{error}</p>}
+      {on && <><p className="intake__mailcard-hint">{t.itg_testing_hint}</p><div className="intake__mailcard-row"><Btn disabled={picked.length === 0} onClick={copy}>{copied ? t.itg_copied : t.itg_testing_copy}</Btn></div></>}
+    </div>
+  );
+}
+
+function SystemsCard({ data, busy, run, reload, remote }: Shared & { remote: boolean }) {
   const { t } = useLocale();
   const [form, setForm] = useState<SystemForm | null>(null);
   const [secrets, setSecrets] = useState<Secret[]>([]);
@@ -198,6 +228,7 @@ function SystemsCard({ data, busy, run, reload }: Shared) {
               <p className="intake__mailcard-hint">{t.itg_email_answers_hint}</p>
             </>
           )}
+          {remote && <TestingAccess cfg={cfg} patch={patch} />}
           <Text label={t.itg_webhook} hint={t.itg_webhook_hint} placeholder="https://" value={cfg.webhook_url} onChange={(webhook_url) => patch({ webhook_url })} />
           <Text label={t.itg_rate} type="number" value={cfg.rate_per_min} onChange={(v) => patch({ rate_per_min: Number(v) })} />
           <div className="intake__mailcard-row">
@@ -713,7 +744,7 @@ export function IntegrationCard({ remote, accounts, version = 0, ...bots }: Bots
           <StepsCard data={shared.data} remote={remote} accounts={accounts} {...bots} onOpen={refresh} />
           <PeopleCard {...shared} candidates={candidates} reading={reading} refresh={refresh} />
           <TargetsCard {...shared} candidates={candidates} refresh={refresh} />
-          <SystemsCard {...shared} />
+          <SystemsCard {...shared} remote={remote} />
           <SettingsCard {...shared} remote={remote} accounts={accounts} />
           <EventsCard {...shared} setError={setError} />
         </>

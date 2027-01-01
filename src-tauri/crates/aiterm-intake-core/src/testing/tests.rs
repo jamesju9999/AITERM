@@ -395,7 +395,7 @@ async fn the_report_is_frozen_when_sent_and_shows_user_text_as_text() {
     t.submit(&r).await.unwrap();
     let a = report::load(&t.pool, &r, "系統").await.unwrap();
     let keys: Vec<_> = a.as_object().unwrap().keys().cloned().collect();
-    assert_eq!(keys, ["schema_version", "project", "team", "complete", "conclusion", "round", "release", "testers", "counts", "items", "defects", "retested", "known_issues", "digest"]);
+    assert_eq!(keys, ["schema_version", "project", "team", "complete", "conclusion", "round", "release", "testers", "counts", "ai", "items", "defects", "retested", "known_issues", "digest"]);
     assert_eq!((a["project"].as_str(), a["team"].as_str(), a["items"][0]["judged_by"].as_str(), a["defects"][0]["no"].as_str()), (Some("範例系統"), Some("測試一組"), Some("小美"), Some("D-001")));
     t.fix(&t.defect(0).await.id).await;
     sqlx::query("UPDATE testers SET name = '改名'").execute(&t.pool).await.unwrap();
@@ -482,4 +482,204 @@ async fn a_problem_reported_fixed_too_late_still_shows_as_known() {
     assert_eq!(t.submit(&r2).await.unwrap(), "known_issues");
     let rep = report::load(&t.pool, &r2, "x").await.unwrap();
     assert_eq!(rep["known_issues"][0]["no"], "D-001");
+}
+
+// ---- 匯入 AI 測試結果 ----
+
+fn bot() -> Actor {
+    actor("s1", "建置流程")
+}
+
+fn import(key: &str, version: &str, ai: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"project": P, "version": version, "subject_hash": format!("sha-{version}"), "url": "https://uat.example.com", "idempotency_key": key, "ai": ai})
+}
+
+/// 一條主要流程、一項 AI 失敗、三項 AI 通過（其中一項建議人測）。
+fn ai_body() -> serde_json::Value {
+    let ok = |id: &str| serde_json::json!({"id": id, "steps": format!("{id} 操作"), "expected": "成功", "status": "pass", "actual": "看到成功", "evidence": "SECRET-LOG"});
+    serde_json::json!({
+        "intro": "報價系統", "main_flows": [{"steps": "登入後報價", "expected": "看到報價單"}],
+        "checks": [ok("a"), ok("b"), ok("c"), {"id": "d", "steps": "d 操作", "expected": "成功", "status": "fail", "actual": "轉圈"}],
+        "suggest": [{"check": "b", "reason": "金額很重要"}], "untested": [{"title": "寄信", "reason": "沒有信箱"}],
+        "suites": [{"name": "單元測試", "passed": 120, "failed": 1, "failures": [{"name": "t1", "message": "boom"}]}],
+    })
+}
+
+impl T {
+    async fn samples(&self, n: i64) {
+        save_settings(&self.pool, P, &Settings { samples: n, ..Default::default() }).await.unwrap();
+    }
+    async fn import(&self, body: &serde_json::Value) -> Result<(String, bool)> {
+        external::import(&self.pool, &bot(), &serde_json::from_value(body.clone()).unwrap(), body).await
+    }
+    async fn step(&self, round: &str, steps: &str) -> rounds::Item {
+        self.view(round).await.items.into_iter().find(|i| i.item.steps.starts_with(steps)).unwrap_or_else(|| panic!("沒有 {steps}")).item
+    }
+    async fn mark(&self, round: &str, steps: &str, result: &str) {
+        let i = self.step(round, steps).await;
+        rounds::judge(&self.pool, &i.id, i.rev, result, if result == "pass" { "" } else { "壞了" }, &self.amy).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_import_lists_what_people_must_test() {
+    let t = setup().await;
+    t.samples(0).await;
+    let body = import("k1", "r1", ai_body());
+    let (id, new) = t.import(&body).await.unwrap();
+    assert!(new);
+    assert_eq!(t.import(&body).await.unwrap(), (id.clone(), false), "重送不會多建一輪");
+    assert!(matches!(t.import(&import("k1", "r2", ai_body())).await, Err(Error::Conflict(_))));
+    assert!(matches!(t.import(&import("k2", "r2", ai_body())).await, Err(Error::Conflict(_))), "一次只測一版");
+    let want = [("登入後報價", "must", "pending"), ("d ", "must", "pending"), ("不照步驟", "must", "pending"), ("b ", "suggest", "pending"), ("a ", "optional", "ai_accepted"), ("c ", "optional", "ai_accepted")];
+    for (steps, level, result) in want {
+        let i = t.step(&id, steps).await;
+        assert_eq!((i.level.as_str(), i.result.as_str()), (level, result), "{steps}");
+    }
+    let v = t.view(&id).await;
+    assert_eq!((v.counts.total, v.counts.pending, v.counts.ai), (6, 4, 2));
+    let shown = serde_json::to_string(&v).unwrap();
+    assert!(shown.contains("報價系統") && shown.contains("寄信") && !shown.contains("SECRET-LOG") && !shown.contains("boom"), "測試人員看不到命令輸出");
+    assert!(external::full(&t.pool, &id).await.unwrap().to_string().contains("SECRET-LOG"));
+
+    assert!(message(rounds::open(&t.pool, &id, "r9", "https://x.example", "", &t.lead).await).contains("版本不能改"));
+    let must = t.step(&id, "d ").await;
+    assert!(message(rounds::remove_item(&t.pool, &must.id).await).contains("不能移除"));
+    t.open(&id, "r1").await;
+    for s in ["登入後報價", "d ", "不照步驟", "b "] {
+        t.mark(&id, s, "pass").await;
+    }
+    assert_eq!(t.submit(&id).await.unwrap(), "passed");
+    let rep = report::load(&t.pool, &id, "x").await.unwrap();
+    assert_eq!((rep["counts"]["pass"].as_i64(), rep["counts"]["ai"].as_i64()), (Some(4), Some(2)), "分開計算");
+    let html = report::html(&rep, true, 0, &|_| None);
+    assert!(html.contains("AI 與自動測試") && html.contains("沒有經過人工測試") && html.contains("120") && !html.contains("SECRET-LOG"));
+}
+
+#[tokio::test]
+async fn skipping_needs_a_reason_and_the_lead() {
+    let t = setup().await;
+    t.samples(0).await;
+    let (id, _) = t.import(&import("k", "r1", ai_body())).await.unwrap();
+    t.open(&id, "r1").await;
+    let must = t.step(&id, "d ").await;
+    for lead in [true, false] {
+        assert!(message(rounds::skip(&t.pool, &must.id, must.rev, "不想測", lead, &t.lead).await).contains("必須由人測"));
+    }
+    let b = t.step(&id, "b ").await;
+    assert!(rounds::skip(&t.pool, &b.id, b.rev, " ", false, &t.amy).await.is_err());
+    rounds::skip(&t.pool, &b.id, b.rev, "上週測過", false, &t.amy).await.unwrap();
+    let b = t.step(&id, "b ").await;
+    assert_eq!((b.result.as_str(), b.skip_by.as_deref()), ("pending", Some("小美")), "同意前仍然算沒測");
+    assert!(rounds::decide_skip(&t.pool, &b.id, b.rev, false, "", &t.lead).await.is_err(), "退回要說明");
+    rounds::decide_skip(&t.pool, &b.id, b.rev, false, "金額要看", &t.lead).await.unwrap();
+    let b = t.step(&id, "b ").await;
+    assert_eq!(b.skip_by, None);
+    rounds::skip(&t.pool, &b.id, b.rev, "上週測過", false, &t.amy).await.unwrap();
+    let b = t.step(&id, "b ").await;
+    rounds::decide_skip(&t.pool, &b.id, b.rev, true, "", &t.lead).await.unwrap();
+    let b = t.step(&id, "b ").await;
+    assert_eq!((b.result.as_str(), b.skip_ok_by.as_deref()), ("ai_accepted", Some("組長")));
+    // 任何人都可以把 AI 測過的加回來測。
+    rounds::claim(&t.pool, &b.id, b.rev, &t.ben).await.unwrap();
+    let b = t.step(&id, "b ").await;
+    assert_eq!((b.result.as_str(), b.assignee.as_deref(), b.skip_ok_by), ("pending", Some("阿斌"), None));
+    // 人測不通過就是不通過；AI 說通過的記下來。
+    rounds::judge(&t.pool, &b.id, b.rev, "fail", "金額錯了", &t.ben).await.unwrap();
+    assert_eq!(t.submit(&id).await.unwrap(), "failed");
+    let (missed, all) = rounds::ai_missed(&t.pool, P).await.unwrap();
+    assert_eq!((missed.len(), all), (1, 1));
+}
+
+#[tokio::test]
+async fn a_new_version_uses_its_own_ai_results() {
+    let t = setup().await;
+    t.samples(0).await;
+    let (r1, _) = t.import(&import("k1", "r1", ai_body())).await.unwrap();
+    rounds::add_items(&t.pool, &r1, &[], &[content("人工加的")], true, &t.lead).await.unwrap();
+    t.open(&r1, "r1").await;
+    for s in ["登入後報價", "不照步驟", "人工加的"] {
+        t.mark(&r1, s, "pass").await;
+    }
+    t.mark(&r1, "b ", "fail").await;
+    t.submit(&r1).await.unwrap();
+    t.fix(&t.defect(0).await.id).await;
+
+    // 同一版重測：沿用同一份 AI 結果，版本仍然固定。
+    let same = t.retest(&r1).await;
+    let v = t.view(&same).await;
+    assert_eq!((v.round.version.as_str(), v.round.subject_sha.as_str(), v.round.source.as_str()), ("r1", "sha-r1", "external"));
+    assert_eq!(t.step(&same, "a ").await.result, "ai_accepted");
+    assert!(rounds::open(&t.pool, &same, "r2", "https://x.example", "", &t.lead).await.is_err());
+    assert!(matches!(external::status(&t.pool, &actor("s2", "別人"), &same).await, Err(Error::NotFound)));
+    external::cancel(&t.pool, &bot(), &same, "有新版本").await.unwrap();
+
+    // 新版本：AI 這次說 a 壞了；修正過的問題一定重測；自由操作做過就不再列。
+    let mut ai = ai_body();
+    ai["checks"][0]["status"] = "fail".into();
+    let mut body = import("k2", "r2", ai);
+    body["parent"] = r1.clone().into();
+    let (r2, _) = t.import(&body).await.unwrap();
+    let v = t.view(&r2).await;
+    assert_eq!(v.items.iter().filter(|i| i.item.steps.starts_with("b ")).count(), 1);
+    let b = t.step(&r2, "b ").await;
+    assert_eq!((b.level.as_str(), b.result.as_str(), b.defect_id.is_some()), ("must", "pending", true));
+    assert_eq!(t.step(&r2, "a ").await.level, "must");
+    assert_eq!(t.step(&r2, "登入後報價").await.result, "pending", "主要流程每一版都要走");
+    assert!(t.step(&r2, "人工加的").await.carried);
+    assert!(!v.items.iter().any(|i| i.item.code == "explore"));
+    let s = external::status(&t.pool, &bot(), &r2).await.unwrap();
+    assert_eq!((s["status"].as_str(), s["parent"].as_str(), s["defects"][0]["no"].as_str()), (Some("preparing"), Some(r1.as_str()), Some("D-001")));
+}
+
+#[tokio::test]
+async fn ai_screenshots_must_arrive_before_testing_starts() {
+    let t = setup().await;
+    t.samples(0).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut ai = ai_body();
+    ai["checks"][0]["shots"] = serde_json::json!(["a1.png", "a2.png"]);
+    ai["checks"][2]["shots"] = serde_json::json!(["c.png"]);
+    let (id, _) = t.import(&import("k", "r1", ai)).await.unwrap();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(20, 20).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let add = |who: Actor, name: &'static str| external::add_shot(&t.pool, dir.path(), Box::leak(Box::new(who)), &id, name, png.get_ref().clone());
+    assert!(matches!(add(actor("s2", "別人"), "a1.png").await, Err(Error::NotFound)));
+    assert!(message(add(bot(), "other.png").await).contains("沒有列出"));
+    for n in ["a1.png", "a1.png", "c.png"] {
+        add(bot(), n).await.unwrap();
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "同名的取代，不留舊檔");
+    assert_eq!(external::status(&t.pool, &bot(), &id).await.unwrap()["missing_shots"], serde_json::json!(["a2.png"]));
+    t.open(&id, "r1").await;
+    let a = t.step(&id, "a ").await;
+    assert_eq!((a.level.as_str(), a.code.as_str(), a.result.as_str()), ("must", "ai_missing_shots", "pending"));
+    let v = t.view(&id).await;
+    let c = v.items.iter().find(|i| i.item.steps.starts_with("c ")).unwrap();
+    assert_eq!((c.item.result.as_str(), c.ai_files.len()), ("ai_accepted", 1));
+    assert!(matches!(add(bot(), "a2.png").await, Err(Error::Conflict(_))), "開始後不能再補");
+    assert!(matches!(external::cancel(&t.pool, &bot(), &id, "x").await, Err(Error::Conflict(_))));
+    assert_eq!(purge_project(&t.pool, P).await.unwrap().len(), 2);
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM test_ai_reports").fetch_one(&t.pool).await.unwrap();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+async fn a_version_needs_a_main_flow_walked_by_a_person() {
+    let t = setup().await;
+    t.samples(0).await;
+    let mut ai = ai_body();
+    ai["main_flows"] = serde_json::json!([]);
+    let (id, _) = t.import(&import("k", "r1", ai)).await.unwrap();
+    assert!(message(rounds::open(&t.pool, &id, "r1", "https://x.example", "", &t.lead).await).contains("主要流程"));
+    rounds::add_items(&t.pool, &id, &[], &[content("走一次報價")], true, &t.lead).await.unwrap();
+    t.open(&id, "r1").await;
+    // 負責人改了內容，原本的 AI 結果就不算數。
+    let b = t.step(&id, "b ").await;
+    rounds::edit_item(&t.pool, &b.id, b.rev, &content("b 新操作"), "講清楚", &t.lead).await.unwrap();
+    let b = t.step(&id, "b ").await;
+    assert_eq!((b.level.as_str(), b.ai), ("must", None));
+    let a = t.step(&id, "a ").await;
+    rounds::edit_item(&t.pool, &a.id, a.rev, &content("a 新操作"), "講清楚", &t.lead).await.unwrap();
+    assert_eq!(t.step(&id, "a ").await.result, "pending");
 }

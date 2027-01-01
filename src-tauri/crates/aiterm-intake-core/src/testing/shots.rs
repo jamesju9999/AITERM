@@ -64,8 +64,8 @@ pub fn normalize(bytes: &[u8]) -> Result<(Vec<u8>, &'static str)> {
     Ok((out.into_inner(), mime))
 }
 
-/// 存一張截圖。`owner` 是 `item` 或 `defect`；該輪還在測試中、而且是自己的才能加。
-pub async fn add(pool: &SqlitePool, root: &Path, owner: &str, owner_id: &str, name: &str, bytes: Vec<u8>, by: &Actor) -> Result<Shot> {
+/// 重新編碼後寫檔；還沒記進資料庫，記不進去時由呼叫端刪檔。
+pub(crate) async fn store(root: &Path, owner: &str, owner_id: &str, name: &str, bytes: Vec<u8>, by: &Actor) -> Result<Shot> {
     let (data, mime) = tokio::task::spawn_blocking(move || normalize(&bytes)).await.map_err(|_| Error::Invalid("這張圖片讀不出來，請重新截圖".into()))??;
     let id = new_id();
     let shot = Shot {
@@ -79,9 +79,15 @@ pub async fn add(pool: &SqlitePool, root: &Path, owner: &str, owner_id: &str, na
         tokio::fs::write(&file, &data).await
     };
     written.await.map_err(|e| Error::Invalid(format!("截圖存不下來：{e}")))?;
+    Ok(shot)
+}
+
+/// 存一張截圖。`owner` 是 `item` 或 `defect`；該輪還在測試中、而且是自己的才能加。
+pub async fn add(pool: &SqlitePool, root: &Path, owner: &str, owner_id: &str, name: &str, bytes: Vec<u8>, by: &Actor) -> Result<Shot> {
+    let shot = store(root, owner, owner_id, name, bytes, by).await?;
     let saved = record(pool, &shot, by).await;
     if saved.is_err() {
-        let _ = tokio::fs::remove_file(&file).await;
+        let _ = tokio::fs::remove_file(path(root, &shot.id)).await;
     }
     saved.map(|()| shot)
 }
@@ -116,6 +122,13 @@ async fn record(pool: &SqlitePool, s: &Shot, by: &Actor) -> Result<()> {
     if n >= MAX_PER_OWNER {
         return invalid(format!("每一項最多 {MAX_PER_OWNER} 張截圖"));
     }
+    insert(&mut tx, s).await?;
+    rounds::touch(&mut tx, &round).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(crate) async fn insert(c: &mut sqlx::SqliteConnection, s: &Shot) -> Result<()> {
     sqlx::query("INSERT INTO test_files(id, owner, owner_id, name, mime, size, sha256, by_name, at) VALUES (?,?,?,?,?,?,?,?,?)")
         .bind(&s.id)
         .bind(&s.owner)
@@ -126,10 +139,8 @@ async fn record(pool: &SqlitePool, s: &Shot, by: &Actor) -> Result<()> {
         .bind(&s.sha256)
         .bind(&s.by_name)
         .bind(s.at)
-        .execute(&mut *tx)
+        .execute(c)
         .await?;
-    rounds::touch(&mut tx, &round).await?;
-    tx.commit().await?;
     Ok(())
 }
 
@@ -148,7 +159,7 @@ pub async fn remove(pool: &SqlitePool, root: &Path, id: &str, by: &Actor) -> Res
 /// 一張截圖與它所屬的專案（檢查權限用）。
 pub async fn find(pool: &SqlitePool, id: &str) -> Result<(Shot, String)> {
     let s: Shot = sqlx::query_as("SELECT * FROM test_files WHERE id = ?").bind(id).fetch_optional(pool).await?.ok_or(Error::NotFound)?;
-    let pid: Option<String> = sqlx::query_scalar("SELECT r.project_id FROM test_items i JOIN test_rounds r ON r.id = i.round_id WHERE i.id = ?1 UNION ALL SELECT project_id FROM test_defects WHERE id = ?1").bind(&s.owner_id).fetch_optional(pool).await?;
+    let pid: Option<String> = sqlx::query_scalar("SELECT r.project_id FROM test_items i JOIN test_rounds r ON r.id = i.round_id WHERE i.id = ?1 UNION ALL SELECT project_id FROM test_defects WHERE id = ?1 UNION ALL SELECT project_id FROM test_rounds WHERE id = ?1").bind(&s.owner_id).fetch_optional(pool).await?;
     Ok((s, pid.ok_or(Error::NotFound)?))
 }
 
