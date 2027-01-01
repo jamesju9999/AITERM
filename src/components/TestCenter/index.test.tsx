@@ -256,7 +256,7 @@ describe("測試中心", () => {
     await openProject(project({ next, retest: { round: null, defects: [], auto: false } }), v);
     expect(screen.getByTestId("next").textContent).toContain("下一步：1 個問題待修正");
     click("前往 D-001");
-    expect(scroll).toHaveBeenCalled();
+    await waitFor(() => expect(scroll).toHaveBeenCalled());
     vi.mocked(getTestProject).mockResolvedValue(project({ next: { ...next, code: "wait_retest", mine: false }, retest: { round: null, defects: [], auto: false }, defects: [defect({ status: "retest" })] }));
     click("回報結果");
     fireEvent.change(screen.getByLabelText(/^原因/), { target: { value: "沒檢查" } });
@@ -276,6 +276,43 @@ describe("測試中心", () => {
     await openProject(project({ rounds: [round({ status: "known_issues" })], defects: [], next: { code: "release", mine: true, n: 0, more: 0, round: { id: "r1", no: 1, status: "known_issues" } } }));
     click("決定是否放行");
     expect(screen.getByRole("dialog")).toBeTruthy();
+  });
+
+  it("問題多時先看標題與下一步，點開才有內容與按鈕；可以搜尋，前往會自動打開", async () => {
+    HTMLElement.prototype.scrollIntoView = vi.fn();
+    const many = Array.from({ length: 12 }, (_, n) => defect({ id: `d${n}`, no: n + 1, title: n === 7 ? "匯出沒反應" : `負數 ${n}`, status: n === 11 ? "closed" : n < 5 ? "retest" : "open" }));
+    await openProject(project({ defects: many, next: { code: "fix", mine: true, n: 6, more: 0, round: null }, rounds: Array.from({ length: 13 }, (_, n) => round({ id: `r${n}`, no: 13 - n, status: "passed" })) }));
+    const card = () => within(screen.getByTestId("defect-8"));
+    expect(card().queryByText("輸入 -100")).toBeNull();
+    expect(card().queryByRole("button", { name: "回報結果" })).toBeNull();
+    expect(screen.getByTestId("defect-8").textContent).toContain("下一步：");
+    fireEvent.click(card().getByRole("button", { name: /匯出沒反應/ }));
+    expect(card().getByText("輸入 -100")).toBeTruthy();
+    expect(card().getByRole("button", { name: "回報結果" })).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("搜尋編號、標題或內容"), { target: { value: "d-012" } });
+    expect(screen.getByTestId("defect-12")).toBeTruthy();
+    expect(screen.queryByTestId("defect-8")).toBeNull();
+    click("前往 D-006");
+    expect(within(screen.getByTestId("defect-6")).getByText("輸入 -100")).toBeTruthy();
+    expect(screen.queryByTestId("round-3")).toBeNull();
+    click("顯示更早的 3 輪");
+    expect(screen.getByTestId("round-3")).toBeTruthy();
+  });
+
+  it("專案多時輪到我的排前面，不用做什麼的收起來；搜尋時全部都找", async () => {
+    const v = overview();
+    const next = (code: string, mine: boolean) => ({ code, mine, n: 1, more: 0, round: null });
+    v.projects = ["finished", "finished", "wait_testers", "none", "fix", "finished"].map((code, n) => ({ ...v.projects[0], id: `p${n}`, name: `專案${n}`, next: next(code, code === "fix") }));
+    await mount(v);
+    const names = () => screen.getAllByRole("button", { name: /^專案\d$/ }).map((b) => b.textContent);
+    expect(names()).toEqual(["專案4", "專案2"]);
+    click("目前不用做什麼的專案（4）");
+    expect(names()).toHaveLength(6);
+    click("目前不用做什麼的專案（4）");
+    fireEvent.change(screen.getByLabelText("搜尋專案或測試組"), { target: { value: "專案3" } });
+    expect(names()).toEqual(["專案3"]);
+    fireEvent.change(screen.getByLabelText("搜尋專案或測試組"), { target: { value: "沒有" } });
+    expect(screen.getByText("找不到符合的內容")).toBeTruthy();
   });
 
   it("按鈕說明平常收著，打開以後每一處都打開", async () => {

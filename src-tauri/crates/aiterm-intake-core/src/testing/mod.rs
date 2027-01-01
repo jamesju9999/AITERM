@@ -202,6 +202,8 @@ pub async fn init_schema(pool: &SqlitePool) -> std::result::Result<(), sqlx::Err
             round_id TEXT PRIMARY KEY NOT NULL, system_id TEXT NOT NULL, system TEXT NOT NULL, external_ref TEXT NOT NULL DEFAULT '', idempotency_key TEXT, body_hash TEXT NOT NULL DEFAULT '',
             shots_round TEXT NOT NULL, content TEXT NOT NULL, at INTEGER NOT NULL, UNIQUE (system_id, idempotency_key))",
         "CREATE INDEX IF NOT EXISTS test_items_round ON test_items(round_id)",
+        // 從問題找測過它的項目；沒有這個索引，打開專案時每個問題都要把所有專案的項目掃一遍。
+        "CREATE INDEX IF NOT EXISTS test_items_defect ON test_items(defect_id)",
         "CREATE TABLE IF NOT EXISTS test_log (
             id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, target_id TEXT NOT NULL, at INTEGER NOT NULL, by_name TEXT NOT NULL, action TEXT NOT NULL, note TEXT NOT NULL DEFAULT '')",
         "CREATE INDEX IF NOT EXISTS test_log_target ON test_log(target_id)",

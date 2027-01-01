@@ -37,6 +37,8 @@ export const WORDS = {
   ask_retest: ["請對方重測", "Ask for a retest"], need_retest: ["改成要重測", "Test it again"], reason: ["原因", "Reason"], edit: ["修改", "Edit"], edit_why: ["修改的原因", "Why change it"], remove: ["移除", "Remove"], history: ["歷程", "History"],
   stuck_by: ["第 {0} 輪 {1} 判定「無法測試」：", "{1} marked this “Can't test” in round {0}: "], stuck_title: ["上次無法測試，這次測得了嗎？", "It couldn't be tested last time. Can it be now?"],
   stuck_ask: ["原因已經排除，而且真的看到下面的結果，才判定通過。還是沒辦法測，請取消後按「無法測試」。", "Pass it only if the cause is gone and you really saw the result below. If you still can't test it, cancel and choose “Can't test”."], stuck_ok: ["已經排除，判定通過", "It's resolved, mark as passed"],
+  find_item: ["搜尋名稱或內容", "Search by name or text"], find_project: ["搜尋專案", "Search projects"], no_hit: ["找不到符合的內容", "Nothing matches"], f_bad: ["不通過／無法測試", "Failed or can't test"], b_f_bad: ["判定為不通過或無法測試的項目", "Items marked as failed or can't test"],
+  has_suggest: ["有修改建議", "Change suggested"], home_done: ["目前不用做什麼的專案（{0}）", "Projects with nothing to do ({0})"],
   judged: ["「{0}」已記錄為「{1}」。", "“{0}” is recorded as “{1}”. "], judged_next: ["接著測「{0}」。", "Next: “{0}”."], judged_as: ["已記錄為「{0}」。", "Recorded as “{0}”. "], judged_change: ["不用再按；要改判就按其他結果。", "No need to press again. To change it, choose another result."], cleared: ["已清除判定，這一項要重新測", "Result cleared. This item needs testing again"],
  
   w_start: ["第 {1} 輪準備好了。確認測試網站已更新，就可以開始測試。", "Round {1} is ready. Once the test site is updated, start testing."], w_wait_start: ["測試負責人還在準備第 {1} 輪。", "The test lead is preparing round {1}."],

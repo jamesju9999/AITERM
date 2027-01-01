@@ -21,7 +21,7 @@ function Rows({ rows }: { rows: [string, string | null | undefined][] }) {
 }
 
 /** 一個缺陷，以及工程師能做的事：開始處理、派給 AI、回報結果、補充分類與改法、改回待修正。不能結案。 */
-export function DefectCard({ d, ai, triage, ext, hint, retest, busy, project, isAdmin = false, onOpenCanvas, onStart, onReported, onChanged }: { d: Defect; project?: string; isAdmin?: boolean; onOpenCanvas?: () => void; ai?: AiFix; triage?: Triage; ext?: Imported; hint?: VersionHint | null; retest?: TestProject["retest"]; busy: boolean; onStart: () => void; onReported?: (result: FixResult, version: string) => void; onChanged: () => Promise<void> }) {
+export function DefectCard({ d, expanded, onToggle, ai, triage, ext, hint, retest, busy, project, isAdmin = false, onOpenCanvas, onStart, onReported, onChanged }: { d: Defect; expanded: boolean; onToggle: () => void; project?: string; isAdmin?: boolean; onOpenCanvas?: () => void; ai?: AiFix; triage?: Triage; ext?: Imported; hint?: VersionHint | null; retest?: TestProject["retest"]; busy: boolean; onStart: () => void; onReported?: (result: FixResult, version: string) => void; onChanged: () => Promise<void> }) {
   const { t, locale } = useLocale();
   const [open, setOpen] = useState<"report" | "resume" | "ai" | "triage" | "claim" | "workdir" | "merge" | null>(null);
   const [tri, setTri] = useState<Triage | null>(null);
@@ -73,9 +73,10 @@ export function DefectCard({ d, ai, triage, ext, hint, retest, busy, project, is
   const versionHint = auto && (auto.from === "none" ? t.tc_fix_version_tested(auto.tested) : fix.version !== auto.version ? "" : auto.from === "batch" ? t.tc_fix_version_batch : t.tc_fix_version_next(auto.tested));
   const no = defectNo(d);
   return (
-    <div className={`rv-row ac-order--${TONE[d.status] ?? "muted"}`} data-testid={`defect-${d.no}`}>
+    <div className={`rv-row ac-order--${TONE[d.status] ?? "muted"}${expanded ? "" : " tc-folded"}`} data-testid={`defect-${d.no}`}>
       <div className="rv-main">
-        <div className="rv-title">{no} {d.title}</div>
+        <button type="button" className="rv-title" aria-expanded={expanded} title={expanded ? t.tc_fold : t.tc_unfold} onClick={onToggle}><span className="tc-caret" aria-hidden="true">{expanded ? "▾" : "▸"}</span>{no} {d.title}</button>
+        {expanded && <>
         <Rows rows={[[t.tc_steps, d.steps], [t.tc_expected, d.expected], [t.tc_actual, d.actual]]} />
         {triage && <Rows rows={[[t.tc_severity, triage.severity ? t.tc_severity_name(triage.severity) : ext?.severity], [t.tc_kind, triage.kind ? t.tc_kind_name(triage.kind) : ext?.kind], [t.tc_advice_at, triage.advice.at], [t.tc_advice_how, triage.advice.how], [t.tc_advice_note, triage.advice.note]]} />}
         {d.files.length > 0 && <div className="tc-shots">{d.files.map((f) => <Shot key={f.id} {...f} />)}</div>}
@@ -89,15 +90,16 @@ export function DefectCard({ d, ai, triage, ext, hint, retest, busy, project, is
           {d.handler && d.status === "fixing" && <span>{t.tc_handler(d.handler)}</span>}
           {!d.submitted && <span>{t.tc_not_sent}</span>}
         </div>
+        </>}
         {turn && <div className="tc-note"><b>{d.status === "retest" ? t.tc_next_wait : t.tc_ai_next}</b>{turn}</div>}
         {work && (
           <div className={work.state === "failed" ? "ac-bad-text" : "tc-note"}>
-            {workText}{work.note && `：${work.note}`}
-            {check?.note && <div>{t.tc_ai_check}：{check.note}</div>}
+            {workText}{expanded && work.note && `：${work.note}`}
+            {expanded && check?.note && <div>{t.tc_ai_check}：{check.note}</div>}
             {nextStep && <div><b>{t.tc_ai_next}</b>{nextStep}</div>}
           </div>
         )}
-        <div className="tc-actions">
+        {expanded && <div className="tc-actions">
           {work?.unclaimed && work.card && project && <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" onClick={() => setOpen("claim")}>{t.tc_ai_claim}</button>}
           {work?.merge && isAdmin && <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" onClick={() => setOpen("merge")}>{t.ac_merge_approve}</button>}
           {workable && d.status === "open" && <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" disabled={busy} onClick={onStart}>{t.tc_start_fix}</button>}
@@ -107,7 +109,7 @@ export function DefectCard({ d, ai, triage, ext, hint, retest, busy, project, is
           )}
           {triage && d.status !== "closed" && <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={() => { setTri(triage); setOpen("triage"); }}>{t.tc_triage}</button>}
           {HOLDS.includes(d.status) && <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={() => setOpen("resume")}>{t.tc_resume}</button>}
-        </div>
+        </div>}
       </div>
       <span className="ac-order-badge">{d.due ? `${t.tc_due}・` : ""}{t.tc_defect_status(d.status)}{d.resolution ? `・${t.tc_result(d.resolution)}` : ""}</span>
       {open === "report" && (

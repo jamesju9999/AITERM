@@ -6,6 +6,7 @@ import { onTasksUpdated } from "../../ipc/tasks";
 import { getTestOverview, type TestOverview } from "../../ipc/testing";
 import { unlistenOnCleanup } from "../../lib/eventSubscription";
 import { NextBar } from "./NextBar";
+import { matches } from "./search";
 import { Help } from "./Help";
 import { NotifyDialog } from "./NotifyDialog";
 import { ProjectPane } from "./ProjectPane";
@@ -25,6 +26,8 @@ export function TestCenterView({ onOpenCanvas }: { onOpenCanvas?: (projectId: st
   const [loaded, setLoaded] = useState<{ server: string; view: TestOverview | null; error: string | null } | null>(null);
   const [stamp, setStamp] = useState(0);
   const [project, setProject] = useState<string | null>(null);
+  const [find, setFind] = useState("");
+  const [idle, setIdle] = useState(false);
   const [open, setOpen] = useState<"people" | "web" | "notify" | null>(null);
 
   const reload = useCallback(async () => {
@@ -53,25 +56,35 @@ export function TestCenterView({ onOpenCanvas }: { onOpenCanvas?: (projectId: st
     if (!now) return <p className="rv-empty">{t.ord_loading}</p>;
     if (!view) return now.error ? null : <p className="rv-empty">{t.tc_old_server}</p>;
     if (project && view.projects.some((p) => p.id === project)) return <ProjectPane key={project} id={project} stamp={stamp} isAdmin={view.is_admin} notify={view.notify} onBack={() => setProject(null)} onOpenCanvas={onOpenCanvas} />;
+    // 輪到我的排前面；專案多時，不用做什麼的收起來。較舊的 server 沒有「下一步」，就照原本的順序全部列出。
+    const rank = (p: TestOverview["projects"][number]) => (!p.next || p.next.mine ? 0 : p.next.code === "none" || p.next.code === "finished" ? 2 : 1);
+    const many = view.projects.length > 5;
+    const found = view.projects.filter((p) => !many || matches(find, [p.name, p.team])).sort((a, b) => rank(a) - rank(b));
+    const rest = many && !find.trim() ? found.filter((p) => rank(p) === 2) : [];
+    const row = (p: TestOverview["projects"][number]) => (
+      <div key={p.id} className={`rv-row ac-order--${p.to_fix > 0 ? "bad" : "muted"}`}>
+        <div className="rv-main">
+          <button type="button" className="rv-title" onClick={() => setProject(p.id)}>{p.name}</button>
+          <div className="rv-meta">
+            <span>{p.team ?? t.tc_no_team}</span>
+            {p.latest && <span>{t.tc_round(p.latest.no)} {p.latest.version}・{t.tc_round_status(p.latest.status)}・{t.tc_counts(p.latest.counts)}</span>}
+          </div>
+          {p.next && <NextBar next={p.next} />}
+        </div>
+        <span className="ac-order-badge">{p.to_fix > 0 && t.tc_to_fix(p.to_fix)}{(p.ai_ready ?? 0) > 0 && ` ${t.tc_ai_ready(p.ai_ready!)}`}{p.due > 0 && ` ${t.tc_due_count(p.due)}`}</span>
+      </div>
+    );
     return (
       <>
         {view.is_admin && !view.web.running && <p className={view.web.error ? "ac-bad-text" : "tc-note"}>{view.web.error ?? t.tc_web_off}</p>}
         <section>
           <h3>{t.tc_projects}</h3>
           {view.projects.length === 0 && <p className="rv-empty">{t.tc_no_projects}</p>}
-          {view.projects.map((p) => (
-            <div key={p.id} className={`rv-row ac-order--${p.to_fix > 0 ? "bad" : "muted"}`}>
-              <div className="rv-main">
-                <button type="button" className="rv-title" onClick={() => setProject(p.id)}>{p.name}</button>
-                <div className="rv-meta">
-                  <span>{p.team ?? t.tc_no_team}</span>
-                  {p.latest && <span>{t.tc_round(p.latest.no)} {p.latest.version}・{t.tc_round_status(p.latest.status)}・{t.tc_counts(p.latest.counts)}</span>}
-                </div>
-                {p.next && <NextBar next={p.next} />}
-              </div>
-              <span className="ac-order-badge">{p.to_fix > 0 && t.tc_to_fix(p.to_fix)}{(p.ai_ready ?? 0) > 0 && ` ${t.tc_ai_ready(p.ai_ready!)}`}{p.due > 0 && ` ${t.tc_due_count(p.due)}`}</span>
-            </div>
-          ))}
+          {many && <input type="search" className="rv-filter" placeholder={t.tc_find_project} aria-label={t.tc_find_project} value={find} onChange={(e) => setFind(e.target.value)} />}
+          {many && found.length === 0 && <p className="rv-empty">{t.tc_no_hit}</p>}
+          {found.filter((p) => !rest.includes(p)).map(row)}
+          {rest.length > 0 && <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" aria-expanded={idle} onClick={() => setIdle((v) => !v)}>{t.tc_idle(rest.length)}</button>}
+          {idle && rest.map(row)}
         </section>
       </>
     );

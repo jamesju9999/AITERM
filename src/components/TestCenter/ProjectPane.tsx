@@ -7,6 +7,7 @@ import { AiResults } from "./AiResults";
 import { DefectCard } from "./DefectCard";
 import { Field, FormDialog } from "./FormDialog";
 import { NextBar } from "./NextBar";
+import { matches } from "./search";
 import { Help } from "./Help";
 import { ImportDialog } from "./ImportDialog";
 import { ProjectNotifyDialog } from "./NotifyDialog";
@@ -29,6 +30,11 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack, onOpenCanvas }
   const [lastFix, setLastFix] = useState("");
   const [importing, setImporting] = useState(false);
   const [notifying, setNotifying] = useState(false);
+
+  const [find, setFind] = useState("");
+  const [older, setOlder] = useState(false);
+  /** 人手動打開或收起的問題；沒動過的照預設。 */
+  const [shown, setShown] = useState<Record<string, boolean>>({});
 
   /** 剛回報完的確認訊息。 */
   const [said, setSaid] = useState("");
@@ -88,6 +94,20 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack, onOpenCanvas }
     } as Record<string, boolean>)[p?.next?.code ?? ""]);
   };
   const goal = target();
+  // 問題少就直接看完整內容；多的時候先看標題與下一步。
+  const few = open.length <= 3;
+  const fold = (d: (typeof open)[number], byDefault: boolean) => ({ expanded: shown[d.id] ?? byDefault, onToggle: () => setShown((s) => ({ ...s, [d.id]: !(s[d.id] ?? byDefault) })) });
+  const searchable = (p?.defects.length ?? 0) > 10;
+  const hit = (d: (typeof open)[number]) => !searchable || matches(find, [defectNo(d), d.title, d.reported_by, t.tc_defect_status(d.status)], [d.steps, d.actual]);
+  const done = p?.defects.filter((d) => d.status === "closed" && hit(d)) ?? [];
+  const showClosed = closed || (searchable && find.trim() !== "");
+  const RECENT = 10;
+  const go = (d: (typeof open)[number]) => {
+    setFind("");
+    setShown((s) => ({ ...s, [d.id]: true }));
+    // 等清單與內容畫好再捲。
+    setTimeout(() => document.querySelector(`[data-testid="defect-${d.no}"]`)?.scrollIntoView({ block: "center", behavior: "smooth" }), 0);
+  };
   const latest = p?.rounds.find((r) => r.status !== "cancelled");
   return (
     <>
@@ -106,7 +126,7 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack, onOpenCanvas }
           {p.next && (
             <NextBar next={p.next}>
               {p.next.code === "release" && latest && <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" onClick={() => setRelease({ round: latest, reason: "", impact: "" })}>{t.tc_next_release}</button>}
-              {goal && <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" onClick={() => document.querySelector(`[data-testid="defect-${goal.no}"]`)?.scrollIntoView({ block: "center", behavior: "smooth" })}>{t.tc_next_go(defectNo(goal))}</button>}
+              {goal && <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" onClick={() => go(goal)}>{t.tc_next_go(defectNo(goal))}</button>}
             </NextBar>
           )}
           {said && <p className="tc-note" role="status">{said}</p>}
@@ -132,11 +152,13 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack, onOpenCanvas }
               can("on_hold", "deferred", "wont_fix") && [t.tc_resume, t.tc_h_resume],
             ]} />
             {open.length === 0 && <p className="rv-empty">{t.tc_no_problems}</p>}
-            {open.map((d) => <DefectCard key={d.id} d={d} project={id} isAdmin={isAdmin} onOpenCanvas={onOpenCanvas && (() => onOpenCanvas(`remote:${id}`, `🌐 ${p.name}`))} hint={suggestVersion(p, d, lastFix)} retest={p.retest} onReported={(r, v) => { if (v) setLastFix(v); setSaid(`${defectNo(d)} ${["on_hold", "deferred", "wont_fix"].includes(r) ? t.tc_said_ask : p.retest?.auto ? t.tc_said_auto : t.tc_said_retest}`); }} ai={p.ai} triage={p.triage?.[d.id]} ext={p.imported?.[d.id]} busy={busy} onStart={() => void act(() => startDefect(d.id))} onChanged={load} />)}
+            {searchable && <input type="search" className="rv-filter" placeholder={t.tc_find_problem} aria-label={t.tc_find_problem} value={find} onChange={(e) => setFind(e.target.value)} />}
+            {searchable && !open.some(hit) && done.length === 0 && <p className="rv-empty">{t.tc_no_hit}</p>}
+            {open.filter(hit).map((d) => <DefectCard key={d.id} {...fold(d, few)} d={d} project={id} isAdmin={isAdmin} onOpenCanvas={onOpenCanvas && (() => onOpenCanvas(`remote:${id}`, `🌐 ${p.name}`))} hint={suggestVersion(p, d, lastFix)} retest={p.retest} onReported={(r, v) => { if (v) setLastFix(v); setSaid(`${defectNo(d)} ${["on_hold", "deferred", "wont_fix"].includes(r) ? t.tc_said_ask : p.retest?.auto ? t.tc_said_auto : t.tc_said_retest}`); }} ai={p.ai} triage={p.triage?.[d.id]} ext={p.imported?.[d.id]} busy={busy} onStart={() => void act(() => startDefect(d.id))} onChanged={load} />)}
             {p.defects.length > open.length && (
-              <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" aria-expanded={closed} onClick={() => setClosed((v) => !v)}>{t.tc_closed(p.defects.length - open.length)}</button>
+              <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" aria-expanded={showClosed} onClick={() => setClosed((v) => !v)}>{t.tc_closed(p.defects.length - open.length)}</button>
             )}
-            {closed && p.defects.filter((d) => d.status === "closed").map((d) => <DefectCard key={d.id} d={d} triage={p.triage?.[d.id]} ext={p.imported?.[d.id]} busy={busy} onStart={() => {}} onChanged={load} />)}
+            {showClosed && done.map((d) => <DefectCard key={d.id} {...fold(d, false)} d={d} triage={p.triage?.[d.id]} ext={p.imported?.[d.id]} busy={busy} onStart={() => {}} onChanged={load} />)}
           </section>
           <section>
             <h3>{t.tc_rounds}</h3>
@@ -154,7 +176,7 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack, onOpenCanvas }
               p.can_release && (latest?.status === "failed" || latest?.status === "known_issues") && [t.tc_release, t.tc_h_release],
             ]} />
             {p.rounds.length === 0 && <p className="rv-empty">{t.tc_no_rounds}</p>}
-            {p.rounds.map((r) => (
+            {(older ? p.rounds : p.rounds.slice(0, RECENT)).map((r) => (
               <div key={r.id} className={`rv-row ac-order--${TONE[r.status]}`} data-testid={`round-${r.no}`}>
                 <div className="rv-main">
                   <div className="rv-title">{t.tc_round(r.no)} {r.version}</div>
@@ -177,6 +199,7 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack, onOpenCanvas }
                 <span className="ac-order-badge">{t.tc_round_status(r.status)}</span>
               </div>
             ))}
+            {p.rounds.length > RECENT && !older && <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={() => setOlder(true)}>{t.tc_older(p.rounds.length - RECENT)}</button>}
           </section>
         </>
       )}

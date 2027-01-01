@@ -64,14 +64,13 @@ async fn overview(State(st): St, Extension(me): Extension<Me>) -> Response {
         let teams = people::teams(pool).await?;
         let mut projects = Vec::new();
         for p in project_list(&st).await {
-            let list = rounds::list(pool, &p.id).await?;
             let defects = defects::list(pool, &p.id).await?;
             let n = |f: &dyn Fn(&defects::Defect) -> bool| defects.iter().filter(|d| d.submitted && f(&d.defect)).count();
             let works = ai_fix::works(pool, &p.id).await?;
             let drafts = works.values().filter(|w| w.draft.is_some()).count();
             let next = next_step(&st, &me, &p.id, &works).await?;
             projects.push(json!({
-                "id": p.id, "name": p.name, "team": teams.iter().find(|t| t.projects.contains(&p.id)).map(|t| &t.name), "latest": list.iter().find(|r| r.round.status != "cancelled"),
+                "id": p.id, "name": p.name, "team": teams.iter().find(|t| t.projects.contains(&p.id)).map(|t| &t.name), "latest": rounds::latest_one(pool, &p.id).await?,
                 "to_fix": n(&|d| matches!(d.status.as_str(), "open" | "fixing")), "due": n(&|d| d.due), "ai_ready": drafts, "next": next,
             }));
         }

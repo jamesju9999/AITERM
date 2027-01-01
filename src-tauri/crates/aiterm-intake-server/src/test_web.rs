@@ -17,6 +17,7 @@ use axum::{Json, Router};
 use people::TeamRole;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -261,13 +262,33 @@ async fn guard(State(w): W, req: Request, next: Next) -> Response {
     } else if req.method() != Method::GET && origin != w.at.origin {
         api_error(StatusCode::FORBIDDEN, "請求的來源不正確")
     } else {
-        next.run(req).await
+        let seen = (req.method() == Method::GET && ["/api/me", "/api/projects/", "/api/rounds/"].iter().any(|p| req.uri().path().starts_with(p))).then(|| req.headers().get(header::IF_NONE_MATCH).cloned());
+        let res = next.run(req).await;
+        match seen {
+            Some(seen) if res.status() == StatusCode::OK && res.headers().get(header::CONTENT_TYPE).is_some_and(|t| t == "application/json") => unchanged(res, seen).await,
+            _ => res,
+        }
     };
     let out = res.headers_mut();
     for (k, v) in [(header::CACHE_CONTROL, "no-store"), (header::X_FRAME_OPTIONS, "DENY"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff"), (header::REFERRER_POLICY, "no-referrer"), (header::CONTENT_SECURITY_POLICY, CSP)] {
         out.insert(k, HeaderValue::from_static(v));
     }
     res
+}
+
+/// 畫面每 10 秒重讀一次；內容沒變就只回 304，不重送整份。
+async fn unchanged(res: Response, seen: Option<HeaderValue>) -> Response {
+    let (mut parts, body) = res.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await else { return api_error(StatusCode::INTERNAL_SERVER_ERROR, "讀取失敗，請再試一次") };
+    let tag = HeaderValue::from_str(&format!("\"{:x}\"", Sha256::digest(&bytes))).expect("十六進位");
+    let same = seen.is_some_and(|s| s == tag);
+    parts.headers.insert(header::ETAG, tag);
+    if !same {
+        return Response::from_parts(parts, axum::body::Body::from(bytes));
+    }
+    parts.status = StatusCode::NOT_MODIFIED;
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, axum::body::Body::empty())
 }
 
 /// 已登入的測試帳號。
@@ -376,9 +397,8 @@ async fn me(State(w): W, Me(me): Me, headers: HeaderMap) -> Result<Response, Fai
     let unreachable = match mine.first() { Some((pid, _)) => notify::unreachable(&w.st.pools.intake, pid).await?.contains(&me.id), None => false };
     for (pid, role) in mine {
         let Some(p) = all.iter().find(|p| p.id == pid) else { continue };
-        let list = rounds::list(&w.st.pools.intake, &pid).await?;
-        let active = list.iter().find(|r| r.round.active());
-        let latest = list.iter().find(|r| r.round.status != "cancelled");
+        let latest = rounds::latest_one(&w.st.pools.intake, &pid).await?;
+        let active = latest.as_ref().filter(|r| r.round.active());
         projects.push(json!({"id": pid, "name": p.name, "role": role, "team": people::team_name(&w.st.pools.intake, &pid).await?, "active": active, "latest": latest, "next": w.next(&pid, &me, role == TeamRole::Lead).await?}));
     }
     // 有在使用就重新計算 30 天，不會用到一半被登出。

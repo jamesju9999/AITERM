@@ -268,6 +268,15 @@ async fn the_two_doors_do_not_open_each_other() {
     let again = a.send(Method::GET, "/api/me", None, |r| r).await;
     assert!(again.headers()["set-cookie"].to_str().unwrap().starts_with(&a.cookie), "有在使用就延長登入");
 
+    // 內容沒變就不重送；變了、或拿別人的標記來問，都給完整內容。
+    let tag = again.headers()["etag"].clone();
+    let same = a.send(Method::GET, "/api/me", None, |r| r.header("If-None-Match", &tag)).await;
+    assert!(same.status() == 304 && same.headers().contains_key("set-cookie"), "沒變也要延長登入");
+    assert!(same.bytes().await.unwrap().is_empty());
+    assert_eq!(b.send(Method::GET, "/api/me", None, |r| r.header("If-None-Match", &tag)).await.status(), 200);
+    a.ok(&format!("/api/projects/{}/rounds", s.pid), json!({"items": [{"title": "", "steps": "a", "expected": "b"}]})).await;
+    assert_eq!(a.send(Method::GET, "/api/me", None, |r| r.header("If-None-Match", &tag)).await.status(), 200);
+
     // 沒登入、別的網站、別的主機名稱、成員的金鑰都進不來；這個埠也沒有 /v1。
     assert_eq!(s.blank().get("/api/me").await.0, 401);
     let evil = a.http.post(format!("{}/api/rounds/{rid}/cancel", a.origin)).header("Cookie", &a.cookie).header("Origin", "https://evil.example").json(&json!({})).send().await.unwrap();

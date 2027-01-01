@@ -132,3 +132,16 @@ pub async fn list(pool: &SqlitePool, pid: &str) -> Result<Value> {
         .collect();
     Ok(json!({"project": pid, "based_on": last.map(|l| json!({"round": l.0, "no": l.1, "version": l.2})), "items": items}))
 }
+
+#[cfg(test)]
+mod tests {
+    /// 打開專案時每個問題都會找一次測過它的項目；少了索引就要把所有專案的項目掃一遍，資料多時要等好幾分鐘。
+    #[tokio::test]
+    async fn finding_items_of_a_defect_does_not_scan_every_item() {
+        let p = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        crate::store::init_schema(&p).await.unwrap();
+        super::super::init_schema(&p).await.unwrap();
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as("EXPLAIN QUERY PLAN SELECT 1 FROM test_items i WHERE i.id = 'a' OR i.defect_id = 'b'").fetch_all(&p).await.unwrap();
+        assert!(plan.iter().any(|r| r.3.contains("test_items_defect")) && !plan.iter().any(|r| r.3.starts_with("SCAN")), "{plan:?}");
+    }
+}

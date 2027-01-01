@@ -835,6 +835,20 @@ pub async fn done(pool: &SqlitePool, round: &str, by: &Actor) -> Result<()> {
 
 // ---- 結果 ----
 
+impl Counts {
+    fn add(&mut self, result: &str, n: i64) {
+        self.total += n;
+        match result {
+            "pass" => self.pass = n,
+            "fail" => self.fail = n,
+            "blocked" => self.blocked = n,
+            "known" => self.known = n,
+            "ai_accepted" => self.ai = n,
+            _ => self.pending = n,
+        }
+    }
+}
+
 pub(crate) fn count(items: &[Item]) -> Counts {
     let n = |r: &str| items.iter().filter(|i| i.result == r).count() as i64;
     Counts { total: items.len() as i64, pass: n("pass"), fail: n("fail"), blocked: n("blocked"), pending: n("pending"), known: n("known"), ai: n("ai_accepted") }
@@ -925,20 +939,21 @@ pub async fn retest_state(pool: &SqlitePool, pid: &str) -> Result<Retest> {
     Ok(Retest { round, defects, latest: latest.map(|(id, _)| id), auto })
 }
 
+/// 最近一輪（不算取消的）；有進行中的就是它。首頁與專案清單只要這一輪，不用數完所有輪次。
+pub async fn latest_one(pool: &SqlitePool, pid: &str) -> Result<Option<Summary>> {
+    let Some(round) = latest(&mut *pool.acquire().await?, pid).await? else { return Ok(None) };
+    let mut counts = Counts::default();
+    for (result, n) in sqlx::query_as::<_, (String, i64)>("SELECT result, COUNT(*) FROM test_items WHERE round_id = ? GROUP BY result").bind(&round.id).fetch_all(pool).await? {
+        counts.add(&result, n);
+    }
+    Ok(Some(Summary { round, counts }))
+}
+
 pub async fn list(pool: &SqlitePool, pid: &str) -> Result<Vec<Summary>> {
     let rounds: Vec<Round> = sqlx::query_as(&format!("SELECT {COLUMNS} FROM test_rounds WHERE project_id = ? ORDER BY no DESC LIMIT 200")).bind(pid).fetch_all(pool).await?;
     let mut counts: HashMap<String, Counts> = HashMap::new();
     for (round, result, n) in sqlx::query_as::<_, (String, String, i64)>("SELECT i.round_id, i.result, COUNT(*) FROM test_items i JOIN test_rounds r ON r.id = i.round_id WHERE r.project_id = ? GROUP BY i.round_id, i.result").bind(pid).fetch_all(pool).await? {
-        let c = counts.entry(round).or_default();
-        c.total += n;
-        match result.as_str() {
-            "pass" => c.pass = n,
-            "fail" => c.fail = n,
-            "blocked" => c.blocked = n,
-            "known" => c.known = n,
-            "ai_accepted" => c.ai = n,
-            _ => c.pending = n,
-        }
+        counts.entry(round).or_default().add(&result, n);
     }
     Ok(rounds.into_iter().map(|round| Summary { counts: counts.remove(&round.id).unwrap_or_default(), round }).collect())
 }
