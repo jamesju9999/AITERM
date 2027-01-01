@@ -10,7 +10,7 @@ a{color:var(--accent)}
 /* 頁首 */
 header.top{background:var(--card);border-bottom:1px solid var(--line)}
 header.top>div{display:flex;align-items:center;gap:10px;max-width:1200px;min-height:56px;margin:0 auto;padding:0 24px}
-.brand{display:flex;align-items:center;gap:8px;font-weight:650;color:var(--fg);text-decoration:none;white-space:nowrap}.brand img{width:22px;height:22px}
+.brand{display:flex;align-items:center;gap:8px;font-weight:650;color:var(--fg);text-decoration:none;white-space:nowrap}.brand img{width:30px;height:30px}
 .crumbs{display:flex;gap:8px;min-width:0;flex:1;font-size:14px;color:var(--muted)}.crumbs a{color:var(--muted);text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.crumbs a:hover{color:var(--accent);text-decoration:underline}.crumbs a::before{content:"/";margin-right:8px;color:var(--strong)}
 /* 按鈕 */
 button,.btn{font:inherit;font-size:14px;font-weight:500;min-height:36px;padding:5px 14px;border:1px solid var(--strong);border-radius:6px;background:var(--card);color:var(--fg);cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;gap:6px;justify-self:start;white-space:nowrap;transition:background .12s,border-color .12s}

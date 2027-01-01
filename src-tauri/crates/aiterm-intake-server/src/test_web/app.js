@@ -165,7 +165,7 @@ let landing = ""; // 打開這一輪時顯示的清單；測到一半不自動�
 let closedToo = false;
 let last = "";
 
-const brand = () => h("a", { class: "brand", href: "#/" }, h("img", { src: "/icon.svg", alt: "" }), `AITERM ${t("app")}`);
+const brand = () => h("a", { class: "brand", href: "#/" }, h("img", { src: "/icon.png", alt: "" }), `AITERM ${t("app")}`);
 
 /** `crumbs`：上層頁面，[網址, 名稱]。 */
 function frame(title, crumbs, ...kids) {
