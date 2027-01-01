@@ -171,6 +171,16 @@ export interface AiFix {
   work: Record<string, AiWork>;
 }
 
+/** 「下一步」：現在輪到誰；server 算好，和測試網頁說的一樣。 */
+export interface TestNext {
+  code: string;
+  /** 輪到我動手；false＝在等別人，或沒有要做的。 */
+  mine: boolean;
+  n: number;
+  more: number;
+  round: { id: string; no: number; status: RoundStatus } | null;
+}
+
 export interface TestProject {
   id: string;
   name: string;
@@ -178,6 +188,10 @@ export interface TestProject {
   rounds: TestRound[];
   defects: Defect[];
   can_release: boolean;
+  /** 較舊的 server 沒有。 */
+  next?: TestNext;
+  /** 待重測的問題現在等誰；較舊的 server 沒有。 */
+  retest?: { round: { id: string; no: number; status: RoundStatus } | null; defects: string[]; auto: boolean };
   /** 較舊的 server 沒有。 */
   ai?: AiFix;
   /** 依缺陷 id；較舊的 server 沒有。 */
@@ -248,7 +262,7 @@ export interface WebConfig {
 }
 
 export interface TestOverview {
-  projects: { id: string; name: string; team: string | null; latest: TestRound | null; to_fix: number; due: number; ai_ready?: number }[];
+  projects: { id: string; name: string; team: string | null; latest: TestRound | null; to_fix: number; due: number; ai_ready?: number; next?: TestNext }[];
   is_admin: boolean;
   web: { url: string; running: boolean; error: string | null };
   /** 以下只有管理員有。 */

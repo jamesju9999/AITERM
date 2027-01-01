@@ -26,8 +26,8 @@ const hinted = (e, hint) => (hint ? Object.assign(e, { hint, title: hint }) : e)
 const btn = (label, onclick, cls = "", hint = "") => hinted(h("button", { type: "button", class: cls, onclick: (e) => ((asking = hint), run(e.currentTarget, onclick)) }, label), hint);
 /** 有說明的按鈕：文字是 `key`，說明是 `b_<about>`。 */
 const hbtn = (key, onclick, cls, about = key) => btn(t(key), onclick, cls, t(`b_${about}`));
-let helpOn = localStorage.getItem("help") !== "off";
-/** 列出這些按鈕各是做什麼的。第一次使用是展開的，收起來以後每一頁都收起來。 */
+let helpOn = localStorage.getItem("help") === "on";
+/** 列出這些按鈕各是做什麼的。平常收著（要做什麼看「下一步」），打開以後每一頁都打開。 */
 function help(...kids) {
   const list = new Map();
   for (const e of kids.flat(Infinity)) if (e instanceof Element) for (const x of [e, ...e.querySelectorAll("button,a")]) if (x.hint) list.set(x.textContent.replace(/ ↗|（\d+）$/g, ""), x.hint);
@@ -199,6 +199,7 @@ const app = document.getElementById("app");
 const opened = new Set(); // 展開的歷程
 const picked = new Set(); // 負責人選取要分派的項目
 let filter = "";
+let led = ""; // 「帶我去」切過去的清單；那裡做完了就回到全部，不停在空的清單
 let chosen = ""; // 右邊正在看的項目；"-"＝窄畫面上收起來
 let landing = ""; // 打開這一輪時顯示的清單；測到一半不自動換，項目才不會像是不見了
 let closedToo = false;
@@ -303,22 +304,15 @@ function notices(n) {
     n.editable && !kinds.length && !n.email && h("p", { class: "muted" }, t("n_nothing")));
 }
 
-/** 這個專案接下來該誰做什麼：[說明, 是不是要這個人動手]。 */
-function nextStep(p) {
-  const lead = p.role === "lead", a = p.active, w = p.waiting, l = p.latest;
-  if (a?.status === "preparing") return lead ? [t("nx_start"), true] : [t("preparing_wait")];
-  if (a) {
-    if (p.mine) return [t("nx_mine", p.mine), true];
-    if (lead && !a.counts.pending && a.counts.blocked) return [t("nx_blocked", a.counts.blocked), true];
-    if (lead && !a.counts.pending) return [t("nx_submit"), true];
-    return [a.counts.pending ? t("nx_others", a.counts.pending) : t("nx_wait_submit")];
-  }
-  if (lead && w.asked) return [t("nx_asked", w.asked), true, "problems"];
-  if (w.to_fix + w.asked) return [t("nx_fix", w.to_fix + w.asked)];
-  if (w.retest) return l?.source === "external" ? [t("nx_retest_auto", w.retest)] : lead ? [t("nx_retest", w.retest), true] : [t("nx_retest_wait", w.retest)];
-  if (l?.status === "known_issues") return [t("nx_known")];
-  if (!l) return lead ? [t("nx_first"), true] : [t("nothing")];
-  return [t("nothing")];
+/** 「下一步」：server 算好現在輪到誰，每一頁都用這一份。 */
+const nextText = (n) => t(`w_${n.code}`, n.n, n.round?.no ?? "") + (n.more ? t("w_more", n.more) : "");
+/** 固定在最上面的一條：輪到自己是醒目的，在等別人是灰的。`action` 是直接做的按鈕或連結。 */
+const nextBar = (n, action) => h("div", { class: `next ${n.mine ? "mine" : ""}`, role: "status" }, h("p", null, !["none", "finished", "finished_lead"].includes(n.code) && h("b", null, t(n.mine ? "next" : "next_wait")), nextText(n)), n.mine && action);
+/** 不在那一輪的頁面上時，帶他過去。 */
+function nextLink(n, pid) {
+  if (!n.mine) return null;
+  const [href, label] = n.code === "decide" ? [`#/p/${pid}/problems`, t("nx_go")] : n.code === "first" ? [`#/p/${pid}`, t("open_project")] : [`#/r/${n.round.id}`, t("go_round", n.round.no)];
+  return h("a", { class: "btn primary", href }, label);
 }
 
 async function home() {
@@ -326,10 +320,10 @@ async function home() {
   let cards;
   return [v, () => frame(t("my_tests"), [], h("h1", null, t("my_tests")), v.unreachable && h("div", { class: "note row" }, h("span", { class: "grow" }, t("n_none")), h("a", { class: "btn small", href: "#/me" }, t("n_setup"))), v.projects.length === 0 && h("div", { class: "list empty" }, t("no_project")), (cards = v.projects.map((p) => {
     const r = p.active ?? p.latest;
-    const [say, mine, tab] = nextStep(p);
+    const go = nextLink(p.next, p.id);
     return h("section", { class: "card" }, h("div", { class: "row" }, h("h2", null, p.name), tag(t(p.role), p.role === "lead" ? "" : "plain"), h("span", { class: "grow" }), hinted(h("a", { href: `#/p/${p.id}`, class: "btn small quiet" }, t("open_project")), t("b_open_project"))),
-      h("p", { class: `note ${mine ? "" : "info"}` }, say, tab && [" ", h("a", { href: `#/p/${p.id}/${tab}` }, t("nx_go"))]),
-      r ? [h("div", { class: "row" }, h("b", null, r.version || t("round", r.no)), tag(t(`s_${r.status}`), tone(r.status)), h("span", { class: "muted grow" }, [!p.active && t("nx_latest"), t("round", r.no), dueText(r)].filter(Boolean).join("・")), h("span", { class: "muted num" }, t("tested", testedOf(r.counts), todoOf(r.counts)))), meter(r.counts), hinted(h("a", { class: `btn ${p.active ? "primary" : ""}`, href: `#/r/${r.id}` }, t(p.active ? "go_test" : "nx_result")), t(p.active ? "b_go_test" : "b_nx_result"))] : null);
+      nextBar(p.next, go),
+      r ? [h("div", { class: "row" }, h("b", null, r.version || t("round", r.no)), tag(t(`s_${r.status}`), tone(r.status)), h("span", { class: "muted grow" }, [!p.active && t("nx_latest"), t("round", r.no), dueText(r)].filter(Boolean).join("・")), h("span", { class: "muted num" }, t("tested", testedOf(r.counts), todoOf(r.counts)))), meter(r.counts), go?.hash !== `#/r/${r.id}` && hinted(h("a", { class: "btn", href: `#/r/${r.id}` }, t(p.active ? "go_test" : "nx_result")), t(p.active ? "b_go_test" : "b_nx_result"))] : null);
   })), help(cards))];
 }
 
@@ -342,12 +336,14 @@ async function projectPage(pid, tab = "rounds") {
   return [[v, tab, closedToo], () => {
     const body = tab === "cases" ? casesTab(v, lead) : tab === "problems" ? problemsTab(v, lead) : roundsTab(v, lead);
     // 每張案例的按鈕都一樣，在最上面列一次；問題的按鈕跟著打開的那一個列。
-    frame(v.name, [["#/", t("my_tests")]], h("h1", null, v.name), tabs, help(tabs, tab === "problems" ? [] : body), body);
+    const base = v.rounds.find((r) => r.id === v.next.round?.id);
+    const go = ["retest", "again"].includes(v.next.code) ? hbtn("make_retest", () => retestRound({ ...base, ai: base.source === "external" }, (a, b = {}) => api(`/api/rounds/${base.id}/${a}`, b)), "primary") : v.next.code === "first" ? hbtn("new_round", () => newRound(v), "primary") : nextLink(v.next, pid);
+    frame(v.name, [["#/", t("my_tests")]], nextBar(v.next, go), h("h1", null, v.name), tabs, help(tabs, tab === "problems" ? [] : body), body);
   }];
 }
 
 function roundsTab(v, lead) {
-  const create = lead && !v.rounds.some((r) => ["preparing", "testing"].includes(r.status)) && hbtn("new_round", () => newRound(v), "primary");
+  const create = lead && v.next.code !== "first" && !v.rounds.some((r) => ["preparing", "testing"].includes(r.status)) && hbtn("new_round", () => newRound(v), "primary");
   return [
     v.rounds.length === 0 && create,
     v.rounds.length === 0 && h("div", { class: "list empty" }, t("nothing")),
@@ -513,14 +509,31 @@ function drawRound(v, me) {
   const preparing = r.status === "preparing";
   const ended = !testing && !preparing;
   for (const id of picked) if (!r.items.some((i) => i.id === id)) picked.delete(id);
+  // 「下一步」說的是這一輪時，按鈕直接放在上面那一條，頁首就不重複放。
+  const nx = v.next, here = nx.round?.id === r.id;
+  const look = (f, pick) => btn(t("go_item"), () => {
+    filter = led = f;
+    chosen = r.items.find(pick)?.id ?? "";
+    requestAnimationFrame(() => setTimeout(() => app.querySelector(".work")?.scrollIntoView({ block: "start" }), 50));
+  }, "primary");
+  const waitsFor = (who) => (i) => i.result === "pending" && !i.skip_by && (i.assignee_id ?? null) === who;
+  const DO = {
+    start: () => hbtn("start", () => startRound(r, act), "primary"),
+    submit: () => hbtn("submit", () => submitRound(r, act), "primary"),
+    done: () => hbtn("i_am_done", () => act("done").then(() => toast(t("done_ok"))), "primary"),
+    retest: () => hbtn("make_retest", () => retestRound(r, act), "primary"),
+    again: () => hbtn("make_retest", () => retestRound(r, act), "primary"),
+    test: () => look("mine", waitsFor(me.id)), free: () => look("free", waitsFor(null)), assign: () => look("free", waitsFor(null)),
+    skips: () => look("skip", (i) => i.skip_by && !i.skip_ok_by), blocked: () => look("all", (i) => i.result === "blocked"),
+  };
+  const nextGo = () => (here && DO[nx.code] ? DO[nx.code]() : nextLink(nx, r.project_id));
   const headRow = h("div", { class: "row" }, h("h1", null, `${v.project} ${r.version}`), tag(t(`s_${r.status}`), tone(r.status)), h("span", { class: "grow" }), ended && reports(r),
       lead && !ended && hbtn("extend", () => dialog(t("extend"), [{ key: "days", label: t("extend_days"), type: "number", min: 1, max: 14, value: 1, required: true }, { key: "reason", label: t("reason"), type: "area", required: true }], (f) => act("extend", f)), "small quiet"),
       lead && !ended && hbtn("cancel_round", () => dialog(t("cancel_round"), [{ key: "reason", label: t("reason"), type: "area", required: true }], (f) => act("cancel", f), { intro: r.counts.fail > 0 && h("p", { class: "note" }, t("cancel_hint")), cls: "fail", action: t("cancel_round") }), "small quiet"),
       r.url && !ended && hinted(h("a", { class: "btn", href: r.url, target: "_blank", rel: "noopener noreferrer" }, `${t("open_site")} ↗`), t("b_open_site")),
-      testing && r.items.some((i) => i.assignee_id === me.id) && !r.done.includes(me.id) && hbtn("i_am_done", () => act("done").then(() => toast(t("done_ok")))),
-      testing && lead && hbtn("submit", () => submitRound(r, act), "primary"),
-      preparing && lead && hbtn("start", () => startRound(r, act), "primary"),
-      ended && lead && !["cancelled", "passed"].includes(r.status) && !v.retest?.round && hbtn("make_retest", () => retestRound(r, act), "primary"));
+      testing && !["done", "submit"].includes(nx.code) && r.items.some((i) => i.assignee_id === me.id) && !r.done.includes(me.id) && hbtn("i_am_done", () => act("done").then(() => toast(t("done_ok")))),
+      testing && lead && nx.code !== "submit" && hbtn("submit", () => submitRound(r, act)),
+      ended && lead && !["cancelled", "passed"].includes(r.status) && !v.retest.round && v.retest.latest === r.id && !["retest", "again"].includes(nx.code) && hbtn("make_retest", () => retestRound(r, act)));
   const head = h("div", { class: "stack" }, headRow,
     h("p", { class: "muted" }, [t("round", r.no), dueText(r)].filter(Boolean).join("・")),
     dl([t("summary"), r.summary], r.reason && [t(r.status === "released" ? "released_by" : "reason"), r.reason], !ended && [t("account"), v.account_note], lead && preparing && [t("update_how"), v.update_note]), help(headRow));
@@ -531,6 +544,10 @@ function drawRound(v, me) {
 
   const views = { mine: (i) => i.assignee_id === me.id, free: (i) => !i.assignee_id && i.result === "pending", left: (i) => i.result === "pending", todo: (i) => i.result !== "ai_accepted", ai: (i) => i.result === "ai_accepted", skip: (i) => i.result === "pending" && !!i.skip_by, all: () => true };
   if (!testing) landing = "";
+  if (led) {
+    if (filter !== led) led = "";
+    else if (!r.items.some(views[led])) filter = led = "";
+  }
   const first = (lead || ended || preparing || !r.items.some((i) => views.mine(i) && i.result === "pending") ? (r.ai ? "todo" : "all") : "mine");
   if (testing) landing ||= first;
   const now = filter || landing || first;
@@ -543,24 +560,15 @@ function drawRound(v, me) {
 
   // 一次只看一項：先看還沒測的。
   const open = chosen === "-" ? null : (list.find((i) => i.id === chosen) ?? (ended ? undefined : list.find((i) => i.result === "pending")) ?? list[0]);
-  /** 都測完以後該做什麼；還有自己能測的就回空字串。`i` 剛判成 `result`，畫面還沒重讀。 */
-  const after = (i, result) => {
-    const now = r.items.map((x) => (x === i ? { ...x, result } : x));
-    const left = now.filter((x) => x.result === "pending");
-    if (left.some((x) => !x.assignee_id || x.assignee_id === me.id)) return "";
-    if (!lead) return t(r.done.includes(me.id) ? "after_wait" : "after_done");
-    const has = (k) => now.filter((x) => x.result === k).length;
-    return left.length ? t("nx_others", left.length) : has("blocked") && !has("fail") ? t("nx_blocked", has("blocked")) : t("after_submit");
-  };
   /** 判定後接著看下一個還沒測的；都測完就留在這一項。每次都說一聲，才知道有記錄到。 */
   const next = (i, result) => {
     const rest = [...list.slice(list.indexOf(i) + 1), ...list];
     chosen = (rest.find((x) => x !== i && x.result === "pending" && (!x.assignee_id || x.assignee_id === me.id)) ?? i).id;
     const to = list.find((x) => x.id === chosen);
-    toast(`${t("judged", i.title, t(result))}${to && to !== i ? t("judged_next", to.title) : after(i, result)}`);
+    toast(`${t("judged", i.title, t(result))}${to && to !== i ? t("judged_next", to.title) : t("judged_last")}`);
     requestAnimationFrame(() => setTimeout(() => app.querySelector(".pick.sel")?.scrollIntoView({ block: "nearest" }), 50));
   };
-  const detail = open && item(open, v, me, (result) => next(open, result), after(open, open.result));
+  const detail = open && item(open, v, me, (result) => next(open, result), !["test", "free", "assign"].includes(nx.code) && [nextText(nx), nx.mine && [" ", nextGo()]]);
   const work = list.length === 0 ? h("div", { class: "list empty" }, t("empty_filter")) : h("div", { class: "work" }, h("div", { class: "list" }, list.map((i) => [pickRow(i, i === open, lead && testing, r), narrow.matches && i === open && detail])), !narrow.matches && detail);
 
   const add = h("div", { class: "row" },
@@ -580,13 +588,13 @@ function drawRound(v, me) {
 
   let tools = null;
   const extras = r.defects.filter((d) => ended || !d.item_id);
-  frame(`${v.project} ${r.version}`, [["#/", t("my_tests")], [`#/p/${r.project_id}`, v.project]], head, bar, !(preparing && !lead) && r.ai && aiCard(r, lead),
-    preparing && !lead ? h("div", { class: "list empty" }, t("preparing_wait")) : [
+  frame(`${v.project} ${r.version}`, [["#/", t("my_tests")], [`#/p/${r.project_id}`, v.project]], nextBar(nx, nextGo()), head, bar, !(preparing && !lead) && r.ai && aiCard(r, lead),
+    !(preparing && !lead) && [
       testing && lead && people(r, v.unreachable), extras.length > 0 && [h("h2", null, t("found")), h("div", { class: "list" }, extras.map((d) => problemLine(d, lead, testing, v.retest, r.id)))], tabs,
       !ended && (tools = h("div", { class: "row" }, add, h("span", { class: "grow" }), testing && lead && hbtn("sel_all", () => void list.forEach((i) => i.result === "pending" && picked.add(i.id)), "small quiet"), testing && lead && picked.size > 0 && hbtn("sel_none", () => void picked.clear(), "small quiet"))),
       tools && help(tools), work,
     ],
-    testing && lead && picked.size > 0 && h("div", { class: "bar" }, h("span", { class: "grow" }, t("selected", picked.size)), hbtn("assign", () => dialog(t("assign"), [{ key: "to", label: t("assign_to"), type: "select", options: [...r.crew.map((c) => [c.id, c.name + (v.unreachable.includes(c.id) ? t("cannot_reach") : "")]), ["", t("unassign")]] }, { key: "reason", label: t("reassign_why"), type: "area" }], (f) => act("assign", { item_ids: [...picked], to: f.to || null, reason: f.reason }).then(() => picked.clear())), "primary")));
+    testing && lead && picked.size > 0 && h("div", { class: "bar" }, h("span", { class: "grow" }, t("selected", picked.size)), hbtn("assign", () => dialog(t("assign"), [{ key: "to", label: t("assign_to"), type: "select", options: [...r.crew.map((c) => [c.id, c.name + (v.unreachable.includes(c.id) ? t("cannot_reach") : "")]), ["", t("unassign")]] }, { key: "reason", label: t("reassign_why"), type: "area" }], (f) => act("assign", { item_ids: [...picked], to: f.to || null, reason: f.reason }).then(() => (toast(t("assigned", picked.size)), picked.clear()))), "primary")));
 }
 
 /** AI 測試報告：給不熟系統的人看，不放程式用語。內容一律當純文字。 */
@@ -614,7 +622,7 @@ function startRound(r, act) {
     warn.hidden = !version.trim() || other.length === 0;
   };
   compare(version);
-  return dialog(t("start"), [{ key: "version", label: t("version"), required: true, value: version, hint: t(r.ai ? "version_fixed" : filled ? "version_filled" : "version_hint"), readonly: !!r.ai, input: compare }, { key: "url", label: t("url"), type: "url", required: true, value: r.url }, { key: "summary", label: t("summary"), type: "area", value: r.summary || fixedSummary(fixed) }], (f) => act("open", f), { intro: [h("p", { class: "note" }, t("start_note")), warn], action: t("start") });
+  return dialog(t("start"), [{ key: "version", label: t("version"), required: true, value: version, hint: t(r.ai ? "version_fixed" : filled ? "version_filled" : "version_hint"), readonly: !!r.ai, input: compare }, { key: "url", label: t("url"), type: "url", required: true, value: r.url }, { key: "summary", label: t("summary"), type: "area", value: r.summary || fixedSummary(fixed) }], (f) => act("open", f).then(() => toast(t("started"))), { intro: [h("p", { class: "note" }, t("start_note")), warn], action: t("start") });
 }
 
 function submitRound(r, act) {
@@ -628,7 +636,7 @@ function submitRound(r, act) {
   }
   if (!bad && n.blocked > 0) return toast(t("submit_blocked", n.blocked));
   const intro = [dl([t("pass"), String(n.pass)], [t("fail"), String(n.fail)], [t("extra_n"), others && String(others)], [t("ai_count"), n.ai > 0 && String(n.ai)], [t("blocked"), String(n.blocked)], [t("r_pending"), String(n.pending)], [t("d_open"), String(n.known)]), h("p", { class: `note ${bad ? "bad" : r.unresolved ? "" : "ok"}` }, t(bad ? "submit_fail" : r.unresolved ? "submit_known" : "submit_pass")), n.ai > 0 && h("p", { class: "note" }, t("ai_count_note")), h("p", { class: "muted" }, t("submit_note"))];
-  return dialog(t("submit"), [], () => act("submit", { rev: r.rev }), { intro, action: t("submit") });
+  return dialog(t("submit"), [], () => act("submit", { rev: r.rev }).then((x) => toast(t(`sent_${x.conclusion}`))), { intro, action: t("submit") });
 }
 
 async function retestRound(r, act) {

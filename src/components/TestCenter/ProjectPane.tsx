@@ -6,6 +6,7 @@ import { defectNo, downloadTestFile, getTestProject, releaseRound, saveTestSetti
 import { AiResults } from "./AiResults";
 import { DefectCard } from "./DefectCard";
 import { Field, FormDialog } from "./FormDialog";
+import { NextBar } from "./NextBar";
 import { Help } from "./Help";
 import { ImportDialog } from "./ImportDialog";
 import { ProjectNotifyDialog } from "./NotifyDialog";
@@ -29,6 +30,9 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack, onOpenCanvas }
   const [importing, setImporting] = useState(false);
   const [notifying, setNotifying] = useState(false);
 
+  /** 剛回報完的確認訊息。 */
+  const [said, setSaid] = useState("");
+
   const load = useCallback(async () => {
     try {
       setP(await getTestProject(id));
@@ -44,6 +48,7 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack, onOpenCanvas }
 
   const act = async (f: () => Promise<unknown>) => {
     setBusy(true);
+    setSaid("");
     setError(null);
     try {
       await f();
@@ -73,6 +78,16 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack, onOpenCanvas }
   // 還沒修好的問題不算：要等修好才談得上有沒有自動測試。
   const uncovered = p?.coverage?.items.filter((i) => !i.covered && (i.required || i.refs[0].startsWith("T-"))).sort((a, b) => Number(b.required) - Number(a.required)) ?? [];
   const can = (...s: string[]) => open.some((d) => d.submitted && s.includes(d.status));
+  // 「下一步」說的是哪個問題：帶人過去，按鈕在那張卡片上。
+  const target = () => {
+    const work = (d: (typeof open)[number]) => p?.ai?.work[d.id];
+    const free = (d: (typeof open)[number]) => d.submitted && !d.proposal;
+    return open.find((d) => free(d) && ({
+      ai_ready: work(d)?.state === "ready", ai_claim: !!work(d)?.unclaimed, report: d.status === "fixing" && !work(d),
+      fix: (d.status === "open" && !work(d)) || ["failed", "gone"].includes(work(d)?.state ?? ""),
+    } as Record<string, boolean>)[p?.next?.code ?? ""]);
+  };
+  const goal = target();
   const latest = p?.rounds.find((r) => r.status !== "cancelled");
   return (
     <>
@@ -88,6 +103,13 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack, onOpenCanvas }
       {!p && !error && <p className="rv-empty">{t.ord_loading}</p>}
       {p && (
         <>
+          {p.next && (
+            <NextBar next={p.next}>
+              {p.next.code === "release" && latest && <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" onClick={() => setRelease({ round: latest, reason: "", impact: "" })}>{t.tc_next_release}</button>}
+              {goal && <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" onClick={() => document.querySelector(`[data-testid="defect-${goal.no}"]`)?.scrollIntoView({ block: "center", behavior: "smooth" })}>{t.tc_next_go(defectNo(goal))}</button>}
+            </NextBar>
+          )}
+          {said && <p className="tc-note" role="status">{said}</p>}
           <section>
             <h3>{t.tc_problems(open.length)}</h3>
             {canList && (
@@ -110,7 +132,7 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack, onOpenCanvas }
               can("on_hold", "deferred", "wont_fix") && [t.tc_resume, t.tc_h_resume],
             ]} />
             {open.length === 0 && <p className="rv-empty">{t.tc_no_problems}</p>}
-            {open.map((d) => <DefectCard key={d.id} d={d} project={id} isAdmin={isAdmin} onOpenCanvas={onOpenCanvas && (() => onOpenCanvas(`remote:${id}`, `🌐 ${p.name}`))} hint={suggestVersion(p, d, lastFix)} onReported={setLastFix} ai={p.ai} triage={p.triage?.[d.id]} ext={p.imported?.[d.id]} busy={busy} onStart={() => void act(() => startDefect(d.id))} onChanged={load} />)}
+            {open.map((d) => <DefectCard key={d.id} d={d} project={id} isAdmin={isAdmin} onOpenCanvas={onOpenCanvas && (() => onOpenCanvas(`remote:${id}`, `🌐 ${p.name}`))} hint={suggestVersion(p, d, lastFix)} retest={p.retest} onReported={(r, v) => { if (v) setLastFix(v); setSaid(`${defectNo(d)} ${["on_hold", "deferred", "wont_fix"].includes(r) ? t.tc_said_ask : p.retest?.auto ? t.tc_said_auto : t.tc_said_retest}`); }} ai={p.ai} triage={p.triage?.[d.id]} ext={p.imported?.[d.id]} busy={busy} onStart={() => void act(() => startDefect(d.id))} onChanged={load} />)}
             {p.defects.length > open.length && (
               <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" aria-expanded={closed} onClick={() => setClosed((v) => !v)}>{t.tc_closed(p.defects.length - open.length)}</button>
             )}

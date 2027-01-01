@@ -247,16 +247,47 @@ describe("測試中心", () => {
     expect(reportDefect).toHaveBeenLastCalledWith("d2", expect.objectContaining({ result: "not_a_bug", version: "" }));
   });
 
-  it("按鈕說明第一次是展開的，收起來以後每一處都收起來", async () => {
+  it("專案頁與清單都說下一步；回報後說明接著等誰；較舊的 server 沒有這一條", async () => {
+    const next = { code: "fix", mine: true, n: 1, more: 0, round: { id: "r1", no: 1, status: "failed" as const } };
+    const scroll = vi.fn();
+    HTMLElement.prototype.scrollIntoView = scroll;
+    const v = overview();
+    v.projects[0].next = next;
+    await openProject(project({ next, retest: { round: null, defects: [], auto: false } }), v);
+    expect(screen.getByTestId("next").textContent).toContain("下一步：1 個問題待修正");
+    click("前往 D-001");
+    expect(scroll).toHaveBeenCalled();
+    vi.mocked(getTestProject).mockResolvedValue(project({ next: { ...next, code: "wait_retest", mine: false }, retest: { round: null, defects: [], auto: false }, defects: [defect({ status: "retest" })] }));
+    click("回報結果");
+    fireEvent.change(screen.getByLabelText(/^原因/), { target: { value: "沒檢查" } });
+    click("送出");
+    expect(await screen.findByText(/D-001 已回報。接著由測試負責人建立重測/)).toBeTruthy();
+    expect(screen.getByTestId("next").textContent).toContain("目前不用動手：1 個問題已回報");
+    expect(screen.getByTestId("defect-1").textContent).toContain("等測試負責人建立重測");
+    expect(screen.queryByRole("button", { name: "前往 D-001" })).toBeNull();
+    click(/回/);
+    expect(screen.getByTestId("next").textContent).toContain("1 個問題待修正");
+    cleanup();
+    await openProject();
+    expect(screen.queryByTestId("next")).toBeNull();
+  });
+
+  it("只剩已知問題時，審核人直接從下一步決定放行", async () => {
+    await openProject(project({ rounds: [round({ status: "known_issues" })], defects: [], next: { code: "release", mine: true, n: 0, more: 0, round: { id: "r1", no: 1, status: "known_issues" } } }));
+    click("決定是否放行");
+    expect(screen.getByRole("dialog")).toBeTruthy();
+  });
+
+  it("按鈕說明平常收著，打開以後每一處都打開", async () => {
     localStorage.removeItem("aiterm_tc_help");
     await openProject();
     const all = () => [...document.querySelectorAll<HTMLDetailsElement>(".tc-help")];
     expect(all().length).toBeGreaterThan(1);
-    expect(all().every((d) => d.open)).toBe(true);
+    expect(all().some((d) => d.open)).toBe(false);
     expect(screen.getByText(/告訴大家你正在修這個問題/)).toBeTruthy();
     fireEvent.click(all()[0].querySelector("summary")!);
-    expect(all().some((d) => d.open)).toBe(false);
-    expect(localStorage.getItem("aiterm_tc_help")).toBe("off");
+    expect(all().every((d) => d.open)).toBe(true);
+    expect(localStorage.getItem("aiterm_tc_help")).toBe("on");
     localStorage.removeItem("aiterm_tc_help");
   });
 

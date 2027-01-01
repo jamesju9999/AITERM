@@ -15,6 +15,11 @@
 .tc-link { width: 100%; font-family: var(--font-mono, monospace); font-size: 12px; }
 .tc-recent { max-height: 260px; overflow: auto; }
 .tc-notify-to { display: grid; gap: 2px; width: 210px; }
+.tc-next { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; padding: 8px 14px; border: 1px solid var(--border-color); border-left: 4px solid var(--text-muted); border-radius: 6px; background: var(--bg-tertiary); color: var(--text-muted); font-size: 13px; }
+.tc-next p { flex: 1 1 240px; margin: 0; overflow-wrap: anywhere; }
+.tc-next--mine { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, var(--bg-secondary)); color: var(--text-primary); }
+.tc-next:not(.rv-main > .tc-next) { position: sticky; top: 0; z-index: 2; }
+.rv-main > .tc-next { margin-top: 6px; padding: 4px 10px; }
 .tc-help { padding: 6px 12px; border-radius: 6px; background: var(--bg-tertiary); font-size: 13px; color: var(--text-muted); }
 .tc-help summary { cursor: pointer; }
 .tc-help > div { display: flex; flex-wrap: wrap; gap: 4px 24px; margin-top: 6px; }

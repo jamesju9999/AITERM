@@ -271,6 +271,66 @@ async fn a_problem_is_closed_only_after_it_is_retested() {
     assert_eq!(cases::find(&t.pool, &case).await.unwrap().status, "draft");
 }
 
+/// 從第一輪走到放行，每一步三個角色各看到什麼。
+#[tokio::test]
+async fn everyone_sees_whose_turn_it_is_at_every_step() {
+    let t = setup().await;
+    let see = |release: bool| {
+        let t = &t;
+        async move {
+            let of = |v| async { let n = next::of(&t.pool, P, v).await.unwrap(); format!("{}{}{}", if n.mine { "*" } else { "" }, n.code, if n.n > 0 { format!(" {}", n.n) } else { String::new() }) };
+            [
+                of(next::Viewer::Tester { id: &t.lead.id, lead: true }).await,
+                of(next::Viewer::Tester { id: &t.amy.id, lead: false }).await,
+                of(next::Viewer::Engineer { can_release: release, ai: Default::default() }).await,
+            ]
+        }
+    };
+    assert_eq!(see(true).await, ["*first", "none", "none"]);
+    let r1 = rounds::create(&t.pool, P, &NewRound { items: ["甲", "乙"].map(content).into(), ..Default::default() }, None, &t.lead).await.unwrap();
+    assert_eq!(see(true).await, ["*start", "wait_start", "wait_start"]);
+    t.open(&r1, "r1").await;
+    assert_eq!(see(true).await, ["*assign 2", "*free 2", "wait_testers 2"]);
+    let ids: Vec<String> = t.view(&r1).await.items.iter().map(|i| i.item.id.clone()).collect();
+    rounds::assign(&t.pool, &r1, &ids, Some(&t.amy.id), "", &t.lead).await.unwrap();
+    assert_eq!(see(true).await, ["wait_testers 2", "*test 2", "wait_testers 2"]);
+    t.judge(&r1, 0, "blocked", &t.amy).await.unwrap();
+    t.judge(&r1, 1, "pass", &t.amy).await.unwrap();
+    assert_eq!(see(true).await, ["*blocked 1", "*done", "wait_submit"]);
+    t.judge(&r1, 0, "fail", &t.amy).await.unwrap();
+    rounds::done(&t.pool, &r1, &t.amy).await.unwrap();
+    assert_eq!(see(true).await, ["*submit", "wait_submit", "wait_submit"]);
+    t.submit(&r1).await.unwrap();
+    assert_eq!(see(true).await, ["wait_fix 1", "wait_fix 1", "*fix 1"]);
+    let d = t.defect(0).await;
+    defects::start(&t.pool, &d.id, &t.eng).await.unwrap();
+    assert_eq!(see(true).await, ["wait_fix 1", "wait_fix 1", "*report 1"]);
+    let ai = |ai| next::of(&t.pool, P, next::Viewer::Engineer { can_release: false, ai });
+    assert_eq!(ai(next::AiCounts { ready: 1, ..Default::default() }).await.unwrap().code, "ai_ready");
+    assert_eq!(ai(next::AiCounts { busy: 1, ..Default::default() }).await.unwrap().code, "ai_busy");
+    assert_eq!(ai(next::AiCounts { unclaimed: 1, ..Default::default() }).await.unwrap().code, "ai_claim");
+    t.fix(&d.id).await;
+    assert_eq!(see(true).await, ["*retest 1", "wait_retest 1", "wait_retest 1"]);
+    let r2 = t.retest(&r1).await;
+    t.open(&r2, "r2").await;
+    t.judge(&r2, 0, "fail", &t.amy).await.unwrap();
+    t.submit(&r2).await.unwrap();
+    defects::report(&t.pool, &d.id, &hold("on_hold"), &t.eng).await.unwrap();
+    assert_eq!(see(true).await, ["*decide 1", "wait_decide 1", "wait_decide 1"]);
+    defects::decide(&t.pool, &d.id, true, "", &t.lead).await.unwrap();
+    assert_eq!(see(true).await, ["*again", "wait_again", "wait_again"], "問題都有交代了，但上一輪沒通過");
+    let r3 = t.retest(&r2).await;
+    t.open(&r3, "r3").await;
+    for n in 0..t.view(&r3).await.items.len() {
+        if t.view(&r3).await.items[n].item.result == "pending" {
+            t.judge(&r3, n, "pass", &t.amy).await.unwrap();
+        }
+    }
+    assert_eq!(t.submit(&r3).await.unwrap(), "known_issues");
+    assert_eq!(see(true).await, ["wait_release", "wait_release", "*release"]);
+    assert_eq!(see(false).await[2], "wait_release");
+}
+
 #[tokio::test]
 async fn problems_on_hold_still_block_until_someone_releases_them() {
     let t = setup().await;

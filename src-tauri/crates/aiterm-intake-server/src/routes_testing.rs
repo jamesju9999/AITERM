@@ -12,7 +12,7 @@ use aiterm_intake_core::attach::{self, Raw};
 use aiterm_intake_core::board_store as bs;
 use aiterm_intake_core::host::Notifier;
 use aiterm_intake_core::order_store;
-use aiterm_intake_core::testing::{self, ai_fix, defects, notify, import, people, problems, rounds, rules::FixReport, shots, Actor, Error, Settings};
+use aiterm_intake_core::testing::{self, ai_fix, defects, notify, import, next, people, problems, rounds, rules::FixReport, shots, Actor, Error, Settings};
 use base64::Engine;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::StatusCode;
@@ -49,6 +49,14 @@ async fn can_release(st: &AppState, me: &Me, pid: &str) -> bool {
     order_store::settings(&st.pools.intake, pid).await.can_review(&me.id, me.role == Role::Admin)
 }
 
+/// 工程師的「下一步」。
+async fn next_step(st: &AppState, me: &Me, pid: &str, works: &std::collections::HashMap<String, ai_fix::Work>) -> testing::Result<next::Next> {
+    let n = |f: &dyn Fn(&ai_fix::Work) -> bool| works.values().filter(|w| f(w)).count() as i64;
+    let unclaimed = n(&|w| w.unclaimed);
+    let ai = next::AiCounts { ready: n(&|w| w.state == "ready"), unclaimed, busy: n(&|w| w.busy()) - unclaimed, failed: n(&|w| matches!(w.state, "failed" | "gone")) };
+    next::of(&st.pools.intake, pid, next::Viewer::Engineer { can_release: can_release(st, me, pid).await, ai }).await
+}
+
 async fn overview(State(st): St, Extension(me): Extension<Me>) -> Response {
     let pool = &st.pools.intake;
     let admin = me.role == Role::Admin;
@@ -59,10 +67,12 @@ async fn overview(State(st): St, Extension(me): Extension<Me>) -> Response {
             let list = rounds::list(pool, &p.id).await?;
             let defects = defects::list(pool, &p.id).await?;
             let n = |f: &dyn Fn(&defects::Defect) -> bool| defects.iter().filter(|d| d.submitted && f(&d.defect)).count();
-            let drafts = ai_fix::works(pool, &p.id).await?.values().filter(|w| w.draft.is_some()).count();
+            let works = ai_fix::works(pool, &p.id).await?;
+            let drafts = works.values().filter(|w| w.draft.is_some()).count();
+            let next = next_step(&st, &me, &p.id, &works).await?;
             projects.push(json!({
                 "id": p.id, "name": p.name, "team": teams.iter().find(|t| t.projects.contains(&p.id)).map(|t| &t.name), "latest": list.iter().find(|r| r.round.status != "cancelled"),
-                "to_fix": n(&|d| matches!(d.status.as_str(), "open" | "fixing")), "due": n(&|d| d.due), "ai_ready": drafts,
+                "to_fix": n(&|d| matches!(d.status.as_str(), "open" | "fixing")), "due": n(&|d| d.due), "ai_ready": drafts, "next": next,
             }));
         }
         let mut v = json!({"projects": projects, "is_admin": admin, "web": {"url": test_web::config(&st).await.public_url, "running": st.test_web.running(), "error": st.test_web.error()}});
@@ -199,7 +209,7 @@ async fn one_project(State(st): St, Extension(me): Extension<Me>, Path(pid): Pat
             "ai": ai_state(&st, &pid).await?,
             "ai_missed": {"items": missed, "total": people_tested}, "coverage": testing::coverage::list(pool, &pid).await?,
             "id": pid, "name": p.name, "settings": testing::settings(pool, &pid).await, "rounds": rounds::list(pool, &pid).await?, "defects": defects::list(pool, &pid).await?,
-            "can_release": can_release(&st, &me, &pid).await,
+            "can_release": can_release(&st, &me, &pid).await, "retest": rounds::retest_state(pool, &pid).await?, "next": next_step(&st, &me, &pid, &ai_fix::works(pool, &pid).await?).await?,
         });
         if me.role == Role::Admin {
             v["notify"] = json!(notify::project(pool, &pid).await);

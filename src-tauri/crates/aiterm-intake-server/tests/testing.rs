@@ -132,10 +132,14 @@ async fn a_problem_goes_to_the_engineer_and_comes_back_for_a_retest() {
     let rev = lead.get(&format!("/api/rounds/{r1}")).await.1["round"]["rev"].clone();
     assert_eq!(lead.ok(&format!("/api/rounds/{r1}/submit"), json!({"rev": rev})).await["conclusion"], "failed");
     let h = lead.get("/api/me").await.1["projects"][0].clone();
-    assert_eq!((h["active"].clone(), h["latest"]["status"].clone(), h["waiting"].clone()), (Value::Null, json!("failed"), json!({"to_fix": 1, "retest": 0, "asked": 0})), "首頁要能說明卡在哪一步");
+    assert_eq!((h["active"].clone(), h["latest"]["status"].clone(), h["next"]["code"].clone(), h["next"]["n"].clone()), (Value::Null, json!("failed"), json!("wait_fix"), json!(1)), "首頁要能說明卡在哪一步");
+    let seen = lead.get(&format!("/api/rounds/{r1}")).await.1["next"].clone();
+    assert_eq!(seen, h["next"], "每一頁說的都一樣");
+    assert_eq!(lead.get(&format!("/api/projects/{}", s.pid)).await.1["next"], h["next"]);
 
     // 工程師在桌面版看得到缺陷與截圖，逐項回報。
     let p = eng.request(Method::GET, &format!("/v1/testing/projects/{}", s.pid), None).await.unwrap();
+    assert_eq!((p["next"]["code"].as_str(), p["next"]["mine"].as_bool()), (Some("fix"), Some(true)), "工程師看到輪到自己");
     let d = &p["defects"][0];
     assert_eq!((d["actual"].as_str(), d["status"].as_str()), (Some("直接存進去了"), Some("open")));
     let shot = eng.download(&format!("/v1/testing/files/{}", d["files"][0]["id"].as_str().unwrap())).await.unwrap();

@@ -896,11 +896,6 @@ pub struct Summary {
     pub counts: Counts,
 }
 
-/// 這個人在這一輪還有幾項沒測。
-pub async fn left_for(pool: &SqlitePool, round: &str, tester: &str) -> Result<i64> {
-    Ok(sqlx::query_scalar("SELECT COUNT(*) FROM test_items WHERE round_id = ? AND assignee_id = ? AND result = 'pending' AND skip_by IS NULL").bind(round).bind(tester).fetch_one(pool).await?)
-}
-
 /// 待重測的問題現在等誰：進行中的那一輪與它包含的問題；沒有進行中的就看最近一輪從哪裡來。
 #[derive(Debug, Clone, Serialize)]
 pub struct Retest {
@@ -912,7 +907,7 @@ pub struct Retest {
     pub auto: bool,
 }
 
-#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
 pub struct RetestRound {
     pub id: String,
     pub no: i64,

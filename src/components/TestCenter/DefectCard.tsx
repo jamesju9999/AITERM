@@ -6,7 +6,7 @@ import { RemoteMapBar } from "../TaskBoard/ProjectBoard";
 import { AiSetup } from "./AiSetup";
 import { WorkDirDialog } from "./WorkDirDialog";
 import { useLocale } from "../../contexts/LocaleContext";
-import { DEFECT_KINDS, defectNo, dispatchDefect, reportDefect, resumeDefect, saveTriage, SEVERITIES, type AiFix, type Defect, type FixReport, type FixResult, type Imported, type Triage } from "../../ipc/testing";
+import { DEFECT_KINDS, defectNo, dispatchDefect, reportDefect, resumeDefect, saveTriage, SEVERITIES, type AiFix, type Defect, type FixReport, type FixResult, type Imported, type TestProject, type Triage } from "../../ipc/testing";
 import { Field, FormDialog } from "./FormDialog";
 import { Shot } from "./Shot";
 import type { VersionHint } from "./version";
@@ -21,7 +21,7 @@ function Rows({ rows }: { rows: [string, string | null | undefined][] }) {
 }
 
 /** 一個缺陷，以及工程師能做的事：開始處理、派給 AI、回報結果、補充分類與改法、改回待修正。不能結案。 */
-export function DefectCard({ d, ai, triage, ext, hint, busy, project, isAdmin = false, onOpenCanvas, onStart, onReported, onChanged }: { d: Defect; project?: string; isAdmin?: boolean; onOpenCanvas?: () => void; ai?: AiFix; triage?: Triage; ext?: Imported; hint?: VersionHint | null; busy: boolean; onStart: () => void; onReported?: (version: string) => void; onChanged: () => Promise<void> }) {
+export function DefectCard({ d, ai, triage, ext, hint, retest, busy, project, isAdmin = false, onOpenCanvas, onStart, onReported, onChanged }: { d: Defect; project?: string; isAdmin?: boolean; onOpenCanvas?: () => void; ai?: AiFix; triage?: Triage; ext?: Imported; hint?: VersionHint | null; retest?: TestProject["retest"]; busy: boolean; onStart: () => void; onReported?: (result: FixResult, version: string) => void; onChanged: () => Promise<void> }) {
   const { t, locale } = useLocale();
   const [open, setOpen] = useState<"report" | "resume" | "ai" | "triage" | "claim" | "workdir" | "merge" | null>(null);
   const [tri, setTri] = useState<Triage | null>(null);
@@ -46,6 +46,10 @@ export function DefectCard({ d, ai, triage, ext, hint, busy, project, isAdmin = 
   // AI 改好以後人要做的下一步；沒完成的由狀態文字說明，不叫人去合併。
   const nextStep = work?.state !== "ready" ? "" : !work.unmerged ? (work.merged ? t.tc_ai_merged : t.tc_ai_next_report)
     : work.merge === undefined ? t.tc_ai_unmerged : !work.merge ? t.tc_ai_merge_wait : isAdmin ? t.tc_ai_merge_next : t.tc_ai_merge_admin;
+  // 沒有派給 AI 的問題，現在輪到誰。
+  const at = retest?.defects.includes(d.id) ? retest.round : null;
+  const turn = d.status === "retest" ? (!retest || d.auto_check ? "" : at ? t.tc_turn_round(at.no, at.status === "testing") : retest.auto ? t.tc_turn_auto : t.tc_turn_retest)
+    : !workable || work || d.proposal ? "" : d.status === "fixing" ? t.tc_turn_fixing : ai ? t.tc_turn_open_ai : t.tc_turn_open;
   const report = () => {
     // 人已經動手寫的內容不蓋掉；版本沒改過就換成最新的建議。
     const clean = fix === filled;
@@ -61,8 +65,8 @@ export function DefectCard({ d, ai, triage, ext, hint, busy, project, isAdmin = 
     // 版本只有「已修正」看得到，其他結果不要把帶入的版本送出去。
     const version = fix.result === "fixed" ? fix.version.trim() : "";
     await reportDefect(d.id, { ...fix, version });
-    if (version) onReported?.(version);
     await onChanged();
+    onReported?.(fix.result, version);
     setFix(BLANK);
     setFilled(BLANK);
   };
@@ -85,6 +89,7 @@ export function DefectCard({ d, ai, triage, ext, hint, busy, project, isAdmin = 
           {d.handler && d.status === "fixing" && <span>{t.tc_handler(d.handler)}</span>}
           {!d.submitted && <span>{t.tc_not_sent}</span>}
         </div>
+        {turn && <div className="tc-note"><b>{d.status === "retest" ? t.tc_next_wait : t.tc_ai_next}</b>{turn}</div>}
         {work && (
           <div className={work.state === "failed" ? "ac-bad-text" : "tc-note"}>
             {workText}{work.note && `：${work.note}`}

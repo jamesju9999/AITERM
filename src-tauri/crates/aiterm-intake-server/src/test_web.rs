@@ -6,7 +6,7 @@ use crate::test_report::{self, shots_dir};
 use crate::tls::PeerAddr;
 use aiterm_core::share::backoff::AuthBackoff;
 use aiterm_intake_core::host::Notifier;
-use aiterm_intake_core::testing::{self, cases, defects, notify, people, rounds, rules::FixReport, shots, Actor, Content, Error};
+use aiterm_intake_core::testing::{self, cases, defects, next, notify, people, rounds, rules::FixReport, shots, Actor, Content, Error};
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, Request, State};
 use axum::http::{header, request::Parts, HeaderMap, HeaderValue, Method, StatusCode};
@@ -302,6 +302,9 @@ impl Web {
         }
         people::role(&self.st.pools.intake, pid, &me.id).await?.ok_or(Error::NotFound)
     }
+    async fn next(&self, pid: &str, me: &Actor, lead: bool) -> Result<next::Next, Error> {
+        next::of(&self.st.pools.intake, pid, next::Viewer::Tester { id: &me.id, lead }).await
+    }
     async fn lead(&self, pid: &str, me: &Actor) -> Result<(), Error> {
         if self.role(pid, me).await? == TeamRole::Lead { Ok(()) } else { Err(Error::Forbidden) }
     }
@@ -375,9 +378,8 @@ async fn me(State(w): W, Me(me): Me, headers: HeaderMap) -> Result<Response, Fai
         let Some(p) = all.iter().find(|p| p.id == pid) else { continue };
         let list = rounds::list(&w.st.pools.intake, &pid).await?;
         let active = list.iter().find(|r| r.round.active());
-        let mine = match active { Some(r) => rounds::left_for(&w.st.pools.intake, &r.round.id, &me.id).await?, None => 0 };
         let latest = list.iter().find(|r| r.round.status != "cancelled");
-        projects.push(json!({"id": pid, "name": p.name, "role": role, "team": people::team_name(&w.st.pools.intake, &pid).await?, "active": active, "mine": mine, "latest": latest, "waiting": defects::waiting(&w.st.pools.intake, &pid).await?}));
+        projects.push(json!({"id": pid, "name": p.name, "role": role, "team": people::team_name(&w.st.pools.intake, &pid).await?, "active": active, "latest": latest, "next": w.next(&pid, &me, role == TeamRole::Lead).await?}));
     }
     // 有在使用就重新計算 30 天，不會用到一半被登出。
     let token = w.token(&headers);
@@ -406,7 +408,7 @@ async fn project(State(w): W, Me(me): Me, Path(pid): Path<String>) -> Out {
     let pool = &w.st.pools.intake;
     Ok(Json(json!({
         "id": pid, "name": w.project_name(&pid).await, "role": role, "settings": testing::settings(pool, &pid).await, "rounds": rounds::list(pool, &pid).await?,
-        "cases": cases::list(pool, &pid).await?, "changes": cases::changes(pool, &pid).await?, "defects": defects::list(pool, &pid).await?, "retest": rounds::retest_state(pool, &pid).await?,
+        "cases": cases::list(pool, &pid).await?, "changes": cases::changes(pool, &pid).await?, "defects": defects::list(pool, &pid).await?, "retest": rounds::retest_state(pool, &pid).await?, "next": w.next(&pid, &me, role == TeamRole::Lead).await?,
     })))
 }
 
@@ -414,7 +416,7 @@ async fn round(State(w): W, Me(me): Me, Path(id): Path<String>) -> Out {
     let (r, lead) = w.round(&id, &me).await?;
     let pool = &w.st.pools.intake;
     let set = testing::settings(pool, &r.project_id).await;
-    Ok(Json(json!({"project": w.project_name(&r.project_id).await, "lead": lead, "account_note": set.account_note, "update_note": set.update_note, "unreachable": notify::unreachable(pool, &r.project_id).await?, "round": rounds::view(pool, &id).await?, "retest": rounds::retest_state(pool, &r.project_id).await?})))
+    Ok(Json(json!({"project": w.project_name(&r.project_id).await, "lead": lead, "account_note": set.account_note, "update_note": set.update_note, "unreachable": notify::unreachable(pool, &r.project_id).await?, "round": rounds::view(pool, &id).await?, "retest": rounds::retest_state(pool, &r.project_id).await?, "next": w.next(&r.project_id, &me, lead).await?})))
 }
 
 async fn history(State(w): W, Me(me): Me, Path(id): Path<String>) -> Out {

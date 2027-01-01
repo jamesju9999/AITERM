@@ -6,6 +6,7 @@ pub mod cases;
 pub mod coverage;
 pub mod defects;
 pub mod external;
+pub mod next;
 pub mod notify;
 pub mod people;
 pub mod import;
