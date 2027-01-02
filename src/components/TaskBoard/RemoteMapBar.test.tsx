@@ -10,6 +10,7 @@ vi.mock("../../ipc/intake", () => ({
   intakeBoardClaim: vi.fn(),
   intakeBoardRelease: vi.fn(),
 }));
+vi.mock("../../hooks/useIntakeRemote", () => ({ useIntakeRemote: () => ({ connected: true, role: "admin" }) }));
 const openProject = vi.fn();
 const createProject = vi.fn();
 vi.mock("../../ipc/projects", () => ({
@@ -85,6 +86,8 @@ describe("RemoteMapBar（在我的電腦處理）", () => {
     // 建好之後清單多了新專案。
     listProjects.mockResolvedValue([proj("local-1", "本機專案"), proj("local-new", "新的")]);
     fireEvent.click(screen.getByTestId("remote-map-create"));
+    // 對應只能選本機專案，所以這裡不問要放哪裡。
+    expect(screen.queryByRole("radio")).toBeNull();
     fireEvent.change(screen.getByTestId("project-create-name"), { target: { value: "新的" } });
     fireEvent.change(screen.getByTestId("project-create-parent"), { target: { value: "/work" } });
     fireEvent.click(screen.getByTestId("project-create-submit"));

@@ -118,8 +118,10 @@ describe("審核台", () => {
     expect(screen.getByText(/server 版本較舊/)).toBeTruthy();
     expect(a.onCount).toHaveBeenLastCalledWith(0);
     cleanup();
-    await mount(review({ projects: [] }));
+    const b = await mount(review({ projects: [] }));
     expect(screen.getByText(/還沒有專案使用工單/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "前往 Agent 協作" }));
+    expect(b.onOpenProject).toHaveBeenCalled();
     cleanup();
     env.remote = { ...env.remote, connected: false };
     vi.mocked(getOrderReview).mockClear();

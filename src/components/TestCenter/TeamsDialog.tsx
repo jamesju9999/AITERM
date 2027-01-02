@@ -60,6 +60,7 @@ export function TeamsDialog({ view, toTeam = false, onClose, onChanged }: { view
             </div>
             <div className="task-field">
               <span className="task-field-label">{t.tc_team_projects}</span>
+              <p className="ac-order-hint">{t.tc_team_projects_hint}</p>
               {view.projects.map((p) => (
                 <label key={p.id} className="ac-order-check">
                   <input type="checkbox" checked={edit.projects.includes(p.id)} onChange={(e) => setTeam({ ...edit, projects: e.target.checked ? [...edit.projects, p.id] : edit.projects.filter((x) => x !== p.id) })} />

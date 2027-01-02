@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { intakeProjects, intakeTabCd, intakeTabStart, intakeTabStop, intakeTabs, type IntakeProject } from "../../ipc/intake";
 import { getSessionCwd } from "../../ipc/fs";
 import { useIntakeChanged } from "../../hooks/useIntakeChanged";
@@ -6,6 +7,7 @@ import { useIntakeRemote } from "../../hooks/useIntakeRemote";
 import { useLocale } from "../../contexts/LocaleContext";
 import { isUnder, projectForCwd } from "../../lib/intakeProject";
 import { MailIcon } from "../Icons";
+import { ProjectCreateDialog } from "../TaskBoard/ProjectCreateDialog";
 import "./index.css";
 
 interface Props {
@@ -20,6 +22,7 @@ export function IntakeToggle({ sessionId }: Props) {
   const [ready, setReady] = useState(true); // 偵測到 Claude Code 在這個分頁裡跑
   const [names, setNames] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
+  const [creating, setCreating] = useState(false);
   const [cdError, setCdError] = useState<string | null>(null);
   const [startError, setStartError] = useState<string | null>(null);
   // 登記後關於資料庫工具的提醒（伺服器沒開／Claude 要重啟）；取消登記時清掉。
@@ -103,6 +106,7 @@ export function IntakeToggle({ sessionId }: Props) {
     setPicking({ projects: view.projects, choice: (projectForCwd(view.projects, cwd) ?? view.projects[0]).id, cwd });
   }
 
+  const canCreate = !remote.connected || remote.role === "admin";
   const on = projectId !== null;
   const chosen = picking?.projects.find((p) => p.id === picking.choice);
   const outside = !!(picking?.cwd && chosen?.repo_dir && !isUnder(picking.cwd, chosen.repo_dir));
@@ -125,10 +129,31 @@ export function IntakeToggle({ sessionId }: Props) {
       </button>
       {startError && <p className="aiterm-intake-toggle__err" role="alert">{startError}</p>}
       {on && dbNote && <p className="aiterm-intake-toggle__note">{dbNote}</p>}
+      {/* 工具列有自己的堆疊層，視窗要掛到 body 才不會被終端機蓋住或裁掉。 */}
+      {creating && createPortal(
+        <div onClick={(e) => e.stopPropagation()}>
+          <ProjectCreateDialog
+            where={remote.connected ? "server" : "local"}
+            onClose={() => setCreating(false)}
+            onCreated={(id) => {
+              setCreating(false);
+              void start(id.replace(/^remote:/, ""));
+            }}
+          />
+        </div>,
+        document.body,
+      )}
       {picking && (
         <div className="aiterm-intake-toggle__pop" role="dialog" onClick={(e) => e.stopPropagation()}>
           {picking.projects.length === 0 ? (
-            <p>{t.intake_no_projects}</p>
+            <>
+              <p>{canCreate ? t.intake_no_projects : t.intake_no_projects_member}</p>
+              {canCreate && (
+                <div className="aiterm-intake-toggle__row">
+                  <button className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" onClick={() => setCreating(true)}>{t.proj_new}</button>
+                </div>
+              )}
+            </>
           ) : (
             <>
               <label>

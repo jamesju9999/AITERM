@@ -85,7 +85,13 @@ export function ReviewView({ isActive, onCount, onOpenProject }: { isActive: boo
     if (!remote.connected) return <p className="rv-empty">{t.rv_no_server}</p>;
     if (view === undefined) return <p className="rv-empty">{t.ord_loading}</p>;
     if (view === null) return error ? null : <p className="rv-empty">{t.rv_old_server}</p>;
-    if (view.projects.length === 0 && view.drops.length === 0) return <p className="rv-empty">{t.rv_no_orders}</p>;
+    if (view.projects.length === 0 && view.drops.length === 0) 
+      return (
+        <div className="rv-empty">
+          <p>{t.rv_no_orders}</p>
+          <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => onOpenProject("", "")}>{t.rv_open_canvas}</button>
+        </div>
+      );
     // 篩選中的專案可能已經不在清單裡了。
     const { todo, going, ended } = reviewList(view, view.projects.some((p) => p.id === project) ? project : null);
     return (

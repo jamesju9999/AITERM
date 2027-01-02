@@ -142,6 +142,7 @@ export function RemoteMapBar({ serverProjectId, expanded }: { serverProjectId: s
     </details>
     {creating && (
         <ProjectCreateDialog
+          where="local"
           onClose={() => setCreating(false)}
           onCreated={(id) => {
             setCreating(false);

@@ -47,6 +47,7 @@ vi.mock("../../ipc/db", () => ({
 vi.mock("../../ipc/mail", () => ({ mailListAccounts: vi.fn(() => Promise.resolve([])) }));
 vi.mock("../../ipc/intake", async (orig) => ({
   ...(await orig<typeof import("../../ipc/intake")>()),
+  intakeServerProjectCreate: vi.fn(),
   intakeList: vi.fn(),
   intakeCount: vi.fn(() => Promise.resolve(null)),
   intakeItem: vi.fn(),
@@ -833,6 +834,26 @@ describe("IntakeView", () => {
     wrap();
     expect(await screen.findByText(t.intake_no_projects)).toBeInTheDocument();
     expect(screen.queryByText(t.intake_settings)).toBeNull();
+  });
+
+  it("with no project on the server an admin adds one here and lands in its settings; a member is told to ask", async () => {
+    vi.mocked(ipc.intakeProjects).mockResolvedValue({ projects: [], unassigned: 0, legacy_settings: false });
+    vi.mocked(ipc.intakeList).mockResolvedValue([]);
+    const on = { connected: true, online: true, addr: "s", name: "me", error: null } as const;
+    vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue({ ...on, role: "member" });
+    const r = wrap();
+    expect(await screen.findByText(t.intake_no_projects_member)).toBeInTheDocument();
+    expect(screen.queryByText(t.proj_new)).toBeNull();
+    r.unmount();
+    vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue({ ...on, role: "admin" });
+    vi.mocked(ipc.intakeServerProjectCreate).mockResolvedValue({ id: P2.id, name: P2.name, work_dir: "" });
+    wrap();
+    fireEvent.click(await screen.findByText(t.proj_new));
+    fireEvent.change(screen.getByTestId("project-create-name"), { target: { value: P2.name } });
+    vi.mocked(ipc.intakeProjects).mockResolvedValue({ projects: [P1, P2], unassigned: 0, legacy_settings: false });
+    fireEvent.click(screen.getByTestId("project-create-submit"));
+    expect(await screen.findByText(t.intake_settings_back)).toBeInTheDocument();
+    expect((screen.getByLabelText(t.intake_project_label) as HTMLSelectElement).value).toBe(P2.id);
   });
 
   it("unassigned questions get their own view, can be moved one by one or all at once, and have no settings", async () => {

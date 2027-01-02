@@ -76,6 +76,7 @@ export function ProjectTabBar({
             <button
               className="project-tab-label"
               data-testid={`project-tab-${p.id}`}
+              title={p.id.startsWith("remote:") ? t.proj_kind_server : t.proj_kind_local}
               onClick={() => onActivate(p.id)}
             >
               {p.counts.running > 0 && (

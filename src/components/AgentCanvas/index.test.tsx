@@ -951,7 +951,7 @@ describe("AgentCanvasView", () => {
     view();
     const banner = await screen.findByTestId("ac-tools");
     expect(within(banner).getByText("xcode-select --install")).toBeTruthy();
-    expect(screen.getByText(/還沒有看板專案/)).toBeTruthy();
+    expect(screen.getByText(/還沒有專案/)).toBeTruthy();
   });
 
   it("只用 Codex 的團隊不會因為沒裝 Claude Code 跳提示；檢查失敗也不顯示", async () => {

@@ -576,9 +576,20 @@ describe("測試中心", () => {
     click("新增專案");
     const box = within(screen.getByRole("dialog"));
     fireEvent.change(box.getByLabelText(/專案名稱/), { target: { value: " 訂單系統 " } });
-    fireEvent.click(box.getByRole("button", { name: "新增專案" }));
+    fireEvent.click(box.getByRole("button", { name: "建立" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(intakeServerProjectCreate).toHaveBeenCalledWith("訂單系統", "");
+  });
+
+  it("設定完以後，從「管理」也能新增專案；測試組說明專案從哪裡來", async () => {
+    await mount(overview());
+    manage("新增專案");
+    expect(within(screen.getByRole("dialog")).getByTestId("project-create-workdir")).toBeTruthy();
+    cleanup();
+    await mount(overview({ teams: [] }));
+    manage("測試組與帳號");
+    click("新增測試組");
+    expect(screen.getByText(/列出共用 server 上的所有專案/)).toBeTruthy();
   });
 
   it("測試組還缺負責人或專案時說清楚；從清單進來的，存完就回到清單", async () => {

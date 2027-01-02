@@ -9,6 +9,7 @@ vi.mock("../../ipc/fs", () => ({ getSessionCwd: vi.fn(() => Promise.resolve("/wo
 import { getSessionCwd } from "../../ipc/fs";
 vi.mock("../../ipc/intake", async (orig) => ({
   ...(await orig<typeof import("../../ipc/intake")>()),
+  intakeServerProjectCreate: vi.fn(),
   intakeTabs: vi.fn(),
   intakeProjects: vi.fn(),
   intakeTabStart: vi.fn(() => Promise.resolve()),
@@ -121,6 +122,25 @@ describe("IntakeToggle", () => {
     fireEvent.click(await screen.findByText(t.intake_toggle_off));
     expect(await screen.findByText(t.intake_no_projects)).toBeInTheDocument();
     expect(ipc.intakeTabStart).not.toHaveBeenCalled();
+  });
+
+  it("with no project on the server an admin creates one right here and collecting starts; a member is told to ask", async () => {
+    vi.mocked(ipc.intakeProjects).mockResolvedValue({ projects: [], unassigned: 0, legacy_settings: false });
+    const on = { connected: true, online: true, addr: "s", name: "me", error: null } as const;
+    vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue({ ...on, role: "member" });
+    const r = wrap();
+    fireEvent.click(await screen.findByText(t.intake_toggle_off));
+    expect(await screen.findByText(t.intake_no_projects_member)).toBeInTheDocument();
+    expect(screen.queryByText(t.proj_new)).toBeNull();
+    r.unmount();
+    vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue({ ...on, role: "admin" });
+    vi.mocked(ipc.intakeServerProjectCreate).mockResolvedValue({ id: "s9", name: "訂單", work_dir: "" });
+    wrap();
+    fireEvent.click(await screen.findByText(t.intake_toggle_off));
+    fireEvent.click(await screen.findByText(t.proj_new));
+    fireEvent.change(screen.getByTestId("project-create-name"), { target: { value: "訂單" } });
+    fireEvent.click(screen.getByTestId("project-create-submit"));
+    await waitFor(() => expect(ipc.intakeTabStart).toHaveBeenCalledWith("pty-1", "s9"));
   });
 
   it("stops when already collecting; another tab being registered does not count", async () => {

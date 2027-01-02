@@ -108,7 +108,10 @@ export function ProjectList({
                   disabled={broken}
                   onClick={() => onOpen(p.id)}
                 >
-                  <div className="project-card-name">{p.name}</div>
+                  <div className="project-card-head">
+                    <div className="project-card-name">{p.name}</div>
+                    <span className="project-kind">{p.id.startsWith("remote:") ? t.proj_kind_server : t.proj_kind_local}</span>
+                  </div>
                   {p.description && <div className="project-card-desc">{p.description}</div>}
                   {broken ? (
                     <div className="project-card-error" data-testid={`project-error-${p.id}`}>

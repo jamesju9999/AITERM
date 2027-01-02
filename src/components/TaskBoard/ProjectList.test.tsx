@@ -17,6 +17,8 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({
   open: vi.fn(),
 }));
 
+vi.mock("../../hooks/useIntakeRemote", () => ({ useIntakeRemote: () => ({ connected: false, role: null }) }));
+
 import { LocaleProvider } from "../../contexts/LocaleContext";
 import { ProjectList } from "./ProjectList";
 import type { ProjectInfo } from "../../ipc/projects";
@@ -188,6 +190,8 @@ describe("ProjectList", () => {
 
   it("server 上的共用看板專案沒有「移除」（它不在這台電腦上），本機專案仍有", () => {
     mount([project(), project({ id: "remote:srv-1", name: "🌐 範例科技", path: "" })]);
+    expect(screen.getByTestId("project-card-p1").textContent).toContain("本機");
+    expect(screen.getByTestId("project-card-remote:srv-1").textContent).toContain("共用");
     expect(screen.getByTestId("project-remove-p1")).toBeTruthy();
     expect(screen.queryByTestId("project-remove-remote:srv-1")).toBeNull();
   });

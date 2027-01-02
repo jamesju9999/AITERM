@@ -81,6 +81,7 @@ import { TeamsMemberPicker } from "./TeamsMemberPicker";
 import { ServerDbConns } from "./ServerDbConns";
 import { McpServersCard } from "./McpServersCard";
 import { useIntakeChanged } from "../../hooks/useIntakeChanged";
+import { ProjectCreateDialog } from "../TaskBoard/ProjectCreateDialog";
 import { useIntakeRemote } from "../../hooks/useIntakeRemote";
 import { useLocale } from "../../contexts/LocaleContext";
 import { ServerProjectsCard } from "./ServerProjectsCard";
@@ -144,6 +145,7 @@ export function IntakeView() {
   const [filter, setFilter] = useState<IntakeStatus | "all">("all");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+  const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   /** 按「重新載入」就加一：設定頁據此重抓「未加入」清單。 */
@@ -270,10 +272,26 @@ export function IntakeView() {
     reload();
   }
 
+  // 連著 server 時，服務台只看得到 server 的專案，只有管理員能新增。
+  const canCreate = !remote.connected || remote.role === "admin";
   const noProject = loaded && projects.length === 0 && unassigned === 0;
 
   return (
     <div className="intake">
+      {creating && (
+        <ProjectCreateDialog
+          where={remote.connected ? "server" : "local"}
+          onClose={() => setCreating(false)}
+          onCreated={(id) => {
+            setCreating(false);
+            setChoice(id.replace(/^remote:/, ""));
+            setSelectedId(null);
+            // 新專案還沒有任何管道，接著就是設定。
+            setShowSettings(true);
+            loadProjects();
+          }}
+        />
+      )}
       <div className="intake__bar">
         <h2 className="intake__title"><MailIcon size={20} className="intake__title-icon" />{t.intake_tab}</h2>
         <select
@@ -295,6 +313,9 @@ export function IntakeView() {
         <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" title={t.intake_reload_projects} aria-label={t.intake_reload_projects} onClick={() => { setReloadTick((n) => n + 1); reload(); }}>
           <span aria-hidden="true">⟳</span>
         </button>
+        {canCreate && loaded && !noProject && (
+          <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => setCreating(true)}>＋ {t.proj_new}</button>
+        )}
         {!inUnassigned && !noProject && (
           <button className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" aria-pressed={showSettings} onClick={() => setShowSettings((v) => !v)}>
             {showSettings ? t.intake_settings_back : t.intake_settings}
@@ -313,7 +334,10 @@ export function IntakeView() {
       {error && <div className="intake__error" role="alert">{error}</div>}
 
       {noProject ? (
-        <p className="intake__empty">{t.intake_no_projects}</p>
+        <div className="intake__empty">
+          <p>{canCreate ? t.intake_no_projects : t.intake_no_projects_member}</p>
+          {canCreate && <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" onClick={() => setCreating(true)}>{t.proj_new}</button>}
+        </div>
       ) : showSettings && !inUnassigned ? (
         <SettingsPanel key={projectId} reloadTick={reloadTick} projectId={projectId} projectName={current?.name ?? ""} legacySettings={legacySettings} remote={remote} onError={setError} onProjectsChanged={loadProjects} />
       ) : (

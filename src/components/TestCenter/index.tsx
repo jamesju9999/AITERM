@@ -6,13 +6,13 @@ import { onTasksUpdated } from "../../ipc/tasks";
 import { getTestOverview, type TestOverview } from "../../ipc/testing";
 import { unlistenOnCleanup } from "../../lib/eventSubscription";
 import { OpenSettingsButton } from "../OpenSettingsButton";
+import { ProjectCreateDialog } from "../TaskBoard/ProjectCreateDialog";
 import { HelpButton, HelpPanel } from "./Help";
 import { HomeList } from "./HomeList";
 import { isSetUp } from "./setUp";
 import { StartSteps } from "./StartSteps";
 import { DescMenu } from "./DescMenu";
 import { NotifyDialog } from "./NotifyDialog";
-import { ProjectDialog } from "./ProjectDialog";
 import { ProjectPane } from "./ProjectPane";
 import { TeamsDialog } from "./TeamsDialog";
 import { WebDialog } from "./WebDialog";
@@ -81,6 +81,7 @@ export function TestCenterView({ onOpenCanvas }: { onOpenCanvas?: (projectId: st
               <DescMenu
                 label={t.tc_manage}
                 items={[
+                  { name: t.tc_s_project, what: t.tc_h_project, onClick: () => setOpen("project") },
                   { name: t.tc_people, what: t.tc_h_people, onClick: () => setOpen("people") },
                   { name: t.tc_web, what: t.tc_h_web, onClick: () => setOpen("web") },
                   ...(view.notify ? [{ name: t.tc_notify, what: t.tc_h_notify, onClick: () => setOpen("notify") }] : []),
@@ -93,7 +94,7 @@ export function TestCenterView({ onOpenCanvas }: { onOpenCanvas?: (projectId: st
         {now?.error && <p className="ac-bad-text" role="alert">{now.error}</p>}
         {body()}
       </div>
-      {open === "project" && <ProjectDialog onClose={() => setOpen(null)} onChanged={reload} />}
+      {open === "project" && <ProjectCreateDialog where="server" onClose={() => setOpen(null)} onCreated={() => { setOpen(null); void reload(); }} />}
       {(open === "people" || open === "team") && view && <TeamsDialog view={view} toTeam={open === "team"} onClose={() => setOpen(null)} onChanged={reload} />}
       {open === "notify" && view?.notify && <NotifyDialog notify={view.notify} onClose={() => setOpen(null)} onChanged={reload} />}
       {open === "web" && view?.web_config && <WebDialog view={view} turnOn={starting} onClose={() => setOpen(null)} onChanged={reload} />}
