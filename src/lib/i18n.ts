@@ -906,7 +906,7 @@ const zhTW = {
       return ({ waiting: `已派給 AI${by}，等待開始`, working: `AI 修正中${by}`, reviewing: `AI 改好了${by}，審查中`, ready: `AI 做完了${by}`, failed: `AI 沒有完成${by}`, gone: "派給 AI 的卡片已經刪除" } as Record<string, string>)[s] ?? s;
     },
     tc_ai_agent: (name: string) => `${name}（server 上的 AI）`,
-    tc_next: (c: string, n: number, no: number): string => ({ ai_ready: `AI 做完 ${n} 個問題，請確認後回報。`, fix: `${n} 個問題待修正。派給 AI 修正，或自己修好後按「回報結果」。`, ai_claim: `${n} 個問題在共用看板等人領取。`, report: `${n} 個問題正在修。修好後按「回報結果」，測試人員才會重測。`, ai_busy: `AI 正在修 ${n} 個問題，做完會在這裡提醒。`, wait_start: `第 ${no} 輪準備好了，等測試負責人開始。`, wait_testers: `第 ${no} 輪測試中，還有 ${n} 項沒測完。`, wait_submit: `第 ${no} 輪都測完了，等測試負責人送出結果。`, wait_decide: `${n} 個提議等測試負責人決定。`, wait_retest: `${n} 個問題已回報，等測試負責人建立重測。`, wait_version: `等新的一版送來測試。`, wait_fix: `${n} 個問題待修正。`, wait_again: `問題都處理好了，但上一輪沒有通過，等測試負責人再測一輪。`, release: `只剩已知問題，請決定是否放行。`, wait_release: `只剩已知問題，等審核人決定是否放行。`, none: `還沒有測試過。由測試負責人在測試網頁建立第一輪。`, finished: `這一版測試完成，目前不用做什麼。` } as Record<string, string>)[c] ?? "",
+    tc_next: (c: string, n: number, no: number): string => ({ ai_ready: `AI 做完 ${n} 個問題，請確認後回報。`, fix: `${n} 個問題待修正。派給 AI 修正，或自己修好後按「回報結果」。`, ai_claim: `${n} 個問題在共用看板等人領取。`, report: `${n} 個問題正在修。修好後按「回報結果」，測試人員才會重測。`, ai_busy: `AI 正在修 ${n} 個問題，做完會在這裡提醒。`, wait_start: `第 ${no} 輪還在準備，等測試負責人開始。`, wait_testers: `第 ${no} 輪測試中，還有 ${n} 項沒測完。`, wait_submit: `第 ${no} 輪都測完了，等測試負責人送出結果。`, wait_decide: `${n} 個提議等測試負責人決定。`, wait_retest: `${n} 個問題已回報，等測試負責人建立重測。`, wait_version: `等新的一版送來測試。`, wait_fix: `${n} 個問題待修正。`, wait_again: `問題都處理好了，但上一輪沒有通過，等測試負責人再測一輪。`, release: `只剩已知問題，請決定是否放行。`, wait_release: `只剩已知問題，等審核人決定是否放行。`, none: `還沒有測試過。由測試負責人在測試網頁建立第一輪。`, finished: `這一版測試完成，目前不用做什麼。` } as Record<string, string>)[c] ?? "",
     tc_find_project: "搜尋專案或測試組",
     tc_find_problem: "搜尋編號、標題或內容",
     tc_no_hit: "找不到符合的內容",
@@ -1022,6 +1022,7 @@ const zhTW = {
     tc_notify_recent: "最近的通知",
     tc_notify_recent_empty: "還沒有送過通知。",
     tc_notify_status: (s: string) => ({ sent: "已送出", failed: "沒送到", unknown: "不確定有沒有送到", waiting: "等待送出" } as Record<string, string>)[s] ?? s,
+    tc_notify_no_way: "勾選的管道還沒有機器人，寄信也還沒設定好，所以測試人員沒辦法綁定通知。請到「設定」的「訊息平台」設定。",
     tc_notify_is_off: "通知還沒開啟。請到右上角「管理」的「通知設定」開啟。",
     tc_notify_events: "哪些事要通知",
     tc_notify_groups: "同時送到這些群組",
@@ -5800,7 +5801,7 @@ const enRaw = {
       return ({ waiting: `Sent to AI${by}, not started yet`, working: `AI is fixing it${by}`, reviewing: `AI finished${by}, under review`, ready: `AI is done${by}. Choose "Report result" to check the draft`, failed: `AI did not finish${by}`, gone: "The card sent to AI was deleted" } as Record<string, string>)[s] ?? s;
     },
     tc_ai_agent: (name: string) => `${name} (AI on the server)`,
-    tc_next: (c: string, n: number, no: number): string => ({ ai_ready: `AI finished ${n}. Check and report.`, fix: `To fix: ${n}. Assign to AI, or fix it yourself and choose “Report result”.`, ai_claim: `Waiting on the shared board for someone to claim: ${n}.`, report: `Being fixed: ${n}. Choose “Report result” when done so testers can retest.`, ai_busy: `AI is fixing ${n}. You will be told here when it is done.`, wait_start: `Round ${no} is ready. Waiting for the test lead to start it.`, wait_testers: `Round ${no} is being tested. Items left: ${n}.`, wait_submit: `Round ${no} is fully tested. Waiting for the test lead to submit it.`, wait_decide: `Proposals waiting for the test lead: ${n}.`, wait_retest: `Reported: ${n}. Waiting for the test lead to create a retest round.`, wait_version: `Waiting for the next version.`, wait_fix: `To fix: ${n}.`, wait_again: `All problems are handled, but the last round did not pass. Waiting for the test lead to test again.`, release: `Only known issues remain. Decide whether to release.`, wait_release: `Only known issues remain. Waiting for a reviewer to decide on the release.`, none: `Not tested yet. The test lead creates the first round on the testing site.`, finished: `This version is done. Nothing to do right now.` } as Record<string, string>)[c] ?? "",
+    tc_next: (c: string, n: number, no: number): string => ({ ai_ready: `AI finished ${n}. Check and report.`, fix: `To fix: ${n}. Assign to AI, or fix it yourself and choose “Report result”.`, ai_claim: `Waiting on the shared board for someone to claim: ${n}.`, report: `Being fixed: ${n}. Choose “Report result” when done so testers can retest.`, ai_busy: `AI is fixing ${n}. You will be told here when it is done.`, wait_start: `Round ${no} is being prepared. Waiting for the test lead to start it.`, wait_testers: `Round ${no} is being tested. Items left: ${n}.`, wait_submit: `Round ${no} is fully tested. Waiting for the test lead to submit it.`, wait_decide: `Proposals waiting for the test lead: ${n}.`, wait_retest: `Reported: ${n}. Waiting for the test lead to create a retest round.`, wait_version: `Waiting for the next version.`, wait_fix: `To fix: ${n}.`, wait_again: `All problems are handled, but the last round did not pass. Waiting for the test lead to test again.`, release: `Only known issues remain. Decide whether to release.`, wait_release: `Only known issues remain. Waiting for a reviewer to decide on the release.`, none: `Not tested yet. The test lead creates the first round on the testing site.`, finished: `This version is done. Nothing to do right now.` } as Record<string, string>)[c] ?? "",
     tc_find_project: "Search projects or teams",
     tc_find_problem: "Search by number, title or text",
     tc_no_hit: "Nothing matches",
@@ -5916,6 +5917,7 @@ const enRaw = {
     tc_notify_recent: "Recent notifications",
     tc_notify_recent_empty: "Nothing has been sent yet.",
     tc_notify_status: (s: string) => ({ sent: "Sent", failed: "Not delivered", unknown: "Delivery unknown", waiting: "Waiting" } as Record<string, string>)[s] ?? s,
+    tc_notify_no_way: "None of the selected channels has a bot, and email isn't set up, so testers can't link an account. Set one up under “Settings” → “Messaging”.",
     tc_notify_is_off: "Notifications are off. Turn them on under “Manage” → “Notifications”.",
     tc_notify_events: "What to notify about",
     tc_notify_groups: "Also send to these groups",

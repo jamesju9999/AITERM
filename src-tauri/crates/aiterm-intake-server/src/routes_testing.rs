@@ -79,6 +79,7 @@ async fn overview(State(st): St, Extension(me): Extension<Me>) -> Response {
             v["teams"] = json!(teams);
             v["testers"] = json!(people::testers(pool).await?);
             v["notify"] = notify::overview(pool).await?;
+            v["notify"]["ready"] = json!(notify::bindable(&crate::integration::hub(&st)).await?);
             v["web_config"] = json!(test_web::config(&st).await);
             v["pdf"] = json!(test_report::browser().is_some());
             let dir = shots_dir(&st);

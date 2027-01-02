@@ -469,6 +469,17 @@ async fn bind_defects(c: &mut SqliteConnection, pid: &str, round: &str, list: &m
     Ok(())
 }
 
+/// 開始測試前清單還缺什麼：`fill`＝還沒有項目；`fill_main`＝AI 送來的輪次還沒有人要走的主要流程。
+pub(crate) async fn lacking(c: &mut SqliteConnection, id: &str) -> Result<Option<&'static str>> {
+    let list = items(c, id).await?;
+    if list.is_empty() {
+        return Ok(Some("fill"));
+    }
+    // 每一版都要有人走過主要流程。
+    let main = |i: &Item| i.result != "known" && !i.carried && (i.every_round || i.code == "main_flow" || (!i.by_ai && i.defect_id.is_none()));
+    Ok((external::saved(c, id).await?.is_some() && !list.iter().any(main)).then_some("fill_main"))
+}
+
 /// 測試網站已更新：通知測試組、開始計算期限。
 pub async fn open(pool: &SqlitePool, id: &str, version: &str, url: &str, summary: &str, by: &Actor) -> Result<()> {
     let version = required("版本", version, 100)?;
@@ -477,20 +488,19 @@ pub async fn open(pool: &SqlitePool, id: &str, version: &str, url: &str, summary
     let mut tx = begin(pool).await?;
     let r = get(&mut tx, id).await?;
     need(&r, "preparing")?;
-    let list = items(&mut tx, id).await?;
-    if list.is_empty() {
+    let lacks = lacking(&mut tx, id).await?;
+    if lacks == Some("fill") {
         return invalid("清單是空的，請先加入要測的項目");
     }
     if let Some(s) = external::saved(&mut tx, id).await? {
         if version != r.version {
             return invalid(format!("這一輪的 AI 測試結果是 {} 的，版本不能改。要測別的版本，請由 {} 送新的結果", r.version, s.system));
         }
-        // 每一版都要有人走過主要流程。
-        if !list.iter().any(|i| i.result != "known" && !i.carried && (i.every_round || i.code == "main_flow" || (!i.by_ai && i.defect_id.is_none()))) {
+        if lacks.is_some() {
             return invalid("還沒有主要流程。請用「加一項來測」加入，或在案例庫勾選「每次都測」");
         }
         let have = external::pictures(&mut tx, &s).await?;
-        for mut i in list.into_iter().filter(|i| i.level != "must") {
+        for mut i in items(&mut tx, id).await?.into_iter().filter(|i| i.level != "must") {
             if i.ai_value()["shots"].as_array().into_iter().flatten().any(|n| !have.contains_key(n.as_str().unwrap_or(""))) {
                 i.raise("ai_missing_shots");
                 save_item(&mut tx, &i).await?;

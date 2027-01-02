@@ -75,6 +75,11 @@ pub async fn of(pool: &SqlitePool, pid: &str, who: Viewer<'_>) -> Result<Next> {
 
     if let Some(r) = &active {
         if r.status == "preparing" {
+            if lead {
+                if let Some(code) = rounds::lacking(&mut *pool.acquire().await?, &r.id).await? {
+                    return Ok(say(code, true, 0));
+                }
+            }
             let same = lead && rounds::base(pool, &r.id).await?.is_some_and(|b| b.same);
             return Ok(say(if same { "start_same" } else if lead { "start" } else { "wait_start" }, lead, 0));
         }

@@ -505,15 +505,9 @@ async fn person_of(pool: &SqlitePool, tester: &str) -> Result<(Option<hub_store:
     Ok((p, free))
 }
 
-/// 「我的帳號」裡的通知狀態。
-pub async fn mine(hub: &Hub, tester: &str) -> Result<Value> {
+/// 現在可以用來綁定的機器人，以及能不能寄確認信。
+async fn ways(hub: &Hub, g: &Global) -> (Vec<Value>, bool) {
     let pool = &hub.pool;
-    let g = global(pool).await?;
-    let (p, editable) = person_of(pool, tester).await?;
-    let bindings: Vec<Value> = match &p {
-        Some(p) => hub_store::bindings(pool, &p.id).await?.into_iter().map(|b| json!({"channel": b.channel, "bot": b.bot, "at": b.verified_at, "usable": g.channels.contains(&b.channel), "address": if b.channel == EMAIL { b.address } else { String::new() }})).collect(),
-        None => vec![],
-    };
     let mut bots = Vec::new();
     let allowed = |c: &str| g.channels.iter().any(|x| x == c);
     if allowed(TEAMS) {
@@ -530,6 +524,30 @@ pub async fn mine(hub: &Hub, tester: &str) -> Result<Value> {
         bots.push(json!({"channel": TELEGRAM, "name": ""}));
     }
     let email = allowed(EMAIL) && hub.gw.mail_ready().await && !hub_store::settings(pool).await.public_url.is_empty();
+    (bots, email)
+}
+
+/// 有沒有任何一種收通知的方式可以綁定。沒有時只有管理員能處理，不必提醒測試人員。
+pub async fn bindable(hub: &Hub) -> Result<bool> {
+    let (bots, email) = ways(hub, &global(&hub.pool).await?).await;
+    Ok(email || !bots.is_empty())
+}
+
+/// 收不到通知，而且本人可以自己綁定。
+pub async fn can_fix(hub: &Hub, tester: &str) -> Result<bool> {
+    Ok(person_of(&hub.pool, tester).await?.1 && bindable(hub).await?)
+}
+
+/// 「我的帳號」裡的通知狀態。
+pub async fn mine(hub: &Hub, tester: &str) -> Result<Value> {
+    let pool = &hub.pool;
+    let g = global(pool).await?;
+    let (p, editable) = person_of(pool, tester).await?;
+    let bindings: Vec<Value> = match &p {
+        Some(p) => hub_store::bindings(pool, &p.id).await?.into_iter().map(|b| json!({"channel": b.channel, "bot": b.bot, "at": b.verified_at, "usable": g.channels.contains(&b.channel), "address": if b.channel == EMAIL { b.address } else { String::new() }})).collect(),
+        None => vec![],
+    };
+    let (bots, email) = ways(hub, &g).await;
     Ok(json!({"enabled": g.enabled, "editable": editable, "person": p.as_ref().map(|p| &p.display_name), "preferred": p.as_ref().map(|p| p.preferred.as_str()).unwrap_or(""), "bindings": bindings, "bots": bots, "email": email}))
 }
 

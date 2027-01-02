@@ -547,6 +547,15 @@ describe("測試中心", () => {
     await waitFor(() => expect(saveTestNotify).toHaveBeenCalledWith({ enabled: true, channels: ["teams", "line"], line_monthly_cap: 50 }));
   });
 
+  it("沒有任何管道可以綁定時提醒管理員；較舊的 server 不提醒", async () => {
+    for (const [ready, warns] of [[false, true], [true, false], [undefined, false]] as const) {
+      await mount(overview({ notify: { ...notify(), ready } }));
+      manage("通知設定");
+      expect(screen.getByRole("dialog").textContent!.includes("沒辦法綁定通知")).toBe(warns);
+      cleanup();
+    }
+  });
+
   it("專案通知：選群組、工程師、關掉某一種；已刪除的群組不會存回去", async () => {
     await openProject(project({ notify: { groups: ["gone"], engineers: [], off: [] } }), overview({ notify: notify() }));
     choose("專案設定", "專案通知");

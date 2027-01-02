@@ -395,6 +395,8 @@ async fn me(State(w): W, Me(me): Me, headers: HeaderMap) -> Result<Response, Fai
     let mut projects = Vec::new();
     let mine = people::projects_of(&w.st.pools.intake, &me.id).await?;
     let unreachable = match mine.first() { Some((pid, _)) => notify::unreachable(&w.st.pools.intake, pid).await?.contains(&me.id), None => false };
+    // 管理員還沒設定機器人、或由管理員指定的，本人處理不了，就不提醒。
+    let unreachable = unreachable && notify::can_fix(&crate::integration::hub(&w.st), &me.id).await?;
     for (pid, role) in mine {
         let Some(p) = all.iter().find(|p| p.id == pid) else { continue };
         let latest = rounds::latest_one(&w.st.pools.intake, &pid).await?;

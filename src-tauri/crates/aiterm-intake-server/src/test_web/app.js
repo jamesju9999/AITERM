@@ -27,16 +27,30 @@ const btn = (label, onclick, cls = "", hint = "") => hinted(h("button", { type: 
 /** 有說明的按鈕：文字是 `key`，說明是 `b_<about>`。 */
 const hbtn = (key, onclick, cls, about = key) => btn(t(key), onclick, cls, t(`b_${about}`));
 let helpOn = localStorage.getItem("help") === "on";
-/** 列出這些按鈕各是做什麼的。平常收著（要做什麼看「下一步」），打開以後每一頁都打開。 */
+/** 「?」：這一頁的按鈕各是做什麼的。平常收著（要做什麼看「下一步」），打開以後每一頁都打開。 */
+const helpBtn = () => {
+  const b = btn("?", () => void localStorage.setItem("help", (helpOn = !helpOn) ? "on" : "off"), `small ask ${helpOn ? "on" : ""}`);
+  b.title = t("help");
+  b.setAttribute("aria-label", t("help"));
+  b.setAttribute("aria-expanded", String(helpOn));
+  return b;
+};
+/** 「?」打開時列出這些按鈕的說明；「更多」裡的已經各自寫了說明，不重複。 */
 function help(...kids) {
+  if (!helpOn) return null;
   const list = new Map();
-  for (const e of kids.flat(Infinity)) if (e instanceof Element) for (const x of [e, ...e.querySelectorAll("button,a")]) if (x.hint) list.set(x.textContent.replace(/ ↗|（\d+）$/g, ""), x.hint);
-  return list.size > 0 && h("details", { class: "help", open: helpOn, ontoggle: (e) => {
-    if (e.target.open === helpOn) return;
-    helpOn = e.target.open;
-    localStorage.setItem("help", helpOn ? "on" : "off");
-    document.querySelectorAll("details.help").forEach((x) => (x.open = helpOn));
-  } }, h("summary", null, t("help")), h("div", null, [...list].map(([k, v]) => h("p", null, h("b", null, k), v))));
+  for (const e of kids.flat(Infinity)) if (e instanceof Element) for (const x of [e, ...e.querySelectorAll("button,a")]) if (x.hint && !x.closest(".menu")) list.set(x.textContent.replace(/ ↗|（\d+）$/g, ""), x.hint);
+  return list.size > 0 && h("div", { class: "help" }, [...list].map(([k, v]) => h("p", null, h("b", null, k), v)));
+}
+/** 「更多」：不常用的按鈕收在一起，每一個都寫按了會怎樣。 */
+function menu(...kids) {
+  const on = kids.flat(Infinity).filter(Boolean);
+  for (const e of on) {
+    e.className = "";
+    e.title = "";
+    e.replaceChildren(h("b", null, e.textContent), h("span", null, e.hint));
+  }
+  return on.length > 0 && h("details", { class: "menu" }, h("summary", { class: "btn small" }, t("more")), h("div", null, on));
 }
 const tag = (label, tone = "") => h("span", { class: `tag ${tone}` }, label);
 const dl = (...rows) => {
@@ -98,8 +112,10 @@ function dialog(title, fields, submit, { intro = asking && h("p", { class: "mute
     const files = [];
     const body = fields.filter(Boolean).map((f) => {
       let input;
+      // 沒有標「選填」的就是要填；有預設值或本來就有選的不用標。
+      const label = !f.required && f.opt !== false && !["check", "select", "head", "number"].includes(f.type) ? f.label + t("optional") : f.label;
       if (f.type === "head") return h("b", null, f.label);
-      if (f.type === "area") input = h("textarea", { required: f.required, maxLength: f.max ?? 4000 });
+      if (f.type === "area") input = h("textarea", { required: f.required, maxLength: f.max ?? 4000, placeholder: f.ph });
       else if (f.type === "select") input = h("select", { onchange: () => f.change?.(input.value, box) }, f.options.map(([v, l]) => h("option", { value: v }, l)));
       else if (f.type === "files") {
         const list = h("div", { class: "shots" });
@@ -111,16 +127,16 @@ function dialog(title, fields, submit, { intro = asking && h("p", { class: "mute
         input = h("input", { type: "file", accept: "image/png,image/jpeg,image/webp", multiple: true, onchange: () => (add(input.files), (input.value = "")) });
         box.addEventListener("paste", (e) => e.clipboardData?.files.length && (e.preventDefault(), add(e.clipboardData.files)));
         get[f.key] = () => files;
-        return h("label", null, f.label, input, h("span", { class: "muted" }, t("shots_hint")), list);
+        return h("label", null, label, input, h("span", { class: "muted" }, t("shots_hint")), list);
       } else if (f.type === "check") {
         input = h("input", { type: "checkbox" });
         input.checked = !!f.value;
         get[f.key] = () => input.checked;
         return h("label", { class: "check" }, input, h("span", null, f.label));
-      } else input = h("input", { type: f.type ?? "text", required: f.required, readOnly: f.readonly, min: f.min, max: f.max, autocapitalize: "off", autocorrect: "off", spellcheck: "false", oninput: () => f.input?.(input.value) });
+      } else input = h("input", { type: f.type ?? "text", required: f.required, readOnly: f.readonly, placeholder: f.ph, min: f.min, max: f.max, autocapitalize: "off", autocorrect: "off", spellcheck: "false", oninput: () => f.input?.(input.value) });
       input.value = f.value ?? "";
       get[f.key] = () => (f.type === "number" ? Number(input.value) : input.value);
-      return h("label", { "data-key": f.key }, f.label, input, f.hint && h("span", { class: "muted" }, f.hint));
+      return h("label", { "data-key": f.key }, label, input, f.hint && h("span", { class: "muted" }, f.hint));
     });
     // 勾選的很多時可以搜尋；藏起來的仍然保留勾選。
     const checks = fields.filter(Boolean).map((f, n) => [f, body[n]]).filter(([f]) => f.type === "check");
@@ -168,10 +184,10 @@ async function upload(owner, id, files) {
 
 // ---- 共用的欄位 ----
 const contentFields = (c = {}) => [
-  { key: "steps", label: t("steps"), type: "area", required: true, value: c.steps },
-  { key: "expected", label: t("expected"), type: "area", required: true, value: c.expected },
-  { key: "precondition", label: t("precondition"), type: "area", max: 2000, value: c.precondition },
-  { key: "title", label: t("title"), value: c.title },
+  { key: "steps", label: t("steps"), type: "area", required: true, value: c.steps, ph: t("ph_steps") },
+  { key: "expected", label: t("expected"), type: "area", required: true, value: c.expected, ph: t("ph_expected") },
+  { key: "precondition", label: t("precondition"), type: "area", max: 2000, value: c.precondition, ph: t("ph_pre") },
+  { key: "title", label: t("title"), value: c.title, ph: t("ph_title") },
 ];
 const contentOf = (v) => ({ title: v.title, steps: v.steps, expected: v.expected, precondition: v.precondition });
 const shotsOf = (files, mine) => files.length > 0 && h("div", { class: "shots" }, files.map((f) => h("figure", null, h("a", { href: `/api/files/${f.id}`, target: "_blank", rel: "noopener", "aria-label": t("zoom", f.name), onclick: (e) => e.metaKey || e.ctrlKey || e.shiftKey || (e.preventDefault(), viewer(files, files.indexOf(f))) }, h("img", { src: `/api/files/${f.id}`, alt: f.name, loading: "lazy" })), mine && btn("✕", () => api(`/api/files/${f.id}/remove`, {})))));
@@ -328,13 +344,13 @@ function meter(c) {
 /** 「我的帳號」：我是誰、在每個專案是什麼角色、通知送到哪裡。 */
 async function mePage() {
   const n = await api("/api/notify");
-  let account, mail;
+  let account, mail, top;
   if (code && (n.bindings.length > code.had || code.expires_at * 1000 < Date.now())) code = null;
-  return [[n, code], () => frame(t("my_account"), [["#/", t("my_tests")]], h("h1", null, t("my_account")),
+  return [[n, code], () => (frame(t("my_account"), [["#/", t("my_tests")]], h("div", { class: "row" }, h("h1", { class: "grow" }, t("my_account")), helpBtn()), (top = h("div")),
     (account = h("section", { class: "card" }, h("div", { class: "row" }, h("span", { class: "face big", "aria-hidden": "true" }, [...who.me.name][0]), h("div", { class: "grow" }, h("h2", null, who.me.name), h("p", { class: "muted" }, t("signed_in", date(who.since)))), hbtn("logout", logout)),
       who.projects.length === 0 && h("p", { class: "muted" }, t("no_project")))),
     who.projects.length > 0 && h("section", { class: "stack" }, h("h2", null, t("my_roles")), h("div", { class: "list" }, who.projects.map((p) => h("div", { class: "line" }, h("span", { class: "grow" }, h("h3", null, p.name), h("span", { class: "muted" }, [p.team, t(`can_${p.role}`)].filter(Boolean).join("・"))), tag(t(p.role), p.role === "lead" ? "" : "plain"))))),
-    h("section", { class: "stack" }, h("h2", null, t("notices")), (mail = notices(n))), help(account, mail))];
+    h("section", { class: "stack" }, h("h2", null, t("notices")), (mail = notices(n)))), top.replaceWith(...[help(account, mail)].filter(Boolean)))];
 }
 
 const channel = (c) => t(`ch_${c}`);
@@ -363,17 +379,18 @@ const nextBar = (n, action) => h("div", { class: `next ${n.mine ? "mine" : ""}`,
 /** 不在那一輪的頁面上時，帶他過去。 */
 function nextLink(n, pid) {
   if (!n.mine) return null;
-  const [href, label] = n.code === "decide" ? [`#/p/${pid}/problems`, t("nx_go")] : n.code === "first" ? [`#/p/${pid}`, t("open_project")] : [`#/r/${n.round.id}`, t("go_round", n.round.no)];
+  const [href, label] = n.code === "decide" ? [`#/p/${pid}/problems`, t("nx_go")] : [`#/r/${n.round.id}`, t("go_round", n.round.no)];
   return h("a", { class: "btn primary", href }, label);
 }
 
 const DONE = ["none", "finished", "finished_lead"];
 const projectCard = (p) => {
   const r = p.active ?? p.latest;
-  const go = nextLink(p.next, p.id);
+  const go = p.next.code === "first" ? hbtn("new_round", async () => newRound(await api(`/api/projects/${p.id}`)), "primary") : nextLink(p.next, p.id);
+  const preparing = p.active?.status === "preparing"; // 還沒開始：沒有進度，測試人員也沒有東西可以看
   return h("section", { class: "card" }, h("div", { class: "row" }, h("h2", null, p.name), tag(t(p.role), p.role === "lead" ? "" : "plain"), h("span", { class: "grow" }), hinted(h("a", { href: `#/p/${p.id}`, class: "btn small quiet" }, t("open_project")), t("b_open_project"))),
     nextBar(p.next, go),
-    r ? [h("div", { class: "row" }, h("b", null, r.version || t("round", r.no)), tag(t(`s_${r.status}`), tone(r.status)), h("span", { class: "muted grow" }, [!p.active && t("nx_latest"), t("round", r.no), dueText(r)].filter(Boolean).join("・")), h("span", { class: "muted num" }, t("tested", testedOf(r.counts), todoOf(r.counts)))), meter(r.counts), go?.hash !== `#/r/${r.id}` && hinted(h("a", { class: "btn", href: `#/r/${r.id}` }, t(p.active ? "go_test" : "nx_result")), t(p.active ? "b_go_test" : "b_nx_result"))] : null);
+    r ? [h("div", { class: "row" }, h("b", null, r.version || t("round", r.no)), tag(t(`s_${r.status}`), tone(r.status)), h("span", { class: "muted grow" }, [!p.active && t("nx_latest"), t("round", r.no), dueText(r)].filter(Boolean).join("・")), !preparing && h("span", { class: "muted num" }, t("tested", testedOf(r.counts), todoOf(r.counts)))), !preparing && meter(r.counts), !preparing && go?.hash !== `#/r/${r.id}` && hinted(h("a", { class: "btn", href: `#/r/${r.id}` }, t(p.active ? "go_test" : "nx_result")), t(p.active ? "b_go_test" : "b_nx_result"))] : null);
 };
 /** 輪到自己的排前面，再來是等別人的；專案多時，不用做什麼的收在最下面。 */
 async function home() {
@@ -401,8 +418,8 @@ async function home() {
       none.hidden = !list.length || list.some((x) => !x.el.hidden);
     };
     sift();
-    frame(t("my_tests"), [], h("h1", null, t("my_tests")), v.unreachable && h("div", { class: "note row" }, h("span", { class: "grow" }, t("n_none")), h("a", { class: "btn small", href: "#/me" }, t("n_setup"))), v.projects.length === 0 && h("div", { class: "list empty" }, t("no_project")),
-      many && searchBox("home", t("find_project"), sift), top.map((x) => x.el), none, fold, help(list.map((x) => x.el)));
+    frame(t("my_tests"), [], h("div", { class: "row" }, h("h1", { class: "grow" }, t("my_tests")), helpBtn()), help(list.map((x) => x.el)), v.unreachable && h("div", { class: "note row" }, h("span", { class: "grow" }, t("n_none")), h("a", { class: "btn small", href: "#/me" }, t("n_setup"))), v.projects.length === 0 && h("div", { class: "list empty" }, t("no_project")),
+      many && searchBox("home", t("find_project"), sift), top.map((x) => x.el), none, fold);
   }];
 }
 async function projectPage(pid, tab = "rounds") {
@@ -416,7 +433,7 @@ async function projectPage(pid, tab = "rounds") {
     // 案例與問題的按鈕跟著打開的那一個列。
     const base = v.rounds.find((r) => r.id === v.next.round?.id);
     const go = ["retest", "again"].includes(v.next.code) ? hbtn("make_retest", () => retestRound({ ...base, ai: base.source === "external" }, (a, b = {}) => api(`/api/rounds/${base.id}/${a}`, b)), "primary") : v.next.code === "first" ? hbtn("new_round", () => newRound(v), "primary") : nextLink(v.next, pid);
-    frame(v.name, [["#/", t("my_tests")]], nextBar(v.next, go), h("h1", null, v.name), tabs, help(tabs, tab === "problems" ? [] : tab === "cases" ? body[0] : body), body);
+    frame(v.name, [["#/", t("my_tests")]], nextBar(v.next, go), h("div", { class: "row" }, h("h1", { class: "grow" }, v.name), helpBtn()), help(tabs, body), tabs, body);
   }];
 }
 
@@ -424,7 +441,7 @@ function roundsTab(v, lead) {
   const create = lead && v.next.code !== "first" && !v.rounds.some((r) => ["preparing", "testing"].includes(r.status)) && hbtn("new_round", () => newRound(v), "primary");
   return [
     v.rounds.length === 0 && create,
-    v.rounds.length === 0 && h("div", { class: "list empty" }, t("nothing")),
+    v.rounds.length === 0 && v.next.code !== "first" && h("div", { class: "list empty" }, t("nothing")),
     v.rounds.length > 0 && roundList(v, create),
   ];
 }
@@ -458,7 +475,7 @@ async function newRound(v) {
   const cases = v.cases.filter((c) => c.status === "active" && !c.every_round);
   let id;
   const r = await dialog(t("new_round"), [
-    { key: "version", label: t("version"), hint: t("version_hint") }, { key: "url", label: t("url"), type: "url", value: v.settings.url }, { key: "summary", label: t("summary"), type: "area" }, { key: "days", label: t("days"), type: "number", min: 1, max: 14, value: v.settings.days }, cases.length > 0 && { type: "head", label: t("pick_cases") },
+    { key: "version", label: t("version"), hint: t("version_hint") + t("later") }, { key: "url", label: t("url"), type: "url", value: v.settings.url, hint: t("url_hint") }, { key: "summary", label: t("summary"), type: "area", ph: t("ph_summary") }, { key: "days", label: t("days"), type: "number", min: 1, max: 14, value: v.settings.days }, cases.length > 0 && { type: "head", label: t("pick_cases") },
     ...cases.map((c) => ({ key: `c:${c.id}`, label: `${cno(c)} ${c.title}`, type: "check" })),
   ], async (f) => {
     id = (await api(`/api/projects/${v.id}/rounds`, { version: f.version, url: f.url, summary: f.summary, days: f.days, case_ids: cases.filter((c) => f[`c:${c.id}`]).map((c) => c.id) })).id;
@@ -493,7 +510,6 @@ function casesTab(v, lead) {
         : hbtn("suggest", () => dialog(t("suggest"), [...contentFields(c), { key: "reason", label: t("edit_why"), type: "area" }], (f) => api(`/api/cases/${c.id}/suggest`, { content: contentOf(f), reason: f.reason })), "small")));
   const detail = open && card(open);
   detail?.classList.add("detail");
-  detail?.append(...[help(detail)].filter(Boolean));
   return [top, list.length ? sideBySide(`c${v.id}`, list.map((c) => [row(c), [`${cno(c)} ${c.title}`, `${c.precondition}\n${c.steps}\n${c.expected}`], c === open]), detail) : h("div", { class: "list empty" }, t("no_cases"))];
 }
 
@@ -501,7 +517,7 @@ function holdFields() {
   const only = { on_hold: ["wait_for", "next_check"], deferred: ["target_version"], wont_fix: [] };
   return [
     { key: "result", label: t("hold_kind"), type: "select", options: ["on_hold", "deferred", "wont_fix"].map((k) => [k, t(`x_${k}`)]), change: (v, b) => ["wait_for", "next_check", "target_version"].forEach((k) => b.querySelector(`[data-key=${k}]`) && (b.querySelector(`[data-key=${k}]`).hidden = !only[v].includes(k))) },
-    { key: "reason", label: t("reason"), type: "area", required: true }, { key: "wait_for", label: t("wait_for") }, { key: "next_check", label: t("next_check"), type: "date" }, { key: "target_version", label: t("target_version") },
+    { key: "reason", label: t("reason"), type: "area", required: true }, { key: "wait_for", label: t("wait_for"), opt: false }, { key: "next_check", label: t("next_check"), type: "date", opt: false }, { key: "target_version", label: t("target_version"), opt: false },
   ];
 }
 
@@ -558,7 +574,6 @@ function problemLine(d, lead, inRound, at, inside) {
   const card = problem(d, lead, inRound, at, inside);
   const step = retestStep(d, at, lead, inside);
   card.firstChild.remove();
-  card.append(...[help(card)].filter(Boolean));
   return h("details", { class: "issue", open: opened.has(key), ontoggle: (e) => (e.target.open ? opened.add(key) : opened.delete(key)) },
     h("summary", null, h("b", { class: "grow" }, `${dno(d)} ${d.title}`), h("span", { class: step ? "muted step" : "muted" }, step ? step[0] : t("reported", d.reported_by)), d.due && tag(t("due"), "bad"), tag(t(`d_${d.status}`) + (d.resolution ? `・${t(`x_${d.resolution}`)}` : ""), tone(d.status))), card);
 }
@@ -583,7 +598,6 @@ function problemsTab(v, lead) {
   };
   const detail = open && problem(open, lead, false, v.retest);
   detail?.classList.add("detail");
-  detail?.append(...[help(detail)].filter(Boolean));
   return [tabs, list.length === 0 ? h("div", { class: "list empty" }, t(now === "now" ? "no_open" : "empty_filter")) : sideBySide(`d${v.id}`, list.map((d) => [row(d), [[dno(d), d.title, d.reported_by].join(" "), `${d.steps}\n${d.actual}`], d === open]), detail)];
 }
 
@@ -603,36 +617,41 @@ function drawRound(v, me) {
   for (const id of picked) if (!r.items.some((i) => i.id === id)) picked.delete(id);
   // 「下一步」說的是這一輪時，按鈕直接放在上面那一條，頁首就不重複放。
   const nx = v.next, here = nx.round?.id === r.id;
-  const look = (f, pick) => btn(t("go_item"), () => {
+  // 那一項可能早就打開了：捲過去再亮一下，才看得出按了有反應。
+  const look = (f, pick) => btn(t("go_item"), async () => {
     filter = led = f;
     chosen = r.items.find(pick)?.id ?? "";
-    requestAnimationFrame(() => setTimeout(() => app.querySelector(".work")?.scrollIntoView({ block: "start" }), 50));
+    await show();
+    app.querySelector(".work")?.scrollIntoView({ block: "start" });
+    const el = app.querySelector(".work .detail");
+    el?.classList.add("flash");
+    setTimeout(() => el?.classList.remove("flash"), 1500);
+    return false;
   }, "primary");
+  const addItem = (cls) => hbtn("add_item", () => dialog(t("add_item"), contentFields(), (f) => act("items", { items: [contentOf(f)] })), cls);
+  const addCases = (cls) => hbtn("add_cases", async () => {
+    const cases = (await api(`/api/projects/${r.project_id}`)).cases.filter((c) => c.status === "active" && !r.items.some((i) => i.case_id === c.id));
+    if (!cases.length) return toast(t("no_cases"));
+    return dialog(t("add_cases"), cases.map((c) => ({ key: c.id, label: `${cno(c)} ${c.title}`, type: "check" })), (f) => act("items", { case_ids: cases.filter((c) => f[c.id]).map((c) => c.id) }));
+  }, cls);
   const waitsFor = (who) => (i) => i.result === "pending" && !i.skip_by && (i.assignee_id ?? null) === who;
+  const fill = () => [addItem("primary"), addCases()];
   const DO = {
+    fill, fill_main: fill,
     start: () => hbtn("start", () => startRound(r, act), "primary"), start_same: () => hbtn("start_same", () => startRound(r, act), "primary"),
     submit: () => hbtn("submit", () => submitRound(r, act), "primary"),
-    done: () => hbtn("i_am_done", () => act("done").then(() => toast(t("done_ok"))), "primary"),
+    done: () => hbtn("i_am_done", isDone, "primary"),
     retest: () => hbtn("make_retest", () => retestRound(r, act), "primary"),
     again: () => hbtn("make_retest", () => retestRound(r, act), "primary"),
     test: () => look("mine", waitsFor(me.id)), free: () => look("free", waitsFor(null)), assign: () => look("free", waitsFor(null)),
     skips: () => look("skip", (i) => i.skip_by && !i.skip_ok_by), blocked: () => look("bad", (i) => i.result === "blocked"),
   };
   const nextGo = () => (here && DO[nx.code] ? DO[nx.code]() : nextLink(nx, r.project_id));
-  const headRow = h("div", { class: "row" }, h("h1", null, `${v.project} ${r.version}`), tag(t(`s_${r.status}`), tone(r.status)), h("span", { class: "grow" }), ended && reports(r),
-      lead && !ended && hbtn("extend", () => dialog(t("extend"), [{ key: "days", label: t("extend_days"), type: "number", min: 1, max: 14, value: 1, required: true }, { key: "reason", label: t("reason"), type: "area", required: true }], (f) => act("extend", f)), "small quiet"),
-      lead && !ended && hbtn("cancel_round", () => dialog(t("cancel_round"), [{ key: "reason", label: t("reason"), type: "area", required: true }], (f) => act("cancel", f), { intro: r.counts.fail > 0 && h("p", { class: "note" }, t("cancel_hint")), cls: "fail", action: t("cancel_round") }), "small quiet"),
-      r.url && !ended && hinted(h("a", { class: "btn", href: r.url, target: "_blank", rel: "noopener noreferrer" }, `${t("open_site")} ↗`), t("b_open_site")),
-      testing && !["done", "submit"].includes(nx.code) && r.items.some((i) => i.assignee_id === me.id) && !r.done.includes(me.id) && hbtn("i_am_done", () => act("done").then(() => toast(t("done_ok")))),
-      testing && lead && nx.code !== "submit" && hbtn("submit", () => submitRound(r, act)),
-      ended && lead && !["cancelled", "passed"].includes(r.status) && !v.retest.round && v.retest.latest === r.id && !["retest", "again"].includes(nx.code) && hbtn("make_retest", () => retestRound(r, act)));
-  const head = h("div", { class: "stack" }, headRow,
-    h("p", { class: "muted" }, [t("round", r.no), dueText(r)].filter(Boolean).join("・")),
-    dl([t("summary"), r.summary], r.reason && [t(r.status === "released" ? "released_by" : "reason"), r.reason], !ended && [t("account"), v.account_note], lead && preparing && [t("update_how"), v.update_note]), help(headRow));
+  const isDone = () => act("done").then(() => toast(t("done_ok")));
+  const own = r.items.filter((i) => i.assignee_id === me.id);
   const n = r.counts;
-  const todo = todoOf(n);
   const count = (k, x) => h("span", null, `${t(k)} `, h("b", { class: "num" }, String(x)));
-  const bar = h("div", { class: "stack" }, meter(n), h("div", { class: "legend" }, count("pass", n.pass), count("fail", n.fail), n.blocked > 0 && count("blocked", n.blocked), count("r_pending", n.pending), n.known > 0 && count("d_open", n.known), n.ai > 0 && count("ai_count", n.ai)));
+  const bar = h("div", { class: "count" }, meter(n), h("div", { class: "legend" }, count("pass", n.pass), count("fail", n.fail), n.blocked > 0 && count("blocked", n.blocked), count("r_pending", n.pending), n.known > 0 && count("d_open", n.known), n.ai > 0 && count("ai_count", n.ai)));
 
   const views = { mine: (i) => i.assignee_id === me.id, free: (i) => !i.assignee_id && i.result === "pending", left: (i) => i.result === "pending", bad: (i) => ["fail", "blocked"].includes(i.result), todo: (i) => i.result !== "ai_accepted", ai: (i) => i.result === "ai_accepted", skip: (i) => i.result === "pending" && !!i.skip_by, all: () => true };
   if (!testing) landing = "";
@@ -668,30 +687,43 @@ function drawRound(v, me) {
     requestAnimationFrame(() => setTimeout(() => app.querySelector(".pick.sel")?.scrollIntoView({ block: "nearest" }), 50));
   };
   const detail = open && item(open, v, me, (result) => next(open, result), !["test", "free", "assign"].includes(nx.code) && [nextText(nx), nx.mine && [" ", nextGo()]]);
-  const work = list.length === 0 ? h("div", { class: "list empty" }, t("empty_filter")) : sideBySide(`r${r.id}`, list.map((i) => [pickRow(i, i === open, lead && testing, r), textOf(i), i === open]), detail);
+  const work = list.length === 0 ? h("div", { class: "list empty" }, t(r.items.length ? "empty_filter" : "empty_round")) : sideBySide(`r${r.id}`, list.map((i) => [pickRow(i, i === open, lead && testing, r), textOf(i), i === open]), detail);
 
-  const add = h("div", { class: "row" },
-    testing && hbtn("extra", () => {
-      let made;
-      return dialog(t("extra"), [...contentFields().slice(0, 2), { key: "actual", label: t("actual"), type: "area", required: true }, { key: "title", label: t("title") }, { key: "files", label: t("shots"), type: "files" }], async (f) => {
-        made ??= (await act("defects", { content: { title: f.title, steps: f.steps, expected: f.expected }, actual: f.actual })).id;
-        await upload("defect", made, f.files);
-      });
-    }, "small"),
-    (testing || (preparing && lead)) && hbtn("add_item", () => dialog(t("add_item"), contentFields(), (f) => act("items", { items: [contentOf(f)] })), "small"),
-    (testing || preparing) && lead && hbtn("add_cases", async () => {
-      const cases = (await api(`/api/projects/${r.project_id}`)).cases.filter((c) => c.status === "active" && !r.items.some((i) => i.case_id === c.id));
-      if (!cases.length) return toast(t("no_cases"));
-      return dialog(t("add_cases"), cases.map((c) => ({ key: c.id, label: `${cno(c)} ${c.title}`, type: "check" })), (f) => act("items", { case_ids: cases.filter((c) => f[c.id]).map((c) => c.id) }));
-    }, "small"));
+  // 打開的那一項有「打開測試網站」這一步時，上面就不重複放。
+  const headRow = h("div", { class: "row" }, h("h1", null, `${v.project} ${r.version}`), tag(t(`s_${r.status}`), tone(r.status)), h("span", { class: "muted due" }, [t("round", r.no), dueText(r)].filter(Boolean).join("・")), ended && reports(r),
+    r.url && !ended && !(open && canJudge(open, r, me)) && siteLink(r),
+    testing && !["done", "submit"].includes(nx.code) && own.length > 0 && own.every((i) => i.result !== "pending" || i.skip_by) && !r.done.includes(me.id) && hbtn("i_am_done", isDone),
+    menu(
+      testing && [addItem(), lead && addCases()],
+      testing && lead && nx.code !== "submit" && hbtn("submit", () => submitRound(r, act)),
+      ended && lead && !["cancelled", "passed"].includes(r.status) && !v.retest.round && v.retest.latest === r.id && !["retest", "again"].includes(nx.code) && hbtn("make_retest", () => retestRound(r, act)),
+      lead && !ended && hbtn("extend", () => dialog(t("extend"), [{ key: "days", label: t("extend_days"), type: "number", min: 1, max: 14, value: 1, required: true }, { key: "reason", label: t("reason"), type: "area", required: true }], (f) => act("extend", f))),
+      lead && !ended && hbtn("cancel_round", () => dialog(t("cancel_round"), [{ key: "reason", label: t("reason"), type: "area", required: true }], (f) => act("cancel", f), { intro: r.counts.fail > 0 && h("p", { class: "note" }, t("cancel_hint")), cls: "fail", action: t("cancel_round") }))),
+    helpBtn());
+  const long = r.summary.length > 60 || r.summary.includes("\n");
+  const about = `a${r.id}`;
+  const head = [
+    long && h("details", { class: "about", open: opened.has(about), ontoggle: (e) => (e.target.open ? opened.add(about) : opened.delete(about)) }, h("summary", null, `${t("summary")}：${r.summary.split("\n")[0]}`), h("p", { class: "pre" }, r.summary)),
+    dl(!long && [t("summary"), r.summary], r.reason && [t(r.status === "released" ? "released_by" : "reason"), r.reason], lead && preparing && [t("account"), v.account_note], lead && preparing && [t("update_how"), v.update_note]),
+  ];
+  const extra = testing && hbtn("extra", () => {
+    let made;
+    return dialog(t("extra"), [...contentFields().slice(0, 2), { key: "actual", label: t("actual"), type: "area", required: true, ph: t("ph_actual") }, { key: "title", label: t("title"), ph: t("ph_title") }, { key: "files", label: t("shots"), type: "files" }], async (f) => {
+      made ??= (await act("defects", { content: { title: f.title, steps: f.steps, expected: f.expected }, actual: f.actual })).id;
+      await upload("defect", made, f.files);
+    });
+  }, "small");
+  const filling = ["fill", "fill_main"].includes(nx.code);
+  const tools = h("div", { class: "tabrow" }, tabs,
+    testing && lead && hbtn("sel_all", () => void shown().forEach((i) => i.result === "pending" && picked.add(i.id)), "small quiet"), testing && lead && picked.size > 0 && hbtn("sel_none", () => void picked.clear(), "small quiet"),
+    extra, preparing && lead && !filling && [addItem("small"), addCases("small")]);
 
-  let tools = null;
-  const extras = r.defects.filter((d) => ended || !d.item_id);
-  frame(`${v.project} ${r.version}`, [["#/", t("my_tests")], [`#/p/${r.project_id}`, v.project]], nextBar(nx, nextGo()), head, bar, !(preparing && !lead) && r.ai && aiCard(r, lead),
-    !(preparing && !lead) && [
-      testing && lead && people(r, v.unreachable), extras.length > 0 && [h("h2", null, t("found")), h("div", { class: "list" }, extras.map((d) => problemLine(d, lead, testing, v.retest, r.id)))], tabs,
-      !ended && (tools = h("div", { class: "row" }, add, h("span", { class: "grow" }), testing && lead && hbtn("sel_all", () => void shown().forEach((i) => i.result === "pending" && picked.add(i.id)), "small quiet"), testing && lead && picked.size > 0 && hbtn("sel_none", () => void picked.clear(), "small quiet"))),
-      tools && help(tools), work,
+  const waiting = preparing && !lead; // 還沒開始，測試人員沒有東西可以看
+  const extras = r.defects.filter((d) => ended || !d.item_id).map((d) => problemLine(d, lead, testing, v.retest, r.id));
+  frame(`${v.project} ${r.version}`, [["#/", t("my_tests")], [`#/p/${r.project_id}`, v.project]], nextBar(nx, nextGo()), headRow, help(headRow, tools, detail, extras), head, !preparing && bar,
+    !waiting && [
+      r.ai && aiCard(r, lead), testing && lead && people(r, v.unreachable), extras.length > 0 && [h("h2", null, t("found")), h("div", { class: "list" }, extras)],
+      tools.children.length > 0 && tools, work,
     ],
     testing && lead && picked.size > 0 && h("div", { class: "bar" }, h("span", { class: "grow" }, t("selected", picked.size)), hbtn("assign", () => dialog(t("assign"), [{ key: "to", label: t("assign_to"), type: "select", options: [...r.crew.map((c) => [c.id, c.name + (v.unreachable.includes(c.id) ? t("cannot_reach") : "")]), ["", t("unassign")]] }, { key: "reason", label: t("reassign_why"), type: "area" }], (f) => act("assign", { item_ids: [...picked], to: f.to || null, reason: f.reason }).then(() => (toast(t("assigned", picked.size)), picked.clear()))), "primary")));
 }
@@ -706,7 +738,7 @@ function aiCard(r, lead) {
     h("summary", null, h("b", null, t("ai_report")), `　${t("ai_need", n(people), n((i) => people(i) && i.level === "must"), n((i) => people(i) && i.level === "suggest"), r.counts.ai)}`),
     h("div", null, a.confirmed_by ? h("p", { class: "muted" }, t("ai_confirmed", a.confirmed_by)) : h("p", { class: "note" }, t("ai_unconfirmed")),
       dl([t("ai_intro"), a.intro], a.auto.any && [t("ai_auto"), t("ai_auto_n", a.auto.passed, a.auto.failed, a.auto.skipped)], [t("ai_untested"), a.untested.map((u) => `${u.title}：${u.reason}`).join("\n")]),
-      lead && hbtn("edit_intro", () => dialog(t("ai_intro"), [{ key: "intro", label: t("ai_intro"), type: "area", value: a.intro }], (f) => api(`/api/projects/${r.project_id}/intro`, { intro: f.intro }), { action: t("save") }), "small")));
+      lead && hbtn("edit_intro", () => dialog(t("ai_intro"), [{ key: "intro", label: t("ai_intro"), type: "area", value: a.intro, opt: false }], (f) => api(`/api/projects/${r.project_id}/intro`, { intro: f.intro }), { action: t("save") }), "small")));
 }
 
 function startRound(r, act) {
@@ -725,7 +757,7 @@ function startRound(r, act) {
     warn.hidden = !version.trim() || other.length === 0;
   };
   compare(version);
-  return dialog(go, [{ key: "version", label: t("version"), required: true, value: version, hint, readonly: !!r.ai, input: compare }, { key: "url", label: t("url"), type: "url", required: true, value: r.url }, { key: "summary", label: t("summary"), type: "area", value: r.summary || fixedSummary(fixed) }], (f) => act("open", f).then(() => toast(t("started"))), { intro: [h("p", { class: "note" }, t(same ? "same_note" : "start_note")), warn], action: go });
+  return dialog(go, [{ key: "version", label: t("version"), required: true, value: version, hint, readonly: !!r.ai, input: compare }, { key: "url", label: t("url"), type: "url", required: true, value: r.url }, { key: "summary", label: t("summary"), type: "area", value: r.summary || fixedSummary(fixed), ph: t("ph_summary") }], (f) => act("open", f).then(() => toast(t("started"))), { intro: [h("p", { class: "note" }, t(same ? "same_note" : "start_note")), warn], action: go });
 }
 
 function submitRound(r, act) {
@@ -782,6 +814,15 @@ function pickRow(i, on, canPick, r) {
       h("span", { class: `dot ${i.result}`, role: "img", "aria-label": t(`r_${i.result}`) }, DOT[i.result] ?? ""), h("span", null, i.title, sub && h("span", { class: "muted" }, sub))));
 }
 
+/** 這個人現在能不能判定這一項；沒有人負責的，判定了就算他的。 */
+const canJudge = (i, r, me) => r.status === "testing" && !["known", "ai_accepted"].includes(i.result) && (!i.assignee_id || i.assignee_id === me.id);
+const siteLink = (r) => hinted(h("a", { class: "btn", href: r.url, target: "_blank", rel: "noopener noreferrer" }, `${t("open_site")} ↗`), t("b_open_site"));
+/** 怎麼測這一項：打開網站、照著操作、比對。 */
+const stepsOf = (i, r, account) => h("ol", { class: "steps" },
+  h("li", null, h("b", null, t("st_open")), h("div", { class: "row" }, siteLink(r), h("span", { class: "muted" }, t("st_open_note"))), account && h("p", { class: "muted pre" }, `${t("account")}：${account}`)),
+  h("li", null, h("b", null, t("st_do")), i.precondition && h("p", { class: "pre" }, h("span", { class: "muted" }, `${t("precondition")}：`), i.precondition), h("p", { class: "pre" }, i.steps)),
+  h("li", null, h("b", null, t("st_see")), h("p", { class: "pre expect" }, i.expected), h("p", { class: "muted" }, t("st_judge"))));
+
 /** 一項的內容與判定。`next`：判定後看下一項。 */
 function item(i, v, me, next, then) {
   const { round: r, lead } = v;
@@ -789,15 +830,15 @@ function item(i, v, me, next, then) {
   const testing = r.status === "testing";
   const mine = i.assignee_id === me.id;
   const byAi = i.result === "ai_accepted";
-  const can = testing && i.result !== "known" && !byAi && (mine || !i.assignee_id);
+  const can = canJudge(i, r, me);
   const judge = (result, label) => () => {
     let saved = false; // 截圖傳失敗再按一次時，不用重新判定
-    return dialog(t(result), [{ key: "actual", label, type: "area", required: true, value: i.result === result ? i.actual : "" }, { key: "files", label: t("shots"), type: "files" }], async (f) => {
+    return dialog(t(result), [{ key: "actual", label, type: "area", required: true, value: i.result === result ? i.actual : "", ph: t(result === "fail" ? "ph_actual" : "ph_blocked") }, { key: "files", label: t("shots"), type: "files" }], async (f) => {
       if (!saved) await act("judge", { result, actual: f.actual });
       saved = true;
       await upload("item", i.id, f.files);
       next(result);
-    }, { action: t("save") });
+    }, { intro: [h("p", { class: "muted" }, t(`b_${result}`)), result === "fail" && dl([t("expected"), i.expected])], action: t("save") });
   };
   // 上次說沒辦法測：先確認原因排除了，才不會把沒測到的記成通過。
   const s = i.stuck;
@@ -807,12 +848,13 @@ function item(i, v, me, next, then) {
   const d = i.defect;
   const key = `i${i.id}`;
   const decided = i.result !== "pending" && !i.carried;
-  const card = h("section", { class: "card detail", "aria-label": i.title },
+  const edit = hbtn("edit", () => dialog(t("edit"), [...contentFields(i), { key: "reason", label: t("edit_why"), type: "area", required: testing }], (f) => act("edit", { content: contentOf(f), reason: f.reason })), "small");
+  return h("section", { class: "card detail", "aria-label": i.title },
     h("div", { class: "stack" }, h("div", { class: "row" }, tag(t(`r_${i.result}`), ["pending", "ai_accepted"].includes(i.result) ? "plain" : tone(i.result)), r.ai && i.result === "pending" && i.level !== "optional" && tag(t(`l_${i.level}`), i.level === "must" ? "warn" : ""), i.added_late && tag(t("late"), "plain"),
       h("span", { class: "muted" }, i.judged_by && !i.carried ? `${t("by_x", i.judged_by)}　${date(i.judged_at)}` : !testing || i.result === "known" || byAi ? "" : mine ? t("for_you") : i.assignee ? t("for_x", i.assignee) : t("nobody"))), h("h2", null, i.title)),
     i.code && !byAi && h("p", { class: "muted pre" }, [t(`c_${i.code}`), i.why].filter(Boolean).join(" ")),
     i.carried && h("p", { class: "muted" }, t("carried")),
-    dl([t("precondition"), i.precondition], [t("steps"), i.steps]), Object.assign(dl([t("expected"), i.expected]), { className: "expect" }), dl(i.actual && [t(i.result === "blocked" ? "why_blocked" : "actual"), i.actual]),
+    can ? stepsOf(i, r, v.account_note) : [dl([t("precondition"), i.precondition], [t("steps"), i.steps]), Object.assign(dl([t("expected"), i.expected]), { className: "expect" })], dl(i.actual && [t(i.result === "blocked" ? "why_blocked" : "actual"), i.actual]),
     i.ai && h("div", { class: "note info" }, h("b", null, `${t("ai_result")}：${t(`a_${i.ai.status}`)}`), dl([t("ai_saw"), i.ai.actual], [t("reason"), i.ai.reason], [t("ai_covers"), (i.ai.covers ?? []).join("、")]), shotsOf(i.ai_files, false)),
     i.skip_by && h("div", { class: "note" }, h("p", { class: "pre" }, `${t("skip_ask", i.skip_by)}：${i.skip_reason}`), i.skip_ok_by && i.skip_ok_by !== i.skip_by && h("p", { class: "muted" }, t("skip_agreed", i.skip_ok_by)),
       !i.skip_ok_by && (lead ? h("div", { class: "row" }, hbtn("agree", () => act("skip-decide", { accept: true }), "pass", "skip_yes"), hbtn("disagree", () => dialog(t("disagree"), [{ key: "reason", label: t("refuse_why"), type: "area", required: true }], (f) => act("skip-decide", { accept: false, reason: f.reason })), "", "skip_no")) : h("p", { class: "muted" }, t("waiting_lead")))),
@@ -824,16 +866,15 @@ function item(i, v, me, next, then) {
     h("div", { class: "row" },
       testing && byAi && hbtn("add_back", () => act("claim"), "small"),
       (can || (lead && ["testing", "preparing"].includes(r.status))) && i.level !== "must" && i.result === "pending" && !i.skip_by && hbtn("skip", () => dialog(t("skip"), [{ key: "reason", label: t("skip_why"), type: "area", required: true }], (f) => act("skip", { reason: f.reason }), { intro: [h("p", { class: "muted" }, t("skip_hint")), !lead && h("p", { class: "note" }, t("skip_hint_tester"))] }), "small"),
-      can && !i.assignee_id && i.result === "pending" && hbtn("claim", () => act("claim"), "small"), can && mine && i.result !== "pending" && hbtn("undo", () => act("judge", { result: "pending" }).then(() => toast(t("cleared"))), "small"),
-      lead && ["testing", "preparing"].includes(r.status) && [
-        i.carried && hbtn("need_retest", () => act("retest"), "small"),
-        testing && !mine && !i.carried && !["pending", "known", "ai_accepted"].includes(i.result) && hbtn("ask_retest", () => dialog(t("ask_retest"), [{ key: "reason", label: t("reason"), type: "area", required: true }], (f) => act("retest", f)), "small"),
-        hbtn("edit", () => dialog(t("edit"), [...contentFields(i), { key: "reason", label: t("edit_why"), type: "area", required: testing }], (f) => act("edit", { content: contentOf(f), reason: f.reason })), "small"),
-        r.status === "preparing" && !i.defect_id && !i.code && !i.ai && hbtn("remove", () => act("remove"), "small")],
-      !i.case_id && testing && i.result !== "known" && hbtn("to_case", () => newCase(r.project_id, lead, i), "small", "keep")),
+      can && mine && i.result !== "pending" && hbtn("undo", () => act("judge", { result: "pending" }).then(() => toast(t("cleared"))), "small"),
+      lead && ["testing", "preparing"].includes(r.status) && i.carried && hbtn("need_retest", () => act("retest"), "small"),
+      lead && r.status === "preparing" && [edit, !i.defect_id && !i.code && !i.ai && hbtn("remove", () => act("remove"), "small")],
+      testing && menu(
+        can && !i.assignee_id && i.result === "pending" && hbtn("claim", () => act("claim")),
+        lead && !mine && !i.carried && !["pending", "known", "ai_accepted"].includes(i.result) && hbtn("ask_retest", () => dialog(t("ask_retest"), [{ key: "reason", label: t("reason"), type: "area", required: true }], (f) => act("retest", f))),
+        lead && edit,
+        !i.case_id && i.result !== "known" && hbtn("to_case", () => newCase(r.project_id, lead, i), "", "keep"))),
     i.history.length > 1 && h("details", { open: opened.has(key), ontoggle: (e) => (e.target.open ? opened.add(key) : opened.delete(key)) }, h("summary", null, t("history")), historyList(i.history)));
-  card.append(...[help(card)].filter(Boolean));
-  return card;
 }
 
 // ---- 導覽與更新 ----
@@ -848,7 +889,7 @@ async function show() {
   here = kind === "p" ? id : "";
   const [data, draw] = await (kind === "me" ? mePage() : kind === "r" ? roundPage(id) : kind === "p" ? projectPage(id, tab) : home());
   if (mine !== turn) return;
-  const key = JSON.stringify([location.hash, zh, closedToo, filter, [...picked], chosen, narrow.matches, who, data]);
+  const key = JSON.stringify([location.hash, zh, helpOn, closedToo, filter, [...picked], chosen, narrow.matches, who, data]);
   if (key === last) return;
   last = key;
   draw();
@@ -878,6 +919,12 @@ window.addEventListener("hashchange", () => {
   window.scrollTo(0, 0);
   void route();
 });
+// 「更多」：選了、按旁邊或按 Esc 就收起來。
+const shut = (e) => document.querySelectorAll("details.menu[open]").forEach((m) => {
+  if (e.key ? e.key === "Escape" : !m.contains(e.target) || !e.target.closest("summary")) m.open = false;
+});
+document.addEventListener("click", shut);
+document.addEventListener("keydown", shut);
 setInterval(() => {
   if (document.hidden || document.querySelector("dialog") || location.hash.startsWith("#login") || !last) return;
   show().catch((e) => (e instanceof Gone ? signIn() : toast(e.message)));

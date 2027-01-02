@@ -344,6 +344,9 @@ async fn everyone_sees_whose_turn_it_is_at_every_step() {
         }
     };
     assert_eq!(see(true).await, ["*first", "none", "none"]);
+    let empty = rounds::create(&t.pool, P, &NewRound::default(), None, &t.lead).await.unwrap();
+    assert_eq!(see(true).await, ["*fill", "wait_start", "wait_start"], "清單是空的，還不能說準備好了");
+    rounds::cancel(&t.pool, &empty, "重建", &t.lead).await.unwrap();
     let r1 = rounds::create(&t.pool, P, &NewRound { items: ["甲", "乙"].map(content).into(), ..Default::default() }, None, &t.lead).await.unwrap();
     assert_eq!(see(true).await, ["*start", "wait_start", "wait_start"]);
     t.open(&r1, "r1").await;
@@ -791,7 +794,10 @@ async fn a_version_needs_a_main_flow_walked_by_a_person() {
     ai["main_flows"] = serde_json::json!([]);
     let (id, _) = t.import(&import("k", "r1", ai)).await.unwrap();
     assert!(message(rounds::open(&t.pool, &id, "r1", "https://x.example", "", &t.lead).await).contains("主要流程"));
+    let code = || async { next::of(&t.pool, P, next::Viewer::Tester { id: &t.lead.id, lead: true }).await.unwrap().code };
+    assert_eq!(code().await, "fill_main");
     rounds::add_items(&t.pool, &id, &[], &[content("走一次報價")], true, &t.lead).await.unwrap();
+    assert_eq!(code().await, "start");
     t.open(&id, "r1").await;
     // 負責人改了內容，原本的 AI 結果就不算數。
     let b = t.step(&id, "b ").await;

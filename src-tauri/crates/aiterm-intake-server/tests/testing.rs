@@ -482,12 +482,17 @@ async fn notices_go_out_through_the_messaging_platform() {
     assert_eq!(amy.post("/api/notify", json!({"act": "code"})).await.0, 400, "還沒開啟");
     let member = s.srv.paired("工程師", Role::Member).await;
     let on = json!({"enabled": true, "channels": ["telegram"], "line_monthly_cap": 0});
+    // 開放的管道還沒有機器人：本人處理不了，只提醒管理員。
+    s.v1(Method::PUT, "/v1/testing/notify", json!({"enabled": true, "channels": ["teams"], "line_monthly_cap": 0})).await.unwrap();
+    assert_eq!(amy.get("/api/me").await.1["unreachable"], false);
+    assert_eq!(s.v1(Method::GET, "/v1/testing/overview", Value::Null).await.unwrap()["notify"]["ready"], false);
     assert!(member.request(Method::PUT, "/v1/testing/notify", Some(on.clone())).await.is_err(), "只有管理員可以改");
     s.v1(Method::PUT, "/v1/testing/notify", on).await.unwrap();
     assert_eq!(amy.get("/api/me").await.1["unreachable"], true, "開啟後提醒還沒設定的人");
     let code = amy.ok("/api/notify", json!({"act": "code"})).await;
     assert!(code["code"].as_str().unwrap().starts_with("AIT-"));
     let over = s.v1(Method::GET, "/v1/testing/overview", Value::Null).await.unwrap();
+    assert_eq!(over["notify"]["ready"], true);
     let person = over["testers"].as_array().unwrap().iter().find(|t| t["name"] == "小美").unwrap()["person_id"].as_str().unwrap().to_string();
     aiterm_intake_core::integration::store::bind(&s.srv.state().pools.intake, &person, "telegram", "", "55", "code", 1).await.unwrap();
     assert!(member.request(Method::GET, "/v1/testing/overview", None).await.unwrap()["notify"].is_null());

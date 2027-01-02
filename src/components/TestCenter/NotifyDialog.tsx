@@ -24,6 +24,7 @@ export function NotifyDialog({ notify, onClose, onChanged }: { notify: NotifyOve
   return (
     <FormDialog title={t.tc_notify} action={t.ord_save} onClose={onClose} onSubmit={async () => { await saveTestNotify(c); await onChanged(); }}>
       <p className="ac-dialog-desc">{t.tc_notify_desc}</p>
+      {notify.config.enabled && notify.ready === false && <p className="tc-note">{t.tc_notify_no_way}</p>}
       <Check label={t.tc_notify_on} checked={c.enabled} onChange={(enabled) => setC({ ...c, enabled })} />
       <div className="task-field">
         <span className="task-field-label">{t.tc_notify_channels}</span>

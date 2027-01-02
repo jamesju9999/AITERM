@@ -85,6 +85,8 @@ export interface NotifyConfig {
 }
 export interface NotifyOverview {
   config: NotifyConfig;
+  /** 有沒有任何管道可以讓人綁定；較舊的 server 沒有。 */
+  ready?: boolean;
   /** 訊息平台的人員與群組。reachable＝有綁定可用的管道。 */
   people: { id: string; name: string; reachable: boolean }[];
   groups: { alias: string; label: string; channel: string }[];
