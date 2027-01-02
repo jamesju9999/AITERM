@@ -3,6 +3,18 @@
 `aiterm-intake-server` 的更新項目，發版時由 `.github/workflows/release-intake-server.yml`
 放進 GitHub Release。寫給使用者看，只寫實際驗證過的行為。
 
+## v0.30.0
+
+- 新增：測試中心。測試人員用瀏覽器登入測試網頁，不用安裝 AITerm；管理員用 v1.92.0 以上的桌面版連上來啟用，並設定網址、測試人員和專案。預設關閉。
+- 測試網頁有自己的網址和連接埠。要讓其他電腦或外面的人使用，請自行開放網路，並建議用 HTTPS。
+- 新增：把問題派給 AI 修正。server 會執行專案設定的測試指令，沒通過就讓 AI 接著改，最多 3 次。每次都會用到 server 的 Claude 額度。
+- 新增：對外 API 可以送入 AI 自動測試的結果、查詢測試狀態與必測項目。欄位說明在 `docs/integration-testing.md`。
+- 新增：ClickUp 同步。每個專案可以各接一個 ClickUp 清單，Token 加密存在 server；問題和測試報告會送過去，並約每 2 分鐘讀回狀態與留言。
+- 新增：測試中心的通知可以走訊息平台送到 Teams、LINE、Telegram、Email。預設關閉。
+- 下載 PDF 報告需要 server 裝有 Chrome 或 Edge；Linux 還要有中文字型。沒有的話可以用瀏覽器列印成 PDF。
+- 改善：會記錄每個 LINE 頻道最後一次收到訊息的時間，桌面版的 LINE 自動設定用它確認收得到訊息。
+- **驗證狀況：** 已在 macOS 用真實瀏覽器、真實 Claude 和真的 ClickUp 走過完整流程，並用數十萬筆資料確認過速度。通知只用模擬的 Telegram 測過，真的 Teams、LINE、Email 還沒測。Windows 和 Linux 只有自動化測試。
+
 ## v0.29.1
 
 - 改善：server 上的 Claude Code 需要登入時，會停止領取新的題目與卡片，正在做的放回佇列，不再一件件算失敗。桌面版會顯示提示，要 v1.91.1 以上。
