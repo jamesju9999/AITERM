@@ -34,8 +34,14 @@ fn data_dir() -> PathBuf {
     dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("AITERM")
 }
 
-fn progress_path(p: Platform, target: &str) -> PathBuf {
-    let safe: String = target.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+/// 本機是空字串；連到共用 server 時是那台的代號（每台 server 有自己的頻道與 Bot，進度不能混用）。
+fn server_scope(rs: &RemoteState) -> String {
+    if rs.active().is_some() { rs.status().id } else { String::new() }
+}
+
+fn progress_path(p: Platform, server: &str, target: &str) -> PathBuf {
+    let name = if server.is_empty() { target.to_string() } else { format!("server-{server}-{target}") };
+    let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
     data_dir().join("autosetup").join(format!("{}-{safe}.json", p.system_id()))
 }
 
@@ -396,7 +402,7 @@ pub async fn autosetup_start(
         ..Default::default()
     });
 
-    let path = progress_path(platform, &target);
+    let path = progress_path(platform, &server_scope(&rs), &target);
     let previous: Option<Progress> = if resume { std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()) } else { None };
     if !resume {
         let _ = std::fs::remove_file(&path);
@@ -447,9 +453,9 @@ fn session(state: &AutoSetupState, platform: Platform, target: &str) -> Result<A
 
 /// 目前的狀態；沒有在進行時回 None。`has_progress`：磁碟上有上次沒做完的進度（可以續做），`options` 是那次填的內容。
 #[tauri::command]
-pub fn autosetup_status(platform: Platform, target: String, state: State<'_, AutoSetupState>) -> Result<serde_json::Value, String> {
+pub fn autosetup_status(platform: Platform, target: String, state: State<'_, AutoSetupState>, rs: State<'_, Arc<RemoteState>>) -> Result<serde_json::Value, String> {
     let view = state.sessions.lock().get(&key(platform, &target)).map(|s| s.view());
-    let saved: Option<Progress> = std::fs::read_to_string(progress_path(platform, &target)).ok().and_then(|s| serde_json::from_str(&s).ok()).filter(|p: &Progress| !p.finished());
+    let saved: Option<Progress> = std::fs::read_to_string(progress_path(platform, &server_scope(&rs), &target)).ok().and_then(|s| serde_json::from_str(&s).ok()).filter(|p: &Progress| !p.finished());
     Ok(json!({ "view": view, "has_progress": saved.is_some(), "options": saved.map(|p| p.options) }))
 }
 
@@ -601,9 +607,12 @@ mod tests {
 
     #[test]
     fn progress_files_are_per_platform_and_target_and_safe_to_name() {
-        let a = progress_path(Platform::Line, "acme");
-        let b = progress_path(Platform::Teams, "acme");
+        let a = progress_path(Platform::Line, "", "acme");
+        let b = progress_path(Platform::Teams, "", "acme");
         assert_ne!(a, b);
-        assert!(progress_path(Platform::Line, "../x").file_name().unwrap().to_string_lossy().ends_with("autosetup-line-___x.json"));
+        let on = |server| progress_path(Platform::Line, server, "acme");
+        assert!(on("s1") != a && on("s1") != on("s2"), "每台 server 分開，本機沿用原本的檔名");
+        assert!(a.ends_with("autosetup-line-acme.json"));
+        assert!(progress_path(Platform::Line, "", "../x").file_name().unwrap().to_string_lossy().ends_with("autosetup-line-___x.json"));
     }
 }

@@ -170,7 +170,7 @@ function LineChannelCard({ ch, onChanged, onError, reveal, platform, port, recei
       <AutoSetup platform="line" target={ch.id} port={port} primary={!credsDone} disabled={!ch.enabled} needsForm={pickReceiver}
         nextNote={platform ? t.autosetup_line_next_platform : t.autosetup_line_next_desk}
         extra={pickReceiver ? <ReceiverPicker receive={receive} channel={ch.id} names={names} value={receiver} onPick={setReceiver} /> : undefined}
-        beforeStart={async (id) => { if (pickReceiver && receiver) await receive.assign(receiver, id); }}
+        beforeStart={async (id) => { setPublicUrl(rememberedUrl()); if (pickReceiver && receiver) await receive.assign(receiver, id); }}
         onFinished={() => void onChanged()} onError={onError} />
       <ol className="intake__lc-steps">
         <li className="intake__lc-step">
@@ -233,7 +233,7 @@ function LineChannelCard({ ch, onChanged, onError, reveal, platform, port, recei
               <code>{hookUrl}</code>{" "}
               <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm"
                 onClick={() => { void navigator.clipboard.writeText(hookUrl).then(() => setCopied(true)).catch(() => {}); }}>
-                {copied ? t.intake_line_channel_copied : t.intake_line_channel_copy}
+                {copied ? t.intake_line_channel_copied : hookUrl === ch.path ? t.intake_line_channel_copy : t.intake_line_channel_copy_url}
               </button>
             </p>
             {hookUrl === ch.path && <p className="intake__meta intake__hint">{t.intake_line_channel_path_note}</p>}

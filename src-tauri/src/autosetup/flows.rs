@@ -297,8 +297,8 @@ pub fn line_steps(o: &LineOptions) -> Vec<StepDef> {
         "webhook",
         "設定並驗證 Webhook",
         format!(
-            "在同一個 channel 的「Messaging API」分頁，先看 Webhook URL 目前的值。已經有別的網址時不要直接改：呼叫 autosetup_need_human，說明寫「Webhook 網址目前是（現在的網址），\
-             要換成 {url} 嗎？原本的系統會收不到訊息。同意就按「我完成了」，不同意請按「取消」」；使用者按了「我完成了」就是同意取代，不要再問。\
+            "在同一個 channel 的「Messaging API」分頁，先看 Webhook URL 目前的值。已經有別的網址時不要直接改：呼叫 autosetup_confirm，問題寫「Webhook 網址目前是（現在的網址），\
+             要換成 {url} 嗎？原本的系統會收不到訊息。」；使用者同意後才能取代，同意過就不要再問。\
              空白或已經是這個網址就不用問。接著把 Webhook URL 設為 {url}（編輯後按 Update），再按「Verify」，看到 Success 後確認「Use webhook」是開著的：\
              下方看得到「Webhook redelivery」這一列就是開著，不要再按；看不到才按一次打開，並確認那一列出現。\
              Verify 失敗時用 autosetup_step_failed 回報畫面上的錯誤訊息。",
@@ -442,7 +442,7 @@ mod tests {
         assert!(pos("save") < pos("webhook"));
         let goal = goal(&new, "webhook");
         assert!(goal.contains("https://bot.example.com/line/webhook/acme"), "{goal}");
-        assert!(goal.contains("已經有別的網址時不要直接改") && goal.contains("autosetup_need_human"), "{goal}");
+        assert!(goal.contains("已經有別的網址時不要直接改") && goal.contains("autosetup_confirm"), "{goal}");
         assert!(new.last().unwrap().kind == StepKind::Sink(SinkAction::WaitLineMessage));
         for s in [&new, &old] {
             let g = super::tests::goal(s, "group_chats");

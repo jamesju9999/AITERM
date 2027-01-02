@@ -90,6 +90,7 @@ export function AutoSetup({ platform, target, defaultPublicUrl, defaultDisplayNa
 
   // 父層每次重繪都會給新的函式；用 ref 才不會一直重新訂閱事件。
   const finishedRef = useRef(onFinished);
+  const testedRef = useRef(false);
   useEffect(() => {
     finishedRef.current = onFinished;
   }, [onFinished]);
@@ -110,7 +111,10 @@ export function AutoSetup({ platform, target, defaultPublicUrl, defaultDisplayNa
       onAutoSetupState((v) => {
         if (v.platform !== platform || v.target !== target) return;
         setView(v);
-        if (v.status === "done") finishedRef.current?.();
+        // 憑證存好、測過就讓下面的手動步驟跟著更新，不用等全部完成。
+        const tested = v.steps.some((s) => s.id === "test" && s.state === "done");
+        if (v.status === "done" || (tested && !testedRef.current)) finishedRef.current?.();
+        testedRef.current = tested;
         if (v.status === "done" || v.status === "cancelled") load().catch(() => {});
       }),
       "autosetup://state",
@@ -368,7 +372,9 @@ export function AutoSetup({ platform, target, defaultPublicUrl, defaultDisplayNa
             <div className="intake__autosetup-pause" role="alert">
               <strong>{view.pause.kind === "waiting" ? t.autosetup_turn_waiting.replace("{platform}", platform === "line" ? "LINE" : "Teams") : t.autosetup_turn_yours}</strong>
               <p className="intake__autosetup-message">{view.pause.message}</p>
-              {(view.pause.kind === "login" || view.pause.kind === "human") && <p className="intake__meta">{view.pause.kind === "login" ? t.autosetup_turn_login : t.autosetup_turn_human}</p>}
+              {view.pause.kind === "login" && <p className="intake__meta">{t.autosetup_turn_login}</p>}
+              {view.pause.kind === "human" && <p className="intake__meta">{t.autosetup_turn_human}</p>}
+              {view.pause.kind === "confirm" && <p className="intake__meta">{t.autosetup_turn_confirm}</p>}
               <div className="intake__field intake__field--inline">
                 {view.pause.kind === "take_over" ? (
                   <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" onClick={() => void call(() => autosetupHandBack(platform, target))}>
@@ -376,7 +382,7 @@ export function AutoSetup({ platform, target, defaultPublicUrl, defaultDisplayNa
                   </button>
                 ) : view.pause.kind !== "waiting" ? (
                   <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" onClick={() => void call(() => autosetupResume(platform, target))}>
-                    {t.autosetup_i_am_done}
+                    {view.pause.kind === "confirm" ? t.autosetup_agree : t.autosetup_i_am_done}
                   </button>
                 ) : null}
                 {view.pause.can_hand_over && (

@@ -98,6 +98,8 @@ pub enum PauseKind {
     Login,
     /// 要使用者處理（同意、密碼、付款、AI 回報）：按「我完成了」繼續。
     Human,
+    /// AI 問使用者同不同意：按「同意，繼續」繼續，不同意就取消。
+    Confirm,
     /// 使用者按了「我來操作」：按「交給 AI」繼續。
     TakeOver,
     /// AI 同一步試了 3 次都沒完成：請使用者手動完成這一步。
@@ -508,7 +510,11 @@ impl Session {
                 }
                 Outcome::Human(kind, msg) => {
                     // 讓 AI 知道剛才請使用者做什麼、使用者說好了；不然看到同樣的畫面會再問一次。
-                    let after_pause = (kind == PauseKind::Human).then(|| format!("你剛才請使用者處理「{msg}」，使用者已按「我完成了」（問的是要不要同意時，就是同意）"));
+                    let after_pause = match kind {
+                        PauseKind::Human => Some(format!("你剛才請使用者處理「{msg}」，使用者說做完了")),
+                        PauseKind::Confirm => Some(format!("你剛才問使用者「{msg}」，使用者已經同意，照做即可，不要再問")),
+                        _ => None,
+                    };
                     if self.pause_and_wait(kind, msg).await? {
                         return Ok((StepState::NeedsAdmin, String::new()));
                     }
@@ -555,7 +561,7 @@ impl Session {
                 let v = self.view.lock();
                 v.steps.iter().zip(&self.steps).any(|(s, d)| d.hand_over && matches!(s.state, StepState::Running | StepState::Failed))
             }
-            PauseKind::Login | PauseKind::TakeOver => false,
+            PauseKind::Login | PauseKind::TakeOver | PauseKind::Confirm => false,
         };
         let waiting = {
             let v = self.view.lock();
@@ -593,7 +599,7 @@ impl Session {
                         }
                     }
                 }
-                PauseKind::Human | PauseKind::Stuck => resumed,
+                PauseKind::Human | PauseKind::Stuck | PauseKind::Confirm => resumed,
             };
             if done {
                 break;
@@ -667,6 +673,11 @@ impl Session {
             name: "autosetup_need_human".into(),
             description: "需要使用者本人處理時呼叫（登入、驗證、同意條款、需要使用者選擇或填寫的資料）。說明要使用者做什麼。".into(),
             input_schema: json!({"type":"object","properties":{"reason":{"type":"string"}},"required":["reason"]}),
+        });
+        out.push(McpToolDefinition {
+            name: "autosetup_confirm".into(),
+            description: "只要使用者回答同不同意時呼叫（例如要不要取代現有的設定）；使用者不必操作瀏覽器。question 寫清楚現況、要改成什麼、有什麼影響。".into(),
+            input_schema: json!({"type":"object","properties":{"question":{"type":"string"}},"required":["question"]}),
         });
         out.push(McpToolDefinition {
             name: "autosetup_report_blocked".into(),
@@ -812,6 +823,7 @@ impl Session {
             "autosetup_step_done" => ("好。".into(), Some(Outcome::Done)),
             "autosetup_step_failed" => ("好。".into(), Some(Outcome::Failed(text("reason")))),
             "autosetup_need_human" => ("已暫停，等使用者處理。".into(), Some(Outcome::Human(PauseKind::Human, text("reason")))),
+            "autosetup_confirm" => ("已暫停，等使用者回答。".into(), Some(Outcome::Human(PauseKind::Confirm, text("question")))),
             "autosetup_report_blocked" => ("已記下，這一步改請管理員處理。".into(), Some(Outcome::Blocked(text("reason")))),
             "autosetup_capture_secret" | "autosetup_capture_value" => {
                 let secret = call.tool_name == "autosetup_capture_secret";
@@ -1287,16 +1299,17 @@ mod tests {
     #[tokio::test]
     async fn after_the_user_agrees_the_ai_is_told_so_it_does_not_ask_again() {
         let brain = FakeBrain::with(vec![
-            calls(vec![call("autosetup_need_human", json!({"reason":"Webhook 網址目前是 https://old，要換嗎"}))]),
+            calls(vec![call("autosetup_confirm", json!({"question":"Webhook 網址目前是 https://old，要換嗎"}))]),
             calls(vec![call("autosetup_step_done", json!({"evidence":"換好了"}))]),
         ]);
         let s = session(vec![ai_step("webhook", &[])], Arc::new(FakeBrowser::default()), brain.clone(), Arc::new(FakeSink::default()));
         let run = tokio::spawn(s.clone().run());
         wait_status(&s, Status::Paused).await;
+        assert!(s.view().pause.is_some_and(|p| p.kind == PauseKind::Confirm && !p.can_hand_over));
         s.control.resume();
         run.await.unwrap();
         let text = all_text(&brain.seen.lock()[1..]);
-        assert!(text.contains("https://old，要換嗎") && text.contains("就是同意"), "{text}");
+        assert!(text.contains("https://old，要換嗎") && text.contains("已經同意"), "{text}");
     }
 
     #[test]

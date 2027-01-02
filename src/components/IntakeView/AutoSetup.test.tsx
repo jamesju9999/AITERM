@@ -127,6 +127,21 @@ describe("AutoSetup", () => {
     expect(before).toHaveBeenCalledWith("acme");
   });
 
+  it("a yes-or-no question gets an agree button, and the parent refreshes as soon as credentials are tested", async () => {
+    const done = vi.fn();
+    vi.mocked(ipc.autosetupStatus).mockResolvedValue({ view: view(), has_progress: true });
+    wrap(<AutoSetup platform="line" target="acme" onFinished={done} onError={() => {}} />);
+    await screen.findByText("AI 正在處理：啟用 Messaging API");
+    const steps = [{ id: "test", title: "測試憑證", state: "done" as const, note: "" }];
+    act(() => handler.cb!(view({ steps })));
+    act(() => handler.cb!(view({ steps, status: "paused", pause: { kind: "confirm", message: "要換成新的網址嗎？" } })));
+    expect(done).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(t.autosetup_turn_confirm)).toBeTruthy();
+    expect(screen.queryByText(t.autosetup_turn_human)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: t.autosetup_agree }));
+    await waitFor(() => expect(ipc.autosetupResume).toHaveBeenCalledWith("line", "acme"));
+  });
+
   it("waiting for a LINE message says LINE, and a finished setup shows the next step", async () => {
     vi.mocked(ipc.autosetupStatus).mockResolvedValue({ view: view({ status: "paused", pause: { kind: "waiting", message: "請傳一句話", can_hand_over: true } }), has_progress: true });
     wrap(<AutoSetup platform="line" target="acme" nextNote="把客戶加進白名單" onError={() => {}} />);

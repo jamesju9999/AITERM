@@ -1163,6 +1163,8 @@ describe("IntakeView", () => {
         expect(ipc.intakeSetConfig).toHaveBeenCalledTimes(1);
         expect(ipc.intakeSetConfig).toHaveBeenCalledWith("p1", expect.objectContaining({ line_enabled: true, line_channel: "shop", line_retention_days: 9 }), false);
         expect(vi.mocked(ipc.intakeSetConfig).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(auto.autosetupStart).mock.invocationCallOrder[0]);
+        // 手動步驟的網址跟著用剛剛填的。
+        expect(c.getByText("https://bot.example.com/line/webhook/shop")).toBeInTheDocument();
         // 畫面跟著更新，之後按「儲存設定」不會蓋回去。
         expect(screen.getByLabelText(t.intake_set_line)).toBeChecked();
         expect(screen.getByLabelText(t.intake_set_line_channel)).toHaveValue("shop");
@@ -1200,6 +1202,7 @@ describe("IntakeView", () => {
         fireEvent.blur(input);
         expect(c.getByText("https://bot.example.com/line/webhook/shop")).toBeInTheDocument();
         expect(c.queryByText(t.intake_line_channel_path_note)).toBeNull();
+        expect(c.getByRole("button", { name: t.intake_line_channel_copy_url })).toBeInTheDocument();
         expect(localStorage.getItem("aiterm.autosetup.publicUrl")).toBe("https://bot.example.com");
       });
     });

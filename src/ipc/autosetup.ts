@@ -39,7 +39,7 @@ export interface TeamsSetupOptions {
 
 export type AutoSetupStepState = "pending" | "running" | "done" | "failed" | "needs_admin";
 export type AutoSetupStatusKind = "running" | "paused" | "done" | "failed" | "cancelled";
-export type AutoSetupPauseKind = "login" | "human" | "take_over" | "stuck" | "waiting";
+export type AutoSetupPauseKind = "login" | "human" | "confirm" | "take_over" | "stuck" | "waiting";
 
 export interface AutoSetupView {
   platform: AutoSetupPlatform;
