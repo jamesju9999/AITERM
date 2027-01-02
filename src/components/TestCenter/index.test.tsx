@@ -12,7 +12,7 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({ save: vi.fn(), open: vi.fn() }));
 vi.mock("../../ipc/testing", () => ({
   getTestOverview: vi.fn(), getTestProject: vi.fn(), saveTestSettings: vi.fn(), releaseRound: vi.fn(), startDefect: vi.fn(), dispatchDefect: vi.fn(), reportDefect: vi.fn(), resumeDefect: vi.fn(),
   saveTestWeb: vi.fn(), addTester: vi.fn(), testerAction: vi.fn(), createTesterLink: vi.fn(), saveTestTeam: vi.fn(), removeTestTeam: vi.fn(), downloadTestFile: vi.fn(), saveTriage: vi.fn(), importProblems: vi.fn(), defectNo: (d: { no: number; ext_id?: string }) => d.ext_id ?? `D-${String(d.no).padStart(3, "0")}`, SEVERITIES: ["critical", "high", "medium", "low"], DEFECT_KINDS: ["ui", "api", "db", "script", "other"], getTestShot: vi.fn(), getTestAi: vi.fn(),
-  saveClickUp: vi.fn(), removeClickUp: vi.fn(), readClickUpList: vi.fn(), saveProjectClickUp: vi.fn(), previewClickUp: vi.fn(), sendClickUp: vi.fn(), skipClickUp: vi.fn(), CLICKUP_STAGES: ["open", "fixing", "retest", "hold", "closed"],
+  saveClickUp: vi.fn(), removeClickUp: vi.fn(), readClickUpList: vi.fn(), saveProjectClickUp: vi.fn(), previewClickUp: vi.fn(), sendClickUp: vi.fn(), skipClickUp: vi.fn(), CLICKUP_MEANS: [], CLICKUP_STAGES: ["open", "fixing", "retest", "hold", "closed"],
   saveTestNotify: vi.fn(), saveProjectNotify: vi.fn(), setTesterPerson: vi.fn(), TEST_CHANNELS: ["teams", "line", "telegram", "email"], TEST_EVENTS: ["ready", "assigned", "done", "result", "handled", "due"],
 }));
 

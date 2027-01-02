@@ -284,6 +284,15 @@ async fn from_log(pool: &SqlitePool, rows: &[Row], names: &HashMap<String, Strin
                     assigned.entry((i.round_id, who)).or_insert((l.id, l.by_name.clone()));
                 }
             }
+            // 工程師在 ClickUp 改了狀態，但要人決定。
+            ("defect", "clash") => {
+                let d = match defects::find(pool, &l.target_id).await { Ok(d) => d, Err(Error::NotFound) => continue, Err(e) => return Err(e) };
+                let Some(name) = names.get(&d.project_id) else { continue };
+                let crew = Crew::load(pool, &d.project_id).await?;
+                let text = format!("{name} {} {}：工程師在 ClickUp 改成「{}」，測試中心沒有跟著改，請確認", dno(&d), cut(&d.title), cut(&l.note));
+                let url = if web.is_empty() { String::new() } else { format!("{web}/#/p/{}/problems", d.project_id) };
+                out.push(Draft { key, people: same(crew.leads(&l.by_id), &text), project: d.project_id, event: "handled", group: None, url });
+            }
             ("defect", "report" | "propose") => {
                 let d = match defects::find(pool, &l.target_id).await { Ok(d) => d, Err(Error::NotFound) => continue, Err(e) => return Err(e) };
                 let Some(name) = names.get(&d.project_id) else { continue };

@@ -16,6 +16,10 @@ struct FakeTask {
     status: String,
     priority: Value,
     comments: Vec<String>,
+    /// 最後更新的時間（毫秒）、所在的 List、指派給誰。
+    updated: i64,
+    list: String,
+    who: Vec<&'static str>,
     files: usize,
 }
 
@@ -29,6 +33,18 @@ struct Cloud {
     /// （路徑的結尾, 回應碼, 要不要真的做, 幾次）
     fail: Option<(&'static str, u16, bool, usize)>,
     calls: Vec<String>,
+    clock: i64,
+    /// 一頁幾個 Task。
+    page: usize,
+    /// 清單查詢回的是舊的狀態。
+    stale: Option<&'static str>,
+}
+
+impl Cloud {
+    fn touch(&mut self, n: usize) {
+        self.clock += 1000;
+        self.tasks[n].updated = self.clock;
+    }
 }
 
 type Fake = Arc<Mutex<Cloud>>;
@@ -63,8 +79,13 @@ fn idx(c: &Cloud, id: &str) -> Option<usize> {
     id.strip_prefix("t").and_then(|n| n.parse().ok()).filter(|n| *n < c.tasks.len() && !c.gone.contains(n))
 }
 
+fn shown(n: usize, t: &FakeTask) -> Value {
+    let who: Vec<Value> = t.who.iter().map(|w| json!({"username": w})).collect();
+    json!({"id": format!("t{n}"), "url": format!("https://app.clickup.com/t/t{n}"), "name": t.name, "description": t.description, "status": {"status": t.status}, "list": {"id": t.list}, "date_updated": t.updated.to_string(), "assignees": who})
+}
+
 async fn cloud() -> (Fake, String) {
-    let fake: Fake = Arc::new(Mutex::new(Cloud { statuses: vec![("to do", "open"), ("in progress", "custom"), ("on hold", "custom"), ("testing", "custom"), ("complete", "closed")], ..Default::default() }));
+    let fake: Fake = Arc::new(Mutex::new(Cloud { statuses: vec![("to do", "open"), ("in progress", "custom"), ("on hold", "custom"), ("testing", "custom"), ("complete", "closed")], clock: now() * 1000, page: 100, ..Default::default() }));
     let app = Router::new()
         .route("/user", get(|State(f): State<Fake>, h: HeaderMap| async move {
             let mut c = f.lock();
@@ -77,18 +98,22 @@ async fn cloud() -> (Fake, String) {
             let list: Vec<Value> = c.statuses.iter().map(|(s, k)| json!({"status": s, "type": k, "color": "#fff"})).collect();
             Json(json!({"id": id, "name": "客服系統", "statuses": list})).into_response()
         }))
-        .route("/list/{id}/task", post(|State(f): State<Fake>, h: HeaderMap, Json(b): Json<Value>| async move {
+        .route("/list/{id}/task", post(|State(f): State<Fake>, P2(id): P2<String>, h: HeaderMap, Json(b): Json<Value>| async move {
             let mut c = f.lock();
             let after = gate!(c, h, "POST", "/create");
             let s = |k: &str| b[k].as_str().unwrap_or("").to_string();
             let n = c.tasks.len();
-            c.tasks.push(FakeTask { name: s("name"), description: s("description"), status: s("status"), priority: b["priority"].clone(), ..Default::default() });
+            c.tasks.push(FakeTask { name: s("name"), description: s("description"), status: s("status"), priority: b["priority"].clone(), list: id, ..Default::default() });
+            c.touch(n);
             after.unwrap_or_else(|| Json(json!({"id": format!("t{n}"), "url": format!("https://app.clickup.com/t/t{n}")})).into_response())
-        }).get(|State(f): State<Fake>, h: HeaderMap| async move {
+        }).get(|State(f): State<Fake>, P2(id): P2<String>, axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>, h: HeaderMap| async move {
             let mut c = f.lock();
             gate!(c, h, "GET", "/find");
-            let list: Vec<Value> = c.tasks.iter().enumerate().map(|(n, t)| json!({"id": format!("t{n}"), "url": format!("https://app.clickup.com/t/t{n}"), "name": t.name, "description": t.description})).collect();
-            Json(json!({"tasks": list, "last_page": true})).into_response()
+            assert_eq!(q["include_closed"], "true");
+            let (since, page): (i64, usize) = (q["date_updated_gt"].parse().unwrap(), q["page"].parse().unwrap());
+            let all: Vec<Value> = c.tasks.iter().enumerate().filter(|(n, t)| t.list == id && t.updated > since && !c.gone.contains(n)).map(|(n, t)| { let mut v = shown(n, t); if let Some(s) = c.stale { v["status"]["status"] = json!(s); } v }).collect();
+            let list: Vec<Value> = all.iter().skip(page * c.page).take(c.page).cloned().collect();
+            Json(json!({"tasks": list, "last_page": (page + 1) * c.page >= all.len()})).into_response()
         }))
         .route("/task/{id}", put(|State(f): State<Fake>, P2(id): P2<String>, h: HeaderMap, Json(b): Json<Value>| async move {
             let mut c = f.lock();
@@ -100,15 +125,35 @@ async fn cloud() -> (Fake, String) {
                     *v = x.into();
                 }
             }
+            c.touch(n);
             Json(json!({})).into_response()
+        }).get(|State(f): State<Fake>, P2(id): P2<String>, h: HeaderMap| async move {
+            let mut c = f.lock();
+            gate!(c, h, "GET", "/task");
+            let Some(n) = idx(&c, &id) else { return StatusCode::NOT_FOUND.into_response() };
+            Json(shown(n, &c.tasks[n])).into_response()
         }))
         .route("/task/{id}/comment", post(|State(f): State<Fake>, P2(id): P2<String>, h: HeaderMap, Json(b): Json<Value>| async move {
             let mut c = f.lock();
             gate!(c, h, "POST", "/comment");
             assert_eq!(b["notify_all"], false);
             let Some(n) = idx(&c, &id) else { return StatusCode::NOT_FOUND.into_response() };
-            c.tasks[n].comments.push(b["comment_text"].as_str().unwrap().into());
+            let text = b["comment_text"].as_str().unwrap();
+            // 每一則都要認得出是系統寫的；測試只看內容。
+            c.tasks[n].comments.push(text.strip_suffix(&format!("\n{SIGN}")).expect("沒有署名").into());
+            c.touch(n);
             Json(json!({})).into_response()
+        }).get(|State(f): State<Fake>, P2(id): P2<String>, axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>, h: HeaderMap| async move {
+            let mut c = f.lock();
+            gate!(c, h, "GET", "/comments");
+            let Some(n) = idx(&c, &id) else { return StatusCode::NOT_FOUND.into_response() };
+            let from: i64 = q.get("start_id").map_or(i64::MAX, |v| v.parse().unwrap());
+            // 人寫的存成「人：…」，其他的是系統寫的。
+            let list: Vec<Value> = c.tasks[n].comments.iter().enumerate().rev().filter(|(i, _)| (*i as i64) < from).take(25).map(|(i, t)| {
+                let text = t.strip_prefix("人：").map_or_else(|| format!("{t}\n{SIGN}"), str::to_string);
+                json!({"id": i.to_string(), "date": (1000 + i).to_string(), "comment_text": text, "user": {"username": "王小明"}})
+            }).collect();
+            Json(json!({"comments": list})).into_response()
         }))
         .route("/task/{id}/attachment", post(|State(f): State<Fake>, P2(id): P2<String>, h: HeaderMap, body: axum::body::Bytes| async move {
             let mut c = f.lock();
@@ -181,6 +226,36 @@ impl S {
         self.t.submit(&r).await.unwrap();
         self.t.defect(0).await.id
     }
+    /// 開啟「讀回 ClickUp 的狀態」。
+    async fn pulling() -> Self {
+        let s = Self::new().await;
+        let list = s.api(9).list("901").await.unwrap();
+        s.save(Config { pull: true, receive: suggest_receive(&list.statuses), ..s.cfg().await }).await;
+        s
+    }
+    /// 工程師在 ClickUp 改狀態。
+    fn moves(&self, n: usize, status: &str) {
+        let mut c = self.fake.lock();
+        c.tasks[n].status = status.into();
+        c.touch(n);
+    }
+    fn says(&self, n: usize, text: &str) {
+        let mut c = self.fake.lock();
+        c.tasks[n].comments.push(format!("人：{text}"));
+        c.touch(n);
+    }
+    /// 到了下一次查詢的時間。
+    async fn poll(&self) {
+        self.sql("UPDATE test_tracker_polls SET next_at = 0").await;
+        self.tick().await;
+        self.tick().await; // 留言由下一輪送出
+    }
+    async fn status(&self, id: &str) -> String {
+        defects::find(&self.t.pool, id).await.unwrap().status
+    }
+    async fn reminder(&self, id: &str) -> Value {
+        self.link(id).await["reminder"].clone()
+    }
     async fn view(&self) -> Value {
         project_view(&self.t.pool, P).await.unwrap()
     }
@@ -213,7 +288,7 @@ async fn a_problem_becomes_a_task_and_follows_it_to_the_end() {
     }
     assert!(t[0].comments.is_empty(), "剛建立，內文就是最新的");
     let id = s.t.defect(0).await.id;
-    assert_eq!(s.link(&id).await, json!({"state": "linked", "url": "https://app.clickup.com/t/t0", "error": null, "bad_files": []}));
+    assert_eq!(s.link(&id).await, json!({"state": "linked", "url": "https://app.clickup.com/t/t0", "error": null, "bad_files": [], "reminder": null}));
     let before = s.fake.lock().calls.len();
     assert!(!s.tick().await);
     assert_eq!(s.fake.lock().calls.len(), before, "沒有變動就不呼叫");
@@ -497,4 +572,320 @@ async fn settings_need_every_status_and_ones_that_exist() {
     c.statuses.insert("fixing".into(), "不存在".into());
     assert!(save_config(&s.t.pool, P, &c, &st).await.is_err());
     assert!(!format!("{:?}", Client::new("http://127.0.0.1:1", "pk_secret", 3).user().await).contains("pk_secret"));
+}
+
+// ---- 第 2 步：ClickUp → 測試中心 ----
+
+#[tokio::test]
+async fn an_engineer_can_do_everything_in_clickup_but_only_testers_close() {
+    let s = S::pulling().await;
+    let id = s.problem().await;
+    s.tick().await;
+    assert!(s.tasks()[0].description.contains("把狀態改成「testing」"), "{}", s.tasks()[0].description);
+    s.fake.lock().tasks[0].who = vec!["王小明"];
+    s.moves(0, "In Progress");
+    s.poll().await;
+    let d = defects::find(&s.t.pool, &id).await.unwrap();
+    assert_eq!((d.status.as_str(), d.handler.as_deref()), ("fixing", Some("ClickUp（王小明）")));
+    assert!(s.tasks()[0].comments.is_empty(), "自己改的不用再留言告訴他");
+
+    s.says(0, "版本: UAT r48\n原因：沒有檢查負數\n第二行\n影響：報價單\n測試：已補單元測試");
+    s.says(0, "大家辛苦了，原因我再查");
+    s.moves(0, "testing");
+    s.poll().await;
+    let f = defects::find(&s.t.pool, &id).await.unwrap().fix.unwrap();
+    assert_eq!((f.result.as_str(), f.version.as_str(), f.reason.as_str(), f.impact.as_str(), f.tests.as_str(), f.source.as_str()), ("fixed", "UAT r48", "沒有檢查負數\n第二行", "報價單", "已補單元測試", "clickup"));
+    assert_eq!(s.status(&id).await, "retest");
+    assert_eq!(s.tasks()[0].status, "testing");
+    assert!(s.tasks()[0].comments.last().unwrap().contains("已收到"), "告訴工程師讀到什麼");
+
+    // 改成 complete 不會結案。
+    s.moves(0, "complete");
+    s.poll().await;
+    assert_eq!(s.status(&id).await, "retest");
+    let n = s.fake.lock().calls.len();
+    s.tick().await;
+    assert_eq!(s.fake.lock().calls.len(), n, "還沒到時間就不查");
+}
+
+#[tokio::test]
+async fn a_missing_note_never_blocks_and_can_be_added_later() {
+    let s = S::pulling().await;
+    let id = s.problem().await;
+    s.tick().await;
+    s.moves(0, "complete");
+    s.poll().await;
+    let fix = || async { defects::find(&s.t.pool, &id).await.unwrap().fix.unwrap() };
+    assert_eq!((s.status(&id).await.as_str(), fix().await.version.as_str(), fix().await.reason.as_str()), ("retest", "", "ClickUp 上沒有填"));
+    assert_eq!(s.tasks()[0].status, "testing", "Task 停在完成會讓人以為結案了");
+    assert!(s.tasks()[0].comments.last().unwrap().contains("版本："), "說明還缺什麼：{:?}", s.tasks()[0].comments);
+    s.says(0, "版本：r49\n原因：漏了檢查");
+    s.poll().await;
+    assert_eq!((fix().await.version.as_str(), fix().await.reason.as_str(), fix().await.tests.as_str()), ("r49", "漏了檢查", "ClickUp 上沒有填"));
+    let n = s.tasks()[0].comments.len();
+    s.poll().await;
+    assert_eq!(s.tasks()[0].comments.len(), n, "補一次就好");
+}
+
+#[tokio::test]
+async fn notes_from_before_the_last_failure_and_our_own_are_not_used() {
+    let s = S::pulling().await;
+    let r = s.failed_round().await;
+    s.t.submit(&r).await.unwrap();
+    let id = s.t.defect(0).await.id;
+    s.tick().await;
+    s.says(0, "版本：r2\n原因：第一次");
+    s.moves(0, "testing");
+    s.poll().await;
+    let r2 = s.t.retest(&r).await;
+    s.t.open(&r2, "r2").await;
+    s.t.judge(&r2, 0, "fail", &s.t.amy).await.unwrap();
+    s.t.submit(&r2).await.unwrap();
+    s.poll().await;
+    assert_eq!((s.status(&id).await.as_str(), s.tasks()[0].status.as_str()), ("open", "to do"));
+    // 討論很長，格式的留言在第二頁。
+    s.says(0, "版本：r3\n原因：第二次");
+    for n in 0..30 {
+        s.says(0, &format!("討論 {n}"));
+    }
+    s.moves(0, "testing");
+    s.poll().await;
+    assert_eq!(defects::find(&s.t.pool, &id).await.unwrap().fix.unwrap().version, "r3");
+
+    let s = S::pulling().await;
+    let r = s.failed_round().await;
+    s.t.submit(&r).await.unwrap();
+    let id = s.t.defect(0).await.id;
+    s.tick().await;
+    s.says(0, "版本：r2\n原因：第一次");
+    s.moves(0, "testing");
+    s.poll().await;
+    let r2 = s.t.retest(&r).await;
+    s.t.open(&r2, "r2").await;
+    s.t.judge(&r2, 0, "fail", &s.t.amy).await.unwrap();
+    s.t.submit(&r2).await.unwrap();
+    s.poll().await;
+    s.moves(0, "testing");
+    s.poll().await;
+    assert_eq!(defects::find(&s.t.pool, &id).await.unwrap().fix.unwrap().version, "", "上一次的版本不能拿來用");
+}
+
+#[tokio::test]
+async fn moves_that_need_a_person_change_nothing_and_only_remind() {
+    let s = S::pulling().await;
+    let id = s.problem().await;
+    s.tick().await;
+    // 修正中 → 待修正：放掉。
+    s.moves(0, "in progress");
+    s.poll().await;
+    s.moves(0, "to do");
+    s.poll().await;
+    let d = defects::find(&s.t.pool, &id).await.unwrap();
+    assert_eq!((d.status.as_str(), d.handler), ("open", None));
+    // AI 正在處理時不動。
+    defects::start(&s.t.pool, &id, &s.t.eng).await.unwrap();
+    s.sql("UPDATE test_defects SET card_id = 'c1'").await;
+    s.poll().await;
+    assert_eq!(s.tasks()[0].status, "in progress");
+    s.moves(0, "to do");
+    s.poll().await;
+    assert_eq!((s.status(&id).await.as_str(), s.reminder(&id).await), ("fixing", json!({"code": "ai", "status": "to do"})));
+    // 待重測改回處理中：只提醒，改回來就消失。
+    s.t.fix(&id).await;
+    s.poll().await;
+    assert_eq!((s.tasks()[0].status.as_str(), s.reminder(&id).await), ("testing", Value::Null));
+    s.moves(0, "in progress");
+    s.poll().await;
+    assert_eq!((s.status(&id).await.as_str(), s.reminder(&id).await), ("retest", json!({"code": "reopened", "status": "in progress"})));
+    assert_eq!(s.tasks()[0].status, "in progress", "不和工程師搶");
+    s.moves(0, "testing");
+    s.poll().await;
+    assert_eq!(s.reminder(&id).await, Value::Null);
+    let log: Vec<String> = sqlx::query_scalar("SELECT by_name FROM test_log WHERE target_id = ? AND action = 'clash'").bind(&id).fetch_all(&s.t.pool).await.unwrap();
+    assert_eq!(log.len(), 2, "歷程看得到");
+}
+
+#[tokio::test]
+async fn parked_and_closed_problems_stay_as_they_are() {
+    let s = S::pulling().await;
+    let id = s.problem().await;
+    s.tick().await;
+    defects::hold(&s.t.pool, &id, &hold("on_hold"), &s.t.lead).await.unwrap();
+    s.poll().await;
+    assert_eq!(s.tasks()[0].status, "on hold");
+    s.moves(0, "testing");
+    s.poll().await;
+    assert_eq!((s.status(&id).await.as_str(), s.reminder(&id).await["code"].clone()), ("on_hold", json!("held")));
+    defects::resume(&s.t.pool, &id, "可以做了", &s.t.lead).await.unwrap();
+    s.poll().await;
+    assert_eq!((s.status(&id).await.as_str(), s.tasks()[0].status.as_str(), s.reminder(&id).await), ("open", "to do", Value::Null));
+    // 在 ClickUp 改成暫緩：由負責人決定。
+    s.moves(0, "on hold");
+    s.poll().await;
+    assert_eq!((s.status(&id).await.as_str(), s.reminder(&id).await["code"].clone()), ("open", json!("asked")));
+
+    s.sql("UPDATE test_defects SET status = 'closed', resolution = 'fixed', updated_at = updated_at + 1").await;
+    s.poll().await;
+    assert_eq!(s.tasks()[0].status, "complete");
+    s.moves(0, "to do");
+    s.poll().await;
+    s.poll().await;
+    let told = s.tasks()[0].comments.iter().filter(|c| c.contains("已經結案")).count();
+    assert_eq!((s.status(&id).await.as_str(), told), ("closed", 1));
+}
+
+#[tokio::test]
+async fn changes_during_a_test_wait_until_the_result_is_in() {
+    let s = S::pulling().await;
+    let r = s.failed_round().await;
+    s.t.submit(&r).await.unwrap();
+    let id = s.t.defect(0).await.id;
+    s.tick().await;
+    s.t.fix(&id).await;
+    s.poll().await;
+    let r2 = s.t.retest(&r).await;
+    s.t.open(&r2, "r2").await;
+    s.moves(0, "in progress");
+    s.poll().await;
+    assert_eq!((s.status(&id).await.as_str(), s.reminder(&id).await), ("retest", Value::Null));
+    s.t.judge(&r2, 0, "fail", &s.t.amy).await.unwrap();
+    s.t.submit(&r2).await.unwrap();
+    s.poll().await;
+    assert_eq!((s.status(&id).await.as_str(), s.tasks()[0].status.as_str()), ("fixing", "in progress"), "不通過，而工程師已經在處理");
+}
+
+#[tokio::test]
+async fn both_sides_moving_at_once_respects_the_engineer() {
+    let s = S::pulling().await;
+    let id = s.problem().await;
+    s.tick().await;
+    s.tick().await; // 剛查過，下一次要等兩分鐘
+    s.says(0, "版本：r5\n原因：改好了");
+    s.moves(0, "testing");
+    defects::start(&s.t.pool, &id, &s.t.eng).await.unwrap(); // 還沒查詢，這邊也改了
+    s.tick().await;
+    assert_eq!((s.status(&id).await.as_str(), s.tasks()[0].status.as_str()), ("retest", "testing"), "送出前先看對方改了什麼");
+}
+
+#[tokio::test]
+async fn an_outdated_list_answer_is_checked_before_acting() {
+    let s = S::pulling().await;
+    let id = s.problem().await;
+    s.tick().await;
+    s.fake.lock().stale = Some("testing");
+    s.poll().await;
+    assert_eq!(s.status(&id).await, "open");
+}
+
+#[tokio::test]
+async fn long_lists_are_read_page_by_page_across_rounds() {
+    let s = S::pulling().await;
+    let ids: Vec<String> = {
+        let r = s.t.round(&["a", "b", "c", "d", "e"]).await;
+        for n in 0..5 {
+            s.t.judge(&r, n, "fail", &s.t.amy).await.unwrap();
+        }
+        s.t.submit(&r).await.unwrap();
+        defects::list(&s.t.pool, P).await.unwrap().into_iter().map(|d| d.defect.id).collect()
+    };
+    s.tick().await;
+    s.fake.lock().page = 2;
+    for n in 0..5 {
+        s.moves(n, "in progress");
+    }
+    s.sql("UPDATE test_tracker_polls SET next_at = 0").await;
+    for _ in 0..12 {
+        s.tick_with(2).await;
+    }
+    for id in &ids {
+        assert_eq!(s.status(id).await, "fixing");
+    }
+}
+
+#[tokio::test]
+async fn tasks_moved_to_another_list_or_deleted_are_noticed_within_the_hour() {
+    let s = S::pulling().await;
+    let id = s.problem().await;
+    s.tick().await;
+    s.fake.lock().tasks[0].list = "902".into();
+    s.moves(0, "in progress");
+    s.poll().await;
+    assert_eq!(s.status(&id).await, "open", "清單裡已經沒有它");
+    s.sql("UPDATE test_tracker_links SET looked_at = looked_at - 4000").await;
+    s.tick().await;
+    assert_eq!(s.status(&id).await, "fixing");
+    s.moves(0, "to do");
+    s.poll().await;
+    assert_eq!(s.status(&id).await, "open", "之後跟著新的 List 查");
+    s.fake.lock().gone.push(0);
+    s.sql("UPDATE test_tracker_links SET looked_at = looked_at - 4000").await;
+    s.tick().await;
+    assert_eq!(s.link(&id).await["state"], "gone");
+}
+
+#[tokio::test]
+async fn reading_back_is_optional_and_needs_a_status_that_means_fixed() {
+    let s = S::new().await;
+    let id = s.problem().await;
+    s.tick().await;
+    s.moves(0, "testing");
+    s.sql("UPDATE test_tracker_links SET looked_at = 0").await;
+    let n = s.fake.lock().calls.len();
+    s.tick().await;
+    assert_eq!((s.fake.lock().calls.len(), s.status(&id).await.as_str()), (n, "open"), "沒開就不讀");
+    let st = s.api(9).list("901").await.unwrap().statuses;
+    let c = Config { pull: true, receive: [("in progress".to_string(), "fixing".to_string())].into(), ..s.cfg().await };
+    assert!(save_config(&s.t.pool, P, &c, &st).await.is_err());
+    let c = Config { pull: true, receive: [("complete".to_string(), "closed".to_string())].into(), ..s.cfg().await };
+    assert!(save_config(&s.t.pool, P, &c, &st).await.is_err(), "沒有「結案」這個選項");
+    let g = suggest_receive(&st);
+    let want = [("to do", "open"), ("in progress", "fixing"), ("testing", "fixed"), ("on hold", "remind"), ("complete", "fixed")];
+    assert_eq!(g, want.into_iter().map(|(a, b)| (a.to_string(), b.to_string())).collect());
+}
+
+#[test]
+fn only_notes_in_the_agreed_form_are_read() {
+    let n = parse_note("**版本**：r1\n\n  原因 : 甲\n續\n測試：有").unwrap();
+    assert_eq!((n.version.as_str(), n.reason.as_str(), n.tests.as_str(), n.impact.as_str()), ("r1", "甲\n續", "有", ""));
+    assert_eq!(parse_note("Version: 2.0\nCause: typo").unwrap().version, "2.0");
+    for t in ["這一版：還沒好", "測試：等一下", "版本：\n原因：", "我覺得原因：是快取"] {
+        assert!(parse_note(t).is_none(), "{t}");
+    }
+    assert!(parse_note(&format!("版本：r1\n{SIGN}")).is_none(), "系統自己的");
+}
+
+#[tokio::test]
+async fn an_unreadable_list_is_reported_and_clears_by_itself() {
+    let s = S::pulling().await;
+    s.problem().await;
+    s.tick().await;
+    s.fake.lock().hidden_list = true;
+    s.poll().await;
+    assert!(s.view().await["problem"].as_str().unwrap().contains("讀不到"));
+    assert!(global(&s.t.pool).await.problem.is_none());
+    s.fake.lock().hidden_list = false;
+    s.later().await;
+    s.poll().await;
+    assert_eq!(s.view().await["problem"], Value::Null);
+    assert!(s.view().await["checked_at"].as_i64().unwrap() > 0);
+    s.fake.lock().bad_token = true;
+    s.poll().await;
+    assert!(global(&s.t.pool).await.problem.is_some(), "沒有要送的東西也要發現 token 失效");
+}
+
+#[tokio::test]
+async fn problems_waiting_for_a_person_do_not_block_the_hourly_check() {
+    let s = S::pulling().await;
+    let r = s.t.round(&["a", "b", "c", "d"]).await;
+    for n in 0..4 {
+        s.t.judge(&r, n, "fail", &s.t.amy).await.unwrap();
+    }
+    s.t.submit(&r).await.unwrap();
+    s.tick().await;
+    let id = s.t.defect(3).await.id;
+    s.sql("UPDATE test_tracker_links SET looked_at = 0, stuck = 1").await;
+    sqlx::query("UPDATE test_tracker_links SET stuck = 0, looked_at = 5 WHERE defect_id = ?").bind(&id).execute(&s.t.pool).await.unwrap();
+    s.fake.lock().gone = vec![0, 1, 2, 3];
+    s.tick().await;
+    assert_eq!(s.link(&id).await["state"], "gone");
 }

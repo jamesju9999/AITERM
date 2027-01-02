@@ -111,7 +111,7 @@ async fn read_list(State(st): St, Admin(_): Admin, Path(pid): Path<String>, Json
         project(&st, &pid).await?;
         let id = tracker::list_id(&b.list)?;
         let l = saved_client(&st)?.list(&id).await.map_err(|e| Error::Invalid(e.text()))?;
-        Ok(json!({"id": l.id, "name": l.name, "statuses": l.statuses, "suggest": tracker::suggest(&l.statuses)}))
+        Ok(json!({"id": l.id, "name": l.name, "statuses": l.statuses, "suggest": tracker::suggest(&l.statuses), "suggest_receive": tracker::suggest_receive(&l.statuses)}))
     };
     reply(r.await)
 }

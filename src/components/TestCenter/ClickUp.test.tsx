@@ -13,9 +13,9 @@ import { ClickUpDialog, ClickUpLine, ClickUpSendDialog, ProjectClickUpDialog } f
 
 const defect = (o: Partial<Defect> = {}) => ({ id: "d1", no: 1, title: "負數存得進去", status: "open", submitted: true, files: [], ...o }) as Defect;
 const link = (o: Partial<ClickUpLink> = {}): ClickUpLink => ({ state: "linked", url: "https://app.clickup.com/t/1", error: null, bad_files: [], ...o });
-const config: ClickUpConfig = { enabled: true, list_id: "901", list_name: "客服", auto: true, brief: false, advice: false, statuses: { open: "to do", fixing: "doing", retest: "done", hold: "", closed: "done" } };
+const config: ClickUpConfig = { enabled: true, list_id: "901", list_name: "客服", auto: true, brief: false, advice: false, statuses: { open: "to do", fixing: "doing", retest: "done", hold: "", closed: "done" }, pull: false, receive: {} };
 const project = (o: Partial<ProjectClickUp> = {}): ProjectClickUp => ({ on: false, global: true, list_name: null, problem: null, links: {}, config: null, ...o });
-const list = { id: "901", name: "客服", statuses: ["to do", "doing", "testing", "done"].map((name) => ({ name, type: "custom" })), suggest: { open: "to do", fixing: "doing", retest: "testing", closed: "done" } };
+const list = { id: "901", name: "客服", statuses: ["to do", "doing", "testing", "done"].map((name) => ({ name, type: "custom" })), suggest: { open: "to do", fixing: "doing", retest: "testing", closed: "done" }, suggest_receive: { "to do": "open", doing: "fixing", testing: "fixed", done: "fixed" } };
 const show = (ui: React.ReactElement) => render(<LocaleProvider>{ui}</LocaleProvider>);
 const press = async (name: string | RegExp) => { await act(async () => { fireEvent.click(screen.getByRole("button", { name })); }); };
 const changed = vi.fn(() => Promise.resolve());
@@ -66,6 +66,21 @@ describe("ClickUp", () => {
     expect(saveProjectClickUp).not.toHaveBeenCalled();
   });
 
+  it("讀回：先填建議值，改過的會存；已經選過的重新讀取不會蓋掉", async () => {
+    vi.mocked(readClickUpList).mockResolvedValue(list);
+    show(<ProjectClickUpDialog id="p1" value={project()} onClose={close} onSaved={changed} />);
+    fireEvent.change(screen.getByLabelText(/List 的網址或編號/), { target: { value: "901" } });
+    await press("讀取 List");
+    fireEvent.change(screen.getByLabelText("工程師改成「done」代表什麼"), { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("工程師改成「doing」代表什麼"), { target: { value: "remind" } });
+    await press("讀取 List");
+    await press("儲存");
+    expect(saveProjectClickUp).toHaveBeenCalledWith("p1", expect.objectContaining({ pull: true, receive: { "to do": "open", doing: "remind", testing: "fixed" } }));
+    cleanup();
+    show(<ProjectClickUpDialog id="p1" value={project({ on: true, config })} onClose={close} onSaved={changed} />);
+    expect((screen.getByLabelText(/讀回工程師/) as HTMLInputElement).checked).toBe(false);
+  });
+
   it("看過內容才送出", async () => {
     vi.mocked(previewClickUp).mockResolvedValue([{ id: "d2", name: "[D-002] 乙", description: "實際看到：空白", shots: 2 }]);
     show(<ClickUpSendDialog id="p1" defects={[defect(), defect({ id: "d2", no: 2, title: "乙" })]} listName="客服" onClose={close} onChanged={changed} />);
@@ -96,6 +111,8 @@ describe("ClickUp", () => {
     expect(skipClickUp).toHaveBeenCalledWith("d1");
     line(link({ error: "連不到" }));
     expect(screen.getByText(/會自動重試：連不到/)).toBeTruthy();
+    line(link({ reminder: { code: "reopened", status: "doing" } }), { expanded: false });
+    expect(screen.getByText(/改成「doing」，可能還沒修好/)).toBeTruthy();
     line(undefined, { onSend });
     await press("送到 ClickUp");
     expect(onSend).toHaveBeenCalled();

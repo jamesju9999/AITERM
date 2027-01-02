@@ -551,7 +551,7 @@ const fixedSummary = (list) => {
   return [...fixedOf(list).map(line("fixed_line")), ...new Map(same.map((d) => [d.id, line("same_line")(d)])).values()].slice(0, 20).join("\n");
 };
 
-const fixInfo = (f) => dl([t("fix_says"), `${t(`x_${f.result}`)}：${f.reason}`], [t("fixed_in"), f.version], [t("impact"), f.impact]);
+const fixInfo = (f) => dl([t("fix_says"), `${t(`x_${f.result}`)}：${f.reason}`], [t("fixed_in"), f.version || (f.source && f.result === "fixed" ? t("no_version") : "")], [t("impact"), f.impact]);
 
 function problem(d, lead, inRound, at, inside) {
   const act = (a, b = {}) => api(`/api/defects/${d.id}/${a}`, b);
@@ -569,6 +569,7 @@ function problem(d, lead, inRound, at, inside) {
     !d.submitted && h("p", { class: "muted" }, t("not_sent")), d.auto_check && d.status !== "closed" && h("p", { class: "muted" }, t("auto_check")), d.fix && fixInfo(d.fix),
     step && h("p", { class: `note ${lead && !at.round && !at.auto ? "" : "info"}` }, h("b", null, t("next")), step[0], step[1] && [" ", h("a", { href: `#/r/${step[1]}` }, t("nx_go"))]),
     ["on_hold", "deferred", "wont_fix"].includes(d.status) && dl([t("reason"), d.reason], [t("wait_for"), d.wait_for], [t("next_check"), d.next_check], [t("target_version"), d.target_version]),
+    lead && d.reminder && h("p", { class: "note" }, t(`cu_${d.reminder.code}`, d.reminder.status)),
     d.proposal && h("div", { class: "note" }, h("b", null, `${t("proposes")}：${t(`x_${d.proposal.result}`)}`), dl([t("reason"), d.proposal.reason], [t("wait_for"), d.proposal.wait_for], [t("next_check"), d.proposal.next_check], [t("target_version"), d.proposal.target_version]), lead ? [h("p", { class: "muted" }, t("hold_block")), h("div", { class: "row" }, hbtn("agree", () => act("decide", { accept: true }), "pass", "hold_yes"), hbtn("disagree", why(t("disagree"), "decide"), "", "hold_no"))] : h("p", { class: "muted" }, t("waiting_lead"))),
     lead && h("div", { class: "row" },
       inRound && !d.item_id && d.status === "open" && hbtn("dismiss", why(t("dismiss"), "dismiss"), "small"),
@@ -598,13 +599,13 @@ function problemsTab(v, lead) {
   const n = (k) => v.defects.filter(views[k]).length;
   const tabs = h("nav", { class: "row", "aria-label": t("p_filter") }, [["now", "p_now"], ["fix", "d_open"], ["retest", "d_retest"], ["parked", "p_parked"], ["closed", "d_closed"]].filter(([k]) => k === "now" || k === now || n(k)).map(([k, l]) => btn(`${t(l)}（${n(k)}）`, () => void ((filter = k), (chosen = "")), `small ${k === now ? "on" : ""}`)));
   // 等人決定、該檢查的排前面。
-  const urgent = (d) => (d.proposal || d.due ? 0 : 1);
+  const urgent = (d) => (d.proposal || d.due || (lead && d.reminder) ? 0 : 1);
   const list = v.defects.filter(views[now]).sort((a, b) => urgent(a) - urgent(b));
   const open = chosen === "-" ? null : (list.find((d) => d.id === chosen) ?? list[0]);
   const row = (d) => {
     const [cls, mark] = DSTATE[d.status] ?? ["known", "–"];
     return h("div", { class: `pick ${d === open ? "sel" : ""}` }, h("button", { type: "button", "data-k": d.id, "aria-current": d === open ? "true" : null, onclick: () => ((chosen = d === open && narrow.matches ? "-" : d.id), show()) },
-      h("span", { class: `dot ${cls}`, "aria-hidden": "true" }, mark), h("span", null, `${dno(d)} ${d.title}`, h("span", { class: "muted" }, [t(`d_${d.status}`), d.proposal && t("proposes"), d.due && t("due"), t("reported", d.reported_by)].filter(Boolean).join("・")))));
+      h("span", { class: `dot ${cls}`, "aria-hidden": "true" }, mark), h("span", null, `${dno(d)} ${d.title}`, h("span", { class: "muted" }, [t(`d_${d.status}`), d.proposal && t("proposes"), d.due && t("due"), lead && d.reminder && t("cu_tag"), t("reported", d.reported_by)].filter(Boolean).join("・")))));
   };
   const detail = open && problem(open, lead, false, v.retest);
   detail?.classList.add("detail");
@@ -767,7 +768,8 @@ function startRound(r, act) {
     warn.hidden = !version.trim() || other.length === 0;
   };
   compare(version);
-  return dialog(go, [{ key: "version", label: t("version"), required: true, value: version, hint, readonly: !!r.ai, input: compare }, { key: "url", label: t("url"), type: "url", required: true, value: r.url }, { key: "summary", label: t("summary"), type: "area", value: r.summary || fixedSummary(fixed), ph: t("ph_summary") }], (f) => act("open", f).then(() => toast(t("started"))), { intro: [h("p", { class: "note" }, t(same ? "same_note" : "start_note")), warn], action: go });
+  const unknown = fixedOf(fixed).filter((d) => !d.fix.version.trim()).map(dno);
+  return dialog(go, [{ key: "version", label: t("version"), required: true, value: version, hint, readonly: !!r.ai, input: compare }, { key: "url", label: t("url"), type: "url", required: true, value: r.url }, { key: "summary", label: t("summary"), type: "area", value: r.summary || fixedSummary(fixed), ph: t("ph_summary") }], (f) => act("open", f).then(() => toast(t("started"))), { intro: [h("p", { class: "note" }, t(same ? "same_note" : "start_note")), unknown.length > 0 && h("p", { class: "note" }, t("no_versions", unknown.join("、"))), warn], action: go });
 }
 
 function submitRound(r, act) {

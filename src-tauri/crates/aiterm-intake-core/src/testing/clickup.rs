@@ -61,6 +61,25 @@ pub struct Task {
     pub url: String,
 }
 
+/// Task 現在的樣子；只取同步要用的。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Remote {
+    pub id: String,
+    pub status: String,
+    pub list: String,
+    /// 最後更新的時間（毫秒）。
+    pub updated: i64,
+    /// 指派給誰。
+    pub who: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Note {
+    pub id: String,
+    pub date: String,
+    pub text: String,
+}
+
 pub struct Client {
     http: reqwest::Client,
     base: String,
@@ -76,6 +95,17 @@ fn task(v: &Value) -> Option<Task> {
     let (id, url) = (seg(&v["id"]), seg(&v["url"]));
     // 編號會放進網址，畫面會打開 url：只收正常的。
     (!id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')).then(|| Task { id, url: if url.starts_with("https://") { url } else { String::new() } })
+}
+
+fn remote(v: &Value) -> Option<Remote> {
+    let who = v["assignees"].as_array().into_iter().flatten().map(|a| seg(&a["username"])).filter(|n| !n.is_empty()).collect();
+    let status = seg(&v["status"]["status"]);
+    (!status.is_empty()).then(|| Remote { id: seg(&v["id"]), status, list: seg(&v["list"]["id"]), updated: seg(&v["date_updated"]).parse().unwrap_or(0), who })
+}
+
+/// 翻頁用的值會放進網址：只收數字。
+fn digits(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())
 }
 
 impl Client {
@@ -146,6 +176,25 @@ impl Client {
             }
         }
         Ok(None)
+    }
+
+    pub async fn task(&self, id: &str) -> ApiResult<Remote> {
+        let v = self.send(self.req(Method::GET, &format!("/task/{id}"))).await?;
+        remote(&v).ok_or(ApiError::Later { msg: "看不懂 ClickUp 的回應".into(), sent: false })
+    }
+
+    /// 這個時間（毫秒）之後更新過的 Task，含已完成的。第二個值＝這是最後一頁。
+    pub async fn changed(&self, list: &str, since: i64, page: i64) -> ApiResult<(Vec<Remote>, bool)> {
+        let v = self.send(self.req(Method::GET, &format!("/list/{list}/task?include_closed=true&subtasks=true&page={page}&date_updated_gt={since}"))).await?;
+        let tasks = v["tasks"].as_array().cloned().unwrap_or_default();
+        Ok((tasks.iter().filter_map(remote).collect(), tasks.is_empty() || v["last_page"] == true))
+    }
+
+    /// 留言，新的在前，一頁 25 則。`before`＝上一頁的最後一則。
+    pub async fn notes(&self, id: &str, before: Option<&Note>) -> ApiResult<Vec<Note>> {
+        let more = before.map(|n| format!("?start={}&start_id={}", n.date, n.id)).unwrap_or_default();
+        let v = self.send(self.req(Method::GET, &format!("/task/{id}/comment{more}"))).await?;
+        Ok(v["comments"].as_array().into_iter().flatten().map(|c| Note { id: seg(&c["id"]), date: seg(&c["date"]), text: seg(&c["comment_text"]) }).filter(|n| digits(&n.id) && digits(&n.date)).collect())
     }
 
     pub async fn update(&self, id: &str, body: &Value) -> ApiResult<()> {

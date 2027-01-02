@@ -32,6 +32,14 @@ export interface FixReport {
   next_check: string;
   target_version: string;
   by?: string;
+  /** `clickup`＝工程師在 ClickUp 回報的，內容可能不齊。 */
+  source?: string;
+}
+
+/** 工程師在 ClickUp 改了狀態，但這裡沒有照改。 */
+export interface ClickUpReminder {
+  code: "reopened" | "ai" | "held" | "asked";
+  status: string;
 }
 
 export interface Defect {
@@ -118,12 +126,18 @@ export interface ClickUpConfig {
   brief: boolean;
   advice: boolean;
   statuses: Record<string, string>;
+  pull: boolean;
+  /** ClickUp 的狀態（小寫）→ 代表什麼。 */
+  receive: Record<string, string>;
 }
+/** 工程師改成某個狀態可以代表什麼；空白＝不處理。 */
+export const CLICKUP_MEANS = ["open", "fixing", "fixed", "cannot_reproduce", "not_a_bug", "remind"];
 export interface ClickUpLink {
   state: "waiting" | "linked" | "failed" | "gone" | "off";
   url: string;
   error: string | null;
   bad_files: string[];
+  reminder?: ClickUpReminder | null;
 }
 export interface ProjectClickUp {
   on: boolean;
@@ -131,6 +145,8 @@ export interface ProjectClickUp {
   global: boolean;
   list_name: string | null;
   problem: string | null;
+  /** 上次查到哪時候；沒開「讀回」是 null。 */
+  checked_at?: number | null;
   /** 依缺陷 id。 */
   links: Record<string, ClickUpLink>;
   /** 只有管理員有。 */
@@ -141,6 +157,7 @@ export interface ClickUpList {
   name: string;
   statuses: { name: string; type: string }[];
   suggest: Record<string, string>;
+  suggest_receive?: Record<string, string>;
 }
 export interface ClickUpItem {
   id: string;

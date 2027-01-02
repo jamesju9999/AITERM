@@ -122,12 +122,15 @@ pub struct DefectView {
     pub files: Vec<shots::Shot>,
     /// 回報這個問題的輪次送出了沒；還沒送出前工程師不能處理。
     pub submitted: bool,
+    /// 工程師在 ClickUp 改了狀態、但這裡沒有照改，要人看一下：{code, status}。
+    pub reminder: Option<serde_json::Value>,
 }
 
 pub async fn list(pool: &SqlitePool, pid: &str) -> Result<Vec<DefectView>> {
     let rows: Vec<Row> = sqlx::query_as("SELECT * FROM test_defects WHERE project_id = ? ORDER BY no DESC").bind(pid).fetch_all(pool).await?;
     let active: Option<String> = sqlx::query_scalar("SELECT id FROM test_rounds WHERE project_id = ? AND status IN ('preparing','testing')").bind(pid).fetch_optional(pool).await?;
     let files = shots::of_defects(pool, pid).await?;
+    let mut reminders = super::tracker::reminders(pool, pid).await?;
     Ok(rows
         .into_iter()
         .map(Defect::from)
@@ -137,7 +140,7 @@ pub async fn list(pool: &SqlitePool, pid: &str) -> Result<Vec<DefectView>> {
             if let Some(i) = &defect.item_id {
                 shots.extend(of(i));
             }
-            DefectView { files: shots, submitted: active.as_ref() != Some(&defect.round_id), defect }
+            DefectView { reminder: reminders.remove(&defect.id), files: shots, submitted: active.as_ref() != Some(&defect.round_id), defect }
         })
         .collect())
 }
@@ -284,9 +287,40 @@ fn stamp(f: &FixReport, by: &Actor) -> Result<FixReport> {
     Ok(FixReport { by: by.name.clone(), at: now(), ..f.clean()? })
 }
 
+/// 工程師在外部的任務系統放掉：變回待修正。
+pub(crate) async fn let_go(pool: &SqlitePool, id: &str, by: &Actor) -> Result<()> {
+    let mut tx = begin(pool).await?;
+    let d = workable(&mut tx, id).await?;
+    if d.status != "fixing" || d.card_id.is_some() {
+        return conflict("這個缺陷目前不能放掉");
+    }
+    set(&mut tx, id, "open", None).await?;
+    sqlx::query("UPDATE test_defects SET handler = NULL WHERE id = ?").bind(id).execute(&mut *tx).await?;
+    log(&mut tx, "defect", id, by, "let_go", "").await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// 補上回報時沒填的內容。
+pub(crate) async fn fill(pool: &SqlitePool, id: &str, fix: &FixReport, by: &Actor) -> Result<()> {
+    let json = serde_json::to_string(fix).unwrap_or_default();
+    let mut tx = begin(pool).await?;
+    if get(&mut tx, id).await?.status != "retest" {
+        return conflict("這個缺陷已經不在待重測");
+    }
+    sqlx::query("UPDATE test_defects SET fix = ?, updated_at = ? WHERE id = ?").bind(&json).bind(now()).bind(id).execute(&mut *tx).await?;
+    log(&mut tx, "defect", id, by, "fix_note", &json).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// 工程師回報。已修正、無法重現、不是問題 → 等重測；暫緩、延後、不修 → 等負責人同意。
 pub async fn report(pool: &SqlitePool, id: &str, fix: &FixReport, by: &Actor) -> Result<()> {
-    let fix = stamp(fix, by)?;
+    accept(pool, id, stamp(fix, by)?, by).await
+}
+
+/// `fix` 已經檢查過；從外部系統來的可以缺內容。
+pub(crate) async fn accept(pool: &SqlitePool, id: &str, fix: FixReport, by: &Actor) -> Result<()> {
     let json = serde_json::to_string(&fix).unwrap_or_default();
     let mut tx = begin(pool).await?;
     workable(&mut tx, id).await?;

@@ -64,6 +64,9 @@ pub struct FixReport {
     /// 誰回報的；由 server 填。
     pub by: String,
     pub at: i64,
+    /// 從哪裡來的：空白＝AITerm；`clickup`＝工程師在 ClickUp 回報，內容可能不齊。由 server 填。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub source: String,
 }
 
 impl FixReport {

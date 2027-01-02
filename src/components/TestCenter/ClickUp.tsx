@@ -2,7 +2,7 @@ import { useRef, useState } from "react";
 
 import { useLocale } from "../../contexts/LocaleContext";
 import { openUrl } from "../../ipc/shell";
-import { CLICKUP_STAGES, defectNo, previewClickUp, readClickUpList, removeClickUp, saveClickUp, saveProjectClickUp, sendClickUp, skipClickUp, type ClickUpConfig, type ClickUpItem, type ClickUpLink, type ClickUpList, type ClickUpOverview, type Defect, type ProjectClickUp } from "../../ipc/testing";
+import { CLICKUP_MEANS, CLICKUP_STAGES, defectNo, previewClickUp, readClickUpList, removeClickUp, saveClickUp, saveProjectClickUp, sendClickUp, skipClickUp, type ClickUpConfig, type ClickUpItem, type ClickUpLink, type ClickUpList, type ClickUpOverview, type Defect, type ProjectClickUp } from "../../ipc/testing";
 import { Field, FormDialog } from "./FormDialog";
 
 function Check({ label, hint, checked, onChange }: { label: string; hint?: string; checked: boolean; onChange: (v: boolean) => void }) {
@@ -41,7 +41,7 @@ export function ClickUpDialog({ value, onClose, onChanged }: { value: ClickUpOve
   );
 }
 
-const EMPTY: ClickUpConfig = { enabled: true, list_id: "", list_name: "", auto: true, brief: false, advice: false, statuses: {} };
+const EMPTY: ClickUpConfig = { enabled: true, list_id: "", list_name: "", auto: true, brief: false, advice: false, statuses: {}, pull: true, receive: {} };
 
 /** 一個專案送到哪個 List、狀態怎麼對應、送多少內容（管理員）。 */
 export function ProjectClickUpDialog({ id, value, onClose, onSaved }: { id: string; value: ProjectClickUp; onClose: () => void; onSaved: (turnedOn: boolean) => Promise<void> }) {
@@ -60,7 +60,10 @@ export function ProjectClickUpDialog({ id, value, onClose, onSaved }: { id: stri
       const names = l.statuses.map((s) => s.name);
       // 已經選過而且還在的照舊，其他的填建議值。同一個 List 才沿用。
       const keep = (k: string) => (l.id === c.list_id && names.includes(c.statuses[k] ?? "") ? c.statuses[k] : l.suggest[k] ?? "");
-      setC({ ...c, list_id: l.id, list_name: l.name, statuses: Object.fromEntries(CLICKUP_STAGES.map((k) => [k, keep(k)])) });
+      // 「不處理」也是一種選擇：這個 List 選過就整組沿用，只補新的狀態。
+      const before = l.id === c.list_id && Object.keys(c.receive).length > 0 ? c.receive : null;
+      const receive = before ?? l.suggest_receive ?? {};
+      setC({ ...c, list_id: l.id, list_name: l.name, statuses: Object.fromEntries(CLICKUP_STAGES.map((k) => [k, keep(k)])), receive });
       setList(l);
     } catch (e) {
       setError(String(e));
@@ -72,6 +75,10 @@ export function ProjectClickUpDialog({ id, value, onClose, onSaved }: { id: stri
     if (on && (!c.list_id || (input.trim() !== c.list_id && !list))) throw t.tc_cu_read_first;
     await saveProjectClickUp(id, { ...c, enabled: on });
     await onSaved(on && !value.config?.enabled);
+  };
+  const receives = (status: string, means: string) => {
+    const { [status]: _, ...rest } = c.receive;
+    setC({ ...c, receive: means ? { ...rest, [status]: means } : rest });
   };
   const edit = (v: string) => {
     setInput(v);
@@ -104,6 +111,23 @@ export function ProjectClickUpDialog({ id, value, onClose, onSaved }: { id: stri
                   </select>
                 </label>
               ))}
+            </div>
+          )}
+          <Check label={t.tc_cu_pull} hint={t.tc_cu_pull_hint} checked={c.pull} onChange={(pull) => setC({ ...c, pull })} />
+          {c.pull && (
+            <div className="task-field">
+              <span className="task-field-label">{t.tc_cu_receive}</span>
+              <span className="ac-order-hint">{list ? t.tc_cu_receive_hint : t.tc_cu_map_reread}</span>
+              {(list ? list.statuses.map((s) => s.name) : Object.keys(c.receive)).map((n) => (
+                <label key={n} className="tc-cu-map">
+                  <span>{n}</span>
+                  <select className="task-field-input" aria-label={t.tc_cu_receive_of(n)} value={c.receive[n.toLowerCase()] ?? ""} onChange={(e) => receives(n.toLowerCase(), e.target.value)}>
+                    <option value="">{t.tc_cu_mean("")}</option>
+                    {CLICKUP_MEANS.map((k) => <option key={k} value={k}>{t.tc_cu_mean(k)}</option>)}
+                  </select>
+                </label>
+              ))}
+              {value.checked_at && <span className="ac-order-hint">{t.tc_cu_checked(new Date(value.checked_at * 1000).toLocaleString())}</span>}
             </div>
           )}
           <Check label={t.tc_cu_auto} hint={t.tc_cu_auto_hint} checked={c.auto} onChange={(auto) => setC({ ...c, auto })} />
@@ -158,10 +182,11 @@ export function ClickUpLine({ project, d, link, expanded, onSend, onChanged }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const state = link?.state ?? "none";
+  const note = link?.reminder;
   const bad = state === "failed" || state === "gone" || (link?.bad_files.length ?? 0) > 0;
   const closed = d.status === "closed";
   // 收起來時只提醒有問題的。
-  if ((!expanded && !bad) || !d.submitted || (closed && (state === "none" || state === "off"))) return null;
+  if ((!expanded && !bad && !note) || !d.submitted || (closed && (state === "none" || state === "off"))) return null;
   const act = async (f: () => Promise<unknown>) => {
     setBusy(true);
     setError("");
@@ -178,6 +203,7 @@ export function ClickUpLine({ project, d, link, expanded, onSend, onChanged }: {
   return (
     <div className={bad ? "ac-bad-text tc-cu" : "tc-note tc-cu"}>
       <span>{t.tc_cu_state(state === "linked" && link?.error ? "retrying" : state)}{link?.error && `：${link.error}`}{(link?.bad_files.length ?? 0) > 0 && ` ${t.tc_cu_bad_files(link!.bad_files.join("、"))}`}</span>
+      {note && <b>{t.tc_cu_reminder(note.code, note.status)}</b>}
       {link?.url && button(t.tc_cu_open, t.tc_cu_open_hint, () => void act(() => openUrl(link.url)))}
       {onSend && bad && state !== "gone" && button(t.tc_cu_retry, t.tc_cu_retry_hint, () => void act(() => sendClickUp(project, [d.id])))}
       {onSend && !closed && ["none", "off", "gone"].includes(state) && button(state === "gone" ? t.tc_cu_again : t.tc_cu_send, t.tc_cu_send_hint, onSend)}
