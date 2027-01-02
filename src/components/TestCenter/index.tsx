@@ -12,6 +12,7 @@ import { isSetUp } from "./setUp";
 import { StartSteps } from "./StartSteps";
 import { DescMenu } from "./DescMenu";
 import { NotifyDialog } from "./NotifyDialog";
+import { ProjectDialog } from "./ProjectDialog";
 import { ProjectPane } from "./ProjectPane";
 import { TeamsDialog } from "./TeamsDialog";
 import { WebDialog } from "./WebDialog";
@@ -29,7 +30,7 @@ export function TestCenterView({ onOpenCanvas }: { onOpenCanvas?: (projectId: st
   const [loaded, setLoaded] = useState<{ server: string; view: TestOverview | null; error: string | null } | null>(null);
   const [stamp, setStamp] = useState(0);
   const [project, setProject] = useState<string | null>(null);
-  const [open, setOpen] = useState<"people" | "team" | "web" | "notify" | null>(null);
+  const [open, setOpen] = useState<"people" | "team" | "project" | "web" | "notify" | null>(null);
 
   const reload = useCallback(async () => {
     if (!server) return;
@@ -63,7 +64,7 @@ export function TestCenterView({ onOpenCanvas }: { onOpenCanvas?: (projectId: st
     return (
       <>
         {view.is_admin && !view.web.running && (view.web.error || !starting) && <p className={view.web.error ? "ac-bad-text" : "tc-note"}>{view.web.error ?? t.tc_web_off}</p>}
-        {starting && <StartSteps view={view} onWeb={() => setOpen("web")} onPeople={() => setOpen("people")} onTeam={() => setOpen("team")} />}
+        {starting && <StartSteps view={view} onWeb={() => setOpen("web")} onProject={() => setOpen("project")} onPeople={() => setOpen("people")} onTeam={() => setOpen("team")} />}
         {(!starting || view.projects.length > 0) && <HomeList projects={view.projects} onOpen={setProject} />}
       </>
     );
@@ -92,9 +93,10 @@ export function TestCenterView({ onOpenCanvas }: { onOpenCanvas?: (projectId: st
         {now?.error && <p className="ac-bad-text" role="alert">{now.error}</p>}
         {body()}
       </div>
+      {open === "project" && <ProjectDialog onClose={() => setOpen(null)} onChanged={reload} />}
       {(open === "people" || open === "team") && view && <TeamsDialog view={view} toTeam={open === "team"} onClose={() => setOpen(null)} onChanged={reload} />}
       {open === "notify" && view?.notify && <NotifyDialog notify={view.notify} onClose={() => setOpen(null)} onChanged={reload} />}
-      {open === "web" && view?.web_config && <WebDialog view={view} onClose={() => setOpen(null)} onChanged={reload} />}
+      {open === "web" && view?.web_config && <WebDialog view={view} turnOn={starting} onClose={() => setOpen(null)} onChanged={reload} />}
     </div>
   );
 }

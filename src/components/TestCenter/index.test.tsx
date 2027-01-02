@@ -15,10 +15,10 @@ vi.mock("../../ipc/testing", () => ({
   saveTestNotify: vi.fn(), saveProjectNotify: vi.fn(), setTesterPerson: vi.fn(), TEST_CHANNELS: ["teams", "line", "telegram", "email"], TEST_EVENTS: ["ready", "assigned", "done", "result", "handled", "due"],
 }));
 
-vi.mock("../../ipc/intake", () => ({ intakeBoardClaim: vi.fn(() => Promise.resolve()), intakeServerProjectWorkDir: vi.fn(() => Promise.resolve("")), intakeServerProjectSetWorkDir: vi.fn(() => Promise.resolve(null)) }));
+vi.mock("../../ipc/intake", () => ({ intakeServerProjectCreate: vi.fn(), intakeBoardClaim: vi.fn(() => Promise.resolve()), intakeServerProjectWorkDir: vi.fn(() => Promise.resolve("")), intakeServerProjectSetWorkDir: vi.fn(() => Promise.resolve(null)) }));
 vi.mock("../TaskBoard/ProjectBoard", () => ({ RemoteMapBar: ({ serverProjectId }: { serverProjectId: string }) => <p>對應 {serverProjectId}</p> }));
 
-import { intakeBoardClaim, intakeServerProjectSetWorkDir } from "../../ipc/intake";
+import { intakeBoardClaim, intakeServerProjectCreate, intakeServerProjectSetWorkDir } from "../../ipc/intake";
 import { approveMerge, setOrchestration } from "../../ipc/tasks";
 import { open as pick, save } from "@tauri-apps/plugin-dialog";
 import { createTesterLink, dispatchDefect, downloadTestFile, getTestAi, importProblems, getTestOverview, getTestProject, getTestShot, releaseRound, reportDefect, saveProjectNotify, saveTriage, saveTestNotify, saveTestTeam, saveTestWeb, setTesterPerson } from "../../ipc/testing";
@@ -539,12 +539,13 @@ describe("測試中心", () => {
     const web = base.web;
     for (const [o, step, button] of [
       [off, "開啟測試網頁", "前往設定"],
-      [{ ...off, web }, "新增專案", null],
+      [{ ...off, web }, "新增專案", "新增專案"],
       [{ ...off, web, projects: [p] }, "新增測試帳號", "新增帳號"],
       [{ ...off, web, projects: [p], testers: [lead] }, "建立測試組", "前往設定"],
       // 負責人停用了，就沒有人能建立測試。
       [{ web, projects: [p], testers: [{ ...lead, disabled_at: 1 }, base.testers![1]] }, "建立測試組", "前往設定"],
       [{ web, projects: [p], testers: [lead] }, "把登入連結傳給本人", "產生登入連結"],
+      [{ web, projects: [p], testers: [lead, { ...base.testers![1], login_at: 1 }] }, "把登入連結傳給本人", "產生登入連結"],
       [{ web, projects: [p], testers: [{ ...lead, login_at: 1 }] }, "測試負責人建立第一輪", null],
     ] as [Partial<TestOverview>, string, string | null][]) {
       await mount(overview(o));
@@ -562,6 +563,39 @@ describe("測試中心", () => {
     await mount(overview({ ...off, web, projects: [p], testers: [lead] }));
     click("前往設定");
     expect(within(screen.getByRole("dialog")).getByText("測試組名稱")).toBeTruthy();
+  });
+
+  it("開始使用：在原地新增專案；打開測試網頁設定時已經勾好啟用", async () => {
+    const off = { projects: [], testers: [], teams: [] };
+    await mount(overview({ ...off, web: { url: "", running: false, error: null }, web_config: { ...overview().web_config!, enabled: false } }));
+    click("前往設定");
+    expect((screen.getByLabelText("啟用測試網頁") as HTMLInputElement).checked).toBe(true);
+    cleanup();
+    await mount(overview(off));
+    vi.mocked(intakeServerProjectCreate).mockResolvedValue({ id: "n", name: "訂單系統", work_dir: "" });
+    click("新增專案");
+    const box = within(screen.getByRole("dialog"));
+    fireEvent.change(box.getByLabelText(/專案名稱/), { target: { value: " 訂單系統 " } });
+    fireEvent.click(box.getByRole("button", { name: "新增專案" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(intakeServerProjectCreate).toHaveBeenCalledWith("訂單系統", "");
+  });
+
+  it("測試組還缺負責人或專案時說清楚；從清單進來的，存完就回到清單", async () => {
+    const [lead] = overview().testers!;
+    const g = { id: "g1", name: "一組", members: [], projects: [] };
+    const o = { projects: [{ ...overview().projects[0], latest: null }], testers: [lead], teams: [g] };
+    await mount(overview(o));
+    expect(screen.getByText("「一組」還沒有可用的測試負責人，也還沒選負責的專案。")).toBeTruthy();
+    manage("測試組與帳號");
+    expect(screen.getByText("還沒有可用的測試負責人，也還沒選負責的專案。")).toBeTruthy();
+    cleanup();
+    await mount(overview({ ...o, teams: [{ ...g, projects: ["p1"] }] }));
+    expect(screen.getByText("「一組」還沒有可用的測試負責人。")).toBeTruthy();
+    vi.mocked(saveTestTeam).mockResolvedValue({ id: "g1" });
+    click("前往設定");
+    click("儲存");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 
   it("現在該按的按鈕才突顯", async () => {

@@ -3,8 +3,9 @@ import { useState } from "react";
 import { useLocale } from "../../contexts/LocaleContext";
 import { addTester, createTesterLink, removeTestTeam, saveTestTeam, setTesterPerson, testerAction, type TestOverview, type Tester, type TestTeam } from "../../ipc/testing";
 import { Help } from "./Help";
+import { teamLacks } from "./setUp";
 
-/** 測試帳號與測試組（管理員）。`toTeam`：直接打開還缺負責人或專案的那一組，沒有就新增一組。 */
+/** 測試帳號與測試組（管理員）。`toTeam`：直接打開還缺負責人或專案的那一組，沒有就新增一組；存完就關閉。 */
 export function TeamsDialog({ view, toTeam = false, onClose, onChanged }: { view: TestOverview; toTeam?: boolean; onClose: () => void; onChanged: () => Promise<void> }) {
   const { t, locale } = useLocale();
   const [name, setName] = useState("");
@@ -68,7 +69,7 @@ export function TeamsDialog({ view, toTeam = false, onClose, onChanged }: { view
               ))}
             </div>
             <div className="tc-actions">
-              <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" onClick={() => void act(async () => { await saveTestTeam(edit); setTeam(null); })}>{t.ord_save}</button>
+              <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" onClick={() => void act(async () => { await saveTestTeam(edit); if (toTeam) onClose(); else setTeam(null); })}>{t.ord_save}</button>
               <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={() => setTeam(null)}>{t.tc_back}</button>
             </div>
           </fieldset>
@@ -123,7 +124,8 @@ export function TeamsDialog({ view, toTeam = false, onClose, onChanged }: { view
               <div key={x.id} className="tc-person">
                 <div>
                   <div>{x.name}</div>
-                  <div className="ac-order-hint">{x.members.map((m) => `${testers.find((y) => y.id === m.id)?.name ?? ""}${m.role === "lead" ? `（${t.tc_lead}）` : ""}`).join("、")}{" ｜ "}{view.projects.filter((p) => x.projects.includes(p.id)).map((p) => p.name).join("、")}</div>
+                  <div className="ac-order-hint">{x.members.map((m) => `${testers.find((y) => y.id === m.id)?.name ?? ""}${m.role === "lead" ? `（${t.tc_lead}）` : ""}`).join("、")}{x.members.length > 0 && x.projects.length > 0 && " ｜ "}{view.projects.filter((p) => x.projects.includes(p.id)).map((p) => p.name).join("、")}</div>
+                  {teamLacks(x, testers) && <div className="ac-bad-text">{t.tc_team_lacks(teamLacks(x, testers)!)}</div>}
                 </div>
                 <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => setTeam(x)}>{t.tc_edit}</button>
                 <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={() => (removing === x.id ? void act(async () => { await removeTestTeam(x.id); setRemoving(null); }) : setRemoving(x.id))}>{removing === x.id ? t.tc_remove_sure : t.tc_remove}</button>

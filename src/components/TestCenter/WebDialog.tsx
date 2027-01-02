@@ -14,10 +14,10 @@ function clash(c: WebConfig): "" | "bind" | "port" {
   return Number(url.port || (url.protocol === "https:" ? 443 : 80)) === c.port ? "" : "port";
 }
 
-/** 測試網頁的設定（管理員）：對外網址；位址、埠與憑證收在「進階設定」。 */
-export function WebDialog({ view, onClose, onChanged }: { view: TestOverview; onClose: () => void; onChanged: () => Promise<void> }) {
+/** 測試網頁的設定（管理員）：對外網址；位址、埠與憑證收在「進階設定」。`turnOn`：第一次設定，先勾好「啟用」。 */
+export function WebDialog({ view, turnOn = false, onClose, onChanged }: { view: TestOverview; turnOn?: boolean; onClose: () => void; onChanged: () => Promise<void> }) {
   const { t } = useLocale();
-  const [c, setC] = useState<WebConfig>(view.web_config!);
+  const [c, setC] = useState<WebConfig>(() => ({ ...view.web_config!, enabled: turnOn || view.web_config!.enabled }));
   const [pdf, setPdf] = useState<string | null>(null);
   // 沒有動過就看需不需要：和對外網址對不起來時自己打開。
   const [more, setMore] = useState<boolean | null>(null);
