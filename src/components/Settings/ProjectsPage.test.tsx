@@ -109,9 +109,11 @@ describe("設定：專案", () => {
     fireEvent.click(shared().getByRole("button", { name: "刪除" }));
     type("訂單");
     press();
-    expect((await screen.findByRole("alert")).textContent).toMatch(/沒有刪除/);
+    expect((await screen.findByRole("alert")).textContent).toMatch(/「訂單系統」/);
     expect(intakeServerProjectDelete).not.toHaveBeenCalled();
+    // 改了內容，上一次的錯誤就不能再留著：看起來會像打對了還說不一樣。
     type("訂單系統");
+    expect(screen.queryByRole("alert")).toBeNull();
     press();
     await waitFor(() => expect(intakeServerProjectDelete).toHaveBeenCalledWith("s1"));
   });

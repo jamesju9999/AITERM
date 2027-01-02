@@ -280,7 +280,7 @@ function DeleteDialog({ row, onClose, onDeleted }: { row: Row; onClose: () => vo
   const [typed, setTyped] = useState("");
   const remove = async () => {
     if (row.info.counts.running > 0) throw t.proj_remove_running_blocked;
-    if (typed.trim() !== row.name.trim()) throw t.prj_delete_mismatch;
+    if (typed.trim() !== row.name.trim()) throw t.prj_delete_mismatch(row.name.trim());
     await intakeServerProjectDelete(row.serverId!);
     await onDeleted();
   };

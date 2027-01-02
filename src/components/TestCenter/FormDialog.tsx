@@ -22,7 +22,8 @@ export function FormDialog({ title, action, onSubmit, onClose, children }: { tit
     <div className="task-dialog-backdrop">
       <div className="task-dialog tc-dialog" role="dialog" aria-label={title}>
         <h3 className="task-dialog-title">{title}</h3>
-        <fieldset className="ac-order-fields" disabled={busy}>
+        {/* 一改內容就收起上次的錯誤，免得看起來像是現在填的還有錯。 */}
+        <fieldset className="ac-order-fields" disabled={busy} onChangeCapture={() => setError(null)}>
           {children}
         </fieldset>
         {error && <p className="ac-bad-text" role="alert">{error}</p>}
