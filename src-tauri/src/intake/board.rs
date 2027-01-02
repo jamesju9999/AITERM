@@ -516,9 +516,11 @@ mod tests {
         assert!(transcript_of(&h.path, Some(&root), &tasks::TaskRow { session_id: Some("nope".into()), ..card.clone() }).is_none());
         assert!(transcript_of(&h.path, None, &card).is_none());
         // 結案當下複製的那份可能缺最後一段，原始記錄還在就讀原始的。
-        let copied = tasks::TaskRow { session_path: Some("/copy/session.jsonl".into()), ..card.clone() };
+        // 用真的完整路徑：`/copy/…` 在 Windows 上沒有磁碟機代號，不算完整路徑。
+        let copy = d.path().join("copy").join("session.jsonl");
+        let copied = tasks::TaskRow { session_path: Some(copy.to_string_lossy().into_owned()), ..card.clone() };
         assert_eq!(transcript_of(&h.path, Some(&root), &copied).unwrap(), path);
-        assert_eq!(transcript_of(&h.path, None, &copied).unwrap(), std::path::PathBuf::from("/copy/session.jsonl"));
+        assert_eq!(transcript_of(&h.path, None, &copied).unwrap(), copy);
     }
 
     async fn agent(h: &ProjectHandle, kind: &str, name: &str) -> AgentRow {
