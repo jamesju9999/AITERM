@@ -532,7 +532,7 @@ async fn a_problem_reaches_clickup_and_only_the_right_people_can_send() {
     Mock::given(path("/user")).and(key()).respond_with(ok(json!({"user": {"username": "同步帳號"}}))).mount(&cloud).await;
     Mock::given(path("/list/901")).and(key()).respond_with(ok(json!({"id": "901", "name": "客服", "statuses": [{"status": "to do", "type": "open"}, {"status": "in progress", "type": "custom"}, {"status": "complete", "type": "closed"}]}))).mount(&cloud).await;
     Mock::given(method("POST")).and(path("/list/901/task")).and(key()).and(body_string_contains("直接存進去了")).respond_with(ok(json!({"id": "abc", "url": "https://app.clickup.com/t/abc"}))).expect(1).mount(&cloud).await;
-    Mock::given(method("POST")).and(path("/list/901/task")).and(key()).and(body_string_contains("[測試報告]")).respond_with(ok(json!({"id": "rep", "url": "https://app.clickup.com/t/rep"}))).with_priority(1).expect(1).mount(&cloud).await;
+    Mock::given(method("POST")).and(path("/list/901/task")).and(key()).and(body_string_contains("[測試報告：")).respond_with(ok(json!({"id": "rep", "url": "https://app.clickup.com/t/rep"}))).with_priority(1).expect(1).mount(&cloud).await;
     Mock::given(path("/task/rep/attachment")).and(key()).respond_with(ok(json!({}))).mount(&cloud).await;
     Mock::given(path("/task/abc/comment")).respond_with(ok(json!({}))).mount(&cloud).await;
     Mock::given(path("/task/abc")).respond_with(ok(json!({}))).mount(&cloud).await;
@@ -584,7 +584,7 @@ async fn a_problem_reaches_clickup_and_only_the_right_people_can_send() {
     let body = |dry: bool| json!({"round": r1, "dry_run": dry});
     assert!(eng.request(Method::POST, &format!("{conf}/report"), Some(body(true))).await.is_err(), "一般成員不能送報告");
     let p = s.v1(Method::POST, &format!("{conf}/report"), body(true)).await.unwrap();
-    assert!(p["name"].as_str().unwrap().contains("[測試報告]") && p["files"][0].as_str().unwrap().ends_with(".html"), "{p}");
+    assert!(p["name"].as_str().unwrap().contains("[測試報告：") && p["files"][0].as_str().unwrap().ends_with(".html"), "{p}");
     s.v1(Method::POST, &format!("{conf}/report"), body(false)).await.unwrap();
     aiterm_intake_server::routes_clickup::tick(s.srv.state()).await.unwrap();
     let v = eng.request(Method::GET, &one, None).await.unwrap();

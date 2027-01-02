@@ -926,7 +926,7 @@ async fn each_finished_round_becomes_one_report_task() {
     s.tick().await;
     let t = s.tasks();
     assert_eq!(t.len(), 2, "一個問題、一份報告");
-    assert_eq!((t[1].name.as_str(), t[1].status.as_str(), t[1].files), ("[測試報告] 範例系統 第 1 輪 r1：不通過", "", 2));
+    assert_eq!((t[1].name.as_str(), t[1].status.as_str(), t[1].files), ("[測試報告：不通過] 範例系統 第 1 輪 r1", "", 2));
     for x in ["共 2 項：通過 1、不通過 1", "・D-001 輸入 -100 https://app.clickup.com/t/t0", "不用修正"] {
         assert!(t[1].description.contains(x), "{x}：{}", t[1].description);
     }
@@ -936,7 +936,7 @@ async fn each_finished_round_becomes_one_report_task() {
     release_now(&s, &r).await;
     s.tick().await;
     let t = s.tasks();
-    assert_eq!((t.len(), t[1].name.as_str(), t[1].comments.len()), (2, "[測試報告] 範例系統 第 1 輪 r1：帶著問題放行", 1));
+    assert_eq!((t.len(), t[1].name.as_str(), t[1].comments.len()), (2, "[測試報告：帶著問題放行] 範例系統 第 1 輪 r1", 1));
     assert!(t[1].comments[0].contains("理由：趕上線") && t[1].comments[0].contains("已知影響：負數"));
 }
 
@@ -956,7 +956,7 @@ async fn reports_are_optional_and_old_rounds_are_sent_by_hand() {
     assert_eq!(s.tasks().len(), 1, "沒開就不送，打開以前的也不自動補");
     release_now(&s, &r).await;
     let p = preview_report(&s.t.pool, P, "範例系統", &r).await.unwrap();
-    assert!(p["name"].as_str().unwrap().ends_with("放行") && p["files"].as_array().unwrap().len() == 2);
+    assert!(p["name"].as_str().unwrap().contains("放行]") && p["files"].as_array().unwrap().len() == 2);
     assert!(preview_report(&s.t.pool, "other", "x", &r).await.is_err());
     send_report(&s.t.pool, P, &r).await.unwrap();
     s.tick().await;

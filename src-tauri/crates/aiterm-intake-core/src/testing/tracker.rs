@@ -448,13 +448,15 @@ async fn report_content(pool: &SqlitePool, pid: &str, round: &str, project: &str
     let end = match v["conclusion"].as_str().unwrap_or("") {
         "passed" => "通過",
         "failed" => "不通過",
-        "known_issues" => "只剩已知問題，等待決定是否放行",
+        "known_issues" => "只剩已知問題",
         _ => "帶著問題放行",
     };
     let head = format!("{project} 第 {} 輪 {}", v["round"]["no"], text(&v["round"]["version"]));
     let n = &v["counts"];
     let counts: Vec<String> = [("pass", "通過"), ("ai", "採用 AI 結果"), ("fail", "不通過"), ("blocked", "無法測試"), ("pending", "沒有測"), ("known", "已知問題")].iter().filter(|(k, _)| n[*k].as_i64().unwrap_or(0) > 0).map(|(k, l)| format!("{l} {}", n[*k])).collect();
-    let mut d = format!("結論：{end}\n共 {} 項：{}\n", n["total"], counts.join("、"));
+    let wait = if v["conclusion"] == "known_issues" { "，等待決定是否放行" } else { "" };
+    // 結論放在標題最前面：清單會截掉後面的字。
+    let mut d = format!("結論：{end}{wait}\n共 {} 項：{}\n", n["total"], counts.join("、"));
     if c.brief {
         d.push_str("\n詳細內容請到 AITerm 的「測試中心」查看。\n");
     } else {
@@ -484,7 +486,7 @@ async fn report_content(pool: &SqlitePool, pid: &str, round: &str, project: &str
         d.push_str("\n完整內容請看附件。\n");
     }
     d.push_str(&format!("這是測試紀錄，不用修正；看過就可以改成完成。\n{}", mark(round)));
-    Ok((v, Content { name: crate::integration::cut(&format!("[測試報告] {head}：{end}"), 250), description: d, priority: None }))
+    Ok((v, Content { name: crate::integration::cut(&format!("[測試報告：{end}] {head}"), 250), description: d, priority: None }))
 }
 
 fn released(v: &Value) -> Option<String> {
