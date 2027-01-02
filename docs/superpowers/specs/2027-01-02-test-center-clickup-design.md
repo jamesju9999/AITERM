@@ -1,6 +1,6 @@
 # 測試中心與 ClickUp 雙向同步
 
-2027-01-02。狀態：規格，還沒實作。取代 `2027-01-01-test-center-phase1-design.md` 原本「ClickUp 的做法」（只送出、不讀回）。
+2027-01-02。狀態：第 1 步（測試中心 → ClickUp）已實作，還沒用真的 ClickUp 測過；第 2 步、測試報告、即時通知還沒做。取代 `2027-01-01-test-center-phase1-design.md` 原本「ClickUp 的做法」（只送出、不讀回）。
 
 ## 目的
 
@@ -18,7 +18,7 @@
 | 範圍 | 兩個方向都做，分兩步交付；第 1 步可以單獨使用 |
 | 結案 | 只有測試人員重測通過，或測試中心原有的流程 |
 | 連線 | 一台 server 一組 API token，每個專案各自選 List。多個專案可以共用一個 List |
-| 觸發 | 專案開啟後，測試人員回報的問題自動送；可改成負責人或管理員逐一按。匯入的問題一律要人挑選 |
+| 觸發 | 專案開啟後，測試人員回報的問題自動送；可改成管理員或專案審核人逐一按。匯入的問題一律要人挑選 |
 | 收 ClickUp 的變更 | 預設每 2 分鐘查一次，不需要對外開放；可另外開啟即時通知 |
 | 內容 | 預設完整內容加截圖；可改成「只送編號和標題」 |
 
@@ -27,7 +27,7 @@ ClickUp 的自訂欄位有用量限制（免費方案 60 次），所以不使�
 ## 設定
 
 **管理員：管理 → ClickUp 連線**
-- 填 API token（`pk_` 開頭），存在 server 的加密儲存，之後不再顯示，也不寫進記錄。按「測試連線」顯示這個 token 是誰的。
+- 填 API token（`pk_` 開頭），存在 server 的加密儲存，之後不再顯示，也不寫進記錄。儲存時會先向 ClickUp 確認能用，並顯示是誰的。
 - 建議用專用帳號：token 不會過期，權限等於該帳號；帳號停用時同步就停止。
 - 第一次啟用要確認：「問題內容與截圖會送到 ClickUp 的雲端。」
 
@@ -62,7 +62,7 @@ ClickUp 每個 List 的狀態名稱都不同，所以要對應兩次。
 ### 什麼時候送
 
 - **整輪結果送出之後才送**，和工程師在 AITerm 看得到的時間相同。測試中回報、之後被駁回的不會送。
-- 匯入的問題不自動送：一次可能幾十筆，也可能有還沒修的安全漏洞。由負責人或管理員在問題清單勾選，送出前預覽內容。
+- 匯入的問題不自動送：一次可能幾十筆，也可能有還沒修的安全漏洞。由管理員或專案審核人在問題清單勾選，送出前預覽內容。
 - 每個問題都可以標示「不送到 ClickUp」。已送出的不會因此刪除，只停止同步。
 
 ### Task 的內容
@@ -110,7 +110,7 @@ ClickUp 每個 List 的狀態名稱都不同，所以要對應兩次。
 
 3. 問題變成「待重測」，留言的內容填進修正回報，測試人員重測時看得到。
 
-這段說明會寫在每個 Task 的內文裡。
+這段說明會寫在每個 Task 的內文裡；第 2 步完成前，內文寫的是「請到 AITerm 回報，在這裡改狀態測試中心不會知道」。
 
 - **沒留言也會變成待重測，不擋工程師。** 缺的欄位寫「ClickUp 上沒有填」，版本留空，不自動猜。在開始重測前補留言，會補進去。
 - 負責人開始重測時，如果有問題沒有版本，提醒「有 N 個問題不知道在哪一版修好，請先問工程師」。
@@ -179,27 +179,27 @@ ClickUp 每個 List 的狀態名稱都不同，所以要對應兩次。
 | 動作 | 誰 |
 |---|---|
 | token、List、狀態對應、即時通知 | 管理員 |
-| 送出匯入的問題、標示不送、重送 | 負責人、管理員 |
+| 送出匯入的問題、標示不送、重送 | 管理員、專案審核人（和匯入、放行相同），在桌面版操作 |
 | 看 Task 連結與同步狀態 | 所有 server 成員 |
 
 能改 Task 的人就能讓問題變成「待重測」，這是預期的行為；但不能結案、不能暫緩、不能讓輪次通過。ClickUp 的文字一律當資料：派給 AI 時標示為資料，不是指令。
 
 ## 資料與 API
 
-- `test_trackers`：專案、List、狀態對應、選項、查詢進度、webhook 編號。
-- `test_tracker_links`：問題或輪次、Task 編號與網址、所屬 List、上次同步的狀態、待處理的變更、錯誤。一個問題最多一個有效的 Task。
-- `test_tracker_jobs`：待送的工作、次數、下次時間、結果。
+- `test_trackers`：專案的設定、從哪個編號之後才自動送、停下來的原因。
+- `test_tracker_links`：每個問題對應的 Task、所屬 List、上次送出的狀態與內文、已送的截圖、錯誤。一個問題最多一個有效的 Task。
+- `test_tracker_comments`：等著送的留言。狀態、內文、截圖不排隊，每次比對「現在」與「上次送出的」，所以中斷後接著做也不會錯。
 - 程式分成 `testing/tracker`（規則、佇列、對應，不知道 ClickUp）與 `clickup`（只負責呼叫 API）。之後加 Jira、Redmine 時換後者。
 - `FixReport` 多一個來源欄位；只有來源是 ClickUp 時版本與自動測試可以空白，AITerm 畫面與對外 API 的必填不變。
 
 ```
-PUT    /v1/testing/clickup ●                          token、啟用；GET 只回有沒有設定
-POST   /v1/testing/clickup/test ●                     測試連線
+PUT    /v1/testing/clickup ●                          {enabled, token}；新 token 先確認能用才存，回傳是誰的
+DELETE /v1/testing/clickup ●                          移除 token
 POST   /v1/testing/projects/{pid}/clickup/list ●      讀取 List 名稱與狀態
 PUT    /v1/testing/projects/{pid}/clickup ●           專案設定
-POST   /v1/testing/projects/{pid}/clickup/send        挑選的問題 {ids, dry_run}
-POST   /v1/testing/defects/{id}/clickup               send｜retry｜skip｜recreate
-POST   /hooks/clickup/{hook}                          測試網頁的埠，只有開啟即時通知時存在
+POST   /v1/testing/projects/{pid}/clickup/send        {ids, dry_run}：送出、重送、重新建立
+POST   /v1/testing/defects/{id}/clickup/skip          不送或停止更新
+POST   /hooks/clickup/{hook}                          第 2 步：測試網頁的埠，只有開啟即時通知時存在
 ```
 
 ## 測試

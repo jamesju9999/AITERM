@@ -177,11 +177,11 @@ export function ClickUpLine({ project, d, link, expanded, onSend, onChanged }: {
   const button = (label: string, hint: string, onClick: () => void) => <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" title={hint} disabled={busy} onClick={onClick}>{label}</button>;
   return (
     <div className={bad ? "ac-bad-text tc-cu" : "tc-note tc-cu"}>
-      <span>{t.tc_cu_state(state)}{link?.error && `：${link.error}`}{(link?.bad_files.length ?? 0) > 0 && ` ${t.tc_cu_bad_files(link!.bad_files.join("、"))}`}</span>
+      <span>{t.tc_cu_state(state === "linked" && link?.error ? "retrying" : state)}{link?.error && `：${link.error}`}{(link?.bad_files.length ?? 0) > 0 && ` ${t.tc_cu_bad_files(link!.bad_files.join("、"))}`}</span>
       {link?.url && button(t.tc_cu_open, t.tc_cu_open_hint, () => void act(() => openUrl(link.url)))}
       {onSend && bad && state !== "gone" && button(t.tc_cu_retry, t.tc_cu_retry_hint, () => void act(() => sendClickUp(project, [d.id])))}
       {onSend && !closed && ["none", "off", "gone"].includes(state) && button(state === "gone" ? t.tc_cu_again : t.tc_cu_send, t.tc_cu_send_hint, onSend)}
-      {onSend && !closed && state !== "off" && button(t.tc_cu_skip, t.tc_cu_skip_hint, () => void act(() => skipClickUp(d.id)))}
+      {onSend && !closed && state !== "off" && button(link?.url ? t.tc_cu_stop : t.tc_cu_skip, t.tc_cu_skip_hint, () => void act(() => skipClickUp(d.id)))}
       {error && <span className="ac-bad-text" role="alert">{error}</span>}
     </div>
   );

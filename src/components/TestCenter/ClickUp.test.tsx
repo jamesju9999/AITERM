@@ -87,13 +87,15 @@ describe("ClickUp", () => {
     line(link());
     await press("打開 Task");
     expect(openUrl).toHaveBeenCalledWith("https://app.clickup.com/t/1");
-    expect(screen.queryByRole("button", { name: "不送" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "停止更新" })).toBeNull();
     line(link({ state: "failed", error: "ClickUp 不接受" }), { onSend, expanded: false });
     expect(screen.getByText(/失敗：ClickUp 不接受/)).toBeTruthy();
     await press("重送");
     expect(sendClickUp).toHaveBeenCalledWith("p1", ["d1"]);
-    await press("不送");
+    await press("停止更新");
     expect(skipClickUp).toHaveBeenCalledWith("d1");
+    line(link({ error: "連不到" }));
+    expect(screen.getByText(/會自動重試：連不到/)).toBeTruthy();
     line(undefined, { onSend });
     await press("送到 ClickUp");
     expect(onSend).toHaveBeenCalled();
