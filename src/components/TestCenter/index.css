@@ -28,6 +28,21 @@
 .tc-setup { display: flex; flex-direction: column; gap: 6px; }
 .tc-setup-row { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; gap: 8px; align-items: center; }
 .tc-folded .tc-note { padding: 0 0 0 16px; border: 0; background: none; font-size: 12px; color: var(--text-secondary); }
+.tc-offline { display: grid; justify-items: start; gap: 10px; }
+.tc-offline p { margin: 0; white-space: pre-line; }
+.tc-start { padding: 14px 16px; border: 1px solid color-mix(in srgb, var(--accent) 55%, var(--border-color)); border-radius: 8px; background: var(--bg-secondary); }
+.tc-start h3 { margin: 0 0 8px; }
+.tc-start ol { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.tc-start li { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; gap: 10px; align-items: center; padding: 6px 8px; border-radius: 6px; color: var(--text-muted); font-size: 13px; }
+.tc-start li > span { display: grid; place-items: center; width: 22px; height: 22px; border: 1px solid var(--border-color); border-radius: 50%; font-size: 12px; }
+.tc-start li b { font-weight: 500; }
+.tc-start li p { margin: 2px 0 0; color: var(--text-secondary); }
+.tc-start .tc-start-ok > span { border-color: transparent; color: #22c55e; }
+.tc-start .tc-start-now { background: color-mix(in srgb, var(--accent) 14%, var(--bg-secondary)); color: var(--text-primary); }
+.tc-start .tc-start-now > span { border-color: var(--accent); background: var(--accent); color: #fff; }
+.tc-start .tc-start-now b { font-weight: 600; }
+.tc-dialog .tc-fold { align-self: flex-start; justify-self: start; text-align: left; }
+.tc-more { display: flex; flex-direction: column; gap: 12px; padding-left: 16px; border-left: 2px solid var(--border-color); }
 .tc-summary { margin: -12px 0 0; color: var(--text-secondary); }
 .tc-card { position: relative; display: flex; flex-direction: column; gap: 6px; padding: 12px 14px; border: 1px solid var(--border-color); border-radius: 8px; background: var(--bg-secondary); }
 .tc-card--mine { border-color: color-mix(in srgb, var(--accent) 55%, var(--border-color)); }

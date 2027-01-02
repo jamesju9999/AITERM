@@ -1,4 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { LocaleProvider } from "../../contexts/LocaleContext";
@@ -73,7 +74,7 @@ describe("測試中心", () => {
     await mount(null);
     expect(screen.getByText(/版本較舊/)).toBeTruthy();
     cleanup();
-    await mount(overview({ web: { url: "", running: false, error: null } }));
+    await mount(overview({ web: { url: "", running: false, error: null }, testers: overview().testers!.map((x) => ({ ...x, login_at: 1 })) }));
     expect(screen.getByText(/測試網頁還沒啟用/)).toBeTruthy();
   });
 
@@ -518,6 +519,80 @@ describe("測試中心", () => {
     vi.mocked(saveTestTeam).mockResolvedValue({ id: "g1" });
     click("儲存");
     await waitFor(() => expect(saveTestTeam).toHaveBeenCalledWith({ id: "g1", name: "一組", members: [{ id: "t1", role: "lead" }, { id: "t2", role: "tester" }], projects: ["p1"] }));
+  });
+
+  it("沒連 server 時可以直接前往連線設定", async () => {
+    env.remote = { ...env.remote, connected: false };
+    const Where = () => <p>{JSON.stringify(useLocation().state)}</p>;
+    render(<MemoryRouter><LocaleProvider><Routes><Route path="/" element={<TestCenterView />} /><Route path="/settings" element={<Where />} /></Routes></LocaleProvider></MemoryRouter>);
+    await act(async () => {});
+    fireEvent.click(screen.getByRole("button"));
+    expect(screen.getByText(/sharedServer/)).toBeTruthy();
+  });
+
+  it("開始使用：只有輪到的那一步有按鈕，全部做完就不再顯示", async () => {
+    const off = { web: { url: "", running: false, error: null }, projects: [], testers: [], teams: [] };
+    const now = () => within(screen.getByRole("region", { name: "開始使用測試中心" })).getAllByRole("listitem").find((x) => x.getAttribute("aria-current") === "step")!;
+    const base = overview();
+    const [lead] = base.testers!;
+    const p = { ...base.projects[0], latest: null, to_fix: 0 };
+    const web = base.web;
+    for (const [o, step, button] of [
+      [off, "開啟測試網頁", "前往設定"],
+      [{ ...off, web }, "新增專案", null],
+      [{ ...off, web, projects: [p] }, "新增測試帳號", "新增帳號"],
+      [{ ...off, web, projects: [p], testers: [lead] }, "建立測試組", "前往設定"],
+      // 負責人停用了，就沒有人能建立測試。
+      [{ web, projects: [p], testers: [{ ...lead, disabled_at: 1 }, base.testers![1]] }, "建立測試組", "前往設定"],
+      [{ web, projects: [p], testers: [lead] }, "把登入連結傳給本人", "產生登入連結"],
+      [{ web, projects: [p], testers: [{ ...lead, login_at: 1 }] }, "測試負責人建立第一輪", null],
+    ] as [Partial<TestOverview>, string, string | null][]) {
+      await mount(overview(o));
+      expect(now().textContent).toContain(step);
+      expect(within(now()).queryByRole("button")?.textContent ?? null).toBe(button);
+      expect(screen.queryByText(/測試網頁還沒啟用/)).toBeNull();
+      cleanup();
+    }
+    await mount(overview({ testers: [{ ...lead, login_at: 1 }] }));
+    expect(screen.queryByRole("region", { name: "開始使用測試中心" })).toBeNull();
+    cleanup();
+    await mount(overview({ ...off, is_admin: false }));
+    expect(screen.queryByRole("region", { name: "開始使用測試中心" })).toBeNull();
+    cleanup();
+    await mount(overview({ ...off, web, projects: [p], testers: [lead] }));
+    click("前往設定");
+    expect(within(screen.getByRole("dialog")).getByText("測試組名稱")).toBeTruthy();
+  });
+
+  it("現在該按的按鈕才突顯", async () => {
+    const ai = { server_runs: true, problem: null, agents: [], work: {} };
+    const work = (o: object) => ({ ...ai, work: { d1: { state: "ready" as const, who: "小明", note: "", draft: null, unmerged: false, ...o } } });
+    for (const [o, main] of [
+      [{ ai }, ["派給 AI 修正"]], [{}, ["回報結果"]], [{ ai, defects: [defect({ status: "fixing" })] }, ["回報結果"]],
+      [{ ai: work({}) }, ["回報結果"]], [{ ai: work({ state: "working" }) }, []], [{ ai: work({ state: "failed" }) }, ["再派給 AI 一次"]], [{ ai: work({ unmerged: true }) }, []],
+    ] as [Partial<TestProject>, string[]][]) {
+      await openProject(project(o));
+      const card = screen.getByTestId("defect-1");
+      expect([...card.querySelectorAll(".aiterm-btn--primary")].map((x) => x.textContent)).toEqual(main);
+      cleanup();
+    }
+  });
+
+  it("測試網頁設定：技術欄位收在進階，和網址對不起來時自己打開並說明", async () => {
+    await mount(overview({ web_config: { ...overview().web_config!, public_url: "http://127.0.0.1:8460" } }));
+    manage("測試網頁設定");
+    expect(screen.queryByLabelText(/要聽的位址/)).toBeNull();
+    const url = screen.getByLabelText(/對外網址/);
+    fireEvent.change(url, { target: { value: "https://192.0.2.5:8460" } });
+    expect(screen.getByText(/別台電腦會連不到/)).toBeTruthy();
+    fireEvent.change(screen.getByLabelText(/要聽的位址/), { target: { value: "192.0.2.5" } });
+    expect(screen.queryByText(/別台電腦會連不到/)).toBeNull();
+    fireEvent.change(url, { target: { value: "https://192.0.2.5" } });
+    expect(screen.getByText(/網址的埠和下面/)).toBeTruthy();
+    fireEvent.click(screen.getByLabelText(/反向代理/));
+    expect(screen.queryByText(/網址的埠和下面/)).toBeNull();
+    click(/進階設定/);
+    expect(screen.getByLabelText(/要聽的位址/)).toBeTruthy();
   });
 
   it("測試網頁開不起來時，設定視窗留著並說明原因", async () => {

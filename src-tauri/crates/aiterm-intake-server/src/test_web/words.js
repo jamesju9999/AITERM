@@ -72,6 +72,14 @@ export const WORDS = {
   ai_saw: ["AI 看到的結果", "What the AI saw"], ai_result: ["AI 的結果", "AI result"], a_pass: ["通過", "Pass"], a_fail: ["不通過", "Fail"], a_skipped: ["沒有測", "Skipped"], a_unsure: ["不確定", "Unsure"], add_back: ["我要測這一項", "Test it myself"], skip: ["不用測", "No need to test"], skip_hint: ["會採用 AI 的結果，報告會寫明這一項沒有經過人工測試。", "The AI result is used, and the report says no person tested this."], skip_hint_tester: ["送出後要等負責人同意。同意以前，這一項仍然算還沒測。", "Your lead has to agree. Until then this item counts as not tested."], skip_why: ["為什麼不用測", "Why it doesn't need testing"], skip_ask: ["{0} 提議不用測", "{0} says no need to test"], skip_agreed: ["{0} 同意不用測", "{0} agreed to skip"], refuse_why: ["為什麼還是要測", "Why it still needs testing"], ai_count: ["採用 AI 結果", "AI result used"], ai_count_note: ["「採用 AI 結果」的項目沒有經過人工測試，送出就表示你同意。", "Items using the AI result were not tested by a person. Submitting means you agree."], version_fixed: ["AI 的測試結果只對這一版有效，所以版本不能改。要測別的版本，請先送新的 AI 結果。", "The AI results only apply to this version, so it can't be changed. Send new AI results to test another version."], retest_same: ["這是同一版的重測。修正後的新版本，要由送來 AI 結果的系統建立。", "This retests the same version. A new version is created by the system that sends the AI results."],
   // 按鈕的說明：b_<按鈕>。寫「按了會怎樣」，給第一次用的人看。
   help: ["這一頁的按鈕說明", "What the buttons on this page do"], more: ["更多 ▾", "More ▾"], optional: ["（選填）", " (optional)"], later: ["。可以先空白，開始測試時再填", ". You can leave it blank until testing starts"],
+  // 第一次登入
+  in_title: ["{0}，第一次使用看這裡", "{0}, start here"], in_as: ["你是{0}時", "As {0}"], in_ok: ["知道了", "Got it"],
+  in_tester1: ["測試負責人開始測試後，這裡會出現醒目的「下一步」，按旁邊的按鈕就會帶你過去。", "When the test lead starts a round, a highlighted “Next” appears here. Its button takes you there."],
+  in_tester2: ["一次測一項：打開測試網站、照著操作、和「應該看到」比對。一樣按「通過」，不一樣按「不通過」。", "Test one item at a time: open the test site, follow the steps and compare. Same? “Pass”. Different? “Fail”."],
+  in_tester3: ["測不了或看不懂，按「無法測試」寫下原因，不用猜。全部測完後按「我測完了」。", "Can't test it or don't understand it? Choose “Can't test” and say why; don't guess. When everything is tested, choose “I'm done”."],
+  in_lead1: ["有新的版本要測時，按「建立測試」並加入要測的項目。測試網站更新好後再開始。", "For a new version, choose “New round” and add the items to test. Start once the test site is updated."],
+  in_lead2: ["測試期間把項目分派給測試人員，並處理「無法測試」的項目。", "While testing, assign items to testers and resolve the ones marked “Can't test”."],
+  in_lead3: ["都測完後按「送出整輪結果」。不通過的會交給工程師，修好後「下一步」會提醒你建立重測。", "When everything is tested, choose “Submit round”. Failures go to the engineers, and “Next” tells you when to create a retest."],
   // 怎麼測一項
   st_open: ["打開測試網站", "Open the test site"], st_open_note: ["已經開著就不用再開", "Skip this if it is already open"], st_do: ["照著操作", "Follow the steps"], st_see: ["應該看到", "You should see"], st_judge: ["一樣就按「通過」；不一樣按「不通過」。", "Same? Choose “Pass”. Different? Choose “Fail”."],
   // 欄位裡的範例

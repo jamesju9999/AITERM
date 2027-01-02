@@ -76,6 +76,7 @@ details.fold{background:var(--card);border:1px solid var(--line);border-radius:8
 .menu>div{position:absolute;right:0;top:calc(100% + 4px);z-index:5;width:max-content;max-width:min(360px,calc(100vw - 32px));display:grid;padding:4px;background:var(--card);border:1px solid var(--line);border-radius:8px;box-shadow:0 6px 24px rgb(23 33 31/.14)}
 .menu>div>button{display:grid;justify-items:start;justify-content:start;justify-self:stretch;gap:2px;padding:8px 12px;border:0;text-align:left;white-space:normal}.menu>div b{font-weight:600}.menu>div span{font-size:13px;font-weight:400;color:var(--muted)}
 .detail .menu[open]{flex-basis:100%}.detail .menu>div{position:static;width:auto;max-width:none;margin-top:6px;box-shadow:none}
+.intro{border-color:var(--accent)}.intro ol{margin:0;padding-left:22px;display:grid;gap:6px}
 /* 怎麼測這一項 */
 .steps{display:grid;grid-template-columns:minmax(0,1fr);gap:16px;margin:0;padding:0;list-style:none;counter-reset:s}.steps>li{counter-increment:s;position:relative;display:grid;grid-template-columns:minmax(0,1fr);gap:6px;padding-left:38px}.steps>li::before{content:counter(s);position:absolute;left:0;top:0;display:grid;place-items:center;width:24px;height:24px;border-radius:50%;background:var(--soft);color:var(--accent);font-size:13px;font-weight:700}.steps b{font-weight:600}.steps .expect{font-weight:600}
 .flash{outline:3px solid var(--accent);outline-offset:2px}

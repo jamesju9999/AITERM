@@ -50,6 +50,9 @@ export function DefectCard({ d, expanded, onToggle, ai, triage, ext, hint, retes
   const at = retest?.defects.includes(d.id) ? retest.round : null;
   const turn = d.status === "retest" ? (!retest || d.auto_check ? "" : at ? t.tc_turn_round(at.no, at.status === "testing") : retest.auto ? t.tc_turn_auto : t.tc_turn_retest)
     : !workable || work || d.proposal ? "" : d.status === "fixing" ? t.tc_turn_fixing : ai ? t.tc_turn_open_ai : t.tc_turn_open;
+  // 現在該按的那一個才用醒目的顏色，和上面寫的「下一步」一致；在等別人時都不突顯。
+  const main = !workable || d.proposal || aiBusy ? "" : work?.unclaimed ? "claim" : work?.merge && isAdmin ? "merge"
+    : work?.state === "ready" ? (work.unmerged ? "" : "report") : !ai || (d.status === "fixing" && !work) ? "report" : "ai";
   const report = () => {
     // 人已經動手寫的內容不蓋掉；版本沒改過就換成最新的建議。
     const clean = fix === filled;
@@ -102,11 +105,11 @@ export function DefectCard({ d, expanded, onToggle, ai, triage, ext, hint, retes
         {expanded && <div className="tc-actions">
           {work?.unclaimed && work.card && project && <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" onClick={() => setOpen("claim")}>{t.tc_ai_claim}</button>}
           {work?.merge && isAdmin && <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" onClick={() => setOpen("merge")}>{t.ac_merge_approve}</button>}
-          {workable && d.status === "open" && <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" disabled={busy} onClick={onStart}>{t.tc_start_fix}</button>}
-          {workable && <button type="button" className={`aiterm-btn aiterm-btn--${work?.unmerged ? "ghost" : "secondary"} aiterm-btn--sm`} onClick={report}>{t.tc_report_fix}</button>}
           {workable && ai && !aiBusy && !d.proposal && (
-            <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={() => { setOrder((o) => ({ ...o, agent: null })); setOpen("ai"); }}>{work ? t.tc_ai_again : t.tc_ai_fix}</button>
+            <button type="button" className={`aiterm-btn aiterm-btn--${main === "ai" ? "primary" : "ghost"} aiterm-btn--sm`} onClick={() => { setOrder((o) => ({ ...o, agent: null })); setOpen("ai"); }}>{work ? t.tc_ai_again : t.tc_ai_fix}</button>
           )}
+          {workable && <button type="button" className={`aiterm-btn aiterm-btn--${main === "report" ? "primary" : work?.unmerged ? "ghost" : "secondary"} aiterm-btn--sm`} onClick={report}>{t.tc_report_fix}</button>}
+          {workable && d.status === "open" && <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" disabled={busy} onClick={onStart}>{t.tc_start_fix}</button>}
           {triage && d.status !== "closed" && <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={() => { setTri(triage); setOpen("triage"); }}>{t.tc_triage}</button>}
           {HOLDS.includes(d.status) && <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={() => setOpen("resume")}>{t.tc_resume}</button>}
         </div>}

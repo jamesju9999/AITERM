@@ -5,8 +5,11 @@ import { useIntakeRemote } from "../../hooks/useIntakeRemote";
 import { onTasksUpdated } from "../../ipc/tasks";
 import { getTestOverview, type TestOverview } from "../../ipc/testing";
 import { unlistenOnCleanup } from "../../lib/eventSubscription";
+import { OpenSettingsButton } from "../OpenSettingsButton";
 import { HelpButton, HelpPanel } from "./Help";
 import { HomeList } from "./HomeList";
+import { isSetUp } from "./setUp";
+import { StartSteps } from "./StartSteps";
 import { DescMenu } from "./DescMenu";
 import { NotifyDialog } from "./NotifyDialog";
 import { ProjectPane } from "./ProjectPane";
@@ -26,7 +29,7 @@ export function TestCenterView({ onOpenCanvas }: { onOpenCanvas?: (projectId: st
   const [loaded, setLoaded] = useState<{ server: string; view: TestOverview | null; error: string | null } | null>(null);
   const [stamp, setStamp] = useState(0);
   const [project, setProject] = useState<string | null>(null);
-  const [open, setOpen] = useState<"people" | "web" | "notify" | null>(null);
+  const [open, setOpen] = useState<"people" | "team" | "web" | "notify" | null>(null);
 
   const reload = useCallback(async () => {
     if (!server) return;
@@ -51,15 +54,17 @@ export function TestCenterView({ onOpenCanvas }: { onOpenCanvas?: (projectId: st
   const view = now?.view;
   // 進到專案後只留專案自己的標題與設定。
   const inProject = !!view?.projects.some((p) => p.id === project);
+  const starting = !!view?.is_admin && !isSetUp(view);
   const body = () => {
-    if (!remote.connected) return <p className="rv-empty">{t.tc_no_server}</p>;
+    if (!remote.connected) return <div className="rv-empty tc-offline"><p>{t.tc_no_server}</p><OpenSettingsButton tab="sharedServer" /></div>;
     if (!now) return <p className="rv-empty">{t.ord_loading}</p>;
     if (!view) return now.error ? null : <p className="rv-empty">{t.tc_old_server}</p>;
     if (inProject) return <ProjectPane key={project} id={project!} stamp={stamp} isAdmin={view.is_admin} notify={view.notify} onBack={() => setProject(null)} onOpenCanvas={onOpenCanvas} />;
     return (
       <>
-        {view.is_admin && !view.web.running && <p className={view.web.error ? "ac-bad-text" : "tc-note"}>{view.web.error ?? t.tc_web_off}</p>}
-        <HomeList projects={view.projects} onOpen={setProject} />
+        {view.is_admin && !view.web.running && (view.web.error || !starting) && <p className={view.web.error ? "ac-bad-text" : "tc-note"}>{view.web.error ?? t.tc_web_off}</p>}
+        {starting && <StartSteps view={view} onWeb={() => setOpen("web")} onPeople={() => setOpen("people")} onTeam={() => setOpen("team")} />}
+        {(!starting || view.projects.length > 0) && <HomeList projects={view.projects} onOpen={setProject} />}
       </>
     );
   };
@@ -87,7 +92,7 @@ export function TestCenterView({ onOpenCanvas }: { onOpenCanvas?: (projectId: st
         {now?.error && <p className="ac-bad-text" role="alert">{now.error}</p>}
         {body()}
       </div>
-      {open === "people" && view && <TeamsDialog view={view} onClose={() => setOpen(null)} onChanged={reload} />}
+      {(open === "people" || open === "team") && view && <TeamsDialog view={view} toTeam={open === "team"} onClose={() => setOpen(null)} onChanged={reload} />}
       {open === "notify" && view?.notify && <NotifyDialog notify={view.notify} onClose={() => setOpen(null)} onChanged={reload} />}
       {open === "web" && view?.web_config && <WebDialog view={view} onClose={() => setOpen(null)} onChanged={reload} />}
     </div>

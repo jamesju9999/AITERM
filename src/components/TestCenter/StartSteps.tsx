@@ -1,0 +1,33 @@
+import { useLocale } from "../../contexts/LocaleContext";
+import type { TestOverview } from "../../ipc/testing";
+
+/** 給管理員的「開始使用」：從沒設定過到測試負責人可以開始，還差哪一步。只有輪到的那一步有按鈕。 */
+export function StartSteps({ view, onWeb, onPeople, onTeam }: { view: TestOverview; onWeb: () => void; onPeople: () => void; onTeam: () => void }) {
+  const { t } = useLocale();
+  const testers = view.testers?.filter((x) => !x.disabled_at) ?? [];
+  // 停用的人不算負責人，否則沒有人能建立測試。
+  const led = view.teams?.some((g) => g.projects.length > 0 && g.members.some((m) => m.role === "lead" && testers.some((x) => x.id === m.id)));
+  const steps: { ok: boolean; name: string; how: string; action?: [string, () => void] }[] = [
+    { ok: view.web.running, name: t.tc_s_web, how: t.tc_s_web_how, action: [t.tc_setup_go, onWeb] },
+    { ok: view.projects.length > 0, name: t.tc_s_project, how: t.tc_s_project_how },
+    { ok: testers.length > 0, name: t.tc_s_account, how: t.tc_s_account_how, action: [t.tc_add_account, onPeople] },
+    { ok: !!led, name: t.tc_s_team, how: t.tc_s_team_how, action: [t.tc_setup_go, onTeam] },
+    { ok: testers.some((x) => x.login_at), name: t.tc_s_link, how: t.tc_s_link_how, action: [t.tc_make_link, onPeople] },
+    { ok: view.projects.some((p) => p.latest), name: t.tc_s_round, how: t.tc_s_round_how },
+  ];
+  const now = steps.findIndex((s) => !s.ok);
+  return (
+    <section className="tc-start" aria-label={t.tc_start_title}>
+      <h3>{t.tc_start_title}</h3>
+      <ol>
+        {steps.map((s, n) => (
+          <li key={s.name} className={s.ok ? "tc-start-ok" : n === now ? "tc-start-now" : ""} aria-current={n === now ? "step" : undefined}>
+            <span aria-label={s.ok ? t.tc_setup_ok : t.tc_setup_missing}>{s.ok ? "✓" : n + 1}</span>
+            <div><b>{s.name}</b>{n === now && <p>{s.how}</p>}</div>
+            {n === now && s.action && <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" onClick={s.action[1]}>{s.action[0]}</button>}
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
+}

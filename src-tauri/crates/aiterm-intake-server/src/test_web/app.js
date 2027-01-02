@@ -392,6 +392,16 @@ const projectCard = (p) => {
     nextBar(p.next, go),
     r ? [h("div", { class: "row" }, h("b", null, r.version || t("round", r.no)), tag(t(`s_${r.status}`), tone(r.status)), h("span", { class: "muted grow" }, [!p.active && t("nx_latest"), t("round", r.no), dueText(r)].filter(Boolean).join("・")), !preparing && h("span", { class: "muted num" }, t("tested", testedOf(r.counts), todoOf(r.counts)))), !preparing && meter(r.counts), !preparing && go?.hash !== `#/r/${r.id}` && hinted(h("a", { class: "btn", href: `#/r/${r.id}` }, t(p.active ? "go_test" : "nx_result")), t(p.active ? "b_go_test" : "b_nx_result"))] : null);
 };
+const introKey = () => `intro:${who.me.id}`;
+/** 第一次登入時說明這個角色要做什麼；按「知道了」就收起來，之後在「?」裡還看得到。 */
+function intro() {
+  const roles = ["lead", "tester"].filter((r) => who.projects.some((p) => p.role === r));
+  const seen = localStorage.getItem(introKey());
+  if (!roles.length || (seen && !helpOn)) return null;
+  return h("section", { class: "card intro" }, h("h2", null, t("in_title", who.me.name)),
+    roles.map((r) => [roles.length > 1 && h("h3", null, t("in_as", t(r))), h("ol", null, [1, 2, 3].map((n) => h("li", null, t(`in_${r}${n}`))))]),
+    !seen && btn(t("in_ok"), () => void localStorage.setItem(introKey(), "1"), "primary"));
+}
 /** 輪到自己的排前面，再來是等別人的；專案多時，不用做什麼的收在最下面。 */
 async function home() {
   const v = who;
@@ -418,7 +428,7 @@ async function home() {
       none.hidden = !list.length || list.some((x) => !x.el.hidden);
     };
     sift();
-    frame(t("my_tests"), [], h("div", { class: "row" }, h("h1", { class: "grow" }, t("my_tests")), helpBtn()), help(list.map((x) => x.el)), v.unreachable && h("div", { class: "note row" }, h("span", { class: "grow" }, t("n_none")), h("a", { class: "btn small", href: "#/me" }, t("n_setup"))), v.projects.length === 0 && h("div", { class: "list empty" }, t("no_project")),
+    frame(t("my_tests"), [], h("div", { class: "row" }, h("h1", { class: "grow" }, t("my_tests")), helpBtn()), intro(), help(list.map((x) => x.el)), v.unreachable && h("div", { class: "note row" }, h("span", { class: "grow" }, t("n_none")), h("a", { class: "btn small", href: "#/me" }, t("n_setup"))), v.projects.length === 0 && h("div", { class: "list empty" }, t("no_project")),
       many && searchBox("home", t("find_project"), sift), top.map((x) => x.el), none, fold);
   }];
 }
@@ -889,7 +899,7 @@ async function show() {
   here = kind === "p" ? id : "";
   const [data, draw] = await (kind === "me" ? mePage() : kind === "r" ? roundPage(id) : kind === "p" ? projectPage(id, tab) : home());
   if (mine !== turn) return;
-  const key = JSON.stringify([location.hash, zh, helpOn, closedToo, filter, [...picked], chosen, narrow.matches, who, data]);
+  const key = JSON.stringify([location.hash, zh, helpOn, localStorage.getItem(introKey()), closedToo, filter, [...picked], chosen, narrow.matches, who, data]);
   if (key === last) return;
   last = key;
   draw();

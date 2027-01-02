@@ -4,11 +4,11 @@ import { useLocale } from "../../contexts/LocaleContext";
 import { addTester, createTesterLink, removeTestTeam, saveTestTeam, setTesterPerson, testerAction, type TestOverview, type Tester, type TestTeam } from "../../ipc/testing";
 import { Help } from "./Help";
 
-/** 測試帳號與測試組（管理員）。 */
-export function TeamsDialog({ view, onClose, onChanged }: { view: TestOverview; onClose: () => void; onChanged: () => Promise<void> }) {
+/** 測試帳號與測試組（管理員）。`toTeam`：直接打開還缺負責人或專案的那一組，沒有就新增一組。 */
+export function TeamsDialog({ view, toTeam = false, onClose, onChanged }: { view: TestOverview; toTeam?: boolean; onClose: () => void; onChanged: () => Promise<void> }) {
   const { t, locale } = useLocale();
   const [name, setName] = useState("");
-  const [team, setTeam] = useState<TestTeam | null>(null);
+  const [team, setTeam] = useState<TestTeam | null>(() => (toTeam ? (view.teams?.[0] ?? { id: "", name: "", members: [], projects: [] }) : null));
   const [link, setLink] = useState<{ id: string; url: string; copied: boolean } | null>(null);
   const [removing, setRemoving] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
