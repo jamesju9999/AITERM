@@ -2,8 +2,9 @@ import { save } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useState } from "react";
 
 import { useLocale } from "../../contexts/LocaleContext";
-import { defectNo, downloadTestFile, getTestProject, releaseRound, saveTestSettings, startDefect, type Defect, type NotifyOverview, type TestProject, type TestRound, type TestSettings } from "../../ipc/testing";
-import { ClickUpSendDialog, ProjectClickUpDialog } from "./ClickUp";
+import { openUrl } from "../../ipc/shell";
+import { defectNo, downloadTestFile, getTestProject, releaseRound, saveTestSettings, sendClickUpReport, startDefect, type Defect, type NotifyOverview, type TestProject, type TestRound, type TestSettings } from "../../ipc/testing";
+import { ClickUpReportDialog, ClickUpSendDialog, ProjectClickUpDialog } from "./ClickUp";
 import { DefectCard } from "./DefectCard";
 import { DescMenu } from "./DescMenu";
 import { Field, FormDialog } from "./FormDialog";
@@ -32,6 +33,7 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack, onOpenCanvas }
   const [linking, setLinking] = useState(false);
   /** 要送到 ClickUp 的候選；null＝沒有打開。 */
   const [sending, setSending] = useState<Defect[] | null>(null);
+  const [sendingReport, setSendingReport] = useState<TestRound | null>(null);
 
   const [find, setFind] = useState("");
   const [older, setOlder] = useState(false);
@@ -80,6 +82,24 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack, onOpenCanvas }
       if (dest) await downloadTestFile(`projects/${id}/problems?format=${format}`, dest);
     });
 
+  // 報告選單裡和 ClickUp 有關的：打開、送出或重送。
+  const clickup = (r: TestRound) => {
+    const x = p?.clickup?.reports?.[r.id];
+    const sendable = p?.clickup?.on && p.clickup.reports && p.can_release && r.status !== "testing";
+    const retry = x?.state === "failed" || (x?.bad_files.length ?? 0) > 0;
+    return [
+      ...(x?.url && x.state !== "gone" ? [{ name: t.tc_cu_report_open, what: t.tc_cu_open_hint, onClick: () => void act(() => openUrl(x.url)) }] : []),
+      ...(sendable && retry ? [{ name: t.tc_cu_report_retry, what: t.tc_cu_retry_hint, onClick: () => void act(() => sendClickUpReport(id, r.id)) }] : []),
+      ...(sendable && (!x || x.state === "gone") ? [{ name: t.tc_cu_report_send, what: t.tc_cu_report_send_hint, onClick: () => setSendingReport(r) }] : []),
+    ];
+  };
+  const reportTrouble = (r: TestRound) => {
+    const x = p?.clickup?.reports?.[r.id];
+    if (!x) return "";
+    if (x.state === "failed") return t.tc_cu_report_bad(x.error ?? "");
+    if (x.state === "gone") return t.tc_cu_report_gone;
+    return x.bad_files.length > 0 ? t.tc_cu_report_partly(x.bad_files.join("、")) : "";
+  };
   const unsent = (x: TestProject) => x.defects.filter((d) => d.status !== "closed" && d.submitted && [undefined, "gone"].includes(x.clickup?.links[d.id]?.state));
   const open = p?.defects.filter((d) => d.status !== "closed") ?? [];
   const canList = p?.triage && (Object.keys(p.imported ?? {}).length > 0 || p.rounds.some((r) => !["preparing", "testing", "cancelled"].includes(r.status)));
@@ -194,11 +214,11 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack, onOpenCanvas }
             {p.rounds.length > 0 && (
               <div className="tc-lines">
                 {(older ? p.rounds : p.rounds.slice(0, RECENT)).map((r) => (
-                  <RoundLine key={r.id} r={r}>
+                  <RoundLine key={r.id} r={r} problem={reportTrouble(r)}>
                     {p.can_release && r === latest && (r.status === "failed" || r.status === "known_issues") && (
                       <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => setRelease({ round: r, reason: "", impact: "" })}>{t.tc_release}</button>
                     )}
-                    {reported(r) && <DescMenu label={t.tc_report_menu} name={t.tc_report_of(r.no)} disabled={busy} items={["pdf", "html", "json", "zip"].map((f) => ({ name: f.toUpperCase(), what: t.tc_h_report(f), onClick: () => void report(r, f) }))} />}
+                    {reported(r) && <DescMenu label={clickup(r).length > 0 ? t.tc_report_any : t.tc_report_menu} name={clickup(r).length > 0 ? t.tc_report_any_of(r.no) : t.tc_report_of(r.no)} disabled={busy} items={[...clickup(r), ...["pdf", "html", "json", "zip"].map((f) => ({ name: clickup(r).length > 0 ? t.tc_report_get(f.toUpperCase()) : f.toUpperCase(), what: t.tc_h_report(f), onClick: () => void report(r, f) }))]} />}
                   </RoundLine>
                 ))}
               </div>
@@ -219,6 +239,7 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack, onOpenCanvas }
       {notifying && p?.notify && notify && <ProjectNotifyDialog id={id} value={p.notify} notify={notify} onClose={() => setNotifying(false)} onChanged={load} />}
       {linking && p?.clickup && <ProjectClickUpDialog id={id} value={p.clickup} onClose={() => setLinking(false)} onSaved={async (turnedOn) => { await load(); const old = turnedOn && p.clickup?.global && p.can_release ? unsent(p) : []; if (old.length > 0) setSending(old); }} />}
       {sending && <ClickUpSendDialog id={id} defects={sending} listName={p?.clickup?.list_name ?? ""} onClose={() => setSending(null)} onChanged={load} />}
+      {sendingReport && <ClickUpReportDialog id={id} round={sendingReport} listName={p?.clickup?.list_name ?? ""} onClose={() => setSendingReport(null)} onChanged={load} />}
       {settings && (
         <FormDialog title={t.tc_project_settings} action={t.ord_save} onClose={() => setSettings(null)} onSubmit={async () => { await saveTestSettings(id, settings); await load(); }}>
           <Field label={t.tc_site_url} value={settings.url} onChange={(url) => setSettings({ ...settings, url })} />

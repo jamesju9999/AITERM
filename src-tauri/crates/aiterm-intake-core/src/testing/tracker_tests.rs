@@ -21,6 +21,8 @@ struct FakeTask {
     list: String,
     who: Vec<&'static str>,
     files: usize,
+    /// 附件的內容。
+    sent: Vec<String>,
 }
 
 #[derive(Default)]
@@ -34,6 +36,7 @@ struct Cloud {
     fail: Option<(&'static str, u16, bool, usize)>,
     calls: Vec<String>,
     clock: i64,
+    no_pdf: bool,
     /// 一頁幾個 Task。
     page: usize,
     /// 清單查詢回的是舊的狀態。
@@ -161,6 +164,7 @@ async fn cloud() -> (Fake, String) {
             assert!(body.windows(17).any(|w| w == b"name=\"attachment\""));
             let Some(n) = idx(&c, &id) else { return StatusCode::NOT_FOUND.into_response() };
             c.tasks[n].files += 1;
+            c.tasks[n].sent.push(String::from_utf8_lossy(&body).into_owned());
             Json(json!({})).into_response()
         }))
         .with_state(fake.clone());
@@ -196,7 +200,12 @@ impl S {
         save_config(&self.t.pool, P, &c, &self.api(9).list("901").await.unwrap().statuses).await.unwrap();
     }
     async fn tick_with(&self, budget: i64) -> bool {
-        tick(&self.t.pool, &self.api(budget), self.root.path(), &[(P.to_string(), "範例系統".to_string())].into()).await.unwrap()
+        // 附件就是報告的 JSON；這台「server」沒有瀏覽器時做不出 PDF。
+        let no_pdf = self.fake.lock().no_pdf;
+        let render = move |v: Value, f: &'static str| -> Pin<Box<dyn Future<Output = Made> + Send>> {
+            Box::pin(async move { if f == "pdf" && no_pdf { Err("沒有瀏覽器".into()) } else { Ok((format!("r.{f}"), "text/html".into(), v.to_string().into_bytes())) } })
+        };
+        tick(&self.t.pool, &self.api(budget), self.root.path(), &[(P.to_string(), "範例系統".to_string())].into(), &render).await.unwrap()
     }
     async fn tick(&self) -> bool {
         self.tick_with(50).await
@@ -212,6 +221,7 @@ impl S {
     }
     async fn later(&self) {
         self.sql("UPDATE test_tracker_links SET next_at = 0").await;
+        self.sql("UPDATE test_tracker_reports SET next_at = 0").await;
         self.sql("UPDATE test_trackers SET next_at = 0").await;
     }
     /// 一輪測試，第一項不通過；回傳輪次。
@@ -888,4 +898,147 @@ async fn problems_waiting_for_a_person_do_not_block_the_hourly_check() {
     s.fake.lock().gone = vec![0, 1, 2, 3];
     s.tick().await;
     assert_eq!(s.link(&id).await["state"], "gone");
+}
+
+// ---- 測試報告 ----
+
+impl S {
+    async fn reporting() -> Self {
+        let s = Self::new().await;
+        s.save(Config { report: true, ..s.cfg().await }).await;
+        s
+    }
+    async fn report(&self, r: &str) -> Value {
+        self.view().await["reports"][r].clone()
+    }
+    async fn off(&self, id: &str) {
+        skip(&self.t.pool, P, id).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn each_finished_round_becomes_one_report_task() {
+    let s = S::reporting().await;
+    let r = s.failed_round().await;
+    s.tick().await;
+    assert!(s.tasks().is_empty(), "還沒送出結果");
+    s.t.submit(&r).await.unwrap();
+    s.tick().await;
+    let t = s.tasks();
+    assert_eq!(t.len(), 2, "一個問題、一份報告");
+    assert_eq!((t[1].name.as_str(), t[1].status.as_str(), t[1].files), ("[測試報告] 範例系統 第 1 輪 r1：不通過", "", 2));
+    for x in ["共 2 項：通過 1、不通過 1", "・D-001 輸入 -100 https://app.clickup.com/t/t0", "不用修正"] {
+        assert!(t[1].description.contains(x), "{x}：{}", t[1].description);
+    }
+    assert_eq!(s.report(&r).await, json!({"state": "linked", "url": "https://app.clickup.com/t/t1", "error": null, "bad_files": []}));
+    assert!(!s.tick().await, "送過就不再動");
+
+    release_now(&s, &r).await;
+    s.tick().await;
+    let t = s.tasks();
+    assert_eq!((t.len(), t[1].name.as_str(), t[1].comments.len()), (2, "[測試報告] 範例系統 第 1 輪 r1：帶著問題放行", 1));
+    assert!(t[1].comments[0].contains("理由：趕上線") && t[1].comments[0].contains("已知影響：負數"));
+}
+
+async fn release_now(s: &S, r: &str) {
+    rounds::release(&s.t.pool, r, "趕上線", "負數", &s.t.lead).await.unwrap();
+}
+
+#[tokio::test]
+async fn reports_are_optional_and_old_rounds_are_sent_by_hand() {
+    let s = S::new().await;
+    let r = s.failed_round().await;
+    assert!(send_report(&s.t.pool, P, &r).await.is_err(), "還在測");
+    s.t.submit(&r).await.unwrap();
+    s.tick().await;
+    s.save(Config { report: true, ..s.cfg().await }).await;
+    s.tick().await;
+    assert_eq!(s.tasks().len(), 1, "沒開就不送，打開以前的也不自動補");
+    release_now(&s, &r).await;
+    let p = preview_report(&s.t.pool, P, "範例系統", &r).await.unwrap();
+    assert!(p["name"].as_str().unwrap().ends_with("放行") && p["files"].as_array().unwrap().len() == 2);
+    assert!(preview_report(&s.t.pool, "other", "x", &r).await.is_err());
+    send_report(&s.t.pool, P, &r).await.unwrap();
+    s.tick().await;
+    let t = s.tasks();
+    assert!(t[1].description.contains("理由：趕上線") && t[1].comments.is_empty(), "內文已經寫了，不用再留言");
+    // 關掉後，還在排隊的不送。
+    let r2 = s.t.round(&["別的"]).await;
+    s.t.judge(&r2, 0, "pass", &s.t.amy).await.unwrap();
+    s.t.submit(&r2).await.unwrap();
+    s.fake.lock().bad_token = true;
+    s.tick().await;
+    s.fake.lock().bad_token = false;
+    s.save(s.cfg().await).await;
+    save_global(&s.t.pool, true, "同步帳號").await.unwrap();
+    s.tick().await;
+    assert_eq!(s.tasks().len(), 2);
+}
+
+#[tokio::test]
+async fn problems_kept_private_never_leave_with_the_report() {
+    let s = S::reporting().await;
+    let r = s.t.round(&["機密甲", "機密乙", "可以送"]).await;
+    for n in 0..3 {
+        s.t.judge(&r, n, "fail", &s.t.amy).await.unwrap();
+    }
+    s.t.submit(&r).await.unwrap();
+    let ids = (s.t.defect(0).await.id, s.t.defect(1).await.id);
+    s.off(&ids.0).await;
+    sqlx::query("UPDATE test_defects SET ext_id = 'SEC-1' WHERE id = ?").bind(&ids.1).execute(&s.t.pool).await.unwrap();
+    s.tick().await;
+    let t = s.tasks();
+    let report = t.last().unwrap();
+    assert_eq!((t.len(), report.sent.len()), (2, 2));
+    for text in report.sent.iter().chain([&report.description]) {
+        assert!(!text.contains("機密") && text.contains("可以送"), "{text}");
+    }
+    assert!(report.description.contains("另有 2 個問題沒有列出") && report.description.contains("共 3 項"));
+    // 下一輪只剩「已知問題」那一段會提到它。
+    let r2 = s.t.round(&["別的"]).await;
+    s.t.judge(&r2, 0, "pass", &s.t.amy).await.unwrap();
+    s.t.submit(&r2).await.unwrap();
+    s.tick().await;
+    let report = s.tasks().last().unwrap().clone();
+    assert!(report.name.contains("第 2 輪") && report.sent.iter().all(|x| !x.contains("機密") && x.contains("可以送")), "{report:?}");
+    assert!(s.report(&r).await["url"].is_string());
+    let whole = report::load(&s.t.pool, &r, "x").await.unwrap().to_string();
+    assert!(whole.contains("機密甲"), "測試中心自己的報告不變");
+}
+
+#[tokio::test]
+async fn brief_reports_have_numbers_only() {
+    let s = S::new().await;
+    s.save(Config { report: true, brief: true, ..s.cfg().await }).await;
+    let r = s.failed_round().await;
+    s.t.submit(&r).await.unwrap();
+    s.tick().await;
+    let t = s.tasks()[1].clone();
+    assert!(t.files == 0 && t.description.contains("不通過 1") && !t.description.contains("-100"), "{}", t.description);
+}
+
+#[tokio::test]
+async fn a_report_survives_lost_replies_missing_pdf_and_deleted_tasks() {
+    let s = S::new().await;
+    s.save(Config { report: true, auto: false, ..s.cfg().await }).await;
+    let r = s.failed_round().await;
+    s.t.submit(&r).await.unwrap();
+    s.fake.lock().no_pdf = true;
+    s.fail("/create", 502, true, 1);
+    s.tick().await;
+    s.later().await;
+    s.tick().await;
+    assert_eq!((s.tasks().len(), s.tasks()[0].files), (1, 1), "找回原本的，HTML 照送");
+    assert_eq!(s.report(&r).await["bad_files"], json!(["PDF（沒有瀏覽器）"]));
+    s.fake.lock().no_pdf = false;
+    send_report(&s.t.pool, P, &r).await.unwrap();
+    s.tick().await;
+    assert_eq!((s.tasks()[0].files, s.report(&r).await["bad_files"].clone()), (2, json!([])), "重送只補少的");
+    s.fake.lock().gone.push(0);
+    release_now(&s, &r).await;
+    s.tick().await;
+    assert_eq!(s.report(&r).await["state"], "gone");
+    send_report(&s.t.pool, P, &r).await.unwrap();
+    s.tick().await;
+    assert_eq!((s.tasks().len(), s.report(&r).await["state"].clone()), (2, json!("linked")));
 }

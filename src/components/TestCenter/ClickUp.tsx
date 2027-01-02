@@ -1,8 +1,8 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { useLocale } from "../../contexts/LocaleContext";
 import { openUrl } from "../../ipc/shell";
-import { CLICKUP_MEANS, CLICKUP_STAGES, defectNo, previewClickUp, readClickUpList, removeClickUp, saveClickUp, saveProjectClickUp, sendClickUp, skipClickUp, type ClickUpConfig, type ClickUpItem, type ClickUpLink, type ClickUpList, type ClickUpOverview, type Defect, type ProjectClickUp } from "../../ipc/testing";
+import { CLICKUP_MEANS, CLICKUP_STAGES, defectNo, previewClickUp, previewClickUpReport, readClickUpList, removeClickUp, saveClickUp, saveProjectClickUp, sendClickUp, sendClickUpReport, skipClickUp, type ClickUpConfig, type ClickUpItem, type ClickUpLink, type ClickUpList, type ClickUpOverview, type Defect, type ProjectClickUp, type TestRound } from "../../ipc/testing";
 import { Field, FormDialog } from "./FormDialog";
 
 function Check({ label, hint, checked, onChange }: { label: string; hint?: string; checked: boolean; onChange: (v: boolean) => void }) {
@@ -41,7 +41,7 @@ export function ClickUpDialog({ value, onClose, onChanged }: { value: ClickUpOve
   );
 }
 
-const EMPTY: ClickUpConfig = { enabled: true, list_id: "", list_name: "", auto: true, brief: false, advice: false, statuses: {}, pull: true, receive: {} };
+const EMPTY: ClickUpConfig = { enabled: true, list_id: "", list_name: "", auto: true, brief: false, advice: false, statuses: {}, pull: true, receive: {}, report: false };
 
 /** 一個專案送到哪個 List、狀態怎麼對應、送多少內容（管理員）。 */
 export function ProjectClickUpDialog({ id, value, onClose, onSaved }: { id: string; value: ProjectClickUp; onClose: () => void; onSaved: (turnedOn: boolean) => Promise<void> }) {
@@ -134,6 +134,7 @@ export function ProjectClickUpDialog({ id, value, onClose, onSaved }: { id: stri
             </div>
           )}
           <Check label={t.tc_cu_auto} hint={t.tc_cu_auto_hint} checked={c.auto} onChange={(auto) => setC({ ...c, auto })} />
+          <Check label={t.tc_cu_report} hint={c.brief ? t.tc_cu_report_brief : t.tc_cu_report_hint} checked={c.report ?? false} onChange={(report) => setC({ ...c, report })} />
           <Check label={t.tc_cu_brief} hint={t.tc_cu_brief_hint} checked={c.brief} onChange={(brief) => setC({ ...c, brief })} />
           {!c.brief && <Check label={t.tc_cu_advice} hint={t.tc_cu_advice_hint} checked={c.advice} onChange={(advice) => setC({ ...c, advice })} />}
         </>
@@ -175,6 +176,27 @@ export function ClickUpSendDialog({ id, defects, listName, onClose, onChanged }:
       <p className="ac-dialog-desc">{defects.length === 0 ? t.tc_cu_all_sent : t.tc_cu_pick_desc}</p>
       {defects.length > 1 && <Check label={t.tc_cu_all(defects.length)} checked={all} onChange={(v) => setIds(v ? defects.map((d) => d.id) : [])} />}
       {defects.map((d) => <Check key={d.id} label={`${defectNo(d)} ${d.title}`} checked={ids.includes(d.id)} onChange={(v) => setIds((x) => (v ? [...x, d.id] : x.filter((y) => y !== d.id)))} />)}
+    </FormDialog>
+  );
+}
+
+/** 送一輪的測試報告：看過內容才送出。 */
+export function ClickUpReportDialog({ id, round, listName, onClose, onChanged }: { id: string; round: TestRound; listName: string; onClose: () => void; onChanged: () => Promise<void> }) {
+  const { t } = useLocale();
+  const [v, setV] = useState<{ name: string; description: string; files: string[] } | null>(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let on = true;
+    previewClickUpReport(id, round.id).then((x) => { if (on) setV(x); }, (e) => { if (on) setError(String(e)); });
+    return () => { on = false; };
+  }, [id, round.id]);
+  return (
+    <FormDialog title={t.tc_cu_report_send} action={t.tc_cu_report_send} onClose={onClose} onSubmit={async () => { if (!v) throw error || t.ord_loading; await sendClickUpReport(id, round.id); await onChanged(); }}>
+      <p className="ac-dialog-desc">{t.tc_cu_preview_desc(listName)}</p>
+      {error && <p className="ac-bad-text" role="alert">{error}</p>}
+      {!v && !error && <p className="rv-empty">{t.ord_loading}</p>}
+      {v && <div className="tc-note"><b>{v.name}</b><div className="tc-cu-body">{v.description}</div></div>}
+      {v && v.files.length > 0 && <p className="tc-note">{t.tc_cu_report_files(v.files.join("、"))}</p>}
     </FormDialog>
   );
 }

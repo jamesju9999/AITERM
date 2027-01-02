@@ -129,6 +129,8 @@ export interface ClickUpConfig {
   pull: boolean;
   /** ClickUp 的狀態（小寫）→ 代表什麼。 */
   receive: Record<string, string>;
+  /** 每一輪的測試報告也送。較舊的 server 沒有。 */
+  report?: boolean;
 }
 /** 工程師改成某個狀態可以代表什麼；空白＝不處理。 */
 export const CLICKUP_MEANS = ["open", "fixing", "fixed", "cannot_reproduce", "not_a_bug", "remind"];
@@ -149,6 +151,8 @@ export interface ProjectClickUp {
   checked_at?: number | null;
   /** 依缺陷 id。 */
   links: Record<string, ClickUpLink>;
+  /** 依輪次 id；bad_files＝附不上的格式與原因。較舊的 server 沒有。 */
+  reports?: Record<string, ClickUpLink>;
   /** 只有管理員有。 */
   config: ClickUpConfig | null;
 }
@@ -382,4 +386,6 @@ export const readClickUpList = (project: string, list: string): Promise<ClickUpL
 export const saveProjectClickUp = (project: string, c: ClickUpConfig): Promise<void> => call("PUT", `projects/${project}/clickup`, c);
 export const previewClickUp = async (project: string, ids: string[]): Promise<ClickUpItem[]> => (await call<{ items: ClickUpItem[] }>("POST", `projects/${project}/clickup/send`, { ids, dry_run: true })).items;
 export const sendClickUp = (project: string, ids: string[]): Promise<void> => call("POST", `projects/${project}/clickup/send`, { ids });
+export const previewClickUpReport = (project: string, round: string): Promise<{ name: string; description: string; files: string[] }> => call("POST", `projects/${project}/clickup/report`, { round, dry_run: true });
+export const sendClickUpReport = (project: string, round: string): Promise<void> => call("POST", `projects/${project}/clickup/report`, { round });
 export const skipClickUp = (id: string): Promise<void> => call("POST", `defects/${id}/clickup/skip`, {});

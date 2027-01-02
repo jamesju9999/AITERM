@@ -2,14 +2,14 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { LocaleProvider } from "../../contexts/LocaleContext";
-import type { ClickUpConfig, ClickUpLink, Defect, ProjectClickUp } from "../../ipc/testing";
+import type { ClickUpConfig, ClickUpLink, Defect, ProjectClickUp, TestRound } from "../../ipc/testing";
 
 vi.mock("../../ipc/shell", () => ({ openUrl: vi.fn(() => Promise.resolve()) }));
-vi.mock("../../ipc/testing", async (orig) => ({ ...(await orig<object>()), saveClickUp: vi.fn(), removeClickUp: vi.fn(), readClickUpList: vi.fn(), saveProjectClickUp: vi.fn(), previewClickUp: vi.fn(), sendClickUp: vi.fn(), skipClickUp: vi.fn() }));
+vi.mock("../../ipc/testing", async (orig) => ({ ...(await orig<object>()), saveClickUp: vi.fn(), removeClickUp: vi.fn(), readClickUpList: vi.fn(), saveProjectClickUp: vi.fn(), previewClickUp: vi.fn(), sendClickUp: vi.fn(), previewClickUpReport: vi.fn(), sendClickUpReport: vi.fn(), skipClickUp: vi.fn() }));
 
 import { openUrl } from "../../ipc/shell";
-import { previewClickUp, readClickUpList, removeClickUp, saveClickUp, saveProjectClickUp, sendClickUp, skipClickUp } from "../../ipc/testing";
-import { ClickUpDialog, ClickUpLine, ClickUpSendDialog, ProjectClickUpDialog } from "./ClickUp";
+import { previewClickUp, previewClickUpReport, readClickUpList, removeClickUp, saveClickUp, saveProjectClickUp, sendClickUp, sendClickUpReport, skipClickUp } from "../../ipc/testing";
+import { ClickUpDialog, ClickUpLine, ClickUpReportDialog, ClickUpSendDialog, ProjectClickUpDialog } from "./ClickUp";
 
 const defect = (o: Partial<Defect> = {}) => ({ id: "d1", no: 1, title: "負數存得進去", status: "open", submitted: true, files: [], ...o }) as Defect;
 const link = (o: Partial<ClickUpLink> = {}): ClickUpLink => ({ state: "linked", url: "https://app.clickup.com/t/1", error: null, bad_files: [], ...o });
@@ -85,6 +85,28 @@ describe("ClickUp", () => {
     expect(rows()).toEqual(["to do", "doing", "done", "zzz"]);
     fireEvent.change(screen.getByLabelText("工程師改成「doing」代表什麼"), { target: { value: "" } });
     expect(rows()).toContain("doing");
+  });
+
+  it("報告預設不送；要送先看內容", async () => {
+    show(<ProjectClickUpDialog id="p1" value={project({ on: true, config })} onClose={close} onSaved={changed} />);
+    const box = screen.getByLabelText(/測試報告也送到/) as HTMLInputElement;
+    expect(box.checked).toBe(false);
+    fireEvent.click(box);
+    await press("儲存");
+    expect(saveProjectClickUp).toHaveBeenCalledWith("p1", expect.objectContaining({ report: true }));
+    cleanup();
+    vi.clearAllMocks();
+    const open = async () => { await act(async () => { show(<ClickUpReportDialog id="p1" round={{ id: "r1", no: 1 } as TestRound} listName="客服" onClose={close} onChanged={changed} />); }); };
+    vi.mocked(previewClickUpReport).mockRejectedValueOnce("讀不到").mockResolvedValue({ name: "[測試報告] 第 1 輪：通過", description: "共 2 項", files: ["a.html", "a.pdf"] });
+    await open();
+    await press("把報告送到 ClickUp");
+    expect(sendClickUpReport).not.toHaveBeenCalled();
+    cleanup();
+    await open();
+    expect(screen.getByText("共 2 項")).toBeTruthy();
+    expect(screen.getByText("附件：a.html、a.pdf")).toBeTruthy();
+    await press("把報告送到 ClickUp");
+    expect(sendClickUpReport).toHaveBeenCalledWith("p1", "r1");
   });
 
   it("看過內容才送出", async () => {

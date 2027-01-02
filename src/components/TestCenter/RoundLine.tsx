@@ -6,7 +6,7 @@ import { AiResults } from "./AiResults";
 import { countsText, MARK } from "./roundText";
 
 /** 一輪一行；有 AI 測試內容或原因的，點開才看得到。 */
-export function RoundLine({ r, children }: { r: TestRound; children?: ReactNode }) {
+export function RoundLine({ r, problem, children }: { r: TestRound; problem?: string; children?: ReactNode }) {
   const { t, locale } = useLocale();
   const [open, setOpen] = useState(false);
   const ai = r.source === "external";
@@ -25,6 +25,7 @@ export function RoundLine({ r, children }: { r: TestRound; children?: ReactNode 
         <span>{new Date((r.ended_at ?? r.created_at) * 1000).toLocaleString(locale, { dateStyle: "short", timeStyle: "short" })}</span>
         <div className="tc-round-do">{children}</div>
       </div>
+      {problem && <div className="tc-round-more ac-bad-text">{problem}</div>}
       {open && (
         <div className="tc-round-more">
           {r.reason && <div className="tc-note">{t.tc_reason}：{r.reason}</div>}

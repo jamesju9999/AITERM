@@ -3,7 +3,7 @@ use crate::members::Me;
 use crate::routes::Admin;
 use crate::routes_testing::{can_release, done, project, reply};
 use crate::state::AppState;
-use crate::test_report::shots_dir;
+use crate::test_report::{self, shots_dir};
 use aiterm_intake_core::host::{Notifier, Secrets};
 use aiterm_intake_core::testing::clickup::{Client, TOKEN_ID};
 use aiterm_intake_core::testing::tracker::{self, Config};
@@ -38,7 +38,10 @@ pub(crate) async fn overview(st: &AppState) -> Result<Value> {
 pub async fn tick(st: &AppState) -> Result<()> {
     let Some(t) = token(st) else { return Ok(()) };
     let names = crate::routes_data::project_list(st).await.into_iter().map(|p| (p.id, p.name)).collect();
-    if tracker::tick(&st.pools.intake, &client(st, &t), &shots_dir(st), &names).await? {
+    let render = |v: Value, format: &'static str| -> std::pin::Pin<Box<dyn std::future::Future<Output = tracker::Made> + std::marker::Send + '_>> {
+        Box::pin(async move { test_report::render_value(st, v, format, true).await.map(|f| (f.name, f.mime.to_string(), f.bytes)).map_err(|e| match e { Error::Invalid(m) | Error::Conflict(m) => m, _ => "產生報告失敗".into() }) })
+    };
+    if tracker::tick(&st.pools.intake, &client(st, &t), &shots_dir(st), &names, &render).await? {
         st.events.changed();
     }
     Ok(())
@@ -166,6 +169,32 @@ async fn send(State(st): St, Extension(me): Extension<Me>, Path(pid): Path<Strin
     reply(r)
 }
 
+#[derive(Deserialize)]
+struct SendReport {
+    round: String,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+async fn send_report(State(st): St, Extension(me): Extension<Me>, Path(pid): Path<String>, Json(b): Json<SendReport>) -> Response {
+    let r = async {
+        let p = project(&st, &pid).await?;
+        if !can_release(&st, &me, &pid).await {
+            return Err(Error::Forbidden);
+        }
+        if b.dry_run {
+            return tracker::preview_report(&st.pools.intake, &pid, &p.name, &b.round).await;
+        }
+        tracker::send_report(&st.pools.intake, &pid, &b.round).await?;
+        Ok(json!({}))
+    }
+    .await;
+    if r.is_ok() && !b.dry_run {
+        done(&st, &me, "clickup.report", &b.round).await;
+    }
+    reply(r)
+}
+
 async fn skip(State(st): St, Extension(me): Extension<Me>, Path(id): Path<String>) -> Response {
     let r = async {
         let d = defects::find(&st.pools.intake, &id).await?;
@@ -188,5 +217,6 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route("/v1/testing/projects/{pid}/clickup", put(put_project))
         .route("/v1/testing/projects/{pid}/clickup/list", post(read_list))
         .route("/v1/testing/projects/{pid}/clickup/send", post(send))
+        .route("/v1/testing/projects/{pid}/clickup/report", post(send_report))
         .route("/v1/testing/defects/{id}/clickup/skip", post(skip))
 }

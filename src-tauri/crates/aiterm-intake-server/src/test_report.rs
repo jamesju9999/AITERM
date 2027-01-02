@@ -23,7 +23,11 @@ pub struct File {
 
 /// 產生一種格式。`zh`＝中文，否則英文。
 pub async fn render(st: &AppState, round: &str, project: &str, format: &str, zh: bool) -> Result<File, Error> {
-    let v = report::load(&st.pools.intake, round, project).await?;
+    render_value(st, report::load(&st.pools.intake, round, project).await?, format, zh).await
+}
+
+/// 內容已經準備好的報告。
+pub async fn render_value(st: &AppState, v: serde_json::Value, format: &str, zh: bool) -> Result<File, Error> {
     let base = report::file_name(&v);
     if format == "json" {
         return Ok(File { name: format!("{base}.json"), mime: "application/json", bytes: serde_json::to_vec_pretty(&v).unwrap_or_default() });

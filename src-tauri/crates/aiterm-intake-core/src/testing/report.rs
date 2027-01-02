@@ -100,6 +100,37 @@ pub(crate) fn with_release(mut v: Value, reason: &str, impact: &str, by: &str, a
     seal(v)
 }
 
+/// 拿掉不能送到外部的問題（`hidden`＝D-xxx），連同它的測試項目與截圖；只留下有幾個沒有列出。
+pub(crate) fn without(mut v: Value, hidden: &BTreeSet<String>) -> Value {
+    // 匯入的問題寫成「對方的編號（D-xxx）」。
+    let hit = |x: &Value| x.as_str().is_some_and(|l| hidden.contains(l.strip_suffix('）').and_then(|l| l.rsplit('（').next()).unwrap_or(l)));
+    let mut gone = BTreeSet::new();
+    // AI 的結果也會提到同一項。
+    let titles: Vec<Value> = v["items"].as_array().into_iter().flatten().filter(|i| hit(&i["defect"])).map(|i| i["title"].clone()).collect();
+    if let Some(a) = v.pointer_mut("/ai/missed").and_then(Value::as_array_mut) {
+        a.retain(|t| !titles.contains(t));
+    }
+    if let Some(a) = v.pointer_mut("/ai/checks").and_then(Value::as_array_mut) {
+        a.retain(|c| !titles.contains(&c["title"]));
+    }
+    for (list, key) in [("items", "defect"), ("defects", "no"), ("retested", "no"), ("known_issues", "no")] {
+        if let Some(a) = v.get_mut(list).and_then(Value::as_array_mut) {
+            a.retain(|x| {
+                let out = hit(&x[key]);
+                if out {
+                    gone.insert(x[key].to_string());
+                }
+                !out
+            });
+        }
+    }
+    if gone.is_empty() {
+        return v;
+    }
+    v["withheld"] = gone.len().into();
+    seal(v)
+}
+
 /// 已送出的用當時存下的內容；還在進行的現場收集，並標示未完成。
 pub async fn load(pool: &SqlitePool, id: &str, project: &str) -> Result<Value> {
     let r = rounds::find(pool, id).await?;
@@ -284,6 +315,9 @@ pub fn html(v: &Value, zh: bool, made_at: i64, image: &dyn Fn(&str) -> Option<Ve
     let c = &v["counts"];
     let _ = write!(h, "<h2>{}</h2><table><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr><tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr></table>",
         w.t("統計", "Summary"), w.t("總數", "Total"), w.t("人工測試通過", "Passed by people"), w.code("fail"), w.code("blocked"), w.code("pending"), w.t("已知問題", "Known issues"), w.t("採用 AI 結果", "AI result used"), c["total"], c["pass"], c["fail"], c["blocked"], c["pending"], c["known"], c["ai"].as_i64().unwrap_or(0));
+    if let Some(n) = v["withheld"].as_i64() {
+        let _ = write!(h, "<p class=muted>{}</p>", if zh { format!("另有 {n} 個問題沒有列在這份報告裡，請到測試中心查看。") } else { format!("{n} problem(s) are not listed in this report; see the Test Center.") });
+    }
     let card = |code: &str, head: String, extra: &str, body: String, pics: String| format!("<div class=it><h3><span class=\"tag {}\">{}</span>{head}</h3>{extra}{body}{pics}</div>", tone(code), w.code(code));
     let section = |h: &mut String, name: &str, body: String| {
         if !body.is_empty() {
@@ -313,4 +347,22 @@ pub fn html(v: &Value, zh: bool, made_at: i64, image: &dyn Fn(&str) -> Option<Ve
     }).collect());
     let _ = write!(h, "<footer>{} {}<br>{} {}</footer></body></html>", w.t("報告產生時間", "Generated"), when(&json!(made_at)), w.t("內容雜湊", "Content SHA-256"), s(&v["digest"]));
     h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_problems_leave_no_trace_but_a_number() {
+        let v = json!({
+            "items": [{"title": "機密", "defect": "D-002"}, {"title": "一般", "defect": "D-012"}, {"title": "通過", "defect": null}],
+            "defects": [{"no": "D-002"}, {"no": "D-012"}], "retested": [], "known_issues": [{"no": "SEC-1（D-003）", "title": "機密二"}],
+            "ai": {"missed": ["機密", "一般"], "checks": [{"title": "機密", "actual": "x"}, {"title": "通過"}]},
+        });
+        let out = without(v.clone(), &["D-002".to_string(), "D-003".to_string()].into());
+        assert!(!out.to_string().contains("機密") && out["withheld"] == 2 && out["items"].as_array().unwrap().len() == 2, "{out}");
+        assert_eq!((out["ai"]["missed"].clone(), out["defects"].clone()), (json!(["一般"]), json!([{"no": "D-012"}])));
+        assert_eq!(without(json!({"ai": null, "items": []}), &BTreeSet::new()), json!({"ai": null, "items": []}), "沒有 AI 結果也不會多出東西");
+    }
 }

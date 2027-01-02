@@ -5,14 +5,16 @@ use super::defects::{self, Defect};
 use super::problems;
 use super::report::defect_no;
 use super::rules::FixReport;
-use super::{begin, conflict, invalid, log, now, rounds, shots, Actor, Error, Result};
+use super::{begin, conflict, invalid, log, now, report, rounds, shots, Actor, Error, Result};
 use crate::store::{get_setting, set_setting, set_setting_in};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{SqliteConnection, SqlitePool};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 
 const GLOBAL: &str = "testing_tracker";
 const CURSOR: &str = "testing_tracker_cursor";
@@ -42,7 +44,7 @@ const CLICKUP: &str = "clickup";
 /// 工程師改成某個狀態代表什麼；沒有對應的不處理。
 const MEANS: [&str; 6] = ["open", "fixing", "fixed", "cannot_reproduce", "not_a_bug", "remind"];
 
-pub(crate) const SCHEMA: [&str; 4] = [
+pub(crate) const SCHEMA: [&str; 5] = [
     // since：這個編號以前的問題不自動送。
     "CREATE TABLE IF NOT EXISTS test_trackers (project_id TEXT PRIMARY KEY NOT NULL, config TEXT NOT NULL, since INTEGER NOT NULL DEFAULT 0, problem TEXT, next_at INTEGER NOT NULL DEFAULT 0)",
     // state：new｜creating｜linked｜gone。off＝不送；stuck＝要人處理；dirty＝有變動，處理完且中途沒再變才歸零。
@@ -51,6 +53,11 @@ pub(crate) const SCHEMA: [&str; 4] = [
         off INTEGER NOT NULL DEFAULT 0, stuck INTEGER NOT NULL DEFAULT 0, dirty INTEGER NOT NULL DEFAULT 1, seen INTEGER NOT NULL DEFAULT 0, pushed TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '',
         files TEXT NOT NULL DEFAULT '[]', bad_files TEXT NOT NULL DEFAULT '[]', error TEXT, tries INTEGER NOT NULL DEFAULT 0, failing INTEGER, attempt INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS test_tracker_comments (id INTEGER PRIMARY KEY AUTOINCREMENT, defect_id TEXT NOT NULL, head TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '')",
+    // 測試報告：一輪一個 Task。files＝已經附上的格式；bad_files＝附不上的格式與原因；released＝放行已經寫在上面。
+    "CREATE TABLE IF NOT EXISTS test_tracker_reports (
+        round_id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'new', list_id TEXT NOT NULL DEFAULT '', task_id TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '',
+        stuck INTEGER NOT NULL DEFAULT 0, dirty INTEGER NOT NULL DEFAULT 1, released INTEGER NOT NULL DEFAULT 0,
+        files TEXT NOT NULL DEFAULT '[]', bad_files TEXT NOT NULL DEFAULT '[]', error TEXT, tries INTEGER NOT NULL DEFAULT 0, failing INTEGER, attempt INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0)",
     // cursor、high 是 ClickUp 的時間（毫秒）：查到哪裡、這一次看到最新的；page＝還沒查完的下一頁。
     "CREATE TABLE IF NOT EXISTS test_tracker_polls (list_id TEXT PRIMARY KEY NOT NULL, cursor INTEGER NOT NULL DEFAULT 0, high INTEGER NOT NULL DEFAULT 0, page INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0, done_at INTEGER NOT NULL DEFAULT 0)",
 ];
@@ -125,6 +132,8 @@ pub struct Config {
     pub pull: bool,
     /// List 的狀態名稱（小寫）→ 代表什麼，見 `MEANS`。
     pub receive: HashMap<String, String>,
+    /// 每一輪結果送出後，測試報告也送。
+    pub report: bool,
 }
 
 fn same(a: &str, b: &str) -> bool {
@@ -168,6 +177,10 @@ pub async fn save_config(pool: &SqlitePool, pid: &str, c: &Config, available: &[
     } else if old.as_ref() != Some(c) {
         // 內容的選項變了：已經送出的跟著更新。
         sqlx::query("UPDATE test_tracker_links SET dirty = dirty + 1 WHERE project_id = ?").bind(pid).execute(&mut *tx).await?;
+    }
+    if !c.report {
+        // 關掉之後，還在排隊的也不送。
+        sqlx::query("DELETE FROM test_tracker_reports WHERE project_id = ? AND state = 'new'").bind(pid).execute(&mut *tx).await?;
     }
     tx.commit().await?;
     Ok(())
@@ -420,6 +433,98 @@ async fn comment(pool: &SqlitePool, l: &Log) -> Result<Option<(String, String)>>
     }))
 }
 
+// ---- 測試報告 ----
+
+/// 不能跟著報告送出去的問題：標示「不送」的，以及匯入後還沒有人挑選送出的（可能有還沒修的漏洞）。
+async fn private(pool: &SqlitePool, pid: &str) -> Result<BTreeSet<String>> {
+    let nos: Vec<i64> = sqlx::query_scalar("SELECT d.no FROM test_defects d LEFT JOIN test_tracker_links l ON l.defect_id = d.id WHERE d.project_id = ? AND (l.off = 1 OR (d.ext_id IS NOT NULL AND l.defect_id IS NULL))").bind(pid).fetch_all(pool).await?;
+    Ok(nos.into_iter().map(defect_no).collect())
+}
+
+/// 一輪的報告要送什麼：報告內容（已拿掉不能送的）、Task 的名稱與內文。
+async fn report_content(pool: &SqlitePool, pid: &str, round: &str, project: &str, c: &Config) -> Result<(Value, Content)> {
+    let v = report::without(report::load(pool, round, project).await?, &private(pool, pid).await?);
+    let text = |x: &Value| x.as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
+    let end = match v["conclusion"].as_str().unwrap_or("") {
+        "passed" => "通過",
+        "failed" => "不通過",
+        "known_issues" => "只剩已知問題，等待決定是否放行",
+        _ => "帶著問題放行",
+    };
+    let head = format!("{project} 第 {} 輪 {}", v["round"]["no"], text(&v["round"]["version"]));
+    let n = &v["counts"];
+    let counts: Vec<String> = [("pass", "通過"), ("ai", "採用 AI 結果"), ("fail", "不通過"), ("blocked", "無法測試"), ("pending", "沒有測"), ("known", "已知問題")].iter().filter(|(k, _)| n[*k].as_i64().unwrap_or(0) > 0).map(|(k, l)| format!("{l} {}", n[*k])).collect();
+    let mut d = format!("結論：{end}\n共 {} 項：{}\n", n["total"], counts.join("、"));
+    if c.brief {
+        d.push_str("\n詳細內容請到 AITerm 的「測試中心」查看。\n");
+    } else {
+        for (k, x) in [("異動", &v["round"]["summary"]), ("測試組", &v["team"]), ("送出結果", &v["round"]["ended_by"])] {
+            if !text(x).is_empty() {
+                d.push_str(&format!("{k}：{}\n", text(x)));
+            }
+        }
+        let urls: HashMap<i64, String> = sqlx::query_as("SELECT d.no, l.url FROM test_tracker_links l JOIN test_defects d ON d.id = l.defect_id WHERE l.project_id = ? AND l.state = 'linked' AND l.off = 0").bind(pid).fetch_all(pool).await?.into_iter().collect();
+        let url = |no: &str| urls.iter().find(|(n, _)| no.contains(&defect_no(**n))).map(|(_, u)| format!(" {u}")).unwrap_or_default();
+        let list = |k: &str| v[k].as_array().cloned().unwrap_or_default();
+        let found = list("defects").into_iter().filter(|x| x["resolution"] != "dismissed").map(|x| (x, ""));
+        let again = list("retested").into_iter().filter(|x| x["outcome"] == "fail").map(|x| (x, "（重測不通過）"));
+        let all: Vec<String> = found.chain(again).map(|(x, why)| { let no = text(&x["no"]); format!("・{no} {}{why}{}", text(&x["title"]), url(&no)) }).collect();
+        if !all.is_empty() {
+            d.push_str(&format!("\n【這一輪的問題】\n{}\n", all.iter().take(30).cloned().collect::<Vec<_>>().join("\n")));
+            if all.len() > 30 {
+                d.push_str(&format!("…還有 {} 個，請看附件\n", all.len() - 30));
+            }
+        }
+        if let Some(n) = v["withheld"].as_i64() {
+            d.push_str(&format!("\n另有 {n} 個問題沒有列出，請到測試中心查看。\n"));
+        }
+        if let Some(r) = released(&v) {
+            d.push_str(&format!("\n{r}\n"));
+        }
+        d.push_str("\n完整內容請看附件。\n");
+    }
+    d.push_str(&format!("這是測試紀錄，不用修正；看過就可以改成完成。\n{}", mark(round)));
+    Ok((v, Content { name: crate::integration::cut(&format!("[測試報告] {head}：{end}"), 250), description: d, priority: None }))
+}
+
+fn released(v: &Value) -> Option<String> {
+    let r = &v["release"];
+    let s = |k: &str| r[k].as_str().unwrap_or("").trim().to_string();
+    (!r.is_null()).then(|| format!("【帶著問題放行】\n放行的人：{}\n理由：{}\n已知影響：{}", s("by"), s("reason"), s("impact")))
+}
+
+async fn finished(pool: &SqlitePool, pid: &str, round: &str) -> Result<()> {
+    let r = rounds::find(pool, round).await?;
+    if r.project_id != pid {
+        return Err(Error::NotFound);
+    }
+    if r.active() || r.status == "cancelled" {
+        return conflict("結果送出後才能把報告送到 ClickUp");
+    }
+    Ok(())
+}
+
+/// 這一輪的報告會送出什麼。
+pub async fn preview_report(pool: &SqlitePool, pid: &str, project: &str, round: &str) -> Result<Value> {
+    let c = ready(pool, pid).await?;
+    finished(pool, pid, round).await?;
+    let (v, t) = report_content(pool, pid, round, project, &c).await?;
+    let base = report::file_name(&v);
+    let files: Vec<String> = if c.brief { Vec::new() } else { FORMATS.iter().map(|f| format!("{base}.{f}")).collect() };
+    Ok(json!({"name": t.name, "description": t.description, "files": files}))
+}
+
+/// 送出、失敗後重送、Task 不見了重建。
+pub async fn send_report(pool: &SqlitePool, pid: &str, round: &str) -> Result<()> {
+    ready(pool, pid).await?;
+    finished(pool, pid, round).await?;
+    let mut tx = begin(pool).await?;
+    sqlx::query("DELETE FROM test_tracker_reports WHERE round_id = ? AND state = 'gone'").bind(round).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO test_tracker_reports(round_id, project_id) VALUES (?,?) ON CONFLICT(round_id) DO UPDATE SET stuck = 0, tries = 0, failing = NULL, error = NULL, next_at = 0, bad_files = '[]', dirty = dirty + 1").bind(round).bind(pid).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 // ---- 人的操作 ----
 
 /// 這幾個問題會送出什麼。
@@ -518,18 +623,27 @@ pub async fn project_view(pool: &SqlitePool, pid: &str) -> Result<Value> {
             (l.defect_id, v)
         })
         .collect();
+    let rows: Vec<ReportRow> = sqlx::query_as("SELECT * FROM test_tracker_reports WHERE project_id = ?").bind(pid).fetch_all(pool).await?;
+    let reports: serde_json::Map<String, Value> = rows
+        .into_iter()
+        .map(|r| {
+            let state = if r.state == "gone" { "gone" } else if r.stuck { "failed" } else if r.state != "linked" { "waiting" } else { "linked" };
+            (r.round_id, json!({"state": state, "url": r.url, "error": r.error, "bad_files": serde_json::from_str::<Value>(&r.bad_files).unwrap_or_default()}))
+        })
+        .collect();
     let checked: Option<i64> = match &c {
         Some(c) if c.pull => sqlx::query_scalar("SELECT done_at FROM test_tracker_polls WHERE list_id = ? AND done_at > 0").bind(&c.list_id).fetch_optional(pool).await?,
         _ => None,
     };
-    Ok(json!({"on": on, "checked_at": checked, "global": g.enabled, "list_name": c.as_ref().map(|c| &c.list_name), "problem": if on { g.problem.or(problem) } else { None }, "links": links, "config": c}))
+    Ok(json!({"on": on, "checked_at": checked, "global": g.enabled, "list_name": c.as_ref().map(|c| &c.list_name), "problem": if on { g.problem.or(problem) } else { None }, "links": links, "reports": reports, "config": c}))
 }
 
 pub async fn overview(pool: &SqlitePool, token: bool) -> Result<Value> {
     let g = global(pool).await;
     let n = |sql: &'static str| async move { sqlx::query_scalar::<_, i64>(sql).fetch_one(pool).await };
-    let waiting = n("SELECT COUNT(*) FROM test_tracker_links WHERE off = 0 AND stuck = 0 AND state != 'gone' AND (state != 'linked' OR dirty > 0)").await?;
-    let failed = n("SELECT COUNT(*) FROM test_tracker_links WHERE off = 0 AND (stuck = 1 OR state = 'gone')").await?;
+    let waiting = n("SELECT COUNT(*) FROM test_tracker_links WHERE off = 0 AND stuck = 0 AND state != 'gone' AND (state != 'linked' OR dirty > 0)").await?
+        + n("SELECT COUNT(*) FROM test_tracker_reports WHERE stuck = 0 AND state != 'gone' AND (state != 'linked' OR dirty > 0)").await?;
+    let failed = n("SELECT COUNT(*) FROM test_tracker_links WHERE off = 0 AND (stuck = 1 OR state = 'gone')").await? + n("SELECT COUNT(*) FROM test_tracker_reports WHERE stuck = 1 OR state = 'gone'").await?;
     Ok(json!({"enabled": g.enabled, "token": token, "user": g.user, "problem": g.problem, "waiting": waiting, "failed": failed}))
 }
 
@@ -570,6 +684,39 @@ struct LinkRow {
     reminder: Option<String>,
 }
 
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct ReportRow {
+    round_id: String,
+    state: String,
+    list_id: String,
+    task_id: String,
+    url: String,
+    stuck: bool,
+    dirty: i64,
+    released: bool,
+    files: String,
+    bad_files: String,
+    error: Option<String>,
+    tries: i64,
+    failing: Option<i64>,
+    attempt: i64,
+}
+
+/// 把報告做成檔案：（檔名, 類型, 內容），做不出來時說明原因。由 server 提供，因為 PDF 要用瀏覽器轉。
+pub type Made = std::result::Result<(String, String, Vec<u8>), String>;
+pub type Render<'a> = dyn Fn(Value, &'static str) -> Pin<Box<dyn Future<Output = Made> + Send + 'a>> + Send + std::marker::Sync + 'a;
+const FORMATS: [&str; 2] = ["html", "pdf"];
+
+/// 出錯時要記在哪一張表的哪一筆。
+struct Target<'a> {
+    table: &'static str,
+    key: &'static str,
+    id: &'a str,
+    linked: bool,
+    failing: Option<i64>,
+    tries: i64,
+}
+
 impl LinkRow {
     fn bad_files(&self) -> Vec<String> {
         serde_json::from_str(&self.bad_files).unwrap_or_default()
@@ -594,9 +741,11 @@ async fn plan(pool: &SqlitePool) -> Result<bool> {
         }
         touch(&mut tx, &l.target_id).await?;
     }
+    let new = sqlx::query("INSERT OR IGNORE INTO test_tracker_reports(round_id, project_id) SELECT r.id, r.project_id FROM test_log g JOIN test_rounds r ON r.id = g.target_id JOIN test_trackers t ON t.project_id = r.project_id AND json_extract(t.config, '$.enabled') AND json_extract(t.config, '$.report') WHERE g.id > ? AND g.id <= ? AND g.kind = 'round' AND g.action IN ('passed','failed','known_issues')").bind(from).bind(last).execute(&mut *tx).await?.rows_affected();
+    let freed = sqlx::query("UPDATE test_tracker_reports SET dirty = dirty + 1 WHERE round_id IN (SELECT target_id FROM test_log WHERE id > ? AND id <= ? AND kind = 'round' AND action = 'release')").bind(from).bind(last).execute(&mut *tx).await?.rows_affected();
     set_setting_in(&mut tx, CURSOR, &last.to_string()).await?;
     tx.commit().await?;
-    Ok(!rows.is_empty())
+    Ok(!rows.is_empty() || new + freed > 0)
 }
 
 /// 新回報的問題排進來。
@@ -615,10 +764,11 @@ enum Halt {
     Project(String),
 }
 
-struct Sync<'a> {
+struct Sync<'a, 'r> {
     pool: &'a SqlitePool,
     api: &'a Client,
     root: &'a Path,
+    render: &'a Render<'r>,
     /// List → 它的狀態。
     lists: HashMap<String, Vec<Status>>,
 }
@@ -652,7 +802,7 @@ impl From<sqlx::Error> for Fail {
     }
 }
 
-impl Sync<'_> {
+impl Sync<'_, '_> {
     async fn statuses(&mut self, list: &str) -> std::result::Result<Vec<Status>, ApiError> {
         if let Some(s) = self.lists.get(list) {
             return Ok(s.clone());
@@ -953,6 +1103,85 @@ impl Sync<'_> {
             Err(Fail::Db(e)) => return Err(e),
             Err(Fail::Api(e)) => e,
         };
+        self.failed(e, Target { table: "test_tracker_links", key: "defect_id", id: &d.id, linked: l.state == "linked", failing: l.failing, tries: l.tries }, c).await
+    }
+
+    /// 一輪的報告：建立 Task、附上檔案；之後帶著問題放行時補上。
+    async fn report(&self, r: &mut ReportRow, pid: &str, project: &str, c: &Config) -> std::result::Result<Step, Fail> {
+        let (v, want) = report_content(self.pool, pid, &r.round_id, project, c).await?;
+        let note = released(&v);
+        if r.state == "creating" {
+            match self.api.find(&r.list_id, r.attempt - 3600, &mark(&r.round_id), &want.name).await? {
+                Some(t) => {
+                    sqlx::query("UPDATE test_tracker_reports SET state = 'linked', task_id = ?, url = ? WHERE round_id = ?").bind(&t.id).bind(&t.url).bind(&r.round_id).execute(self.pool).await?;
+                    (r.state, r.task_id) = ("linked".into(), t.id);
+                }
+                None if now() - r.attempt < LOST => return Ok(Step::Wait(30)),
+                None => r.state = "new".into(),
+            }
+        }
+        if r.state == "new" {
+            sqlx::query("UPDATE test_tracker_reports SET state = 'creating', attempt = ?, list_id = ? WHERE round_id = ?").bind(now()).bind(&c.list_id).bind(&r.round_id).execute(self.pool).await?;
+            match self.api.create(&c.list_id, &json!({"name": want.name, "description": want.description})).await {
+                Ok(t) => {
+                    sqlx::query("UPDATE test_tracker_reports SET state = 'linked', task_id = ?, url = ?, released = ? WHERE round_id = ?").bind(&t.id).bind(&t.url).bind(note.is_some()).bind(&r.round_id).execute(self.pool).await?;
+                    (r.state, r.task_id, r.released) = ("linked".into(), t.id, note.is_some());
+                }
+                Err(e @ ApiError::Later { sent: true, .. }) => return Err(e.into()),
+                Err(e) => {
+                    sqlx::query("UPDATE test_tracker_reports SET state = 'new' WHERE round_id = ?").bind(&r.round_id).execute(self.pool).await?;
+                    return Err(if e == ApiError::NotFound { ApiError::Auth("找不到 List".into()) } else { e }.into());
+                }
+            }
+        }
+        if let Some(text) = note.filter(|_| !r.released) {
+            self.api.update(&r.task_id, &json!({"name": want.name, "description": want.description})).await?;
+            let text = if c.brief { "已決定帶著問題放行".into() } else { text };
+            self.api.comment(&r.task_id, &format!("{text}\n{SIGN}")).await?;
+            sqlx::query("UPDATE test_tracker_reports SET released = 1 WHERE round_id = ?").bind(&r.round_id).execute(self.pool).await?;
+            r.released = true;
+        }
+        if c.brief {
+            return Ok(Step::Done);
+        }
+        let mut done: Vec<String> = serde_json::from_str(&r.files).unwrap_or_default();
+        let mut bad: Vec<String> = serde_json::from_str(&r.bad_files).unwrap_or_default();
+        for f in FORMATS {
+            let label = f.to_uppercase();
+            if done.iter().any(|d| d == f) || bad.iter().any(|b| b.starts_with(&label)) {
+                continue;
+            }
+            match (self.render)(v.clone(), f).await {
+                Ok((name, mime, bytes)) => match self.api.attach(&r.task_id, &name, &mime, bytes).await {
+                    Ok(()) => done.push(f.into()),
+                    Err(ApiError::Rejected(m)) => bad.push(format!("{label}（{m}）")),
+                    Err(e) => return Err(e.into()),
+                },
+                // 例如沒有瀏覽器可以轉 PDF：另一種格式照送。
+                Err(m) => bad.push(format!("{label}（{m}）")),
+            }
+            let json = |v: &Vec<String>| serde_json::to_string(v).unwrap_or_default();
+            sqlx::query("UPDATE test_tracker_reports SET files = ?, bad_files = ? WHERE round_id = ?").bind(json(&done)).bind(json(&bad)).bind(&r.round_id).execute(self.pool).await?;
+        }
+        Ok(Step::Done)
+    }
+
+    async fn run_report(&self, r: &mut ReportRow, pid: &str, project: &str, c: &Config) -> Result<Option<Halt>> {
+        let e = match self.report(r, pid, project, c).await {
+            Ok(step) => {
+                let (dirty, next) = match step { Step::Done => (r.dirty, 0), Step::Wait(s) => (0, now() + s) };
+                sqlx::query("UPDATE test_tracker_reports SET dirty = dirty - ?, next_at = ?, tries = 0, failing = NULL, error = NULL WHERE round_id = ?").bind(dirty).bind(next).bind(&r.round_id).execute(self.pool).await?;
+                return Ok(None);
+            }
+            Err(Fail::Db(e)) => return Err(e),
+            Err(Fail::Api(e)) => e,
+        };
+        self.failed(e, Target { table: "test_tracker_reports", key: "round_id", id: &r.round_id, linked: r.state == "linked", failing: r.failing, tries: r.tries }, c).await
+    }
+
+    /// 記下為什麼沒送到，並決定要停到什麼程度。
+    async fn failed(&self, e: ApiError, t: Target<'_>, c: &Config) -> Result<Option<Halt>> {
+        let sql = |set: &str| format!("UPDATE {} SET {set} WHERE {} = ?", t.table, t.key);
         match e {
             ApiError::Paced => Ok(Some(Halt::All)),
             ApiError::Limited(at) => {
@@ -966,23 +1195,23 @@ impl Sync<'_> {
                     Ok(Some(Halt::All))
                 }
                 // List 讀得到，是這一個 Task 看不到（例如搬到私人的地方）：只停它。
-                Ok(_) if l.state == "linked" && self.api.list(&c.list_id).await.is_ok() => {
-                    self.set(&d.id, "stuck = 1, error = '這個 Task 讀不到，可能搬到 token 的帳號沒有權限的地方'").await?;
+                Ok(_) if t.linked && self.api.list(&c.list_id).await.is_ok() => {
+                    sqlx::query(&sql("stuck = 1, error = '這個 Task 讀不到，可能搬到 token 的帳號沒有權限的地方'")).bind(t.id).execute(self.pool).await?;
                     Ok(None)
                 }
                 Ok(_) => Ok(Some(Halt::Project(format!("讀不到 ClickUp 的 List「{}」，可能被刪除，或 token 的帳號沒有權限", c.list_name)))),
                 Err(_) => Ok(Some(Halt::All)),
             },
-            ApiError::NotFound if l.state == "linked" => {
-                self.set(&d.id, "state = 'gone', error = NULL").await?;
+            ApiError::NotFound if t.linked => {
+                sqlx::query(&sql("state = 'gone', error = NULL")).bind(t.id).execute(self.pool).await?;
                 Ok(None)
             }
             ApiError::NotFound => Ok(Some(Halt::Project(format!("ClickUp 上找不到 List「{}」", c.list_name)))),
             ApiError::Rejected(_) | ApiError::Later { .. } => {
-                let since = l.failing.unwrap_or_else(now);
+                let since = t.failing.unwrap_or_else(now);
                 let stuck = matches!(e, ApiError::Rejected(_)) || now() - since > GIVE_UP;
-                let wait = (30i64 << l.tries.min(7)).min(3600);
-                sqlx::query("UPDATE test_tracker_links SET stuck = ?, error = ?, tries = tries + 1, failing = ?, next_at = ? WHERE defect_id = ?").bind(stuck).bind(e.text()).bind(since).bind(now() + wait).bind(&d.id).execute(self.pool).await?;
+                let wait = (30i64 << t.tries.min(7)).min(3600);
+                sqlx::query(&sql("stuck = ?, error = ?, tries = tries + 1, failing = ?, next_at = ?")).bind(stuck).bind(e.text()).bind(since).bind(now() + wait).bind(t.id).execute(self.pool).await?;
                 Ok(None)
             }
         }
@@ -990,13 +1219,13 @@ impl Sync<'_> {
 }
 
 /// 跑一次。回傳畫面要不要更新。`names`＝專案 id → 名稱。
-pub async fn tick(pool: &SqlitePool, api: &Client, root: &Path, names: &HashMap<String, String>) -> Result<bool> {
+pub async fn tick(pool: &SqlitePool, api: &Client, root: &Path, names: &HashMap<String, String>, render: &Render<'_>) -> Result<bool> {
     let g = global(pool).await;
     if !g.enabled {
         return Ok(false);
     }
     let mut changed = plan(pool).await?;
-    let mut sync = Sync { pool, api, root, lists: HashMap::new() };
+    let mut sync = Sync { pool, api, root, render, lists: HashMap::new() };
     let mut halted = g.problem.is_some() || g.wait_until > now();
     if !halted {
         sqlx::query("UPDATE test_tracker_links SET look = 1 WHERE defect_id IN (SELECT l.defect_id FROM test_tracker_links l JOIN test_trackers t ON t.project_id = l.project_id JOIN test_defects d ON d.id = l.defect_id WHERE l.state = 'linked' AND l.off = 0 AND l.stuck = 0 AND l.look = 0 AND l.looked_at < ? AND d.status != 'closed' AND json_extract(t.config, '$.enabled') AND json_extract(t.config, '$.pull') ORDER BY l.looked_at LIMIT 3)").bind(now() - AGE).execute(pool).await?;
@@ -1048,6 +1277,24 @@ pub async fn tick(pool: &SqlitePool, api: &Client, root: &Path, names: &HashMap<
                 }
             }
         }
+        if !halted && trouble.is_none() {
+            // 問題先送，報告裡才有它們的連結。
+            let work: Vec<ReportRow> = sqlx::query_as("SELECT p.* FROM test_tracker_reports p JOIN test_rounds r ON r.id = p.round_id WHERE p.project_id = ? AND p.stuck = 0 AND p.state != 'gone' AND p.next_at <= ? AND p.dirty > 0 ORDER BY p.next_at, r.no LIMIT 10").bind(&pid).bind(now()).fetch_all(pool).await?;
+            for mut r in work {
+                changed = true;
+                match sync.run_report(&mut r, &pid, name, &c).await? {
+                    None => {}
+                    Some(Halt::All) => {
+                        halted = true;
+                        break;
+                    }
+                    Some(Halt::Project(p)) => {
+                        trouble = Some(p);
+                        break;
+                    }
+                }
+            }
+        }
         let stopped = trouble.is_some();
         // 這一輪有讀到 List 才知道狀態還在不在；沒讀到就維持原本的判斷。
         if trouble.is_none() {
@@ -1068,6 +1315,7 @@ pub(crate) async fn purge(c: &mut SqliteConnection, pid: &str) -> Result<()> {
     for sql in [
         "DELETE FROM test_tracker_comments WHERE defect_id IN (SELECT defect_id FROM test_tracker_links WHERE project_id = ?)",
         "DELETE FROM test_tracker_links WHERE project_id = ?",
+        "DELETE FROM test_tracker_reports WHERE project_id = ?",
         "DELETE FROM test_trackers WHERE project_id = ?",
     ] {
         sqlx::query(sql).bind(pid).execute(&mut *c).await?;

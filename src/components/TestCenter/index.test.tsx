@@ -12,7 +12,7 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({ save: vi.fn(), open: vi.fn() }));
 vi.mock("../../ipc/testing", () => ({
   getTestOverview: vi.fn(), getTestProject: vi.fn(), saveTestSettings: vi.fn(), releaseRound: vi.fn(), startDefect: vi.fn(), dispatchDefect: vi.fn(), reportDefect: vi.fn(), resumeDefect: vi.fn(),
   saveTestWeb: vi.fn(), addTester: vi.fn(), testerAction: vi.fn(), createTesterLink: vi.fn(), saveTestTeam: vi.fn(), removeTestTeam: vi.fn(), downloadTestFile: vi.fn(), saveTriage: vi.fn(), importProblems: vi.fn(), defectNo: (d: { no: number; ext_id?: string }) => d.ext_id ?? `D-${String(d.no).padStart(3, "0")}`, SEVERITIES: ["critical", "high", "medium", "low"], DEFECT_KINDS: ["ui", "api", "db", "script", "other"], getTestShot: vi.fn(), getTestAi: vi.fn(),
-  saveClickUp: vi.fn(), removeClickUp: vi.fn(), readClickUpList: vi.fn(), saveProjectClickUp: vi.fn(), previewClickUp: vi.fn(), sendClickUp: vi.fn(), skipClickUp: vi.fn(), CLICKUP_MEANS: [], CLICKUP_STAGES: ["open", "fixing", "retest", "hold", "closed"],
+  saveClickUp: vi.fn(), removeClickUp: vi.fn(), readClickUpList: vi.fn(), saveProjectClickUp: vi.fn(), previewClickUp: vi.fn(), sendClickUp: vi.fn(), previewClickUpReport: vi.fn(() => new Promise(() => {})), sendClickUpReport: vi.fn(), skipClickUp: vi.fn(), CLICKUP_MEANS: [], CLICKUP_STAGES: ["open", "fixing", "retest", "hold", "closed"],
   saveTestNotify: vi.fn(), saveProjectNotify: vi.fn(), setTesterPerson: vi.fn(), TEST_CHANNELS: ["teams", "line", "telegram", "email"], TEST_EVENTS: ["ready", "assigned", "done", "result", "handled", "due"],
 }));
 
@@ -22,7 +22,7 @@ vi.mock("../TaskBoard/ProjectBoard", () => ({ RemoteMapBar: ({ serverProjectId }
 import { intakeBoardClaim, intakeServerProjectCreate, intakeServerProjectSetWorkDir } from "../../ipc/intake";
 import { approveMerge, setOrchestration } from "../../ipc/tasks";
 import { open as pick, save } from "@tauri-apps/plugin-dialog";
-import { createTesterLink, dispatchDefect, downloadTestFile, getTestAi, importProblems, getTestOverview, getTestProject, getTestShot, releaseRound, reportDefect, saveProjectNotify, saveTriage, saveTestNotify, saveTestTeam, saveTestWeb, setTesterPerson } from "../../ipc/testing";
+import { createTesterLink, dispatchDefect, downloadTestFile, getTestAi, importProblems, getTestOverview, getTestProject, getTestShot, releaseRound, reportDefect, saveProjectNotify, saveTriage, saveTestNotify, saveTestTeam, saveTestWeb, setTesterPerson, sendClickUpReport } from "../../ipc/testing";
 import { TestCenterView } from ".";
 
 const round = (o: Partial<TestRound> = {}): TestRound => ({ id: "r1", no: 1, version: "r41", summary: "", status: "failed", deadline: 0, created_at: 1, ended_at: 2, reason: "", counts: { total: 3, pass: 2, fail: 1, blocked: 0, pending: 0, known: 0 }, ...o });
@@ -491,6 +491,30 @@ describe("測試中心", () => {
     choose("下載報告：第 1 輪", "PDF");
     expect(await screen.findByText(/沒有安裝 Chrome/)).toBeTruthy();
     expect(downloadTestFile).toHaveBeenCalledWith("rounds/r1/report?format=pdf&lang=zh", "/tmp/a.pdf");
+  });
+
+  it("報告送到 ClickUp：沒送過可以送、送過可以打開、失敗說原因並能重送", async () => {
+    const cu = (reports?: object, o: object = {}) => project({ can_release: true, clickup: { on: true, global: true, list_name: "客服", problem: null, links: {}, config: null, reports }, ...o } as never);
+    const items = (menu: string) => { click(menu); return screen.getAllByRole("menuitem").map((e) => e.textContent ?? ""); };
+    const at = { url: "https://app.clickup.com/t/9", error: null, bad_files: [] };
+    await openProject(cu({}));
+    choose("報告：第 1 輪", "把報告送到 ClickUp");
+    expect(screen.getByRole("dialog", { name: "把報告送到 ClickUp" })).toBeTruthy();
+    cleanup();
+    await openProject(cu({ r1: { ...at, state: "linked" } }));
+    expect(items("報告：第 1 輪")[0]).toMatch(/^打開 ClickUp 上的報告/);
+    expect(screen.queryByRole("menuitem", { name: /^(把報告|重送)/ })).toBeNull();
+    cleanup();
+    await openProject(cu({ r1: { ...at, state: "linked", bad_files: ["PDF（沒有瀏覽器）"] } }));
+    expect(screen.getByText("ClickUp 上的報告少了：PDF（沒有瀏覽器）")).toBeTruthy();
+    choose("報告：第 1 輪", "重送到 ClickUp");
+    await waitFor(() => expect(sendClickUpReport).toHaveBeenCalledWith(expect.anything(), "r1"));
+    cleanup();
+    await openProject(cu({}, { can_release: false }));
+    expect(screen.getByRole("button", { name: "下載報告：第 1 輪" })).toBeTruthy();
+    cleanup();
+    await openProject(cu(undefined));
+    expect(screen.getByRole("button", { name: "下載報告：第 1 輪" })).toBeTruthy();
   });
 
   it("強制放行只在最新一輪沒通過、而且有權限時出現", async () => {
