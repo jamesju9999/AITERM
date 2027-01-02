@@ -29,6 +29,8 @@ export interface TeamsSetupOptions {
   resource_group: string;
   new_group: boolean;
   bot_name: string;
+  /** 在 Teams 顯示的名稱。 */
+  display_name: string;
   features: TeamsFeatures;
   team: string;
 }
@@ -43,7 +45,8 @@ export interface AutoSetupView {
   status: AutoSetupStatusKind;
   steps: { id: string; title: string; state: AutoSetupStepState; note: string }[];
   activity: string;
-  pause: { kind: AutoSetupPauseKind; message: string } | null;
+  /** can_hand_over：可以先不做（交給管理員，或等訊息時之後再確認）。 */
+  pause: { kind: AutoSetupPauseKind; message: string; can_hand_over?: boolean } | null;
   facts: Record<string, string>;
   notes: string[];
   error: string | null;
@@ -52,11 +55,33 @@ export interface AutoSetupView {
 export const autosetupStart = (args: { platform: AutoSetupPlatform; line?: LineSetupOptions; teams?: TeamsSetupOptions; resume: boolean }) =>
   invoke<AutoSetupView>("autosetup_start", { platform: args.platform, line: args.line ?? null, teams: args.teams ?? null, resume: args.resume });
 
+export interface AutoSetupSaved {
+  view: AutoSetupView | null;
+  /** 有上次沒做完的進度。 */
+  has_progress: boolean;
+  /** 那次填的內容；舊的進度檔沒有。 */
+  options?: LineSetupOptions | TeamsSetupOptions | null;
+}
+
+export interface AutoSetupReady {
+  ai: { ok: boolean; message: string };
+  browser: { ok: boolean; message: string };
+}
+/** 開始前的檢查：AI 供應商與瀏覽器元件。 */
+export const autosetupPreflight = () => invoke<AutoSetupReady>("autosetup_preflight");
+export interface AutoSetupUrlCheck {
+  state: "ok" | "unsure" | "unreachable";
+  message: string;
+}
+export const autosetupCheckUrl = (platform: AutoSetupPlatform, publicUrl: string) => invoke<AutoSetupUrlCheck>("autosetup_check_url", { platform, publicUrl });
+
 export const autosetupStatus = (platform: AutoSetupPlatform, target: string) =>
-  invoke<{ view: AutoSetupView | null; has_progress: boolean }>("autosetup_status", { platform, target });
+  invoke<AutoSetupSaved>("autosetup_status", { platform, target });
 
 /** 「我完成了」／「繼續」。 */
 export const autosetupResume = (platform: AutoSetupPlatform, target: string) => invoke<void>("autosetup_resume", { platform, target });
+/** 「交給管理員，先往下做」／「先結束，之後再確認」。 */
+export const autosetupHandOver = (platform: AutoSetupPlatform, target: string) => invoke<void>("autosetup_hand_over", { platform, target });
 /** 「我來操作」。 */
 export const autosetupTakeOver = (platform: AutoSetupPlatform, target: string) => invoke<void>("autosetup_take_over", { platform, target });
 /** 「交給 AI」。 */

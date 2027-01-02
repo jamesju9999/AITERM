@@ -535,11 +535,14 @@
 .intake__settings .intake__approvers li .intake__check + button { margin-left: 0; }
 
 /* 服務台自動設定（LINE／Teams） */
-.intake__autosetup { margin: 8px 0; }
+.intake__autosetup { margin: 8px 0; text-align: left; }
 .intake__autosetup-form, .intake__autosetup-panel { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; padding: 12px 14px; background: var(--bg-primary, #0a0b14); border: 1px solid var(--border, #333); border-radius: 8px; }
 .intake__autosetup-panel--paused { border-color: var(--accent, #14b8a6); }
 .intake__autosetup-pause { padding: 8px 10px; border-radius: 6px; background: rgba(20, 184, 166, 0.12); }
 .intake__autosetup-pause p { margin: 0 0 6px; font-size: 13px; }
+.intake__autosetup-message { white-space: pre-line; }
+.intake__autosetup-ready { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.intake__autosetup-admin { padding: 8px 10px; border: 1px solid var(--warning, #e0a030); border-radius: 6px; font-size: 13px; }
 .intake__autosetup-steps { margin: 0; padding-left: 4px; list-style: none; display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
 .intake__autosetup-step--pending { color: var(--text-secondary, #888); }
 .intake__autosetup-step--running { color: var(--accent, #14b8a6); font-weight: 600; }

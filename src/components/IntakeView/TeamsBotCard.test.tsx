@@ -14,6 +14,9 @@ vi.mock("../../ipc/autosetup", () => ({
   autosetupTakeOver: vi.fn(() => Promise.resolve()),
   autosetupHandBack: vi.fn(() => Promise.resolve()),
   autosetupCancel: vi.fn(() => Promise.resolve()),
+  autosetupHandOver: vi.fn(() => Promise.resolve()),
+  autosetupPreflight: vi.fn(() => Promise.resolve({ ai: { ok: true, message: "" }, browser: { ok: true, message: "" } })),
+  autosetupCheckUrl: vi.fn(() => Promise.resolve({ state: "ok", message: "公開網址連得到 AITerm" })),
   autosetupClearBrowser: vi.fn(() => Promise.resolve()),
 }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ save: (...a: unknown[]) => saveDialog(...a) }));
@@ -35,6 +38,7 @@ vi.mock("../../ipc/intake", async (orig) => ({
   intakeTeamsBotRemove: vi.fn(() => Promise.resolve()),
 }));
 import * as ipc from "../../ipc/intake";
+import * as auto from "../../ipc/autosetup";
 
 const t = translations["zh-TW"];
 const bind = vi.fn((_id: string) => Promise.resolve());
@@ -525,6 +529,27 @@ describe("TeamsBotCard", () => {
       const [add, bnd, cred] = order();
       expect(add).toBeLessThan(bnd);
       expect(bnd).toBeLessThan(cred);
+    });
+
+    it("a project with no bot yet can start automatic setup: the bot is created and bound first, and nothing is created before Start", async () => {
+      vi.mocked(auto.autosetupStart).mockRejectedValueOnce("還沒有可用的 AI 供應商").mockResolvedValue({ platform: "teams", target: "sales-project", status: "running", steps: [], activity: "AI 正在處理", pause: null, facts: {}, notes: [], error: null });
+      vi.mocked(ipc.intakeTeamsBotAdd).mockImplementationOnce(async () => {
+        vi.mocked(ipc.intakeTeamsBots).mockResolvedValue([bot("sales-project", "Sales Project")]);
+      });
+      wrap();
+      fireEvent.click(await screen.findByRole("button", { name: t.autosetup_button }));
+      fireEvent.change(screen.getByLabelText(t.autosetup_public_url), { target: { value: "https://bot.example.com" } });
+      expect(screen.getByLabelText(t.autosetup_teams_display_name)).toHaveValue("Sales Project");
+      expect(ipc.intakeTeamsBotAdd).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: t.autosetup_start }));
+      await waitFor(() => expect(auto.autosetupStart).toHaveBeenCalledTimes(1));
+      expect(bind).toHaveBeenCalledWith("sales-project");
+      // 第一次沒開始成功：表單還在，重試沿用同一個 Bot。
+      await waitFor(() => expect(screen.getByRole("button", { name: t.autosetup_start })).toBeEnabled());
+      fireEvent.click(screen.getByRole("button", { name: t.autosetup_start }));
+      expect(await screen.findByText("AI 正在處理")).toBeInTheDocument();
+      expect(ipc.intakeTeamsBotAdd).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(auto.autosetupStart).mock.calls[1][0].teams?.bot).toBe("sales-project");
     });
 
     it("the generated id avoids existing bot ids", async () => {

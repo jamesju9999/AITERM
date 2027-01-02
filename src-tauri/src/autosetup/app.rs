@@ -111,6 +111,8 @@ struct AppSink {
     line: Option<LineOptions>,
     teams: Option<TeamsOptions>,
     started_at: i64,
+    /// 等訊息時檢查一次公開網址的結果（有問題才有文字）。
+    url_warning: tokio::sync::OnceCell<String>,
 }
 
 fn need<'a>(ctx: &'a SinkCtx, k: &str) -> Result<&'a str, String> {
@@ -147,8 +149,8 @@ impl Sink for AppSink {
             SinkAction::TeamsPackage => {
                 let o = self.teams.as_ref().ok_or("缺少 Teams 設定")?;
                 let rs = app.state::<Arc<RemoteState>>();
-                let name = if o.bot_name.trim().is_empty() { "AITerm".to_string() } else { o.bot_name.trim().to_string() };
-                let zip = crate::intake::teams::manifest(&app, &rs, Some(&o.bot), &name, &name, "AITerm 服務台", None).await?;
+                let name = o.shown_name();
+                let zip = crate::intake::teams::manifest(&app, &rs, Some(&o.bot), name, name, "AITerm 服務台", None).await?;
                 let dir = upload_dir();
                 std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
                 let path = dir.join("AITerm-Teams.zip");
@@ -162,7 +164,11 @@ impl Sink for AppSink {
                 if got {
                     done(Some("已收到 Teams 訊息".into()))
                 } else {
-                    Err("還沒收到".into())
+                    let warning = self.url_warning.get_or_init(|| async {
+                        let c = check_url(Platform::Teams, &o.public_url).await;
+                        if c.state == UrlState::Ok { String::new() } else { format!("提醒：{}", c.message) }
+                    });
+                    Err(warning.await.clone())
                 }
             }
         }
@@ -187,6 +193,81 @@ fn check_public_url(u: &str) -> Result<(), String> {
         return Err("公開網址必須是 https:// 開頭".into());
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UrlState {
+    Ok,
+    /// 有回應，但不確定是不是 AITerm（還沒有頻道時 AITerm 不收訊，也會這樣）。
+    Unsure,
+    Unreachable,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct UrlCheck {
+    pub state: UrlState,
+    pub message: String,
+}
+
+/// 公開網址連不連得到 AITerm：訊息端點只收 POST，用 GET 問會回 405。
+async fn check_url(platform: Platform, public_url: &str) -> UrlCheck {
+    use aiterm_intake_core::{line_server, teams_server};
+    let base = public_url.trim().trim_end_matches('/');
+    let paths = match platform {
+        Platform::Line => [line_server::WEBHOOK_PATH, teams_server::WEBHOOK_PATH],
+        Platform::Teams => [teams_server::WEBHOOK_PATH, line_server::WEBHOOK_PATH],
+    };
+    let client = match reqwest::Client::builder().timeout(std::time::Duration::from_secs(8)).redirect(reqwest::redirect::Policy::none()).build() {
+        Ok(c) => c,
+        Err(e) => return UrlCheck { state: UrlState::Unreachable, message: e.to_string() },
+    };
+    let mut first = None;
+    for p in paths {
+        match client.get(format!("{base}{p}")).send().await {
+            Ok(r) if r.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED => return UrlCheck { state: UrlState::Ok, message: "公開網址連得到 AITerm".into() },
+            Ok(r) => {
+                first.get_or_insert(r.status().as_u16());
+            }
+            Err(e) => {
+                let why = if e.is_timeout() { "逾時沒有回應" } else { "連不上" };
+                return UrlCheck { state: UrlState::Unreachable, message: format!("公開網址{why}。請確認網址沒有打錯、Tunnel 或反向代理有開著。") };
+            }
+        }
+    }
+    UrlCheck {
+        state: UrlState::Unsure,
+        message: format!("公開網址有回應（{}），但還確認不了後面是不是 AITerm。第一次設定時這是正常的（AITerm 還沒開始收訊息）；請確認 Tunnel 或反向代理指向 AITerm 的收訊埠。", first.unwrap_or_default()),
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct ReadyItem {
+    pub ok: bool,
+    pub message: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct Preflight {
+    pub ai: ReadyItem,
+    pub browser: ReadyItem,
+}
+
+/// 開始前的檢查：AI 供應商設定好了沒、瀏覽器元件啟不啟動得了。
+#[tauri::command]
+pub async fn autosetup_preflight(systems: State<'_, Arc<SystemsState>>, router: State<'_, crate::ai::router::AiRouter>) -> Result<Preflight, String> {
+    let item = |r: Result<(), String>| match r {
+        Ok(()) => ReadyItem { ok: true, message: String::new() },
+        Err(message) => ReadyItem { ok: false, message },
+    };
+    let (ai, browser) = tokio::join!(router.resolve(), systems.catalog());
+    Ok(Preflight { ai: item(ai.map(|_| ()).map_err(|e| e.to_string())), browser: item(browser.map(|_| ())) })
+}
+
+#[tauri::command]
+pub async fn autosetup_check_url(platform: Platform, public_url: String) -> Result<UrlCheck, String> {
+    check_public_url(&public_url)?;
+    Ok(check_url(platform, &public_url).await)
 }
 
 /// 開始（或續做）一次自動設定。同一個目標已經在跑就直接回傳它的狀態。
@@ -225,6 +306,7 @@ pub async fn autosetup_start(
             }
             let mut f = BTreeMap::new();
             f.insert("messaging_endpoint".to_string(), flows::teams_endpoint(&o));
+            f.insert("display_name".to_string(), o.shown_name().to_string());
             let perms = flows::graph_permissions(o.features);
             if !perms.is_empty() {
                 f.insert("graph_permissions".to_string(), perms.join(", "));
@@ -268,7 +350,14 @@ pub async fn autosetup_start(
     let on_change: Arc<dyn Fn(&View) + Send + Sync> = Arc::new(move |v: &View| {
         let _ = emitter.emit(STATE_EVENT, v);
     });
-    let sink = AppSink { app: app.clone(), line, teams, started_at: chrono::Utc::now().timestamp() };
+    // 續做時從第一次開始的時間算：中間已經收到的訊息也算數。
+    let started_at = previous.as_ref().and_then(|p| p.started_at).unwrap_or_else(|| chrono::Utc::now().timestamp());
+    let options = match platform {
+        Platform::Line => serde_json::to_value(&line),
+        Platform::Teams => serde_json::to_value(&teams),
+    }
+    .unwrap_or_default();
+    let sink = AppSink { app: app.clone(), line, teams, started_at, url_warning: Default::default() };
     let session = Session::new(
         platform,
         target,
@@ -281,6 +370,7 @@ pub async fn autosetup_start(
         Timing::default(),
         facts,
     );
+    session.set_meta(options, started_at);
     if let Some(p) = &previous {
         session.restore(p);
     }
@@ -300,18 +390,29 @@ fn session(state: &AutoSetupState, platform: Platform, target: &str) -> Result<A
     state.sessions.lock().get(&key(platform, target)).cloned().ok_or_else(|| "這個自動設定沒有在進行".into())
 }
 
-/// 目前的狀態；沒有在進行時回 None。`has_progress`：磁碟上有上次沒做完的進度（可以續做）。
+/// 目前的狀態；沒有在進行時回 None。`has_progress`：磁碟上有上次沒做完的進度（可以續做），`options` 是那次填的內容。
 #[tauri::command]
 pub fn autosetup_status(platform: Platform, target: String, state: State<'_, AutoSetupState>) -> Result<serde_json::Value, String> {
     let view = state.sessions.lock().get(&key(platform, &target)).map(|s| s.view());
-    let has_progress = progress_path(platform, &target).exists();
-    Ok(json!({ "view": view, "has_progress": has_progress }))
+    let saved: Option<Progress> = std::fs::read_to_string(progress_path(platform, &target)).ok().and_then(|s| serde_json::from_str(&s).ok()).filter(|p: &Progress| !p.finished());
+    Ok(json!({ "view": view, "has_progress": saved.is_some(), "options": saved.map(|p| p.options) }))
 }
 
 /// 「我完成了」／「繼續」。
 #[tauri::command]
 pub fn autosetup_resume(platform: Platform, target: String, state: State<'_, AutoSetupState>) -> Result<(), String> {
     session(&state, platform, &target)?.control.resume();
+    Ok(())
+}
+
+/// 「交給管理員，先往下做」／「先結束，之後再確認」。
+#[tauri::command]
+pub fn autosetup_hand_over(platform: Platform, target: String, state: State<'_, AutoSetupState>) -> Result<(), String> {
+    let s = session(&state, platform, &target)?;
+    if !s.view().pause.is_some_and(|p| p.can_hand_over) {
+        return Err("這一步不能跳過".into());
+    }
+    s.control.hand_over();
     Ok(())
 }
 
@@ -413,6 +514,20 @@ mod tests {
         assert!(check_public_url("").unwrap_err().contains("公開"));
         assert!(check_public_url("http://x.example.com").unwrap_err().contains("https"));
         assert!(check_public_url("https://x.example.com/").is_ok());
+    }
+
+    #[tokio::test]
+    async fn the_url_check_tells_aiterm_apart_from_something_else_and_from_nothing() {
+        use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
+        let s = MockServer::start().await;
+        // 只設定過 LINE：Teams 端點 404，但 LINE 端點是 AITerm。
+        Mock::given(path("/line/webhook")).respond_with(ResponseTemplate::new(405)).mount(&s).await;
+        assert_eq!(check_url(Platform::Teams, &format!("{}/", s.uri())).await.state, UrlState::Ok);
+        let other = MockServer::start().await;
+        let c = check_url(Platform::Teams, &other.uri()).await;
+        assert_eq!(c.state, UrlState::Unsure);
+        assert!(c.message.contains("404"), "{}", c.message);
+        assert_eq!(check_url(Platform::Teams, "http://127.0.0.1:1").await.state, UrlState::Unreachable);
     }
 
     #[test]

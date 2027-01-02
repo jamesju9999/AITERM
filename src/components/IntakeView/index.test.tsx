@@ -11,6 +11,9 @@ vi.mock("../../ipc/autosetup", () => ({
   autosetupTakeOver: vi.fn(() => Promise.resolve()),
   autosetupHandBack: vi.fn(() => Promise.resolve()),
   autosetupCancel: vi.fn(() => Promise.resolve()),
+  autosetupHandOver: vi.fn(() => Promise.resolve()),
+  autosetupPreflight: vi.fn(() => Promise.resolve({ ai: { ok: true, message: "" }, browser: { ok: true, message: "" } })),
+  autosetupCheckUrl: vi.fn(() => Promise.resolve({ state: "ok", message: "公開網址連得到 AITerm" })),
   autosetupClearBrowser: vi.fn(() => Promise.resolve()),
 }));
 vi.mock("react-router-dom", async () => {

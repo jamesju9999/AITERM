@@ -110,6 +110,8 @@ pub enum PauseKind {
 pub struct PauseView {
     pub kind: PauseKind,
     pub message: String,
+    /// 可以先不做：交給管理員，或（等訊息時）之後再確認。
+    pub can_hand_over: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -138,6 +140,18 @@ pub struct Progress {
     pub facts: BTreeMap<String, String>,
     #[serde(default)]
     pub notes: Vec<String>,
+    /// 開始時填的選項，續做時直接沿用。
+    #[serde(default)]
+    pub options: Value,
+    #[serde(default)]
+    pub started_at: Option<i64>,
+}
+
+impl Progress {
+    /// 每一步都做完了（最後一步做完，也沒有等管理員的）。
+    pub fn finished(&self) -> bool {
+        self.needs_admin.is_empty() && self.done.iter().any(|d| d == "webhook" || d == "first_message")
+    }
 }
 
 // ───────────── 控制 ─────────────
@@ -146,6 +160,7 @@ pub struct Progress {
 pub struct Control {
     cancel: AtomicBool,
     take_over: AtomicBool,
+    hand_over: AtomicBool,
     resume_gen: AtomicU64,
 }
 
@@ -161,6 +176,11 @@ impl Control {
     /// 「交給 AI」。
     pub fn hand_back(&self) {
         self.take_over.store(false, Ordering::SeqCst);
+        self.resume();
+    }
+    /// 「交給管理員」／「之後再確認」：跳過目前暫停的這一步。
+    pub fn hand_over(&self) {
+        self.hand_over.store(true, Ordering::SeqCst);
         self.resume();
     }
     pub fn cancel(&self) {
@@ -269,6 +289,8 @@ pub struct Session {
     on_change: Arc<dyn Fn(&View) + Send + Sync>,
     progress_path: Option<PathBuf>,
     timing: Timing,
+    /// 一起寫進進度檔的選項與開始時間。
+    meta: Mutex<(Value, Option<i64>)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -287,7 +309,11 @@ impl Session {
     ) -> Arc<Self> {
         let views = steps.iter().map(|s| StepView { id: s.id.into(), title: s.title.clone(), state: StepState::Pending, note: String::new() }).collect();
         let view = View { platform, target: target.clone(), status: Status::Running, steps: views, activity: String::new(), pause: None, facts, notes: vec![], error: None };
-        Arc::new(Self { platform, target, steps, view: Mutex::new(view), secrets: Mutex::new(HashMap::new()), asked_toggle: Mutex::new(None), control: Control::default(), browser, brain, sink, on_change, progress_path, timing })
+        Arc::new(Self { platform, target, steps, view: Mutex::new(view), secrets: Mutex::new(HashMap::new()), asked_toggle: Mutex::new(None), control: Control::default(), browser, brain, sink, on_change, progress_path, timing, meta: Mutex::new((Value::Null, None)) })
+    }
+
+    pub fn set_meta(&self, options: Value, started_at: i64) {
+        *self.meta.lock() = (options, Some(started_at));
     }
 
     /// 接著上次的進度：做完的步驟跳過。但讀祕密的步驟如果還沒存進 AITerm，祕密已經不在記憶體裡，要重讀。
@@ -298,7 +324,8 @@ impl Session {
             let needs_secret = def.requires.iter().any(|k| is_secret_key(k));
             if p.done.iter().any(|d| d == def.id) && (saved || !needs_secret) {
                 sv.state = StepState::Done;
-            } else if p.needs_admin.iter().any(|d| d == def.id) {
+            } else if def.uploads && p.needs_admin.iter().any(|d| d == def.id) {
+                // 上傳不重做（管理員可能已經裝了，收到訊息就知道）；管理員同意與收訊息重新檢查。
                 sv.state = StepState::NeedsAdmin;
             }
         }
@@ -323,12 +350,15 @@ impl Session {
 
     fn persist(&self) {
         let Some(path) = &self.progress_path else { return };
+        let (options, started_at) = self.meta.lock().clone();
         let v = self.view.lock();
         let p = Progress {
             done: v.steps.iter().filter(|s| s.state == StepState::Done).map(|s| s.id.clone()).collect(),
             needs_admin: v.steps.iter().filter(|s| s.state == StepState::NeedsAdmin).map(|s| s.id.clone()).collect(),
             facts: v.facts.clone(),
             notes: v.notes.clone(),
+            options,
+            started_at,
         };
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -370,6 +400,9 @@ impl Session {
             match r {
                 Ok((state, note)) => {
                     self.set_step(i, state, &note);
+                    if def.kind == StepKind::Sink(SinkAction::WaitTeamsMessage) && state == StepState::Done {
+                        self.confirm_installed();
+                    }
                     self.persist();
                 }
                 Err(Cancelled) => {
@@ -387,7 +420,18 @@ impl Session {
         self.update(|v| {
             v.status = Status::Done;
             v.pause = None;
-            v.activity = "全部完成".into();
+            v.activity = if v.steps.iter().any(|s| s.state != StepState::Done) { "能做的都做完了，還有項目等管理員處理或之後確認".into() } else { "全部完成".into() };
+        });
+    }
+
+    /// 收得到 Teams 訊息＝App 已經裝好了。
+    fn confirm_installed(&self) {
+        let ids: Vec<_> = self.steps.iter().filter(|d| d.uploads).map(|d| d.id).collect();
+        self.update(|v| {
+            for s in v.steps.iter_mut().filter(|s| s.state == StepState::NeedsAdmin && ids.contains(&s.id.as_str())) {
+                s.state = StepState::Done;
+                s.note = String::new();
+            }
         });
     }
 
@@ -412,13 +456,20 @@ impl Session {
                     return Ok((StepState::Done, out.note.unwrap_or_default()));
                 }
                 Err(e) if *a == SinkAction::WaitTeamsMessage => {
-                    // 還沒收到：維持等待，收到就自動繼續。
-                    let _ = e;
-                    self.pause_and_wait(PauseKind::Waiting, "請在 Teams 對這個 Bot 說一句話（例如「你好」）。AITerm 收到後會自動完成。".into()).await?;
+                    // 還沒收到：維持等待，收到就自動繼續。`e` 是額外的提醒（例如公開網址連不到）。
+                    let installing = self.view.lock().steps.iter().zip(&self.steps).any(|(s, d)| d.uploads && s.state == StepState::NeedsAdmin);
+                    let ask = if installing {
+                        "等管理員把 App 安裝好之後，在 Teams 對這個 Bot 說一句話（例如「你好」），AITerm 收到後會自動完成。不用一直開著等，可以先結束，之後再確認。"
+                    } else {
+                        "請在 Teams 對這個 Bot 說一句話（例如「你好」）。AITerm 收到後會自動完成。"
+                    };
+                    if self.pause_and_wait(PauseKind::Waiting, [ask, e.as_str()].join("\n").trim_end().to_string()).await? {
+                        return Ok((StepState::NeedsAdmin, "還沒確認收得到訊息".into()));
+                    }
                 }
                 Err(e) => {
                     self.set_step(i, StepState::Failed, &e);
-                    self.pause_and_wait(PauseKind::Human, format!("「{title}」失敗：{e}。處理好之後按「繼續」重試。")).await?;
+                    self.pause_and_wait(PauseKind::Human, format!("「{title}」失敗：{e}。處理好之後按「我完成了」重試。")).await?;
                     self.set_step(i, StepState::Running, "");
                 }
             }
@@ -449,11 +500,12 @@ impl Session {
                     last_failure = Some(reason);
                 }
                 Outcome::Blocked(reason) => {
-                    self.update(|v| v.notes.push(reason.clone()));
                     return Ok((StepState::NeedsAdmin, reason));
                 }
                 Outcome::Human(kind, msg) => {
-                    self.pause_and_wait(kind, msg).await?;
+                    if self.pause_and_wait(kind, msg).await? {
+                        return Ok((StepState::NeedsAdmin, String::new()));
+                    }
                     last_failure = None;
                 }
                 Outcome::Failed(reason) => {
@@ -465,7 +517,9 @@ impl Session {
             if failures >= self.timing.max_failures {
                 let reason = last_failure.clone().unwrap_or_default();
                 self.set_step(i, StepState::Failed, &reason);
-                self.pause_and_wait(PauseKind::Stuck, format!("AI 試了 {failures} 次都沒完成「{}」（{reason}）。請你在瀏覽器手動完成這一步，再按「我完成了」，AI 會檢查後繼續。", def.title)).await?;
+                if self.pause_and_wait(PauseKind::Stuck, format!("AI 試了 {failures} 次都沒完成「{}」（{reason}）。請你在瀏覽器手動完成這一步，再按「我完成了」，AI 會檢查後繼續。", def.title)).await? {
+                    return Ok((StepState::NeedsAdmin, String::new()));
+                }
                 self.set_step(i, StepState::Running, "");
                 failures = 0;
                 last_failure = Some("使用者說已手動完成，請先看畫面確認；確認做好了就讀取需要的值並呼叫 autosetup_step_done".into());
@@ -477,9 +531,10 @@ impl Session {
         self.browser.eval(None, URL_FN).await.ok().flatten().unwrap_or_default()
     }
 
-    /// 暫停，直到使用者處理完（或登入完成、收到訊息）再回來。取消時回 `Cancelled`。
+    /// 暫停，直到使用者處理完（或登入完成、收到訊息）再回來。取消時回 `Cancelled`；
+    /// 使用者選擇先不做這一步（交給管理員）時回 `true`。
     /// 這段期間的操作記錄記成「使用者操作」，才分得出是人還是 AI 做的。
-    async fn pause_and_wait(&self, kind: PauseKind, message: String) -> Result<(), Cancelled> {
+    async fn pause_and_wait(&self, kind: PauseKind, message: String) -> Result<bool, Cancelled> {
         let title = self.view.lock().steps.iter().find(|s| matches!(s.state, StepState::Running | StepState::Failed)).map(|s| s.title.clone()).unwrap_or_default();
         self.browser.label(&format!("寫：使用者操作（自動設定「{title}」暫停中）")).await;
         let r = self.wait_for_user(kind, message).await;
@@ -487,11 +542,20 @@ impl Session {
         r
     }
 
-    async fn wait_for_user(&self, kind: PauseKind, message: String) -> Result<(), Cancelled> {
+    async fn wait_for_user(&self, kind: PauseKind, message: String) -> Result<bool, Cancelled> {
+        let can_hand_over = match kind {
+            PauseKind::Waiting => true,
+            PauseKind::Human | PauseKind::Stuck => {
+                let v = self.view.lock();
+                v.steps.iter().zip(&self.steps).any(|(s, d)| d.hand_over && matches!(s.state, StepState::Running | StepState::Failed))
+            }
+            PauseKind::Login | PauseKind::TakeOver => false,
+        };
+        self.control.hand_over.store(false, Ordering::SeqCst);
         let gen = self.control.resume_gen.load(Ordering::SeqCst);
         self.update(|v| {
             v.status = Status::Paused;
-            v.pause = Some(PauseView { kind, message: message.clone() });
+            v.pause = Some(PauseView { kind, message: message.clone(), can_hand_over });
             v.activity = message.clone();
         });
         loop {
@@ -524,7 +588,7 @@ impl Session {
             v.status = Status::Running;
             v.pause = None;
         });
-        Ok(())
+        Ok(self.control.hand_over.swap(false, Ordering::SeqCst))
     }
 
     fn known_facts(&self) -> String {
@@ -919,11 +983,11 @@ mod tests {
     }
 
     fn ai_step(id: &'static str, requires: &[&'static str]) -> StepDef {
-        StepDef { id, title: id.into(), kind: StepKind::Ai { goal: format!("做 {id}") }, requires: requires.to_vec(), uploads: false }
+        StepDef { id, title: id.into(), kind: StepKind::Ai { goal: format!("做 {id}") }, requires: requires.to_vec(), uploads: false, hand_over: false }
     }
 
     fn sink_step(id: &'static str, a: SinkAction) -> StepDef {
-        StepDef { id, title: id.into(), kind: StepKind::Sink(a), requires: vec![], uploads: false }
+        StepDef { id, title: id.into(), kind: StepKind::Sink(a), requires: vec![], uploads: false, hand_over: false }
     }
 
     fn fast() -> Timing {
@@ -1167,7 +1231,7 @@ mod tests {
         s.clone().run().await;
         let v = s.view();
         assert_eq!((v.steps[0].state, v.steps[1].state, v.status), (StepState::NeedsAdmin, StepState::Done, Status::Done));
-        assert!(v.notes.iter().any(|n| n.contains("不允許上傳")));
+        assert!(v.steps[0].note.contains("不允許上傳"));
     }
 
     #[tokio::test]
@@ -1177,6 +1241,70 @@ mod tests {
         s.clone().run().await;
         assert_eq!(s.view().status, Status::Done);
         assert!(sink.runs.lock().len() >= 4);
+    }
+
+    #[tokio::test]
+    async fn only_a_step_an_admin_can_do_may_be_handed_over_and_the_flow_goes_on() {
+        let need = || calls(vec![call("autosetup_need_human", json!({"reason":"請同意"}))]);
+        let brain = FakeBrain::with(vec![need(), calls(vec![call("autosetup_step_done", json!({"evidence":"x"}))]), need()]);
+        let consent = StepDef { hand_over: true, ..ai_step("admin_consent", &[]) };
+        let sink = Arc::new(FakeSink::default());
+        let s = session(vec![ai_step("a", &[]), consent, sink_step("package", SinkAction::TeamsPackage)], Arc::new(FakeBrowser::default()), brain, sink.clone());
+        let run = tokio::spawn(s.clone().run());
+        wait_status(&s, Status::Paused).await;
+        assert!(!s.view().pause.unwrap().can_hand_over, "一般步驟不能跳過");
+        s.control.resume();
+        for _ in 0..400 {
+            if s.view().pause.is_some_and(|p| p.can_hand_over) { break; }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        s.control.hand_over();
+        run.await.unwrap();
+        let v = s.view();
+        assert_eq!(v.steps.iter().map(|x| x.state).collect::<Vec<_>>(), [StepState::Done, StepState::NeedsAdmin, StepState::Done]);
+        assert!(v.status == Status::Done && v.activity.contains("等管理員"), "{}", v.activity);
+    }
+
+    #[tokio::test]
+    async fn waiting_for_an_admin_to_install_can_end_for_now_and_a_later_message_confirms_the_install() {
+        let steps = || vec![
+            StepDef { hand_over: true, ..ai_step("admin_consent", &[]) },
+            StepDef { uploads: true, hand_over: true, ..ai_step("upload_app", &[]) },
+            sink_step("first_message", SinkAction::WaitTeamsMessage),
+        ];
+        let blocked = || calls(vec![call("autosetup_report_blocked", json!({"reason":"要管理員"}))]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.json");
+        let make = |brain, sink| Session::new(Platform::Teams, "b".into(), steps(), Arc::new(FakeBrowser::default()), brain, sink, Arc::new(|_| {}), Some(path.clone()), fast(), BTreeMap::new());
+        let s = make(FakeBrain::with(vec![blocked(), blocked()]), Arc::new(FakeSink { fail_wait: Mutex::new(100_000), ..Default::default() }));
+        s.set_meta(json!({"bot":"b"}), 7);
+        let run = tokio::spawn(s.clone().run());
+        wait_status(&s, Status::Paused).await;
+        let p = s.view().pause.unwrap();
+        assert!(p.can_hand_over && p.message.contains("管理員") && p.message.contains("還沒收到"), "{}", p.message);
+        s.control.hand_over();
+        run.await.unwrap();
+        assert!(s.view().status == Status::Done && s.view().steps.iter().all(|x| x.state == StepState::NeedsAdmin));
+        let saved: Progress = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!((saved.options["bot"].as_str(), saved.started_at, saved.finished()), (Some("b"), Some(7), false));
+
+        // 續做：同意重新檢查、上傳不重做；收到訊息就補標已安裝。
+        let brain = FakeBrain::with(vec![calls(vec![call("autosetup_step_done", json!({"evidence":"已授與"}))])]);
+        let s2 = make(brain.clone(), Arc::new(FakeSink::default()));
+        s2.restore(&saved);
+        assert_eq!(s2.view().steps.iter().map(|x| x.state).collect::<Vec<_>>(), [StepState::Pending, StepState::NeedsAdmin, StepState::Pending]);
+        s2.clone().run().await;
+        assert!(s2.view().steps.iter().all(|x| x.state == StepState::Done), "{:?}", s2.view().steps);
+        assert_eq!(brain.seen.lock().len(), 1, "AI 只重看同意那一步");
+        let saved: Progress = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(saved.finished());
+    }
+
+    #[test]
+    fn a_progress_file_from_before_options_were_saved_still_loads() {
+        let p: Progress = serde_json::from_str(r#"{"done":["open_manager","webhook"]}"#).unwrap();
+        assert!(p.options.is_null() && p.started_at.is_none() && p.finished());
+        assert!(!serde_json::from_str::<Progress>(r#"{"done":["save"]}"#).unwrap().finished());
     }
 
     #[tokio::test]

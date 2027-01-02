@@ -16,8 +16,18 @@ vi.mock("../../ipc/autosetup", () => ({
   autosetupTakeOver: vi.fn(() => Promise.resolve()),
   autosetupHandBack: vi.fn(() => Promise.resolve()),
   autosetupCancel: vi.fn(() => Promise.resolve()),
+  autosetupHandOver: vi.fn(() => Promise.resolve()),
+  autosetupPreflight: vi.fn(() => Promise.resolve({ ai: { ok: true, message: "" }, browser: { ok: true, message: "" } })),
+  autosetupCheckUrl: vi.fn(() => Promise.resolve({ state: "ok", message: "公開網址連得到 AITerm" })),
   autosetupClearBrowser: vi.fn(() => Promise.resolve()),
 }));
+
+const saveDialog = vi.hoisted(() => vi.fn());
+vi.mock("@tauri-apps/plugin-dialog", () => ({ save: saveDialog }));
+const writeBinaryFile = vi.hoisted(() => vi.fn(() => Promise.resolve()));
+vi.mock("../../ipc/fs", () => ({ writeBinaryFile }));
+const manifest = vi.hoisted(() => vi.fn());
+vi.mock("../../ipc/intake", () => ({ intakeTeamsManifest: manifest }));
 
 import * as ipc from "../../ipc/autosetup";
 import { AutoSetup } from "./AutoSetup";
@@ -92,12 +102,16 @@ describe("AutoSetup", () => {
     vi.mocked(ipc.autosetupStart).mockResolvedValue(view({ platform: "teams", target: "default" }));
     wrap(<AutoSetup platform="teams" target="default" defaultPublicUrl="https://bot.example.com" onError={() => {}} />);
     fireEvent.click(await screen.findByRole("button", { name: t.autosetup_button }));
-    expect(screen.getByText(/ChannelMessage\.Read\.All、Files\.Read\.All、Files\.ReadWrite\.All/)).toBeTruthy();
+    // 預設都不勾：不用管理員也能做完。
+    expect(screen.getByText(new RegExp(t.autosetup_teams_no_perms))).toBeTruthy();
+    fireEvent.click(screen.getByLabelText(t.autosetup_feat_thread_context));
+    expect(screen.getByText(/ChannelMessage\.Read\.All（/)).toBeTruthy();
     fireEvent.click(screen.getByLabelText(t.autosetup_feat_read_files));
     fireEvent.click(screen.getByLabelText(t.autosetup_feat_upload_files));
-    expect(screen.getByText(/ChannelMessage\.Read\.All（/)).toBeTruthy();
-    fireEvent.click(screen.getByLabelText(t.autosetup_feat_thread_context));
-    expect(screen.getByText(new RegExp(t.autosetup_teams_no_perms))).toBeTruthy();
+    expect(screen.getByText(/ChannelMessage\.Read\.All、Files\.Read\.All、Files\.ReadWrite\.All/)).toBeTruthy();
+    // 專業的欄位收在「進階」裡。
+    expect(screen.getByLabelText(t.autosetup_teams_group).closest("details")?.open).toBe(false);
+    expect(screen.getByLabelText(t.autosetup_teams_display_name).closest("details")).toBeNull();
     fireEvent.change(screen.getByLabelText(t.autosetup_teams_team), { target: { value: "T1 Group" } });
     fireEvent.click(screen.getByRole("button", { name: t.autosetup_start }));
     await waitFor(() =>
@@ -107,8 +121,9 @@ describe("AutoSetup", () => {
         subscription: "",
         resource_group: "rg-aiterm",
         new_group: true,
-        bot_name: "aiterm-bot",
-        features: { thread_context: false, read_files: false, upload_files: false },
+        bot_name: expect.stringMatching(/^aiterm-bot-\d{4}$/),
+        display_name: t.intake_teams_pkg_default_name,
+        features: { thread_context: true, read_files: true, upload_files: true },
         team: "T1 Group",
       }),
     );
@@ -158,6 +173,82 @@ describe("AutoSetup", () => {
     expect(screen.getByText(new RegExp(t.autosetup_needs_admin))).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: t.autosetup_clear_browser }));
     await waitFor(() => expect(ipc.autosetupClearBrowser).toHaveBeenCalledWith("teams"));
+  });
+
+  it("with no bot yet it is created only when Start is pressed, and setup runs for that bot", async () => {
+    vi.mocked(ipc.autosetupStart).mockResolvedValue(view({ platform: "teams", target: "sales" }));
+    const ensure = vi.fn(() => Promise.resolve("sales"));
+    wrap(<AutoSetup platform="teams" target="" primary ensureTarget={ensure} defaultDisplayName="銷售庫" defaultPublicUrl="https://bot.example.com" onError={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: t.autosetup_button }));
+    expect(ensure).not.toHaveBeenCalled();
+    expect(ipc.autosetupStatus).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: t.autosetup_start }));
+    await waitFor(() => expect(vi.mocked(ipc.autosetupStart).mock.calls[0][0].teams).toMatchObject({ bot: "sales", bot_name: expect.stringMatching(/^aiterm-bot-\d{4}$/), display_name: "銷售庫" }));
+  });
+
+  it("checks the AI provider, browser and public URL first; a missing provider blocks, an unsure URL only warns", async () => {
+    vi.mocked(ipc.autosetupCheckUrl).mockResolvedValue({ state: "unsure", message: "還確認不了" });
+    const r = wrap(<AutoSetup platform="teams" target="default" defaultPublicUrl="https://bot.example.com" onError={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: t.autosetup_button }));
+    expect(await screen.findByText("還確認不了", {}, { timeout: 3000 })).toBeTruthy();
+    expect(screen.getByRole("button", { name: t.autosetup_start }).matches(":disabled")).toBe(false);
+    r.unmount();
+    vi.mocked(ipc.autosetupPreflight).mockResolvedValueOnce({ ai: { ok: false, message: "還沒有設定 AI" }, browser: { ok: true, message: "" } });
+    wrap(<AutoSetup platform="teams" target="default" defaultPublicUrl="https://bot.example.com" onError={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: t.autosetup_button }));
+    expect(await screen.findByText(/還沒有設定 AI/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: t.autosetup_start }).matches(":disabled")).toBe(true);
+  });
+
+  it("continuing uses what was filled in last time, without asking again", async () => {
+    const options = { public_url: "https://old.example.com", bot: "default", subscription: "S", resource_group: "rg-x", new_group: false, bot_name: "mybot", display_name: "客服", features: { thread_context: true, read_files: false, upload_files: false }, team: "T1" };
+    vi.mocked(ipc.autosetupStatus).mockResolvedValue({ view: null, has_progress: true, options });
+    vi.mocked(ipc.autosetupStart).mockResolvedValue(view({ platform: "teams", target: "default" }));
+    wrap(<AutoSetup platform="teams" target="default" onError={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: t.autosetup_resume_last }));
+    await waitFor(() => expect(ipc.autosetupStart).toHaveBeenCalledWith({ platform: "teams", resume: true, teams: options }));
+  });
+
+  it("someone who is not an admin can hand the consent over, with a note to copy for the admin", async () => {
+    const writeText = vi.fn(() => Promise.resolve());
+    Object.assign(navigator, { clipboard: { writeText } });
+    vi.mocked(ipc.autosetupStatus).mockResolvedValue({
+      view: view({
+        platform: "teams", target: "default", status: "paused",
+        steps: [{ id: "admin_consent", title: "管理員同意權限", state: "running", note: "" }, { id: "upload_app", title: "上傳到 Teams", state: "pending", note: "" }],
+        pause: { kind: "human", message: "這裡要同意", can_hand_over: true },
+        facts: { app_id: "app-123", graph_permissions: "Files.Read.All", display_name: "客服" },
+      }),
+      has_progress: true,
+    });
+    wrap(<AutoSetup platform="teams" target="default" onError={() => {}} />);
+    const box = await screen.findByRole("group", { name: t.autosetup_admin_title });
+    expect(box.textContent).toContain("app-123");
+    expect(screen.queryByRole("button", { name: t.autosetup_admin_download }), "還沒輪到上傳").toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: t.autosetup_admin_copy }));
+    expect(writeText).toHaveBeenCalledWith(expect.stringMatching(/客服[\s\S]*app-123[\s\S]*Files\.Read\.All/));
+    fireEvent.click(screen.getByRole("button", { name: t.autosetup_hand_over }));
+    await waitFor(() => expect(ipc.autosetupHandOver).toHaveBeenCalledWith("teams", "default"));
+  });
+
+  it("when uploading is not allowed the package can be downloaded and setup can end for now", async () => {
+    manifest.mockResolvedValue(new Uint8Array([1]));
+    saveDialog.mockResolvedValue("/tmp/a.zip");
+    vi.mocked(ipc.autosetupStatus).mockResolvedValue({
+      view: view({
+        platform: "teams", target: "sales", status: "paused",
+        steps: [{ id: "upload_app", title: "上傳到 Teams", state: "needs_admin", note: "政策不允許" }, { id: "first_message", title: "確認收得到訊息", state: "running", note: "" }],
+        pause: { kind: "waiting", message: "等管理員", can_hand_over: true }, facts: { display_name: "客服" },
+      }),
+      has_progress: true,
+    });
+    wrap(<AutoSetup platform="teams" target="sales" onError={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: t.autosetup_admin_download }));
+    await waitFor(() => expect(writeBinaryFile).toHaveBeenCalledWith("/tmp/a.zip", new Uint8Array([1])));
+    expect(manifest).toHaveBeenCalledWith("客服", "客服", t.intake_teams_pkg_default_desc, null, "sales");
+    expect(screen.queryByRole("button", { name: t.autosetup_i_am_done })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: t.autosetup_finish_later }));
+    await waitFor(() => expect(ipc.autosetupHandOver).toHaveBeenCalledWith("teams", "sales"));
   });
 
   it("with saved progress it can continue from where it stopped", async () => {

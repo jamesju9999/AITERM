@@ -279,21 +279,37 @@ export function TeamsBotCard({ canEdit, onError, projectId, projectName, botId, 
     void navigator.clipboard.writeText(text).then(() => setCopied(which)).catch(() => {});
   };
 
+  /** 還沒有 Bot 的專案：建立專屬 Bot 並綁到專案。失敗重試沿用已建立的，不重複建。 */
+  async function createOwnBot(): Promise<string> {
+    let id = createdRef.current;
+    if (!id) {
+      id = suggestChannelId(displayName, bots.map((b) => b.id));
+      await intakeTeamsBotAdd(id, displayName);
+      createdRef.current = id;
+    }
+    await onBind?.(id);
+    setBound(id);
+    ownIdRef.current = id;
+    return id;
+  }
+
+  /** 自動設定按下開始時才建立 Bot。 */
+  async function ensureBot(): Promise<string> {
+    const id = await createOwnBot();
+    createdRef.current = null;
+    setSwitching(false);
+    await reload();
+    onChanged?.();
+    return id;
+  }
+
   async function saveCredentials() {
     const cred = { appId: appId.trim(), tenantId: tenantId.trim(), secret: secret.trim(), publicUrl: publicUrl.trim() };
     await run(async () => {
       if (mode === "fresh") {
         // 順序：建 Bot → 綁定專案 → 存憑證。中途失敗時，重試沿用已建立的 Bot（不重複建）；
         // 綁定失敗不會把憑證存在沒人用的 Bot 上。
-        let id = createdRef.current;
-        if (!id) {
-          id = suggestChannelId(displayName, bots.map((b) => b.id));
-          await intakeTeamsBotAdd(id, displayName);
-          createdRef.current = id;
-        }
-        await onBind?.(id);
-        setBound(id);
-        ownIdRef.current = id;
+        const id = await createOwnBot();
         await intakeTeamsSetCredentials({ bot: id, ...cred });
         createdRef.current = null;
         setSwitching(false);
@@ -426,8 +442,9 @@ export function TeamsBotCard({ canEdit, onError, projectId, projectName, botId, 
         </label>
       )}
       {loaded && mode === "own" && st && !st.configured && <p className="intake__error">{t.intake_set_teams_bot_need_creds}</p>}
-      {loaded && supported && mode !== "fresh" && (
-        <AutoSetup platform="teams" target={botArg[0] ?? DEFAULT_BOT} defaultPublicUrl={st?.public_url ?? ""} disabled={!canEdit} onFinished={() => void reload()} onError={onError} />
+      {loaded && supported && (
+        <AutoSetup platform="teams" target={mode === "fresh" ? "" : botArg[0] ?? DEFAULT_BOT} defaultPublicUrl={defaultSt?.public_url ?? ""} defaultDisplayName={storedPkgName || defaultPkgName}
+          port={defaultSt?.port} primary={!statusSt?.configured} startNote={switching ? t.autosetup_switching_note : undefined} ensureTarget={ensureBot} disabled={!canEdit} onFinished={() => void reload()} onError={onError} />
       )}
       {loaded && supported && mode === "shared" && !canChoose && (
         <div className="intake__field intake__field--inline">

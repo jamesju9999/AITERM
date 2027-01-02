@@ -91,11 +91,20 @@ pub struct TeamsOptions {
     /// 資源群組要新建（否則沿用既有的）。
     pub new_group: bool,
     pub bot_name: String,
+    /// 在 Teams 顯示的名稱；空字串＝用 Bot 名稱。
+    #[serde(default)]
+    pub display_name: String,
     #[serde(default)]
     pub features: TeamsFeatures,
     /// 要把 App 加入的團隊名稱；空字串＝只上傳不加入團隊。
     #[serde(default)]
     pub team: String,
+}
+
+impl TeamsOptions {
+    pub fn shown_name(&self) -> &str {
+        [&self.display_name, &self.bot_name].into_iter().map(|s| s.trim()).find(|s| !s.is_empty()).unwrap_or("AITerm")
+    }
 }
 
 /// Graph 應用程式權限：只加用得到的（都需要管理員同意）。順序固定，方便比對。
@@ -145,14 +154,16 @@ pub struct StepDef {
     pub requires: Vec<&'static str>,
     /// 這一步會在畫面上傳檔案（只有這一步給 AI 上傳工具）。
     pub uploads: bool,
+    /// 使用者沒有權限時可以交給管理員，流程先往下。
+    pub hand_over: bool,
 }
 
 fn ai(id: &'static str, title: &str, goal: String, requires: &[&'static str]) -> StepDef {
-    StepDef { id, title: title.into(), kind: StepKind::Ai { goal }, requires: requires.to_vec(), uploads: false }
+    StepDef { id, title: title.into(), kind: StepKind::Ai { goal }, requires: requires.to_vec(), uploads: false, hand_over: false }
 }
 
 fn sink(id: &'static str, title: &str, a: SinkAction) -> StepDef {
-    StepDef { id, title: title.into(), kind: StepKind::Sink(a), requires: vec![], uploads: false }
+    StepDef { id, title: title.into(), kind: StepKind::Sink(a), requires: vec![], uploads: false, hand_over: false }
 }
 
 /// 祕密類的值：讀到後直接存起來，AI 看不到內容。
@@ -275,7 +286,8 @@ pub fn teams_steps(o: &TeamsOptions) -> Vec<StepDef> {
         "建立 Azure Bot（F0 免費方案）",
         format!(
             "建立 Azure Bot 資源：Bot handle「{}」，{sub}，資源群組「{}」，定價層選 F0（免費），應用程式類型選「單一租用戶」（Single Tenant），\
-             建立類型選「建立新的 Microsoft 應用程式識別碼」。按「檢閱 + 建立」→「建立」，等部署完成後完成。不要選付費方案。",
+             建立類型選「建立新的 Microsoft 應用程式識別碼」。按「檢閱 + 建立」→「建立」，等部署完成後完成。不要選付費方案。\
+             名稱已被別人使用時，在後面加連字號與 4 位數字再試。",
             o.bot_name, o.resource_group
         ),
         &[],
@@ -304,21 +316,34 @@ pub fn teams_steps(o: &TeamsOptions) -> Vec<StepDef> {
             .into(),
         &["client_secret"],
     ));
+    // 先存檔再等管理員：密碼只在記憶體裡，等待時關掉 AITerm 就得重建一組。
+    s.push(sink("save", "存進 AITerm", SinkAction::SaveTeams));
+    s.push(sink("test", "測試連線", SinkAction::TestTeams));
     let perms = graph_permissions(o.features);
     if !perms.is_empty() {
         s.push(ai(
             "permissions",
-            "加上 Graph 權限並等管理員同意",
+            "加上 Graph 權限",
             format!(
-                "在同一個應用程式註冊的「API 權限」：新增權限 → Microsoft Graph →「應用程式權限」，加入 {}。\
-                 加完後「授與管理員同意」由使用者（租用戶管理員）按；回來後確認這些權限的狀態都是「已授與」才完成。不要移除其他權限。",
+                "在 Azure 入口網站開啟這個應用程式註冊（App ID 見已知資訊）的「API 權限」：新增權限 → Microsoft Graph →「應用程式權限」，加入 {}。\
+                 清單中看得到這些權限就完成；這一步不用管狀態是不是「已授與」，也不要按「授與管理員同意」。不要移除其他權限。",
                 perms.join("、")
             ),
             &[],
         ));
+        let mut consent = ai(
+            "admin_consent",
+            "管理員同意權限",
+            format!(
+                "在同一個「API 權限」頁面看 {} 的狀態。都是「已授與」就完成；還沒有就按「授與管理員同意」（系統會暫停，交給使用者按）。\
+                 按鈕是灰的、或畫面說需要系統管理員，就呼叫 autosetup_report_blocked 說明原因。",
+                perms.join("、")
+            ),
+            &[],
+        );
+        consent.hand_over = true;
+        s.push(consent);
     }
-    s.push(sink("save", "存進 AITerm", SinkAction::SaveTeams));
-    s.push(sink("test", "測試連線", SinkAction::TestTeams));
     s.push(sink("package", "產生 Teams 安裝包", SinkAction::TeamsPackage));
     let team = if o.team.trim().is_empty() { "（不用加入團隊，上傳完就完成）".to_string() } else { format!("再把它加入團隊「{}」", o.team) };
     let mut up = ai(
@@ -331,6 +356,7 @@ pub fn teams_steps(o: &TeamsOptions) -> Vec<StepDef> {
         &[],
     );
     up.uploads = true;
+    up.hand_over = true;
     s.push(up);
     s.push(sink("first_message", "確認收得到訊息", SinkAction::WaitTeamsMessage));
     s
@@ -345,7 +371,7 @@ mod tests {
     }
 
     fn teams(features: TeamsFeatures, new_group: bool) -> TeamsOptions {
-        TeamsOptions { public_url: "https://bot.example.com".into(), bot: "default".into(), subscription: String::new(), resource_group: "rg-aiterm".into(), new_group, bot_name: "aiterm-bot".into(), features, team: "T1 Group".into() }
+        TeamsOptions { public_url: "https://bot.example.com".into(), bot: "default".into(), subscription: String::new(), resource_group: "rg-aiterm".into(), new_group, bot_name: "aiterm-bot".into(), display_name: String::new(), features, team: "T1 Group".into() }
     }
 
     fn ids(s: &[StepDef]) -> Vec<&str> {
@@ -387,12 +413,21 @@ mod tests {
         let none = teams_steps(&teams(TeamsFeatures::default(), false));
         assert!(!ids(&none).contains(&"permissions") && !ids(&none).contains(&"resource_group"));
         let all = teams_steps(&teams(TeamsFeatures { upload_files: true, ..Default::default() }, true));
-        assert_eq!(ids(&all), ["open_portal", "resource_group", "create_bot", "bot_config", "teams_channel", "client_secret", "permissions", "save", "test", "package", "upload_app", "first_message"]);
+        assert_eq!(ids(&all), ["open_portal", "resource_group", "create_bot", "bot_config", "teams_channel", "client_secret", "save", "test", "permissions", "admin_consent", "package", "upload_app", "first_message"]);
         let StepKind::Ai { goal } = &all.iter().find(|s| s.id == "create_bot").unwrap().kind else { panic!() };
         assert!(goal.contains("F0") && goal.contains("單一租用戶"), "{goal}");
         let StepKind::Ai { goal } = &all.iter().find(|s| s.id == "bot_config").unwrap().kind else { panic!() };
         assert!(goal.contains("https://bot.example.com/teams/messages"), "{goal}");
         assert!(all.iter().filter(|s| s.uploads).map(|s| s.id).eq(["upload_app"]), "只有上傳那一步能傳檔");
+        assert!(all.iter().filter(|s| s.hand_over).map(|s| s.id).eq(["admin_consent", "upload_app"]), "只有這兩步可以交給管理員");
+        assert!(!ids(&none).contains(&"admin_consent"));
+    }
+
+    #[test]
+    fn the_name_shown_in_teams_falls_back_to_the_bot_name() {
+        let o = teams(TeamsFeatures::default(), true);
+        assert_eq!(o.shown_name(), "aiterm-bot");
+        assert_eq!(TeamsOptions { display_name: " 客服 ".into(), ..o }.shown_name(), "客服");
     }
 
     #[test]
