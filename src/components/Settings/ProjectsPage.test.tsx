@@ -162,7 +162,7 @@ describe("設定：專案", () => {
     const local = await mount();
     expect(local.getByRole("button", { name: "重新選擇" })).toBeTruthy();
     const team = within(screen.getByTestId("prj-l2"));
-    expect(team.getByText(/重新建立團隊/)).toBeTruthy();
+    expect(team.getByRole("button", { name: "前往 Agent 協作" })).toBeTruthy();
     expect(team.queryByRole("button", { name: /重新選擇|程式碼資料夾/ })).toBeNull();
   });
 

@@ -204,7 +204,7 @@ export function ProjectsPage() {
         {r.info.code_missing && (
           <p className="prj-todo">
             {r.agents ? t.prj_code_missing_team : t.prj_code_missing}
-            {r.agents === 0 && <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => void pickCode(r)}>{t.prj_pick_again}</button>}
+            <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => (r.agents ? go("agent-canvas", r) : void pickCode(r))}>{r.agents ? t.rv_open_canvas : t.prj_pick_again}</button>
           </p>
         )}
         {noTeam && (

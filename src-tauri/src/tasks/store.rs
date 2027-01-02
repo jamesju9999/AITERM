@@ -818,34 +818,15 @@ pub async fn rewrite_stored_paths(
     old_prefix: &str,
     new_prefix: &str,
 ) -> Result<(), sqlx::Error> {
-    let like = format!("{old_prefix}%");
-    sqlx::query(
-        "UPDATE tasks SET transcript_path = ? || SUBSTR(transcript_path, ?)
-         WHERE transcript_path LIKE ?",
-    )
-    .bind(new_prefix)
-    .bind(old_prefix.len() as i64 + 1)
-    .bind(&like)
-    .execute(pool)
-    .await?;
-    sqlx::query(
-        "UPDATE tasks SET session_path = ? || SUBSTR(session_path, ?)
-         WHERE session_path LIKE ?",
-    )
-    .bind(new_prefix)
-    .bind(old_prefix.len() as i64 + 1)
-    .bind(&like)
-    .execute(pool)
-    .await?;
-    sqlx::query(
-        "UPDATE task_attachments SET stored_path = ? || SUBSTR(stored_path, ?)
-         WHERE stored_path LIKE ?",
-    )
-    .bind(new_prefix)
-    .bind(old_prefix.len() as i64 + 1)
-    .bind(&like)
-    .execute(pool)
-    .await?;
+    // 用「開頭幾個字」比對，不用 LIKE：路徑裡的 `_`、`%` 會被當成萬用字元。
+    // 長度交給 SQLite 算：SUBSTR 數的是字元，Rust 的 `len()` 是位元組，路徑有中文就會切錯。
+    for (table, col) in [("tasks", "transcript_path"), ("tasks", "session_path"), ("task_attachments", "stored_path")] {
+        sqlx::query(&format!("UPDATE {table} SET {col} = ?2 || SUBSTR({col}, LENGTH(?1) + 1) WHERE SUBSTR({col}, 1, LENGTH(?1)) = ?1"))
+            .bind(old_prefix)
+            .bind(new_prefix)
+            .execute(pool)
+            .await?;
+    }
     Ok(())
 }
 
@@ -1452,6 +1433,18 @@ mod project_query_tests {
         assert_eq!(row.session_path.as_deref(), Some("/new/home/tasks/x/session.jsonl"));
         let atts = list_attachments(&pool, &id).await.unwrap();
         assert_eq!(atts[0].stored_path, "/new/home/tasks/x/attachments/f.png");
+    }
+
+    #[tokio::test]
+    async fn rewrite_stored_paths_handles_non_ascii_and_wildcard_characters() {
+        let pool = mem_pool().await;
+        let id = create_task(&pool, "a", "", "/r", true, false).await.unwrap();
+        add_attachment(&pool, &id, "f.png", "/使用者/我_的/tasks/x/圖.png").await.unwrap();
+        add_attachment(&pool, &id, "g.png", "/使用者/我X的/tasks/x/g.png").await.unwrap();
+        rewrite_stored_paths(&pool, "/使用者/我_的", "/新").await.unwrap();
+        let mut got = list_attachments(&pool, &id).await.unwrap().into_iter().map(|a| a.stored_path).collect::<Vec<_>>();
+        got.sort();
+        assert_eq!(got, ["/使用者/我X的/tasks/x/g.png", "/新/tasks/x/圖.png"]);
     }
 
     #[tokio::test]

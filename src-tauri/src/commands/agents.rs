@@ -846,8 +846,7 @@ pub async fn agents_project_repo(
 #[tauri::command]
 pub async fn agents_set_project_repo(project_id: String, path: String, reg: State<'_, ProjectRegistry>) -> Result<(), String> {
     let p = project(&reg, &project_id)?;
-    crate::projects::folders::check_code_dir(path.trim())?;
-    crate::tasks::repo_check::save_project_repo(&p.pool, path.trim()).await.map_err(|e| e.to_string())
+    crate::projects::folders::set_code_dir(&p.pool, path.trim()).await
 }
 
 /// 協作頁檢查 Claude Code／Codex／git 有沒有裝（用派工分頁同一個 shell 環境找）。
