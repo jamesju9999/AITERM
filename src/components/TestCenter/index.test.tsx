@@ -48,6 +48,10 @@ const openProject = async (p?: TestProject, v = overview()) => {
   await screen.findByRole("heading", { name: "範例系統" });
 };
 const click = (name: string | RegExp) => fireEvent.click(screen.getByRole("button", { name }));
+const manage = (name: string) => {
+  click("管理");
+  fireEvent.click(screen.getByRole("menuitem", { name: new RegExp(`^${name}`) }));
+};
 
 beforeEach(() => {
   localStorage.setItem("aiterm_locale", "zh-TW");
@@ -74,8 +78,7 @@ describe("測試中心", () => {
 
   it("一般成員看不到帳號與測試網頁設定", async () => {
     await mount(overview({ is_admin: false, teams: undefined, testers: undefined, web_config: undefined }));
-    expect(screen.queryByRole("button", { name: "測試組與帳號" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "測試網頁設定" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "管理" })).toBeNull();
     expect(screen.getByText("1 個問題要修")).toBeTruthy();
   });
 
@@ -266,7 +269,7 @@ describe("測試中心", () => {
     expect(screen.getByTestId("defect-1").textContent).toContain("等測試負責人建立重測");
     expect(screen.queryByRole("button", { name: "前往 D-001" })).toBeNull();
     click(/回/);
-    expect(screen.getByTestId("next").textContent).toContain("1 個問題待修正");
+    expect(screen.getByTestId("next").textContent).toBe("下一步：派給 AI 修正，或自己修好後按「回報結果」。");
     cleanup();
     await openProject();
     expect(screen.queryByTestId("next")).toBeNull();
@@ -299,16 +302,69 @@ describe("測試中心", () => {
     expect(screen.getByTestId("round-3")).toBeTruthy();
   });
 
+  it("首頁分成要處理、等別人、已完成；數字不重複，沒有人測過的不算完成", async () => {
+    const v = overview();
+    const next = (code: string, mine: boolean, n = 1) => ({ code, mine, n, more: 0, round: null });
+    const c = { total: 5, pass: 5, fail: 0, blocked: 0, pending: 0, known: 0 };
+    const p = (id: string, o: Partial<TestOverview["projects"][number]>) => ({ ...v.projects[0], id, name: id, to_fix: 0, ...o });
+    v.projects = [
+      p("完成", { next: next("finished", false), latest: round({ status: "passed", counts: c }) }),
+      p("放行", { next: next("finished", false), latest: round({ status: "released", counts: { ...c, pass: 2, fail: 1, ai: 2 } }) }),
+      p("沒測過", { next: next("none", false), latest: null }),
+      p("測試中", { next: next("wait_testers", false, 3), latest: round({ status: "testing", counts: { ...c, pass: 1, fail: 1, pending: 3 } }) }),
+      p("要修", { next: next("fix", true, 2), to_fix: 2 }),
+      p("要確認", { next: next("ai_ready", true, 1), to_fix: 3, ai_ready: 1 }),
+    ];
+    await mount({ ...v, projects: v.projects.filter((x) => x.name !== "要確認") });
+    expect(screen.getByTestId("tc-summary").textContent).toBe("1 個專案要處理・2 個等別人・2 個已完成");
+    const group = (name: string) => within(screen.getByRole("region", { name }));
+    expect(group("要處理").getByText("2 個問題要修")).toBeTruthy();
+    expect(group("要處理").getByTestId("next").textContent).not.toContain("2 個");
+    expect(group("等別人").getByText("沒測過")).toBeTruthy();
+    expect(group("等別人").getByRole("progressbar").getAttribute("aria-valuenow")).toBe("2");
+    expect(group("等別人").getByText("已測 2/5、不通過 1")).toBeTruthy();
+    expect(group("已完成").getByText("5/5 通過")).toBeTruthy();
+    expect(screen.getByTestId("done-完成").textContent).toContain("✓");
+    // 強制放行不是通過，不能打勾。
+    expect(screen.getByTestId("done-放行").textContent).not.toContain("✓");
+    expect(screen.getByTestId("done-放行").textContent).toContain("強制放行");
+    expect(screen.getByTestId("done-放行").textContent).toContain("2/5 通過、不通過 1、採用 AI 結果 2");
+    click("查看問題：要修");
+    await waitFor(() => expect(getTestProject).toHaveBeenCalledWith("要修"));
+    cleanup();
+    await mount({ ...v, projects: v.projects.filter((x) => x.name === "要確認") });
+    // AI 做完幾個已經寫在下一步，標籤只留要修的總數。
+    expect(screen.queryByText(/等你確認/)).toBeNull();
+    expect(screen.getByText("3 個問題要修")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "確認 AI 結果：要確認" })).toBeTruthy();
+    cleanup();
+    await mount({ ...v, projects: v.projects.filter((x) => x.name === "完成") });
+    expect(screen.getByTestId("tc-summary").textContent).toBe("目前沒有要你處理的專案・1 個已完成");
+  });
+
+  it("管理選單每一項都有說明，Esc 關閉；「?」說明這一頁怎麼看", async () => {
+    await mount(overview());
+    expect(screen.queryByText(/啟用測試人員用的網頁/)).toBeNull();
+    click("管理");
+    expect(screen.getByRole("menuitem", { name: /測試網頁設定.*啟用測試人員用的網頁/ })).toBeTruthy();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("menu")).toBeNull();
+    click("這一頁怎麼看？");
+    expect(screen.getByText(/輪到你動手/)).toBeTruthy();
+    click("這一頁怎麼看？");
+    expect(screen.queryByText(/輪到你動手/)).toBeNull();
+  });
+
   it("專案多時輪到我的排前面，不用做什麼的收起來；搜尋時全部都找", async () => {
     const v = overview();
     const next = (code: string, mine: boolean) => ({ code, mine, n: 1, more: 0, round: null });
     v.projects = ["finished", "finished", "wait_testers", "none", "fix", "finished"].map((code, n) => ({ ...v.projects[0], id: `p${n}`, name: `專案${n}`, next: next(code, code === "fix") }));
     await mount(v);
     const names = () => screen.getAllByRole("button", { name: /^專案\d$/ }).map((b) => b.textContent);
-    expect(names()).toEqual(["專案4", "專案2"]);
-    click("目前不用做什麼的專案（4）");
+    expect(names()).toEqual(["專案4", "專案2", "專案3"]);
+    click("已完成（3）");
     expect(names()).toHaveLength(6);
-    click("目前不用做什麼的專案（4）");
+    click("已完成（3）");
     fireEvent.change(screen.getByLabelText("搜尋專案或測試組"), { target: { value: "專案3" } });
     expect(names()).toEqual(["專案3"]);
     fireEvent.change(screen.getByLabelText("搜尋專案或測試組"), { target: { value: "沒有" } });
@@ -429,7 +485,7 @@ describe("測試中心", () => {
   it("管理員產生登入連結、把人加進測試組", async () => {
     await mount(overview());
     vi.mocked(createTesterLink).mockResolvedValue({ url: "https://t:8460/#login=abc", expires_at: 9 });
-    click("測試組與帳號");
+    manage("測試組與帳號");
     fireEvent.click(within(screen.getByTestId("tester-小美")).getByRole("button", { name: "產生登入連結" }));
     expect((await screen.findByLabelText("小美 的登入連結") as HTMLInputElement).value).toContain("#login=abc");
     click("修改");
@@ -442,7 +498,7 @@ describe("測試中心", () => {
   it("測試網頁開不起來時，設定視窗留著並說明原因", async () => {
     await mount(overview());
     vi.mocked(saveTestWeb).mockResolvedValue({ error: "埠 8460 無法使用" });
-    click("測試網頁設定");
+    manage("測試網頁設定");
     click("儲存");
     expect(await screen.findByText("埠 8460 無法使用")).toBeTruthy();
     expect(screen.getByRole("dialog")).toBeTruthy();
@@ -455,7 +511,7 @@ describe("測試中心", () => {
 
   it("通知設定：開放 LINE 才問每月上限；沒送到的看得到原因", async () => {
     await mount(overview({ notify: notify() }));
-    click("通知設定");
+    manage("通知設定");
     const dialog = screen.getByRole("dialog");
     expect(dialog.textContent).toContain("沒送到");
     expect(dialog.textContent).toContain("還沒有設定通知帳號");
@@ -480,13 +536,14 @@ describe("測試中心", () => {
 
   it("測試帳號對應通知對象；舊 server 沒有通知就不顯示", async () => {
     await mount(overview({ notify: notify() }));
-    click("測試組與帳號");
+    manage("測試組與帳號");
     expect(screen.getByTestId("tester-小美").textContent).toContain("收不到通知");
     fireEvent.change(screen.getByRole("combobox", { name: "小美 的通知對象" }), { target: { value: "h2" } });
     await waitFor(() => expect(setTesterPerson).toHaveBeenCalledWith("t2", "h2"));
     cleanup();
     await openProject();
     expect(screen.queryByRole("button", { name: "專案通知" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "通知設定" })).toBeNull();
+    click("管理");
+    expect(screen.queryByRole("menuitem", { name: /^通知設定/ })).toBeNull();
   });
 });
