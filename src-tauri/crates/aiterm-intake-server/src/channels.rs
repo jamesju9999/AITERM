@@ -25,7 +25,7 @@ pub struct Channels {
     line_bind_error: Mutex<Option<String>>,
     /// 監聽在跑而且有專案接 Teams（`/teams/messages` 有掛上）。
     teams_on: AtomicBool,
-    ticker: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    pub(crate) ticker: Mutex<Option<tokio::task::JoinHandle<()>>>,
     web: Mutex<Option<tokio::task::JoinHandle<()>>>,
     email: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub email_health: Mutex<crate::imap::Health>,

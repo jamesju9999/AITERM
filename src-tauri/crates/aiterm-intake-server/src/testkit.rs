@@ -42,6 +42,10 @@ impl TestServer {
         if let Some(h) = running.state.channels.approvals.lock().take() {
             h.abort();
         }
+        // 群組掃描一啟動就會先跑一輪；慢的機器上這一輪會晚到，搶先處理掉測試剛送進來的訊息。要掃描的直接呼叫 `channels::tick_once`。
+        if let Some(h) = running.state.channels.ticker.lock().take() {
+            h.abort();
+        }
         Self { running, dir }
     }
     pub fn addr(&self) -> String {
