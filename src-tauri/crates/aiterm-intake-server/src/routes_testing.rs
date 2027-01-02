@@ -12,7 +12,7 @@ use aiterm_intake_core::attach::{self, Raw};
 use aiterm_intake_core::board_store as bs;
 use aiterm_intake_core::host::Notifier;
 use aiterm_intake_core::order_store;
-use aiterm_intake_core::testing::{self, ai_fix, defects, notify, import, next, people, problems, rounds, rules::FixReport, shots, Actor, Error, Settings};
+use aiterm_intake_core::testing::{self, ai_fix, defects, notify, import, next, people, problems, rounds, rules::FixReport, shots, tracker, Actor, Error, Settings};
 use base64::Engine;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::StatusCode;
@@ -25,27 +25,27 @@ use std::sync::Arc;
 
 type St = State<Arc<AppState>>;
 
-fn actor(me: &Me) -> Actor {
+pub(crate) fn actor(me: &Me) -> Actor {
     Actor { id: me.id.clone(), name: me.name.clone() }
 }
 
-async fn done(st: &AppState, me: &Me, action: &str, id: &str) {
+pub(crate) async fn done(st: &AppState, me: &Me, action: &str, id: &str) {
     crate::audit::record(&st.pools.server, &me.name, &format!("testing.{action}"), id).await;
     st.events.changed();
 }
 
-fn reply(r: testing::Result<Value>) -> Response {
+pub(crate) fn reply(r: testing::Result<Value>) -> Response {
     match r {
         Ok(v) => Json(v).into_response(),
         Err(e) => fail(e),
     }
 }
 
-async fn project(st: &AppState, pid: &str) -> Result<ProjectRow, Error> {
+pub(crate) async fn project(st: &AppState, pid: &str) -> Result<ProjectRow, Error> {
     project_list(st).await.into_iter().find(|p| p.id == pid).ok_or(Error::NotFound)
 }
 
-async fn can_release(st: &AppState, me: &Me, pid: &str) -> bool {
+pub(crate) async fn can_release(st: &AppState, me: &Me, pid: &str) -> bool {
     order_store::settings(&st.pools.intake, pid).await.can_review(&me.id, me.role == Role::Admin)
 }
 
@@ -80,6 +80,7 @@ async fn overview(State(st): St, Extension(me): Extension<Me>) -> Response {
             v["testers"] = json!(people::testers(pool).await?);
             v["notify"] = notify::overview(pool).await?;
             v["notify"]["ready"] = json!(notify::bindable(&crate::integration::hub(&st)).await?);
+            v["clickup"] = crate::routes_clickup::overview(&st).await?;
             v["web_config"] = json!(test_web::config(&st).await);
             v["pdf"] = json!(test_report::browser().is_some());
             let dir = shots_dir(&st);
@@ -213,6 +214,10 @@ async fn one_project(State(st): St, Extension(me): Extension<Me>, Path(pid): Pat
         });
         if me.role == Role::Admin {
             v["notify"] = json!(notify::project(pool, &pid).await);
+        }
+        v["clickup"] = tracker::project_view(pool, &pid).await?;
+        if me.role != Role::Admin {
+            v["clickup"]["config"] = Value::Null;
         }
         Ok(v)
     };
@@ -452,4 +457,5 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/v1/testing/defects/{id}", get(defect))
         .route("/v1/testing/defects/{id}/{act}", post(defect_act))
         .route("/v1/testing/files/{id}", get(file))
+        .merge(crate::routes_clickup::routes())
 }

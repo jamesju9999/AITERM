@@ -4,14 +4,14 @@ use super::*;
 use people::{Team, TeamMember, TeamRole};
 use sqlx::sqlite::SqlitePoolOptions;
 
-const P: &str = "p1";
+pub(super) const P: &str = "p1";
 
-struct T {
-    pool: SqlitePool,
-    lead: Actor,
-    amy: Actor,
+pub(super) struct T {
+    pub pool: SqlitePool,
+    pub lead: Actor,
+    pub amy: Actor,
     ben: Actor,
-    eng: Actor,
+    pub eng: Actor,
 }
 
 fn actor(id: &str, name: &str) -> Actor {
@@ -22,7 +22,7 @@ fn content(steps: &str) -> Content {
     Content { title: String::new(), precondition: String::new(), steps: steps.into(), expected: format!("{steps}的結果") }
 }
 
-async fn setup() -> T {
+pub(super) async fn setup() -> T {
     let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
     crate::store::init_schema(&pool).await.unwrap();
     init_schema(&pool).await.unwrap(); // 冪等
@@ -36,40 +36,40 @@ async fn setup() -> T {
 }
 
 impl T {
-    async fn round(&self, steps: &[&str]) -> String {
+    pub async fn round(&self, steps: &[&str]) -> String {
         let new = NewRound { items: steps.iter().map(|s| content(s)).collect(), ..Default::default() };
         let id = rounds::create(&self.pool, P, &new, None, &self.lead).await.unwrap();
         self.open(&id, "r1").await;
         id
     }
-    async fn open(&self, id: &str, version: &str) {
+    pub async fn open(&self, id: &str, version: &str) {
         rounds::open(&self.pool, id, version, "https://uat.example.com", "改了金額", &self.lead).await.unwrap();
     }
-    async fn view(&self, id: &str) -> rounds::View {
+    pub async fn view(&self, id: &str) -> rounds::View {
         rounds::view(&self.pool, id).await.unwrap()
     }
-    async fn judge(&self, round: &str, n: usize, result: &str, by: &Actor) -> Result<()> {
+    pub async fn judge(&self, round: &str, n: usize, result: &str, by: &Actor) -> Result<()> {
         let i = self.view(round).await.items[n].item.clone();
         rounds::judge(&self.pool, &i.id, i.rev, result, if result == "pass" { "" } else { "畫面空白" }, by).await
     }
-    async fn submit(&self, round: &str) -> Result<&'static str> {
+    pub async fn submit(&self, round: &str) -> Result<&'static str> {
         let rev = self.view(round).await.round.rev;
         rounds::submit(&self.pool, round, rev, "範例系統", &self.lead).await
     }
-    async fn retest(&self, parent: &str) -> String {
+    pub async fn retest(&self, parent: &str) -> String {
         rounds::create(&self.pool, P, &NewRound::default(), Some(parent), &self.lead).await.unwrap()
     }
-    async fn defect(&self, n: usize) -> defects::Defect {
+    pub async fn defect(&self, n: usize) -> defects::Defect {
         let mut all = defects::list(&self.pool, P).await.unwrap();
         all.reverse();
         all[n].defect.clone()
     }
-    async fn fix(&self, id: &str) {
+    pub async fn fix(&self, id: &str) {
         defects::report(&self.pool, id, &FixReport { result: "fixed".into(), reason: "沒檢查負數".into(), version: "r2".into(), tests: "新增負數測試".into(), impact: "退款".into(), ..Default::default() }, &self.eng).await.unwrap();
     }
 }
 
-fn hold(result: &str) -> FixReport {
+pub(super) fn hold(result: &str) -> FixReport {
     FixReport { result: result.into(), reason: "等規則".into(), wait_for: "客戶".into(), next_check: "2020-01-01".into(), target_version: "r9".into(), ..Default::default() }
 }
 

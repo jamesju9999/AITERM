@@ -521,3 +521,65 @@ async fn notices_go_out_through_the_messaging_platform() {
     s.v1(Method::PUT, &format!("/v1/testing/testers/{amy_id}/person"), json!({"person": null})).await.unwrap();
     assert_eq!(s.blank().get("/api/notify").await.0, 401);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_problem_reaches_clickup_and_only_the_right_people_can_send() {
+    use wiremock::matchers::{body_string_contains, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let cloud = MockServer::start().await;
+    let ok = |v: Value| ResponseTemplate::new(200).set_body_json(v);
+    let key = || header("authorization", "pk_good");
+    Mock::given(path("/user")).and(key()).respond_with(ok(json!({"user": {"username": "同步帳號"}}))).mount(&cloud).await;
+    Mock::given(path("/list/901")).and(key()).respond_with(ok(json!({"id": "901", "name": "客服", "statuses": [{"status": "to do", "type": "open"}, {"status": "in progress", "type": "custom"}, {"status": "complete", "type": "closed"}]}))).mount(&cloud).await;
+    Mock::given(method("POST")).and(path("/list/901/task")).and(key()).and(body_string_contains("直接存進去了")).respond_with(ok(json!({"id": "abc", "url": "https://app.clickup.com/t/abc"}))).expect(1).mount(&cloud).await;
+    Mock::given(path("/task/abc/comment")).respond_with(ok(json!({}))).mount(&cloud).await;
+    Mock::given(path("/task/abc")).respond_with(ok(json!({}))).mount(&cloud).await;
+
+    let s = Setup::new().await;
+    *s.srv.state().clickup_api_base.lock() = cloud.uri();
+    let eng = s.srv.paired("工程師", Role::Member).await;
+    let (conn, conf) = ("/v1/testing/clickup", format!("/v1/testing/projects/{}/clickup", s.pid));
+    let on = json!({"enabled": true, "token": "pk_good"});
+    for (m, p) in [(Method::PUT, conn.to_string()), (Method::DELETE, conn.to_string()), (Method::PUT, conf.clone()), (Method::POST, format!("{conf}/list"))] {
+        assert!(matches!(eng.request(m, &p, Some(on.clone())).await, Err(ClientError::Forbidden | ClientError::Server(_))), "{p}");
+    }
+    assert!(s.v1(Method::PUT, conn, json!({"enabled": true})).await.is_err(), "沒有 token");
+    assert!(s.v1(Method::PUT, conn, json!({"enabled": true, "token": "pk_bad"})).await.is_err(), "不能用的不存");
+    assert_eq!(s.v1(Method::GET, "/v1/testing/overview", Value::Null).await.unwrap()["clickup"]["token"], false);
+    assert_eq!(s.v1(Method::PUT, conn, on).await.unwrap()["user"], "同步帳號");
+    let list = s.v1(Method::POST, &format!("{conf}/list"), json!({"list": "https://app.clickup.com/1/v/li/901"})).await.unwrap();
+    assert_eq!((list["name"].as_str(), list["suggest"]["retest"].as_str()), (Some("客服"), Some("complete")));
+    s.v1(Method::PUT, &conf, json!({"enabled": true, "list_id": "901", "auto": false, "statuses": list["suggest"]})).await.unwrap();
+
+    let lead = s.tester("組長").await;
+    s.team(&lead, &[], &[&s.pid]).await;
+    let lead = s.login(&lead).await;
+    let new = json!({"version": "r1", "url": "https://uat.example.com", "summary": ""});
+    let r1 = lead.ok(&format!("/api/projects/{}/rounds", s.pid), new.clone()).await["id"].as_str().unwrap().to_string();
+    lead.ok(&format!("/api/rounds/{r1}/items"), json!({"items": [{"title": "", "steps": "輸入 -100", "expected": "不能存"}]})).await;
+    lead.ok(&format!("/api/rounds/{r1}/open"), new).await;
+    let v = lead.get(&format!("/api/rounds/{r1}")).await.1;
+    let i = item(&v, "輸入 -100").clone();
+    lead.ok(&format!("/api/items/{}/judge", i["id"].as_str().unwrap()), json!({"rev": i["rev"], "result": "fail", "actual": "直接存進去了"})).await;
+    let rev = lead.get(&format!("/api/rounds/{r1}")).await.1["round"]["round"]["rev"].clone();
+    let rev = if rev.is_null() { lead.get(&format!("/api/rounds/{r1}")).await.1["round"]["rev"].clone() } else { rev };
+    lead.ok(&format!("/api/rounds/{r1}/submit"), json!({"rev": rev})).await;
+
+    let one = format!("/v1/testing/projects/{}", s.pid);
+    let d = s.v1(Method::GET, &one, Value::Null).await.unwrap()["defects"][0]["id"].as_str().unwrap().to_string();
+    let body = |dry: bool| json!({"ids": [d], "dry_run": dry});
+    assert!(eng.request(Method::POST, &format!("{conf}/send"), Some(body(true))).await.is_err(), "一般成員不能送");
+    let p = s.v1(Method::POST, &format!("{conf}/send"), body(true)).await.unwrap();
+    assert!(p["items"][0]["description"].as_str().unwrap().contains("直接存進去了"));
+    s.v1(Method::POST, &format!("{conf}/send"), body(false)).await.unwrap();
+    aiterm_intake_server::routes_clickup::tick(s.srv.state()).await.unwrap();
+    let v = eng.request(Method::GET, &one, None).await.unwrap();
+    assert_eq!(v["clickup"]["links"][&d]["url"], "https://app.clickup.com/t/abc", "成員看得到連結");
+    assert_eq!(v["clickup"]["config"], Value::Null);
+    let all = format!("{v}{}", s.v1(Method::GET, "/v1/testing/overview", Value::Null).await.unwrap());
+    assert!(!all.contains("pk_good"), "token 不回傳");
+
+    s.v1(Method::POST, &format!("/v1/testing/defects/{d}/clickup/skip"), json!({})).await.unwrap();
+    s.v1(Method::DELETE, conn, Value::Null).await.unwrap();
+    assert_eq!(s.v1(Method::GET, "/v1/testing/overview", Value::Null).await.unwrap()["clickup"]["token"], false);
+}

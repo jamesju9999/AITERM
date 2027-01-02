@@ -65,6 +65,7 @@ pub fn start(st: &Arc<AppState>) {
     stop(st);
     let mut tasks = hub(st).start();
     tasks.push(tokio::spawn(test_notices(Arc::downgrade(st))));
+    tasks.push(tokio::spawn(crate::routes_clickup::run(Arc::downgrade(st))));
     *st.integration_tasks.lock() = tasks;
 }
 

@@ -101,3 +101,8 @@ button.tc-card-open:hover { text-decoration: none; }
   .tc-line:not(.tc-line--round) > :nth-child(5) { grid-area: 1 / 3; }
   .tc-line:not(.tc-line--round) > :nth-child(6) { grid-area: 1 / 4; }
 }
+
+/* ClickUp：狀態對應與卡片上的那一行 */
+.tc-cu-map { display: grid; grid-template-columns: minmax(8em, 1fr) 2fr; align-items: center; gap: 8px; }
+.tc-cu-body { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 6px; }
+.tc-cu { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }

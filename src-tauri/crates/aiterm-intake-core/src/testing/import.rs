@@ -401,6 +401,7 @@ pub async fn add_shot(pool: &SqlitePool, root: &Path, id: &str, name: &str, byte
             }
         }
         shots::insert(&mut tx, &shot).await?;
+        super::tracker::touch(&mut tx, id).await?;
         tx.commit().await?;
         Ok(gone)
     };

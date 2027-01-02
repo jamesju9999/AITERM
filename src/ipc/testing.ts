@@ -99,6 +99,56 @@ export interface ProjectNotify {
   off: string[];
 }
 
+/** 問題的階段 → ClickUp 的狀態名稱；hold 可以留空。 */
+export const CLICKUP_STAGES = ["open", "fixing", "retest", "hold", "closed"];
+export interface ClickUpOverview {
+  enabled: boolean;
+  /** 有沒有設定 token；內容不會傳出來。 */
+  token: boolean;
+  user: string;
+  problem: string | null;
+  waiting: number;
+  failed: number;
+}
+export interface ClickUpConfig {
+  enabled: boolean;
+  list_id: string;
+  list_name: string;
+  auto: boolean;
+  brief: boolean;
+  advice: boolean;
+  statuses: Record<string, string>;
+}
+export interface ClickUpLink {
+  state: "waiting" | "linked" | "failed" | "gone" | "off";
+  url: string;
+  error: string | null;
+  bad_files: string[];
+}
+export interface ProjectClickUp {
+  on: boolean;
+  /** 總開關。 */
+  global: boolean;
+  list_name: string | null;
+  problem: string | null;
+  /** 依缺陷 id。 */
+  links: Record<string, ClickUpLink>;
+  /** 只有管理員有。 */
+  config: ClickUpConfig | null;
+}
+export interface ClickUpList {
+  id: string;
+  name: string;
+  statuses: { name: string; type: string }[];
+  suggest: Record<string, string>;
+}
+export interface ClickUpItem {
+  id: string;
+  name: string;
+  description: string;
+  shots: number;
+}
+
 /** 工程師補充的分類與建議改法；代碼是空字串表示還沒填。 */
 export interface Triage {
   severity: string;
@@ -202,6 +252,8 @@ export interface TestProject {
   imported?: Record<string, Imported>;
   /** 只有管理員有；較舊的 server 沒有。 */
   notify?: ProjectNotify;
+  /** 較舊的 server 沒有。 */
+  clickup?: ProjectClickUp;
   /** AI 說通過、人測不通過的項目；total＝AI 說通過而且人測過的總數。 */
   /** 案例與修好的問題有沒有自動測試；based_on＝最近一次送來的 AI 結果。較舊的 server 沒有。 */
   coverage?: { based_on: { no: number; version: string } | null; items: { refs: string[]; title: string; required: boolean; ai_missed: boolean; covered: boolean }[] };
@@ -273,6 +325,7 @@ export interface TestOverview {
   web_config?: WebConfig;
   /** 較舊的 server 沒有。 */
   notify?: NotifyOverview;
+  clickup?: ClickUpOverview;
   /** server 找不找得到可以轉 PDF 的瀏覽器。 */
   pdf?: boolean;
   shots_bytes?: number;
@@ -305,3 +358,11 @@ export const downloadTestFile = (path: string, dest: string): Promise<void> => i
 /** 匯入這台電腦上的問題清單；`commit` 是 false 時只預覽。 */
 export const importProblems = (project: string, path: string, folder: string | null, commit: boolean, close: boolean): Promise<ImportOutcome> => invoke("testing_import", { project, path, folder, commit, close });
 export const getTestShot = (id: string): Promise<string> => invoke("testing_shot", { id });
+/** `token` 空白＝沿用原本的。 */
+export const saveClickUp = (enabled: boolean, token: string): Promise<{ user: string }> => call("PUT", "clickup", { enabled, token });
+export const removeClickUp = (): Promise<void> => call("DELETE", "clickup");
+export const readClickUpList = (project: string, list: string): Promise<ClickUpList> => call("POST", `projects/${project}/clickup/list`, { list });
+export const saveProjectClickUp = (project: string, c: ClickUpConfig): Promise<void> => call("PUT", `projects/${project}/clickup`, c);
+export const previewClickUp = async (project: string, ids: string[]): Promise<ClickUpItem[]> => (await call<{ items: ClickUpItem[] }>("POST", `projects/${project}/clickup/send`, { ids, dry_run: true })).items;
+export const sendClickUp = (project: string, ids: string[]): Promise<void> => call("POST", `projects/${project}/clickup/send`, { ids });
+export const skipClickUp = (id: string): Promise<void> => call("POST", `defects/${id}/clickup/skip`, {});

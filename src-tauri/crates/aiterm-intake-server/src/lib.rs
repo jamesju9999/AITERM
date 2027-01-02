@@ -60,6 +60,7 @@ pub mod routes_verify;
 pub mod routes_skills;
 pub mod server;
 pub mod routes_test_import;
+pub mod routes_clickup;
 pub mod routes_testing;
 pub mod test_report;
 pub mod test_web;

@@ -4,9 +4,10 @@ import { intakeBoardClaim } from "../../ipc/intake";
 import { approveMerge } from "../../ipc/tasks";
 import { RemoteMapBar } from "../TaskBoard/ProjectBoard";
 import { AiSetup } from "./AiSetup";
+import { ClickUpLine } from "./ClickUp";
 import { WorkDirDialog } from "./WorkDirDialog";
 import { useLocale } from "../../contexts/LocaleContext";
-import { DEFECT_KINDS, defectNo, dispatchDefect, reportDefect, resumeDefect, saveTriage, SEVERITIES, type AiFix, type Defect, type FixReport, type FixResult, type Imported, type TestProject, type Triage } from "../../ipc/testing";
+import { DEFECT_KINDS, defectNo, dispatchDefect, reportDefect, resumeDefect, saveTriage, SEVERITIES, type AiFix, type Defect, type FixReport, type FixResult, type Imported, type ProjectClickUp, type TestProject, type Triage } from "../../ipc/testing";
 import { Field, FormDialog } from "./FormDialog";
 import { Shot } from "./Shot";
 import type { VersionHint } from "./version";
@@ -21,7 +22,7 @@ function Rows({ rows }: { rows: [string, string | null | undefined][] }) {
 }
 
 /** 一個缺陷，以及工程師能做的事：開始處理、派給 AI、回報結果、補充分類與改法、改回待修正。不能結案。 */
-export function DefectCard({ d, expanded, onToggle, ai, triage, ext, hint, retest, busy, project, isAdmin = false, onOpenCanvas, onStart, onReported, onChanged }: { d: Defect; expanded: boolean; onToggle: () => void; project?: string; isAdmin?: boolean; onOpenCanvas?: () => void; ai?: AiFix; triage?: Triage; ext?: Imported; hint?: VersionHint | null; retest?: TestProject["retest"]; busy: boolean; onStart: () => void; onReported?: (result: FixResult, version: string) => void; onChanged: () => Promise<void> }) {
+export function DefectCard({ d, expanded, onToggle, ai, clickup, onClickUp, triage, ext, hint, retest, busy, project, isAdmin = false, onOpenCanvas, onStart, onReported, onChanged }: { d: Defect; expanded: boolean; onToggle: () => void; project?: string; isAdmin?: boolean; onOpenCanvas?: () => void; ai?: AiFix; clickup?: ProjectClickUp; onClickUp?: () => void; triage?: Triage; ext?: Imported; hint?: VersionHint | null; retest?: TestProject["retest"]; busy: boolean; onStart: () => void; onReported?: (result: FixResult, version: string) => void; onChanged: () => Promise<void> }) {
   const { t, locale } = useLocale();
   const [open, setOpen] = useState<"report" | "resume" | "ai" | "triage" | "claim" | "workdir" | "merge" | null>(null);
   const [tri, setTri] = useState<Triage | null>(null);
@@ -94,6 +95,7 @@ export function DefectCard({ d, expanded, onToggle, ai, triage, ext, hint, retes
           {!d.submitted && <span>{t.tc_not_sent}</span>}
         </div>
         </>}
+        {clickup?.on && project && <ClickUpLine project={project} d={d} link={clickup.links[d.id]} expanded={expanded} onSend={onClickUp} onChanged={onChanged} />}
         {turn && <div className="tc-note"><b>{d.status === "retest" ? t.tc_next_wait : t.tc_ai_next}</b>{turn}</div>}
         {work && (
           <div className={work.state === "failed" ? "ac-bad-text" : "tc-note"}>

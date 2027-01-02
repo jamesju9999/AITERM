@@ -3,6 +3,7 @@
 pub mod ai;
 pub mod ai_fix;
 pub mod cases;
+pub mod clickup;
 pub mod coverage;
 pub mod defects;
 pub mod external;
@@ -16,8 +17,9 @@ pub mod report;
 pub mod rounds;
 pub mod rules;
 pub mod shots;
+pub mod tracker;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use serde::{Deserialize, Serialize};
 use sqlx::{Sqlite, SqlitePool, Transaction};
@@ -225,6 +227,9 @@ pub async fn init_schema(pool: &SqlitePool) -> std::result::Result<(), sqlx::Err
     ] {
         sqlx::query(sql).execute(pool).await?;
     }
+    for sql in tracker::SCHEMA {
+        sqlx::query(sql).execute(pool).await?;
+    }
     // 之後才加的欄位；已經有的會失敗，略過即可。
     for col in [
         "level TEXT NOT NULL DEFAULT 'must'", "code TEXT NOT NULL DEFAULT ''", "why TEXT NOT NULL DEFAULT ''", "ai TEXT", "sampled INTEGER NOT NULL DEFAULT 0", "by_ai INTEGER NOT NULL DEFAULT 0",
@@ -264,6 +269,7 @@ pub async fn purge_project(pool: &SqlitePool, pid: &str) -> Result<Vec<String>> 
     const DEFECTS: &str = "SELECT id FROM test_defects WHERE project_id = ?1";
     let owned = format!("owner_id IN ({ITEMS}) OR owner_id IN ({DEFECTS}) OR owner_id IN (SELECT id FROM test_rounds WHERE project_id = ?1)");
     let files = sqlx::query_scalar(&format!("SELECT id FROM test_files WHERE {owned}")).bind(pid).fetch_all(&mut *tx).await?;
+    tracker::purge(&mut tx, pid).await?;
     for sql in [
         format!("DELETE FROM test_files WHERE {owned}"),
         format!("DELETE FROM test_log WHERE target_id IN ({ITEMS}) OR target_id IN ({DEFECTS}) OR target_id IN (SELECT id FROM test_rounds WHERE project_id = ?1) OR target_id IN (SELECT id FROM test_cases WHERE project_id = ?1)"),

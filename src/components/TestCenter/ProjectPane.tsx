@@ -2,7 +2,8 @@ import { save } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useState } from "react";
 
 import { useLocale } from "../../contexts/LocaleContext";
-import { defectNo, downloadTestFile, getTestProject, releaseRound, saveTestSettings, startDefect, type NotifyOverview, type TestProject, type TestRound, type TestSettings } from "../../ipc/testing";
+import { defectNo, downloadTestFile, getTestProject, releaseRound, saveTestSettings, startDefect, type Defect, type NotifyOverview, type TestProject, type TestRound, type TestSettings } from "../../ipc/testing";
+import { ClickUpSendDialog, ProjectClickUpDialog } from "./ClickUp";
 import { DefectCard } from "./DefectCard";
 import { DescMenu } from "./DescMenu";
 import { Field, FormDialog } from "./FormDialog";
@@ -28,6 +29,9 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack, onOpenCanvas }
   const [lastFix, setLastFix] = useState("");
   const [importing, setImporting] = useState(false);
   const [notifying, setNotifying] = useState(false);
+  const [linking, setLinking] = useState(false);
+  /** 要送到 ClickUp 的候選；null＝沒有打開。 */
+  const [sending, setSending] = useState<Defect[] | null>(null);
 
   const [find, setFind] = useState("");
   const [older, setOlder] = useState(false);
@@ -76,11 +80,13 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack, onOpenCanvas }
       if (dest) await downloadTestFile(`projects/${id}/problems?format=${format}`, dest);
     });
 
+  const unsent = (x: TestProject) => x.defects.filter((d) => d.status !== "closed" && d.submitted && [undefined, "gone"].includes(x.clickup?.links[d.id]?.state));
   const open = p?.defects.filter((d) => d.status !== "closed") ?? [];
   const canList = p?.triage && (Object.keys(p.imported ?? {}).length > 0 || p.rounds.some((r) => !["preparing", "testing", "cancelled"].includes(r.status)));
   const lists = [
     ...(canList ? ["zip", "html", "json"].map((f) => ({ name: t.tc_problem_as(f.toUpperCase()), what: t.tc_problem_hint(f), onClick: () => void problems(f) })) : []),
     ...(p?.imported && p.can_release ? [{ name: t.tc_imp, what: t.tc_h_imp, onClick: () => setImporting(true) }] : []),
+    ...(p?.clickup?.on && p.can_release ? [{ name: t.tc_cu_send, what: t.tc_h_cu_send, onClick: () => setSending(unsent(p)) }] : []),
   ];
   const reported = (r: TestRound) => r.status !== "cancelled" && r.status !== "preparing";
   // 還沒修好的問題不算：要等修好才談得上有沒有自動測試。
@@ -124,6 +130,7 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack, onOpenCanvas }
             items={[
               { name: t.tc_project_settings, what: t.tc_h_project_settings, onClick: () => setSettings(p.settings) },
               ...(p.notify && notify ? [{ name: t.tc_project_notify, what: t.tc_h_project_notify, onClick: () => setNotifying(true) }] : []),
+              ...(p.clickup ? [{ name: t.tc_cu_project, what: t.tc_h_cu_project, onClick: () => setLinking(true) }] : []),
             ]}
           />
         )}
@@ -154,6 +161,7 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack, onOpenCanvas }
             {p.next?.code === "release" && latest && <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" onClick={() => setRelease({ round: latest, reason: "", impact: "" })}>{t.tc_next_release}</button>}
             {goal && <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" onClick={() => go(goal)}>{t.tc_next_go(defectNo(goal))}</button>}
           </NextBar>
+          {p.clickup?.problem && <p className="ac-bad-text" role="alert">{p.clickup.problem}</p>}
           {said && <p className="tc-note" role="status">{said}</p>}
           <section>
             <div className="tc-head">
@@ -163,14 +171,14 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack, onOpenCanvas }
             </div>
             {searchable && <input type="search" className="rv-filter" placeholder={t.tc_find_problem} aria-label={t.tc_find_problem} value={find} onChange={(e) => setFind(e.target.value)} />}
             {searchable && !open.some(hit) && done.length === 0 && <p className="rv-empty">{t.tc_no_hit}</p>}
-            {open.filter(hit).map((d) => <DefectCard key={d.id} {...fold(d, few)} d={d} project={id} isAdmin={isAdmin} onOpenCanvas={onOpenCanvas && (() => onOpenCanvas(`remote:${id}`, `🌐 ${p.name}`))} hint={suggestVersion(p, d, lastFix)} retest={p.retest} onReported={(r, v) => { if (v) setLastFix(v); setSaid(`${defectNo(d)} ${["on_hold", "deferred", "wont_fix"].includes(r) ? t.tc_said_ask : p.retest?.auto ? t.tc_said_auto : t.tc_said_retest}`); }} ai={p.ai} triage={p.triage?.[d.id]} ext={p.imported?.[d.id]} busy={busy} onStart={() => void act(() => startDefect(d.id))} onChanged={load} />)}
+            {open.filter(hit).map((d) => <DefectCard key={d.id} {...fold(d, few)} d={d} project={id} isAdmin={isAdmin} onOpenCanvas={onOpenCanvas && (() => onOpenCanvas(`remote:${id}`, `🌐 ${p.name}`))} hint={suggestVersion(p, d, lastFix)} retest={p.retest} onReported={(r, v) => { if (v) setLastFix(v); setSaid(`${defectNo(d)} ${["on_hold", "deferred", "wont_fix"].includes(r) ? t.tc_said_ask : p.retest?.auto ? t.tc_said_auto : t.tc_said_retest}`); }} ai={p.ai} triage={p.triage?.[d.id]} ext={p.imported?.[d.id]} clickup={p.clickup} onClickUp={p.can_release ? () => setSending([d]) : undefined} busy={busy} onStart={() => void act(() => startDefect(d.id))} onChanged={load} />)}
             {p.defects.length > open.length ? (
               <div className="tc-head">
                 {open.length === 0 && <span className="rv-empty">{t.tc_no_problems}</span>}
                 <button type="button" className="tc-fold" aria-expanded={showClosed} onClick={() => setClosed((v) => !v)}><span className="tc-caret" aria-hidden="true">{showClosed ? "▾" : "▸"}</span>{t.tc_closed(p.defects.length - open.length)}</button>
               </div>
             ) : open.length === 0 && <p className="rv-empty">{t.tc_no_problems}</p>}
-            {showClosed && done.map((d) => <DefectCard key={d.id} {...fold(d, false)} d={d} triage={p.triage?.[d.id]} ext={p.imported?.[d.id]} busy={busy} onStart={() => {}} onChanged={load} />)}
+            {showClosed && done.map((d) => <DefectCard key={d.id} {...fold(d, false)} d={d} project={id} triage={p.triage?.[d.id]} ext={p.imported?.[d.id]} clickup={p.clickup} onClickUp={p.can_release ? () => setSending([d]) : undefined} busy={busy} onStart={() => {}} onChanged={load} />)}
           </section>
           <section>
             <h3>{t.tc_rounds}</h3>
@@ -209,6 +217,8 @@ export function ProjectPane({ id, stamp, isAdmin, notify, onBack, onOpenCanvas }
       )}
       {importing && <ImportDialog id={id} onClose={() => setImporting(false)} onChanged={load} />}
       {notifying && p?.notify && notify && <ProjectNotifyDialog id={id} value={p.notify} notify={notify} onClose={() => setNotifying(false)} onChanged={load} />}
+      {linking && p?.clickup && <ProjectClickUpDialog id={id} value={p.clickup} onClose={() => setLinking(false)} onSaved={async (turnedOn) => { await load(); const old = turnedOn && p.clickup?.global && p.can_release ? unsent(p) : []; if (old.length > 0) setSending(old); }} />}
+      {sending && <ClickUpSendDialog id={id} defects={sending} listName={p?.clickup?.list_name ?? ""} onClose={() => setSending(null)} onChanged={load} />}
       {settings && (
         <FormDialog title={t.tc_project_settings} action={t.ord_save} onClose={() => setSettings(null)} onSubmit={async () => { await saveTestSettings(id, settings); await load(); }}>
           <Field label={t.tc_site_url} value={settings.url} onChange={(url) => setSettings({ ...settings, url })} />

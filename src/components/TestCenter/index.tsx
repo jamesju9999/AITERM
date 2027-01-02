@@ -12,6 +12,7 @@ import { HelpButton, HelpPanel } from "./Help";
 import { HomeList } from "./HomeList";
 import { isSetUp } from "./setUp";
 import { StartSteps } from "./StartSteps";
+import { ClickUpDialog } from "./ClickUp";
 import { DescMenu } from "./DescMenu";
 import { NotifyDialog } from "./NotifyDialog";
 import { ProjectPane } from "./ProjectPane";
@@ -31,7 +32,7 @@ export function TestCenterView({ onOpenCanvas }: { onOpenCanvas?: (projectId: st
   const [loaded, setLoaded] = useState<{ server: string; view: TestOverview | null; error: string | null } | null>(null);
   const [stamp, setStamp] = useState(0);
   const [project, setProject] = useState<string | null>(null);
-  const [open, setOpen] = useState<"people" | "team" | "project" | "web" | "notify" | null>(null);
+  const [open, setOpen] = useState<"people" | "team" | "project" | "web" | "notify" | "clickup" | null>(null);
 
   useWantedProject("test-center", (id) => setProject(id || null));
 
@@ -88,6 +89,7 @@ export function TestCenterView({ onOpenCanvas }: { onOpenCanvas?: (projectId: st
                   { name: t.tc_people, what: t.tc_h_people, onClick: () => setOpen("people") },
                   { name: t.tc_web, what: t.tc_h_web, onClick: () => setOpen("web") },
                   ...(view.notify ? [{ name: t.tc_notify, what: t.tc_h_notify, onClick: () => setOpen("notify") }] : []),
+                  ...(view.clickup ? [{ name: t.tc_cu, what: t.tc_h_cu, onClick: () => setOpen("clickup") }] : []),
                 ]}
               />
             )}
@@ -100,6 +102,7 @@ export function TestCenterView({ onOpenCanvas }: { onOpenCanvas?: (projectId: st
       {open === "project" && <ProjectCreateDialog where="server" onClose={() => setOpen(null)} onCreated={() => { setOpen(null); void reload(); }} />}
       {(open === "people" || open === "team") && view && <TeamsDialog view={view} toTeam={open === "team"} onClose={() => setOpen(null)} onChanged={reload} />}
       {open === "notify" && view?.notify && <NotifyDialog notify={view.notify} onClose={() => setOpen(null)} onChanged={reload} />}
+      {open === "clickup" && view?.clickup && <ClickUpDialog value={view.clickup} onClose={() => setOpen(null)} onChanged={reload} />}
       {open === "web" && view?.web_config && <WebDialog view={view} turnOn={starting} onClose={() => setOpen(null)} onChanged={reload} />}
     </div>
   );

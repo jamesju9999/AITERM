@@ -1,0 +1,500 @@
+//! 對著一台假的 ClickUp 跑：它記得 Task、狀態、留言與附件，也可以照指示出錯。
+use super::super::tests::{hold, setup, P, T};
+use super::*;
+use axum::extract::{Path as P2, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use parking_lot::Mutex;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Default)]
+struct FakeTask {
+    name: String,
+    description: String,
+    status: String,
+    priority: Value,
+    comments: Vec<String>,
+    files: usize,
+}
+
+#[derive(Default)]
+struct Cloud {
+    tasks: Vec<FakeTask>,
+    gone: Vec<usize>,
+    statuses: Vec<(&'static str, &'static str)>,
+    bad_token: bool,
+    hidden_list: bool,
+    /// （路徑的結尾, 回應碼, 要不要真的做, 幾次）
+    fail: Option<(&'static str, u16, bool, usize)>,
+    calls: Vec<String>,
+}
+
+type Fake = Arc<Mutex<Cloud>>;
+
+/// 憑證不對或照指示出錯。`Ok(true)`＝做完再回錯誤。
+fn gate(c: &mut Cloud, h: &HeaderMap, m: &str, path: &str) -> std::result::Result<Option<Response>, Response> {
+    c.calls.push(format!("{m} {path}"));
+    assert_eq!(h["authorization"], "pk_secret");
+    let err = |code: u16| (StatusCode::from_u16(code).unwrap(), [("X-RateLimit-Reset", (now() + 40).to_string())], Json(json!({"err": "nope", "ECODE": "X"}))).into_response();
+    if c.bad_token || (c.hidden_list && path != "/user") {
+        return Err(err(401));
+    }
+    if let Some((end, code, does, n)) = c.fail {
+        if format!("{m} {path}").ends_with(end) {
+            c.fail = (n > 1).then_some((end, code, does, n - 1));
+            return if does { Ok(Some(err(code))) } else { Err(err(code)) };
+        }
+    }
+    Ok(None)
+}
+
+macro_rules! gate {
+    ($c:expr, $h:expr, $m:expr, $p:expr) => {
+        match gate(&mut $c, &$h, $m, $p) {
+            Ok(after) => after,
+            Err(r) => return r,
+        }
+    };
+}
+
+fn idx(c: &Cloud, id: &str) -> Option<usize> {
+    id.strip_prefix("t").and_then(|n| n.parse().ok()).filter(|n| *n < c.tasks.len() && !c.gone.contains(n))
+}
+
+async fn cloud() -> (Fake, String) {
+    let fake: Fake = Arc::new(Mutex::new(Cloud { statuses: vec![("to do", "open"), ("in progress", "custom"), ("on hold", "custom"), ("testing", "custom"), ("complete", "closed")], ..Default::default() }));
+    let app = Router::new()
+        .route("/user", get(|State(f): State<Fake>, h: HeaderMap| async move {
+            let mut c = f.lock();
+            gate!(c, h, "GET", "/user");
+            Json(json!({"user": {"username": "同步帳號"}})).into_response()
+        }))
+        .route("/list/{id}", get(|State(f): State<Fake>, P2(id): P2<String>, h: HeaderMap| async move {
+            let mut c = f.lock();
+            gate!(c, h, "GET", &format!("/list/{id}"));
+            let list: Vec<Value> = c.statuses.iter().map(|(s, k)| json!({"status": s, "type": k, "color": "#fff"})).collect();
+            Json(json!({"id": id, "name": "客服系統", "statuses": list})).into_response()
+        }))
+        .route("/list/{id}/task", post(|State(f): State<Fake>, h: HeaderMap, Json(b): Json<Value>| async move {
+            let mut c = f.lock();
+            let after = gate!(c, h, "POST", "/create");
+            let s = |k: &str| b[k].as_str().unwrap_or("").to_string();
+            let n = c.tasks.len();
+            c.tasks.push(FakeTask { name: s("name"), description: s("description"), status: s("status"), priority: b["priority"].clone(), ..Default::default() });
+            after.unwrap_or_else(|| Json(json!({"id": format!("t{n}"), "url": format!("https://app.clickup.com/t/t{n}")})).into_response())
+        }).get(|State(f): State<Fake>, h: HeaderMap| async move {
+            let mut c = f.lock();
+            gate!(c, h, "GET", "/find");
+            let list: Vec<Value> = c.tasks.iter().enumerate().map(|(n, t)| json!({"id": format!("t{n}"), "url": format!("https://app.clickup.com/t/t{n}"), "name": t.name, "description": t.description})).collect();
+            Json(json!({"tasks": list, "last_page": true})).into_response()
+        }))
+        .route("/task/{id}", put(|State(f): State<Fake>, P2(id): P2<String>, h: HeaderMap, Json(b): Json<Value>| async move {
+            let mut c = f.lock();
+            gate!(c, h, "PUT", "/update");
+            let Some(n) = idx(&c, &id) else { return StatusCode::NOT_FOUND.into_response() };
+            let t = &mut c.tasks[n];
+            for (k, v) in [("name", &mut t.name), ("description", &mut t.description), ("status", &mut t.status)] {
+                if let Some(x) = b[k].as_str() {
+                    *v = x.into();
+                }
+            }
+            Json(json!({})).into_response()
+        }))
+        .route("/task/{id}/comment", post(|State(f): State<Fake>, P2(id): P2<String>, h: HeaderMap, Json(b): Json<Value>| async move {
+            let mut c = f.lock();
+            gate!(c, h, "POST", "/comment");
+            assert_eq!(b["notify_all"], false);
+            let Some(n) = idx(&c, &id) else { return StatusCode::NOT_FOUND.into_response() };
+            c.tasks[n].comments.push(b["comment_text"].as_str().unwrap().into());
+            Json(json!({})).into_response()
+        }))
+        .route("/task/{id}/attachment", post(|State(f): State<Fake>, P2(id): P2<String>, h: HeaderMap, body: axum::body::Bytes| async move {
+            let mut c = f.lock();
+            gate!(c, h, "POST", "/attachment");
+            assert!(body.windows(17).any(|w| w == b"name=\"attachment\""));
+            let Some(n) = idx(&c, &id) else { return StatusCode::NOT_FOUND.into_response() };
+            c.tasks[n].files += 1;
+            Json(json!({})).into_response()
+        }))
+        .with_state(fake.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    (fake, base)
+}
+
+struct S {
+    t: T,
+    fake: Fake,
+    base: String,
+    root: tempfile::TempDir,
+}
+
+impl S {
+    async fn new() -> Self {
+        let (fake, base) = cloud().await;
+        let s = Self { t: setup().await, fake, base, root: tempfile::tempdir().unwrap() };
+        save_global(&s.t.pool, true, "同步帳號").await.unwrap();
+        s.save(s.cfg().await).await;
+        s
+    }
+    fn api(&self, budget: i64) -> Client {
+        Client::new(&self.base, "pk_secret", budget)
+    }
+    async fn cfg(&self) -> Config {
+        let list = self.api(9).list("901").await.unwrap();
+        Config { enabled: true, list_id: "901".into(), list_name: list.name, auto: true, statuses: suggest(&list.statuses).into_iter().map(|(k, v)| (k.to_string(), v)).collect(), ..Default::default() }
+    }
+    async fn save(&self, c: Config) {
+        save_config(&self.t.pool, P, &c, &self.api(9).list("901").await.unwrap().statuses).await.unwrap();
+    }
+    async fn tick_with(&self, budget: i64) -> bool {
+        tick(&self.t.pool, &self.api(budget), self.root.path(), &[(P.to_string(), "範例系統".to_string())].into()).await.unwrap()
+    }
+    async fn tick(&self) -> bool {
+        self.tick_with(50).await
+    }
+    fn tasks(&self) -> Vec<FakeTask> {
+        self.fake.lock().tasks.clone()
+    }
+    fn fail(&self, end: &'static str, code: u16, does: bool, n: usize) {
+        self.fake.lock().fail = Some((end, code, does, n));
+    }
+    async fn sql(&self, sql: &str) {
+        sqlx::query(sql).execute(&self.t.pool).await.unwrap();
+    }
+    async fn later(&self) {
+        self.sql("UPDATE test_tracker_links SET next_at = 0").await;
+        self.sql("UPDATE test_trackers SET next_at = 0").await;
+    }
+    /// 一輪測試，第一項不通過；回傳輪次。
+    async fn failed_round(&self) -> String {
+        let r = self.t.round(&["輸入 -100", "開首頁"]).await;
+        self.t.judge(&r, 0, "fail", &self.t.amy).await.unwrap();
+        self.t.judge(&r, 1, "pass", &self.t.amy).await.unwrap();
+        r
+    }
+    async fn problem(&self) -> String {
+        let r = self.failed_round().await;
+        self.t.submit(&r).await.unwrap();
+        self.t.defect(0).await.id
+    }
+    async fn view(&self) -> Value {
+        project_view(&self.t.pool, P).await.unwrap()
+    }
+    async fn link(&self, id: &str) -> Value {
+        self.view().await["links"][id].clone()
+    }
+}
+
+fn png(c: u8) -> Vec<u8> {
+    let mut b = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(8, 8, image::Rgb([c, 0, 0])).write_to(&mut b, image::ImageFormat::Png).unwrap();
+    b.into_inner()
+}
+
+#[tokio::test]
+async fn a_problem_becomes_a_task_and_follows_it_to_the_end() {
+    let s = S::new().await;
+    let r = s.failed_round().await;
+    let item = s.t.view(&r).await.items[0].item.id.clone();
+    shots::add(&s.t.pool, s.root.path(), "item", &item, "a.png", png(9), &s.t.amy).await.unwrap();
+    s.tick().await;
+    assert!(s.tasks().is_empty(), "整輪送出前不送");
+    s.t.submit(&r).await.unwrap();
+    assert!(s.tick().await);
+    let t = s.tasks();
+    assert_eq!((t.len(), t[0].status.as_str(), t[0].files), (1, "to do", 1));
+    assert_eq!(t[0].name, "[D-001] 輸入 -100");
+    for x in ["專案：範例系統", "第 1 輪 r1", "小美", "輸入 -100的結果", "畫面空白"] {
+        assert!(t[0].description.contains(x), "{x}：{}", t[0].description);
+    }
+    assert!(t[0].comments.is_empty(), "剛建立，內文就是最新的");
+    let id = s.t.defect(0).await.id;
+    assert_eq!(s.link(&id).await, json!({"state": "linked", "url": "https://app.clickup.com/t/t0", "error": null, "bad_files": []}));
+    let before = s.fake.lock().calls.len();
+    assert!(!s.tick().await);
+    assert_eq!(s.fake.lock().calls.len(), before, "沒有變動就不呼叫");
+
+    defects::start(&s.t.pool, &id, &s.t.eng).await.unwrap();
+    s.tick().await;
+    assert_eq!(s.tasks()[0].status, "in progress");
+    s.t.fix(&id).await;
+    s.tick().await;
+    assert_eq!(s.tasks()[0].status, "testing");
+    let c = s.tasks()[0].comments.clone();
+    assert_eq!(c[0], "工程師 開始處理");
+    assert!(c[1].contains("已修正（版本 r2）") && c[1].contains("原因：沒檢查負數"), "{}", c[1]);
+
+    let r2 = s.t.retest(&r).await;
+    s.t.open(&r2, "r2").await;
+    s.t.judge(&r2, 0, "fail", &s.t.amy).await.unwrap();
+    s.t.submit(&r2).await.unwrap();
+    s.tick().await;
+    assert_eq!(s.tasks()[0].status, "to do");
+    assert!(s.tasks()[0].comments[2].starts_with("第 2 輪重測不通過") && s.tasks()[0].description.contains("第 2 輪 r2"));
+
+    s.t.fix(&id).await;
+    let r3 = s.t.retest(&r2).await;
+    s.t.open(&r3, "r3").await;
+    s.t.judge(&r3, 0, "pass", &s.t.amy).await.unwrap();
+    s.t.submit(&r3).await.unwrap();
+    s.tick().await;
+    let t = s.tasks();
+    assert_eq!((t.len(), t[0].status.as_str()), (1, "complete"));
+    assert_eq!(t[0].comments.last().unwrap(), "第 3 輪重測通過，已結案（已修正）");
+}
+
+#[tokio::test]
+async fn a_lost_reply_never_makes_two_tasks() {
+    let s = S::new().await;
+    let id = s.problem().await;
+    s.fail("/create", 502, true, 1); // 建好了，但回應是錯誤
+    s.tick().await;
+    assert_eq!((s.tasks().len(), s.link(&id).await["state"].clone()), (1, json!("waiting")));
+    s.later().await;
+    s.tick().await;
+    assert_eq!(s.tasks().len(), 1, "找到剛才那一個");
+    assert_eq!(s.link(&id).await["state"], "linked");
+
+    // 真的沒建立：等夠久才重建。
+    let s = S::new().await;
+    s.problem().await;
+    s.fail("/create", 502, false, 1);
+    s.tick().await;
+    s.later().await;
+    s.tick().await;
+    assert_eq!(s.tasks().len(), 0, "可能只是還查不到");
+    s.sql("UPDATE test_tracker_links SET attempt = attempt - 200").await;
+    s.later().await;
+    s.tick().await;
+    assert_eq!(s.tasks().len(), 1);
+}
+
+#[tokio::test]
+async fn limits_and_short_budgets_pause_and_then_pick_up_where_they_stopped() {
+    let s = S::new().await;
+    let id = s.problem().await;
+    s.fail("/create", 429, false, 1);
+    s.tick().await;
+    assert!(global(&s.t.pool).await.wait_until > now() + 20);
+    let n = s.fake.lock().calls.len();
+    s.tick().await;
+    assert_eq!(s.fake.lock().calls.len(), n, "等到時間到才再送");
+    put_global(&s.t.pool, &Global { wait_until: 0, ..global(&s.t.pool).await }).await.unwrap();
+    // 每輪只給很少的次數，最後還是會完成，而且只有一個 Task。
+    for _ in 0..4 {
+        s.tick_with(2).await;
+    }
+    assert_eq!((s.tasks().len(), s.link(&id).await["state"].clone()), (1, json!("linked")));
+    assert_eq!(s.link(&id).await["error"], Value::Null, "只是排隊，不算失敗");
+}
+
+#[tokio::test]
+async fn a_dead_token_stops_everything_but_a_hidden_list_only_stops_its_project() {
+    let s = S::new().await;
+    let id = s.problem().await;
+    s.fake.lock().bad_token = true;
+    s.tick().await;
+    assert!(s.view().await["problem"].as_str().unwrap().contains("token 失效"));
+    let n = s.fake.lock().calls.len();
+    s.later().await;
+    s.tick().await;
+    assert_eq!(s.fake.lock().calls.len(), n);
+    s.fake.lock().bad_token = false;
+    save_global(&s.t.pool, true, "新帳號").await.unwrap();
+    s.tick().await;
+    assert_eq!(s.link(&id).await["state"], "linked", "換好 token 從停下的地方繼續");
+    assert_eq!(s.view().await["problem"], Value::Null);
+
+    s.fake.lock().hidden_list = true;
+    defects::start(&s.t.pool, &id, &s.t.eng).await.unwrap();
+    s.tick().await;
+    assert!(s.view().await["problem"].as_str().unwrap().contains("客服系統"));
+    assert!(global(&s.t.pool).await.problem.is_none());
+    s.fake.lock().hidden_list = false;
+    s.later().await;
+    s.tick().await;
+    assert_eq!((s.tasks()[0].status.as_str(), s.view().await["problem"].clone()), ("in progress", Value::Null), "恢復後自己好");
+}
+
+#[tokio::test]
+async fn a_renamed_status_is_reported_while_comments_still_go_out() {
+    let s = S::new().await;
+    let id = s.problem().await;
+    s.tick().await;
+    s.fake.lock().statuses[1].0 = "doing";
+    defects::start(&s.t.pool, &id, &s.t.eng).await.unwrap();
+    s.tick().await;
+    assert_eq!((s.tasks()[0].status.as_str(), s.tasks()[0].comments.len()), ("to do", 1));
+    assert!(s.view().await["problem"].as_str().unwrap().contains("in progress"));
+    s.save(s.cfg().await).await;
+    s.later().await;
+    s.tick().await;
+    assert_eq!((s.tasks()[0].status.as_str(), s.view().await["problem"].clone()), ("doing", Value::Null));
+    assert_eq!(s.tasks()[0].comments.len(), 1, "留言不重送");
+}
+
+#[tokio::test]
+async fn a_deleted_task_can_be_made_again_and_refusals_wait_for_a_person() {
+    let s = S::new().await;
+    let id = s.problem().await;
+    s.tick().await;
+    s.fake.lock().gone.push(0);
+    defects::start(&s.t.pool, &id, &s.t.eng).await.unwrap();
+    s.tick().await;
+    assert_eq!(s.link(&id).await["state"], "gone");
+    send(&s.t.pool, P, &[id.clone()]).await.unwrap();
+    s.tick().await;
+    assert_eq!((s.tasks().len(), s.tasks()[1].status.as_str(), s.tasks()[1].comments.len()), (2, "in progress", 0));
+
+    s.fail("/comment", 400, false, 1);
+    defects::report(&s.t.pool, &id, &hold("on_hold"), &s.t.eng).await.unwrap();
+    s.tick().await;
+    assert_eq!(s.link(&id).await["state"], "failed");
+    assert!(s.link(&id).await["error"].as_str().unwrap().contains("nope"));
+    s.later().await;
+    assert!(!s.tick().await, "不會一直重送");
+    send(&s.t.pool, P, &[id.clone()]).await.unwrap();
+    s.tick().await;
+    assert!(s.tasks()[1].comments[0].contains("提議暫緩") && s.tasks()[1].comments[0].contains("等誰：客戶"));
+    defects::decide(&s.t.pool, &id, true, "", &s.t.lead).await.unwrap();
+    s.tick().await;
+    assert_eq!(s.tasks()[1].status, "on hold");
+}
+
+#[tokio::test]
+async fn temporary_trouble_is_retried_and_then_given_up_after_a_day() {
+    let s = S::new().await;
+    let id = s.problem().await;
+    s.tick().await;
+    s.fail("/update", 503, false, 2);
+    defects::start(&s.t.pool, &id, &s.t.eng).await.unwrap();
+    s.tick().await;
+    assert_eq!(s.link(&id).await["state"], "linked");
+    assert!(!s.tick().await, "隔一段時間才重試");
+    s.sql("UPDATE test_tracker_links SET next_at = 0, failing = failing - 90000").await;
+    s.tick().await;
+    assert_eq!(s.link(&id).await["state"], "failed");
+}
+
+#[tokio::test]
+async fn one_bad_picture_does_not_hold_back_the_rest() {
+    let s = S::new().await;
+    let r = s.failed_round().await;
+    let item = s.t.view(&r).await.items[0].item.id.clone();
+    for (n, name) in ["a.png", "b.png"].into_iter().enumerate() {
+        shots::add(&s.t.pool, s.root.path(), "item", &item, name, png(n as u8), &s.t.amy).await.unwrap();
+    }
+    s.t.submit(&r).await.unwrap();
+    s.fail("/attachment", 400, false, 1);
+    s.tick().await;
+    let id = s.t.defect(0).await.id;
+    assert_eq!((s.tasks()[0].files, s.link(&id).await["bad_files"].as_array().unwrap().len()), (1, 1));
+    send(&s.t.pool, P, &[id.clone()]).await.unwrap();
+    s.tick().await;
+    assert_eq!((s.tasks()[0].files, s.link(&id).await["bad_files"].clone()), (2, json!([])), "重送只補沒送到的");
+}
+
+#[tokio::test]
+async fn brief_mode_lets_nothing_but_the_number_and_title_out() {
+    let s = S::new().await;
+    s.save(Config { brief: true, advice: true, ..s.cfg().await }).await;
+    let r = s.failed_round().await;
+    let item = s.t.view(&r).await.items[0].item.id.clone();
+    shots::add(&s.t.pool, s.root.path(), "item", &item, "a.png", png(1), &s.t.amy).await.unwrap();
+    s.t.submit(&r).await.unwrap();
+    let id = s.t.defect(0).await.id;
+    problems::save_triage(&s.t.pool, &id, &problems::Triage { severity: "high".into(), advice: problems::Advice { at: "pay.rs:10".into(), ..Default::default() }, ..Default::default() }, &s.t.eng).await.unwrap();
+    s.tick().await;
+    s.t.fix(&id).await;
+    s.tick().await;
+    let t = &s.tasks()[0];
+    assert_eq!((t.files, t.priority.clone()), (0, json!(2)));
+    let all = format!("{}{}{}", t.name, t.description, t.comments.join(""));
+    for secret in ["畫面空白", "的結果", "pay.rs", "沒檢查負數", "退款"] {
+        assert!(!all.contains(secret), "{secret}：{all}");
+    }
+    s.save(Config { advice: true, ..s.cfg().await }).await;
+    s.tick().await;
+    assert!(s.tasks()[0].description.contains("pay.rs:10") && s.tasks()[0].files == 1, "改成完整內容後補上");
+}
+
+#[tokio::test]
+async fn old_problems_imports_and_skipped_ones_are_left_to_people() {
+    let s = S::new().await;
+    save_config(&s.t.pool, P, &Config::default(), &[]).await.unwrap();
+    let old = s.problem().await;
+    s.save(s.cfg().await).await;
+    s.tick().await;
+    assert!(s.tasks().is_empty(), "開啟前就有的不自動送");
+    let p = preview(&s.t.pool, P, "範例系統", &[old.clone()]).await.unwrap();
+    assert_eq!(p[0]["name"], "[D-001] 輸入 -100");
+    assert!(preview(&s.t.pool, "別的專案", "x", &[old.clone()]).await.is_err());
+    send(&s.t.pool, P, &[old.clone()]).await.unwrap();
+    s.tick().await;
+    assert_eq!(s.tasks().len(), 1);
+
+    skip(&s.t.pool, P, &old).await.unwrap();
+    defects::start(&s.t.pool, &old, &s.t.eng).await.unwrap();
+    s.tick().await;
+    assert_eq!((s.tasks()[0].status.as_str(), s.link(&old).await["state"].clone()), ("to do", json!("off")));
+    send(&s.t.pool, P, &[old.clone()]).await.unwrap();
+    s.tick().await;
+    assert_eq!((s.tasks()[0].status.as_str(), s.tasks()[0].comments.len()), ("in progress", 0), "恢復後狀態對一次，不補留言");
+
+    // 匯入的問題。
+    s.sql("INSERT INTO test_defects(id, project_id, no, round_id, title, steps, expected, actual, reported_by, created_at, updated_at, ext_id, ext) VALUES ('x1','p1',50,'','SQL 注入','a','b','c','QA',1,1,'BUG-0009','{\"last_version\":\"r36\"}')").await;
+    // 人工重測過的匯入問題會掛上輪次，一樣不自動送。
+    s.sql("INSERT INTO test_defects(id, project_id, no, round_id, title, steps, expected, actual, reported_by, created_at, updated_at, ext_id, ext) SELECT 'x2','p1',51,id,'XSS','a','b','c','QA',1,1,'BUG-0010','{}' FROM test_rounds LIMIT 1").await;
+    s.tick().await;
+    assert_eq!(s.tasks().len(), 1, "匯入的不自動送");
+    send(&s.t.pool, P, &["x1".into()]).await.unwrap();
+    s.tick().await;
+    assert!(s.tasks()[1].name == "[BUG-0009] SQL 注入" && s.tasks()[1].description.contains("r36"));
+}
+
+#[tokio::test]
+async fn switching_off_sends_nothing_and_catches_up_only_the_status() {
+    let s = S::new().await;
+    let id = s.problem().await;
+    s.tick().await;
+    save_global(&s.t.pool, false, "同步帳號").await.unwrap();
+    defects::start(&s.t.pool, &id, &s.t.eng).await.unwrap();
+    assert!(!s.tick().await);
+    save_global(&s.t.pool, true, "同步帳號").await.unwrap();
+    s.tick().await;
+    assert_eq!((s.tasks()[0].status.as_str(), s.tasks()[0].comments.len()), ("in progress", 0));
+    super::super::purge_project(&s.t.pool, P).await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT (SELECT COUNT(*) FROM test_trackers) + (SELECT COUNT(*) FROM test_tracker_links) + (SELECT COUNT(*) FROM test_tracker_comments)").fetch_one(&s.t.pool).await.unwrap();
+    assert_eq!(left, 0);
+}
+
+#[test]
+fn list_links_and_status_guesses() {
+    for (input, id) in [("901234", "901234"), ("https://app.clickup.com/12/v/li/901234", "901234"), ("https://app.clickup.com/12/v/l/li/901234?pr=5", "901234"), ("https://app.clickup.com/12/v/l/6-901234-1", "901234")] {
+        assert_eq!(list_id(input).unwrap(), id, "{input}");
+    }
+    for bad in ["", "https://app.clickup.com/t/86abc", "https://app.clickup.com/12/v/li/../user", "1/../2"] {
+        assert!(list_id(bad).is_err(), "{bad}");
+    }
+    let st = |v: &[(&str, &str)]| v.iter().map(|(n, k)| Status { name: n.to_string(), kind: k.to_string() }).collect::<Vec<_>>();
+    let g = suggest(&st(&[("to do", "open"), ("in progress", "custom"), ("complete", "closed")]));
+    assert_eq!((g["retest"].as_str(), g["closed"].as_str(), g.get("hold")), ("complete", "complete", None));
+    let g = suggest(&st(&[("待辦", "open"), ("暫緩", "custom"), ("驗收中", "custom"), ("開發", "custom"), ("完成", "done"), ("封存", "closed")]));
+    assert_eq!((g["fixing"].as_str(), g["retest"].as_str(), g["hold"].as_str(), g["closed"].as_str()), ("開發", "驗收中", "暫緩", "封存"));
+}
+
+#[tokio::test]
+async fn settings_need_every_status_and_ones_that_exist() {
+    let s = S::new().await;
+    let st = s.api(9).list("901").await.unwrap().statuses;
+    let mut c = s.cfg().await;
+    c.statuses.insert("fixing".into(), String::new());
+    assert!(save_config(&s.t.pool, P, &c, &st).await.is_err());
+    c.statuses.insert("fixing".into(), "不存在".into());
+    assert!(save_config(&s.t.pool, P, &c, &st).await.is_err());
+    assert!(!format!("{:?}", Client::new("http://127.0.0.1:1", "pk_secret", 3).user().await).contains("pk_secret"));
+}
