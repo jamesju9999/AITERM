@@ -48,7 +48,7 @@ export function MessagingPage({ onOpenTab }: { onOpenTab: (tab: "mail") => void 
     teams: <TeamsBotsSection onError={setError} onChanged={changed} />,
     line: (
       <>
-        <LineChannelsSection platform channels={channelsOf(line, t.intake_line_default_name)} onError={setError}
+        <LineChannelsSection platform port={line?.port} channels={channelsOf(line, t.intake_line_default_name)} onError={setError}
           onChanged={async () => { setLine(await intakeLineStatus()); changed(); }} />
         {line && <p className="intake__meta intake__hint">{t.itg_line_port(line.port)}</p>}
         {line?.bind_error && <p className="intake__error" role="alert">{line.bind_error}</p>}

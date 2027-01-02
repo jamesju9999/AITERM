@@ -126,7 +126,10 @@ pub async fn remove(pool: &SqlitePool, id: &str, projects_using: &[String]) -> R
     if all.len() == before {
         return Err(format!("找不到頻道：{id}"));
     }
-    save(pool, &all).await
+    save(pool, &all).await?;
+    // 同名重建時不能沿用舊的收訊時間。
+    sqlx::query("DELETE FROM intake_settings WHERE key = ?").bind(inbound_key(id)).execute(pool).await.map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// 設定畫面用的單一頻道狀態。只有「已設定／未設定」，不含任何憑證內容。
@@ -150,6 +153,28 @@ pub struct ChannelStatus {
     /// 如果 `projects` 是空的，傳來的訊息會被直接丟掉（也不會出現在「未加入」清單）。
     #[serde(default)]
     pub projects_off: Vec<String>,
+    /// 最後一次收到 LINE 訊息（簽章驗過）的時間（Unix 秒）；0＝還沒收過，`INBOUND_UNKNOWN`＝舊版 server 沒有這個欄位。
+    #[serde(default = "inbound_unknown")]
+    pub last_inbound_at: i64,
+}
+
+pub const INBOUND_UNKNOWN: i64 = -1;
+
+fn inbound_unknown() -> i64 {
+    INBOUND_UNKNOWN
+}
+
+fn inbound_key(channel: &str) -> String {
+    format!("line_last_inbound:{channel}")
+}
+
+/// 這個頻道收到訊息了（不管對方在不在白名單）：自動設定用它確認真的收得到。
+pub async fn note_inbound(pool: &SqlitePool, channel: &str, now: i64) -> Result<(), sqlx::Error> {
+    crate::store::set_setting(pool, &inbound_key(channel), &now.to_string()).await
+}
+
+async fn last_inbound(pool: &SqlitePool, channel: &str) -> i64 {
+    crate::store::get_setting(pool, &inbound_key(channel)).await.ok().flatten().and_then(|s| s.parse().ok()).unwrap_or(0)
 }
 
 /// 每個頻道一份狀態（順序同 `channels`）。
@@ -190,6 +215,7 @@ pub async fn channel_statuses(
             top_chats: d.top_chats,
             projects: projects.iter().filter(|(_, cfg)| channel_of(cfg) == c.id && cfg.line_enabled).map(|(n, _)| n.clone()).collect(),
             projects_off: projects.iter().filter(|(_, cfg)| channel_of(cfg) == c.id && !cfg.line_enabled).map(|(n, _)| n.clone()).collect(),
+            last_inbound_at: last_inbound(pool, &c.id).await,
         });
     }
     out
@@ -220,6 +246,23 @@ mod tests {
         let p = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
         crate::store::init_schema(&p).await.unwrap();
         p
+    }
+
+    #[tokio::test]
+    async fn the_last_inbound_time_is_per_channel_and_goes_away_with_the_channel() {
+        let p = pool().await;
+        add(&p, "acme", "分店").await.unwrap();
+        note_inbound(&p, "acme", 42).await.unwrap();
+        let all = list(&p).await;
+        let st = channel_statuses(&p, &all, &|_| false, &HashMap::new(), false, &[], &Policy::from(&crate::config::GlobalConfig::default()), 100).await;
+        let at = |id: &str| st.iter().find(|c| c.id == id).unwrap().last_inbound_at;
+        assert_eq!((at("acme"), at("default")), (42, 0));
+        remove(&p, "acme", &[]).await.unwrap();
+        assert_eq!(last_inbound(&p, "acme").await, 0);
+        // 舊版 server 的回應沒有這個欄位。
+        let mut v = serde_json::to_value(&st[0]).unwrap();
+        v.as_object_mut().unwrap().remove("last_inbound_at");
+        assert_eq!(serde_json::from_value::<ChannelStatus>(v).unwrap().last_inbound_at, INBOUND_UNKNOWN);
     }
 
     #[test]

@@ -292,6 +292,8 @@ export interface IntakeLineChannel {
   projects: string[];
   /** 選了這個頻道但沒勾「接收 LINE 問題」的專案名稱（舊 server 沒有這個欄位）。 */
   projects_off?: string[];
+  /** 最後一次收到訊息的時間（Unix 秒）；0＝還沒收過，-1＝舊 server 沒有記錄。 */
+  last_inbound_at?: number;
 }
 export interface IntakeLineUsage {
   limited: boolean;

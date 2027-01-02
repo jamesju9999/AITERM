@@ -149,8 +149,9 @@ pub struct Progress {
 
 impl Progress {
     /// 每一步都做完了（最後一步做完，也沒有等管理員的）。
+    /// 沒有存選項的是舊進度檔：那時 LINE 做到 Webhook 就是最後一步。
     pub fn finished(&self) -> bool {
-        self.needs_admin.is_empty() && self.done.iter().any(|d| d == "webhook" || d == "first_message")
+        self.needs_admin.is_empty() && self.done.iter().any(|d| d == "first_message" || (d == "webhook" && self.options.is_null()))
     }
 }
 
@@ -400,7 +401,7 @@ impl Session {
             match r {
                 Ok((state, note)) => {
                     self.set_step(i, state, &note);
-                    if def.kind == StepKind::Sink(SinkAction::WaitTeamsMessage) && state == StepState::Done {
+                    if matches!(&def.kind, StepKind::Sink(a) if a.waits()) && state == StepState::Done {
                         self.confirm_installed();
                     }
                     self.persist();
@@ -424,7 +425,7 @@ impl Session {
         });
     }
 
-    /// 收得到 Teams 訊息＝App 已經裝好了。
+    /// 收得到訊息＝Teams App 已經裝好了。
     fn confirm_installed(&self) {
         let ids: Vec<_> = self.steps.iter().filter(|d| d.uploads).map(|d| d.id).collect();
         self.update(|v| {
@@ -455,10 +456,13 @@ impl Session {
                     });
                     return Ok((StepState::Done, out.note.unwrap_or_default()));
                 }
-                Err(e) if *a == SinkAction::WaitTeamsMessage => {
+                Err(e) if a.waits() => {
                     // 還沒收到：維持等待，收到就自動繼續。`e` 是額外的提醒（例如公開網址連不到）。
                     let installing = self.view.lock().steps.iter().zip(&self.steps).any(|(s, d)| d.uploads && s.state == StepState::NeedsAdmin);
-                    let ask = if installing {
+                    let ask = if *a == SinkAction::WaitLineMessage {
+                        let id = self.view.lock().facts.get("basic_id").filter(|s| s.starts_with('@')).map(|s| format!("（搜尋 ID：{s}）")).unwrap_or_default();
+                        &format!("請用手機的 LINE 把這個官方帳號加為好友{id}，然後傳一句話（例如「你好」）。AITerm 收到後會自動完成。")
+                    } else if installing {
                         "等管理員把 App 安裝好之後，在 Teams 對這個 Bot 說一句話（例如「你好」），AITerm 收到後會自動完成。不用一直開著等，可以先結束，之後再確認。"
                     } else {
                         "請在 Teams 對這個 Bot 說一句話（例如「你好」）。AITerm 收到後會自動完成。"
@@ -503,10 +507,12 @@ impl Session {
                     return Ok((StepState::NeedsAdmin, reason));
                 }
                 Outcome::Human(kind, msg) => {
+                    // 讓 AI 知道剛才請使用者做什麼、使用者說好了；不然看到同樣的畫面會再問一次。
+                    let after_pause = (kind == PauseKind::Human).then(|| format!("你剛才請使用者處理「{msg}」，使用者已按「我完成了」（問的是要不要同意時，就是同意）"));
                     if self.pause_and_wait(kind, msg).await? {
                         return Ok((StepState::NeedsAdmin, String::new()));
                     }
-                    last_failure = None;
+                    last_failure = after_pause;
                 }
                 Outcome::Failed(reason) => {
                     failures += 1;
@@ -551,6 +557,13 @@ impl Session {
             }
             PauseKind::Login | PauseKind::TakeOver => false,
         };
+        let waiting = {
+            let v = self.view.lock();
+            v.steps.iter().zip(&self.steps).find_map(|(s, d)| match &d.kind {
+                StepKind::Sink(a) if a.waits() && s.state == StepState::Running => Some(a.clone()),
+                _ => None,
+            })
+        };
         self.control.hand_over.store(false, Ordering::SeqCst);
         let gen = self.control.resume_gen.load(Ordering::SeqCst);
         self.update(|v| {
@@ -574,7 +587,10 @@ impl Session {
                         true
                     } else {
                         let ctx = SinkCtx { secrets: HashMap::new(), facts: self.view.lock().facts.clone() };
-                        self.sink.run(&SinkAction::WaitTeamsMessage, &ctx).await.is_ok()
+                        match &waiting {
+                            Some(a) => self.sink.run(a, &ctx).await.is_ok(),
+                            None => true,
+                        }
                     }
                 }
                 PauseKind::Human | PauseKind::Stuck => resumed,
@@ -667,7 +683,7 @@ impl Session {
         };
         let mut prompt = format!("目前步驟：{}\n目標：{goal}\n\n已知資訊：\n{}", def.title, self.known_facts());
         if let Some(f) = last_failure {
-            prompt.push_str(&format!("\n\n上一次沒有完成：{f}。請先用 sys_snapshot 看目前畫面再繼續。"));
+            prompt.push_str(&format!("\n\n上一次的情況：{f}。請先用 sys_snapshot 看目前畫面再繼續。"));
         } else {
             prompt.push_str("\n\n先用 sys_snapshot 看目前畫面。");
         }
@@ -971,7 +987,7 @@ mod tests {
     impl Sink for FakeSink {
         async fn run(&self, a: &SinkAction, ctx: &SinkCtx) -> Result<SinkOutcome, String> {
             self.runs.lock().push((a.clone(), ctx.secrets.clone()));
-            if *a == SinkAction::WaitTeamsMessage {
+            if a.waits() {
                 let mut n = self.fail_wait.lock();
                 if *n > 0 {
                     *n -= 1;
@@ -1241,6 +1257,53 @@ mod tests {
         s.clone().run().await;
         assert_eq!(s.view().status, Status::Done);
         assert!(sink.runs.lock().len() >= 4);
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_line_message_tells_whom_to_message_and_can_be_finished_later() {
+        let sink = Arc::new(FakeSink { fail_wait: Mutex::new(100_000), ..Default::default() });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.json");
+        let facts = BTreeMap::from([("basic_id".to_string(), "@123abcde".to_string())]);
+        let s = Session::new(Platform::Line, "default".into(), vec![sink_step("first_message", SinkAction::WaitLineMessage)], Arc::new(FakeBrowser::default()), FakeBrain::with(vec![]), sink.clone(), Arc::new(|_| {}), Some(path.clone()), fast(), facts);
+        s.set_meta(json!({"channel":"default"}), 7);
+        let run = tokio::spawn(s.clone().run());
+        wait_status(&s, Status::Paused).await;
+        let p = s.view().pause.unwrap();
+        assert!(p.kind == PauseKind::Waiting && p.can_hand_over && p.message.contains("LINE") && p.message.contains("@123abcde") && !p.message.contains("Teams"), "{}", p.message);
+        s.control.hand_over();
+        run.await.unwrap();
+        let mut saved: Progress = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(s.view().status == Status::Done && !saved.finished());
+        *sink.fail_wait.lock() = 2;
+        let s2 = Session::new(Platform::Line, "default".into(), vec![sink_step("first_message", SinkAction::WaitLineMessage)], Arc::new(FakeBrowser::default()), FakeBrain::with(vec![]), sink, Arc::new(|_| {}), Some(path.clone()), fast(), BTreeMap::new());
+        s2.set_meta(json!({"channel":"default"}), 7);
+        s2.restore(&saved);
+        s2.clone().run().await;
+        saved = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(s2.view().steps[0].state == StepState::Done && saved.finished());
+    }
+
+    #[tokio::test]
+    async fn after_the_user_agrees_the_ai_is_told_so_it_does_not_ask_again() {
+        let brain = FakeBrain::with(vec![
+            calls(vec![call("autosetup_need_human", json!({"reason":"Webhook 網址目前是 https://old，要換嗎"}))]),
+            calls(vec![call("autosetup_step_done", json!({"evidence":"換好了"}))]),
+        ]);
+        let s = session(vec![ai_step("webhook", &[])], Arc::new(FakeBrowser::default()), brain.clone(), Arc::new(FakeSink::default()));
+        let run = tokio::spawn(s.clone().run());
+        wait_status(&s, Status::Paused).await;
+        s.control.resume();
+        run.await.unwrap();
+        let text = all_text(&brain.seen.lock()[1..]);
+        assert!(text.contains("https://old，要換嗎") && text.contains("就是同意"), "{text}");
+    }
+
+    #[test]
+    fn an_old_line_progress_file_that_got_to_the_webhook_is_finished_but_a_new_one_still_needs_a_message() {
+        let old: Progress = serde_json::from_str(r#"{"done":["save","webhook"]}"#).unwrap();
+        let new: Progress = serde_json::from_str(r#"{"done":["save","webhook"],"options":{"channel":"default"}}"#).unwrap();
+        assert!(old.finished() && !new.finished());
     }
 
     #[tokio::test]

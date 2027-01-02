@@ -298,6 +298,7 @@ mod tests {
                 top_chats: vec![],
                 projects: vec!["甲".into()],
                 projects_off: vec![],
+                last_inbound_at: 0,
             }],
         };
         let v = serde_json::to_value(&st).unwrap();

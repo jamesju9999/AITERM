@@ -15,6 +15,7 @@ import {
 } from "../../ipc/intake";
 import { AutoSetup } from "./AutoSetup";
 import { suggestChannelId } from "./lineChannelId";
+import { isHttpsUrl, rememberedUrl, rememberUrl } from "./publicUrl";
 
 const errText = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : JSON.stringify(e));
 
@@ -56,7 +57,51 @@ function StepMark({ done, t }: { done: boolean; t: { intake_line_channel_step_do
     : <span role="img" className="intake__lc-mark intake__lc-mark--todo" aria-label={t.intake_line_channel_step_todo}>○</span>;
 }
 
-function LineChannelCard({ ch, onChanged, onError, reveal, platform }: { platform?: boolean; ch: IntakeLineChannel; onChanged: () => Promise<void>; onError: (m: string | null) => void; reveal?: boolean }) {
+/** 服務台的專案設定：自動設定時決定由哪個專案接收這個帳號的問題。 */
+export interface LineReceive {
+  projects: { id: string; name: string }[];
+  /** 正在設定的專案（預設選它）。 */
+  current: string;
+  /** 這個專案現在收訊用的官方帳號代號；沒開接收是 null。 */
+  channelOf: (projectId: string) => Promise<string | null>;
+  /** 讓這個專案接收這個帳號（只改這兩項設定）。 */
+  assign: (projectId: string, channel: string) => Promise<void>;
+}
+
+/** 由哪個專案接收；選到的專案正在用別的帳號時先講清楚。 */
+function ReceiverPicker({ receive, channel, names, value, onPick }: { receive: LineReceive; channel: string; names: Map<string, string>; value: string; onPick: (id: string) => void }) {
+  const { t } = useLocale();
+  const [using, setUsing] = useState<{ id: string; channel: string | null } | null>(null);
+  const channelOf = useRef(receive.channelOf);
+  useEffect(() => {
+    channelOf.current = receive.channelOf;
+  });
+  useEffect(() => {
+    if (!value) return;
+    let live = true;
+    channelOf.current(value).then((c) => live && setUsing({ id: value, channel: c })).catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [value]);
+  const other = using?.id === value && using.channel && using.channel !== channel ? using.channel : null;
+  return (
+    <>
+      <label className="intake__field">
+        {t.autosetup_line_receiver}
+        <select aria-label={t.autosetup_line_receiver} value={value} onChange={(e) => onPick(e.target.value)}>
+          {receive.projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+          <option value="">{t.autosetup_line_receiver_none}</option>
+        </select>
+      </label>
+      <p className={`intake__meta ${!value || other ? "intake__warn" : "intake__hint"}`} role="note">
+        {!value ? t.autosetup_line_receiver_none_note : other ? t.autosetup_line_receiver_switch.replaceAll("{name}", names.get(other) ?? other) : t.autosetup_line_receiver_hint}
+      </p>
+    </>
+  );
+}
+
+function LineChannelCard({ ch, onChanged, onError, reveal, platform, port, receive, names }: { platform?: boolean; port?: number; receive?: LineReceive; names: Map<string, string>; ch: IntakeLineChannel; onChanged: () => Promise<void>; onError: (m: string | null) => void; reveal?: boolean }) {
   const { t } = useLocale();
   const isDefault = ch.id === "default";
   const [secret, setSecret] = useState("");
@@ -65,6 +110,8 @@ function LineChannelCard({ ch, onChanged, onError, reveal, platform }: { platfor
   const [renaming, setRenaming] = useState(false);
   const [newName, setNewName] = useState(ch.name);
   const [copied, setCopied] = useState(false);
+  const [publicUrl, setPublicUrl] = useState(rememberedUrl);
+  const [receiver, setReceiver] = useState(receive?.current ?? "");
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [testing, setTesting] = useState(false);
   const [imgResult, setImgResult] = useState<{ ok: boolean; message: string } | null>(null);
@@ -85,6 +132,10 @@ function LineChannelCard({ ch, onChanged, onError, reveal, platform }: { platfor
   const channelArg = isDefault ? undefined : ch.id;
   const credsDone = ch.has_secret && ch.has_token;
   const hasProjects = (ch.projects?.length ?? 0) > 0;
+  // 沒有專案接收時 AITerm 不收訊，驗證一定失敗：開始時一起打開。
+  const pickReceiver = !!receive && !hasProjects;
+  const base = publicUrl.trim().replace(/\/+$/, "");
+  const hookUrl = isHttpsUrl(base) ? `${base}${ch.path}` : ch.path;
   const status = !ch.enabled
     ? { cls: "off", text: t.intake_line_channel_st_disabled }
     : !credsDone
@@ -116,7 +167,11 @@ function LineChannelCard({ ch, onChanged, onError, reveal, platform }: { platfor
         <input type="checkbox" aria-label={t.intake_line_channel_enabled} checked={ch.enabled} onChange={(e) => void run(() => intakeLineChannelSetEnabled(ch.id, e.target.checked))} />
         {t.intake_line_channel_enabled}
       </label>
-      <AutoSetup platform="line" target={ch.id} onFinished={() => void onChanged()} onError={onError} />
+      <AutoSetup platform="line" target={ch.id} port={port} primary={!credsDone} disabled={!ch.enabled} needsForm={pickReceiver}
+        nextNote={platform ? t.autosetup_line_next_platform : t.autosetup_line_next_desk}
+        extra={pickReceiver ? <ReceiverPicker receive={receive} channel={ch.id} names={names} value={receiver} onPick={setReceiver} /> : undefined}
+        beforeStart={async (id) => { if (pickReceiver && receiver) await receive.assign(receiver, id); }}
+        onFinished={() => void onChanged()} onError={onError} />
       <ol className="intake__lc-steps">
         <li className="intake__lc-step">
           <StepMark done={credsDone} t={t} />
@@ -168,14 +223,20 @@ function LineChannelCard({ ch, onChanged, onError, reveal, platform }: { platfor
           <span className="intake__lc-mark intake__lc-mark--arrow" aria-hidden="true">→</span>
           <div className="intake__lc-step-body">
             <div className="intake__lc-step-head"><strong>{t.intake_line_channel_step2_title}</strong></div>
+            <label className="intake__field">
+              {t.autosetup_public_url}
+              <input aria-label={t.autosetup_public_url} placeholder="https://bot.example.com" value={publicUrl}
+                onChange={(e) => { setPublicUrl(e.target.value); setCopied(false); }}
+                onBlur={() => { if (isHttpsUrl(base)) rememberUrl(base); }} />
+            </label>
             <p className="intake__meta">
-              <code>{ch.path}</code>{" "}
+              <code>{hookUrl}</code>{" "}
               <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm"
-                onClick={() => { void navigator.clipboard.writeText(ch.path).then(() => setCopied(true)).catch(() => {}); }}>
+                onClick={() => { void navigator.clipboard.writeText(hookUrl).then(() => setCopied(true)).catch(() => {}); }}>
                 {copied ? t.intake_line_channel_copied : t.intake_line_channel_copy}
               </button>
             </p>
-            <p className="intake__meta intake__hint">{t.intake_line_channel_path_note}</p>
+            {hookUrl === ch.path && <p className="intake__meta intake__hint">{t.intake_line_channel_path_note}</p>}
             <p className="intake__meta intake__hint">{t.intake_line_channel_step2_extra}</p>
             <p className="intake__meta intake__hint">{t.intake_line_image_test_hint}</p>
             <div className="intake__field intake__field--inline">
@@ -235,7 +296,7 @@ function seededRand(seed: number): () => number {
  * 所有 LINE 官方帳號：新增、填憑證、測試。服務台的專案設定與「設定 → 訊息平台」共用同一份清單。
  * `platform`：在訊息平台裡，不提「哪個專案接收問題」（那裡不需要專案）。
  */
-export function LineChannelsSection({ channels, onChanged, onError, platform }: { platform?: boolean; channels: IntakeLineChannel[]; onChanged: () => Promise<void>; onError: (m: string | null) => void }) {
+export function LineChannelsSection({ channels, onChanged, onError, platform, port, receive }: { platform?: boolean; /** AITerm 收訊息的埠。 */ port?: number; receive?: LineReceive; channels: IntakeLineChannel[]; onChanged: () => Promise<void>; onError: (m: string | null) => void }) {
   const { t } = useLocale();
   const [open, setOpen] = useState(false);
   const [newId, setNewId] = useState("");
@@ -244,6 +305,7 @@ export function LineChannelsSection({ channels, onChanged, onError, platform }: 
   const [revealId, setRevealId] = useState<string | null>(null);
   const [seed, setSeed] = useState(() => Math.random());
   const existing = channels.map((c) => c.id);
+  const names = new Map(channels.map((c) => [c.id, c.name]));
   const typedId = newId.trim();
   // 預覽用的代號：沒填名稱時顯示佔位；自動產生的結果在按下建立時才定案（中文名稱含隨機碼）
   const previewId = typedId || (newName.trim() ? suggestChannelId(newName, existing, seededRand(seed)) : "<代號>");
@@ -297,7 +359,7 @@ export function LineChannelsSection({ channels, onChanged, onError, platform }: 
           </div>
         </div>
       )}
-      {channels.map((c) => <LineChannelCard key={c.id} ch={c} onChanged={onChanged} onError={onError} reveal={c.id === revealId} platform={platform} />)}
+      {channels.map((c) => <LineChannelCard key={c.id} ch={c} onChanged={onChanged} onError={onError} reveal={c.id === revealId} platform={platform} port={port} receive={receive} names={names} />)}
     </div>
   );
 }

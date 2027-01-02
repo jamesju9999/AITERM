@@ -130,6 +130,7 @@ vi.mock("../../ipc/intake", async (orig) => ({
   intakeMcpServerSecrets: vi.fn(() => Promise.resolve({})),
 }));
 import * as ipc from "../../ipc/intake";
+import * as auto from "../../ipc/autosetup";
 import { mailListAccounts } from "../../ipc/mail";
 
 const t = translations["zh-TW"];
@@ -1140,6 +1141,67 @@ describe("IntakeView", () => {
       expect(alert).toHaveTextContent("專案一");
       expect(alert).toHaveTextContent(t.intake_set_line);
       expect(within(await screen.findByRole("group", { name: "主帳號" })).queryByRole("alert")).toBeNull();
+    });
+
+    describe("automatic setup picks who receives", () => {
+      const url = () => fireEvent.change(screen.getByRole("dialog").querySelector("input")!, { target: { value: "https://bot.example.com" } });
+      const startView = { platform: "line" as const, target: "shop", status: "running" as const, steps: [], activity: "", pause: null, facts: {}, notes: [], error: null };
+      beforeEach(() => localStorage.clear());
+
+      it("turns receiving on for the chosen project only, before starting", async () => {
+        vi.mocked(auto.autosetupStart).mockClear().mockResolvedValue(startView);
+        await open([chan(), shop({ projects: [] })], { line_enabled: false, line_retention_days: 9 });
+        const c = await card("分店帳號");
+        // 畫面上改了但還沒儲存的內容不能被順便存走。
+        fireEvent.change(screen.getByLabelText(t.intake_line_retention), { target: { value: "55" } });
+        vi.mocked(ipc.intakeSetConfig).mockReset().mockResolvedValue(undefined);
+        fireEvent.click(c.getByRole("button", { name: t.autosetup_button }));
+        expect(c.getByText(t.autosetup_line_receiver_hint)).toBeInTheDocument();
+        url();
+        fireEvent.click(c.getByRole("button", { name: t.autosetup_start }));
+        await waitFor(() => expect(auto.autosetupStart).toHaveBeenCalled());
+        expect(ipc.intakeSetConfig).toHaveBeenCalledTimes(1);
+        expect(ipc.intakeSetConfig).toHaveBeenCalledWith("p1", expect.objectContaining({ line_enabled: true, line_channel: "shop", line_retention_days: 9 }), false);
+        expect(vi.mocked(ipc.intakeSetConfig).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(auto.autosetupStart).mock.invocationCallOrder[0]);
+        // 畫面跟著更新，之後按「儲存設定」不會蓋回去。
+        expect(screen.getByLabelText(t.intake_set_line)).toBeChecked();
+        expect(screen.getByLabelText(t.intake_set_line_channel)).toHaveValue("shop");
+        expect(screen.getByLabelText(t.intake_line_retention)).toHaveValue(55);
+      });
+
+      it("warns when the project would move from another account, and can be left unassigned", async () => {
+        vi.mocked(auto.autosetupStart).mockClear().mockResolvedValue(startView);
+        await open([chan(), shop({ projects: [] })], { line_enabled: true, line_channel: "" });
+        const c = await card("分店帳號");
+        vi.mocked(ipc.intakeSetConfig).mockReset().mockResolvedValue(undefined);
+        fireEvent.click(c.getByRole("button", { name: t.autosetup_button }));
+        expect(await c.findByText(t.autosetup_line_receiver_switch.replaceAll("{name}", "主帳號"))).toBeInTheDocument();
+        fireEvent.change(c.getByLabelText(t.autosetup_line_receiver), { target: { value: "" } });
+        expect(c.getByText(t.autosetup_line_receiver_none_note)).toBeInTheDocument();
+        url();
+        fireEvent.click(c.getByRole("button", { name: t.autosetup_start }));
+        await waitFor(() => expect(auto.autosetupStart).toHaveBeenCalled());
+        expect(ipc.intakeSetConfig).not.toHaveBeenCalled();
+      });
+
+      it("does not ask when a project already receives this account", async () => {
+        await open([chan(), shop()]);
+        const c = await card("分店帳號");
+        fireEvent.click(c.getByRole("button", { name: t.autosetup_button }));
+        expect(c.queryByLabelText(t.autosetup_line_receiver)).toBeNull();
+      });
+
+      it("shows the full webhook address once the public URL is known, and remembers it", async () => {
+        await open([chan(), shop()]);
+        const c = await card("分店帳號");
+        expect(c.getByText("/line/webhook/shop")).toBeInTheDocument();
+        const input = c.getByLabelText(t.autosetup_public_url);
+        fireEvent.change(input, { target: { value: "https://bot.example.com/" } });
+        fireEvent.blur(input);
+        expect(c.getByText("https://bot.example.com/line/webhook/shop")).toBeInTheDocument();
+        expect(c.queryByText(t.intake_line_channel_path_note)).toBeNull();
+        expect(localStorage.getItem("aiterm.autosetup.publicUrl")).toBe("https://bot.example.com");
+      });
     });
 
     it("still shows the default card when an older server sends no line_channels", async () => {
@@ -2731,7 +2793,7 @@ describe("IntakeView", () => {
     it("conversation memory is on by default with the agreed limits, can be tuned, and is saved with the project config in both modes", async () => {
       for (const connected of [true, false]) {
         cleanup();
-        vi.mocked(ipc.intakeSetConfig).mockClear();
+        vi.mocked(ipc.intakeSetConfig).mockReset().mockResolvedValue(undefined);
         vi.mocked(ipc.intakeRemoteStatus).mockResolvedValue(connected ? remoteStatus("admin") : { connected: false, online: false, addr: "", name: "", role: null, error: null });
         await openSettings();
         await goSec(t.intake_sec_flow);

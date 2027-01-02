@@ -42,10 +42,10 @@ import * as auto from "../../ipc/autosetup";
 
 const t = translations["zh-TW"];
 const bind = vi.fn((_id: string) => Promise.resolve());
-const wrap = (canEdit = true, over: { botId?: string; name?: string; onError?: (m: string | null) => void } = {}) =>
+const wrap = (canEdit = true, over: { botId?: string; name?: string; onError?: (m: string | null) => void; onReceive?: () => Promise<void>; receives?: boolean } = {}) =>
   render(
     <LocaleProvider>
-      <TeamsBotCard canEdit={canEdit} onError={over.onError ?? vi.fn()} projectId="p1" projectName={over.name ?? "Sales Project"} botId={over.botId ?? "default"} onBind={bind} />
+      <TeamsBotCard canEdit={canEdit} onError={over.onError ?? vi.fn()} projectId="p1" projectName={over.name ?? "Sales Project"} botId={over.botId ?? "default"} onBind={bind} receives={over.receives} onReceive={over.onReceive} />
     </LocaleProvider>,
   );
 
@@ -550,6 +550,19 @@ describe("TeamsBotCard", () => {
       expect(await screen.findByText("AI 正在處理")).toBeInTheDocument();
       expect(ipc.intakeTeamsBotAdd).toHaveBeenCalledTimes(1);
       expect(vi.mocked(auto.autosetupStart).mock.calls[1][0].teams?.bot).toBe("sales-project");
+    });
+
+    it("turns on receiving for the project before automatic setup starts, and says so beforehand", async () => {
+      vi.mocked(auto.autosetupStart).mockReset().mockResolvedValue({ platform: "teams", target: "default", status: "running", steps: [], activity: "AI 正在處理", pause: null, facts: {}, notes: [], error: null });
+      const onReceive = vi.fn(() => Promise.resolve());
+      wrap(true, { onReceive, receives: false });
+      fireEvent.click(await screen.findByRole("button", { name: t.autosetup_button }));
+      expect(screen.getByText(t.autosetup_teams_receive_note)).toBeInTheDocument();
+      fireEvent.change(screen.getByLabelText(t.autosetup_public_url), { target: { value: "https://bot.example.com" } });
+      expect(onReceive).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: t.autosetup_start }));
+      await waitFor(() => expect(auto.autosetupStart).toHaveBeenCalled());
+      expect(onReceive.mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(auto.autosetupStart).mock.invocationCallOrder[0]);
     });
 
     it("the generated id avoids existing bot ids", async () => {

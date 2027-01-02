@@ -91,7 +91,7 @@ import { TeamsApprovalSettings } from "./TeamsApprovalSettings";
 import { ReplyFiles } from "./ReplyFiles";
 import { TeamsBotCard } from "./TeamsBotCard";
 import { channelsOf } from "./lineChannelId";
-import { LineChannelsSection } from "./LineChannels";
+import { LineChannelsSection, type LineReceive } from "./LineChannels";
 import { ServerMailCard, ServerTelegramCard } from "./ServerChannelCards";
 import { TeamsSyncCard } from "./TeamsSyncCard";
 import { LineExportCard } from "./LineExportCard";
@@ -346,7 +346,7 @@ export function IntakeView() {
           {canCreate && <button type="button" className="aiterm-btn aiterm-btn--primary aiterm-btn--sm" onClick={() => setCreating(true)}>{t.proj_new}</button>}
         </div>
       ) : showSettings && !inUnassigned ? (
-        <SettingsPanel key={projectId} reloadTick={reloadTick} projectId={projectId} projectName={current?.name ?? ""} legacySettings={legacySettings} remote={remote} onError={setError} onProjectsChanged={loadProjects} />
+        <SettingsPanel key={projectId} reloadTick={reloadTick} projects={projects} projectId={projectId} projectName={current?.name ?? ""} legacySettings={legacySettings} remote={remote} onError={setError} onProjectsChanged={loadProjects} />
       ) : (
         <>
           {inUnassigned && <AdoptBar projects={projects} run={run} />}
@@ -1278,7 +1278,7 @@ const MCP_SCOPE_DEFAULT: readonly string[] = ["database", "knowledge"];
 type SettingsSec = "channels" | "flow" | "verify" | "db" | "mcp" | "refs" | "senders" | "s_projects" | "s_members" | "s_mcp" | "s_ai" | "s_runner" | "s_refs" | "s_retention";
 type NavItem = { key: SettingsSec; label: string; status?: string; on?: boolean; warn?: boolean };
 
-function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, remote, onError, onProjectsChanged }: { projectId: string; reloadTick: number; projectName: string; legacySettings: boolean; remote: IntakeRemoteStatus; onError: (m: string | null) => void; onProjectsChanged: () => void }) {
+function SettingsPanel({ projects, projectId, reloadTick, projectName, legacySettings, remote, onError, onProjectsChanged }: { projects: IntakeProject[]; projectId: string; reloadTick: number; projectName: string; legacySettings: boolean; remote: IntakeRemoteStatus; onError: (m: string | null) => void; onProjectsChanged: () => void }) {
   const { t } = useLocale();
   const navigate = useNavigate();
   // 連到 server 時：設定是 server 的，只有管理員能改；資料夾是 server 上的路徑，不能用本機的選擇器。
@@ -1415,6 +1415,31 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
     setCfg((c) => (c ? { ...c, teams_bot: id } : c));
     setHasOwn(true);
   }
+
+  /** 自動設定開始時打開專案的接收：同樣只改已存設定裡的這幾項。 */
+  async function patchStored(id: string, patch: (c: IntakeConfig) => Partial<IntakeConfig> | null) {
+    const v = await intakeGetConfig(id);
+    const p = patch(v.config);
+    if (!p) return;
+    await intakeSetConfig(id, { ...v.config, ...p }, v.telegram_default);
+    if (id === projectId) {
+      setCfg((c) => (c ? { ...c, ...p } : c));
+      setHasOwn(true);
+    }
+  }
+  const lineReceive: LineReceive | undefined = readOnly ? undefined : {
+    projects,
+    current: projectId,
+    channelOf: async (id) => {
+      const c = (await intakeGetConfig(id)).config;
+      return c.line_enabled ? c.line_channel || "default" : null;
+    },
+    assign: async (id, channel) => {
+      await patchStored(id, () => ({ line_enabled: true, line_channel: channel === "default" ? "" : channel }));
+      await reloadLineStatus();
+    },
+  };
+  const receivesTeams = (c: IntakeConfig) => !!c.teams_enabled || (c.teams_approval ?? "off") !== "off";
 
   async function save() {
     try {
@@ -1939,7 +1964,7 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
       {cfg.line_attach_mode === "auto" && <p className="intake__meta intake__warn">{t.intake_set_line_attach_warn}</p>}
       {group(t.intake_grp_connect, (
         <>
-      <LineChannelsSection channels={lineChannels} onChanged={reloadLineStatus} onError={onError} />
+      <LineChannelsSection port={lineStatus?.port ?? cfg.line_port} receive={lineReceive} channels={lineChannels} onChanged={reloadLineStatus} onError={onError} />
       <span className="intake__meta intake__lc-creds-note">{t.intake_line_creds_note}</span>
       <label className="intake__field intake__lc-project">
         {t.intake_set_line_channel}
@@ -2099,7 +2124,8 @@ function SettingsPanel({ projectId, reloadTick, projectName, legacySettings, rem
       </label>
       {hint(t.intake_set_teams_attach_hint)}
       {cfg.teams_attach_mode === "auto" && <p className="intake__meta intake__warn">{t.intake_set_teams_attach_warn}</p>}
-      {group(t.intake_grp_connect, <TeamsBotCard key={projectId} canEdit={!readOnly} onError={onError} projectId={projectId} projectName={projectName} botId={cfg.teams_bot ?? ""} onBind={bindTeamsBot} />)}
+      {group(t.intake_grp_connect, <TeamsBotCard key={projectId} canEdit={!readOnly} onError={onError} projectId={projectId} projectName={projectName} botId={cfg.teams_bot ?? ""} onBind={bindTeamsBot}
+        receives={receivesTeams(cfg)} onReceive={() => patchStored(projectId, (c) => (receivesTeams(c) ? null : { teams_enabled: true }))} />)}
       <details className="intake__more">
         <summary>{t.intake_teams_advanced}</summary>
         <label className="intake__field">

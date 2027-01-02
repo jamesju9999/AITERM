@@ -13,6 +13,8 @@ export interface LineSetupOptions {
   channel: string;
   /** 啟用 Messaging API 時要綁的 Provider；空字串＝只有一個才自動選，否則問使用者。 */
   provider: string;
+  /** 關掉 LINE 的自動回應與歡迎訊息。 */
+  quiet: boolean;
 }
 
 export interface TeamsFeatures {

@@ -81,10 +81,64 @@ describe("AutoSetup", () => {
       expect(ipc.autosetupStart).toHaveBeenCalledWith({
         platform: "line",
         resume: false,
-        line: { public_url: "https://bot.example.com", channel: "acme", provider: "AITERM-TEST", mode: { kind: "existing", account: "客服中心" } },
+        line: { public_url: "https://bot.example.com", channel: "acme", provider: "AITERM-TEST", quiet: false, mode: { kind: "existing", account: "客服中心" } },
       }),
     );
     expect(await screen.findByText("AI 正在處理：啟用 Messaging API")).toBeTruthy();
+  });
+
+  it("an existing LINE account needs no name and keeps its replies unless asked; a new one turns them off", async () => {
+    vi.mocked(ipc.autosetupStart).mockResolvedValue(view());
+    wrap(<AutoSetup platform="line" target="default" port={8321} defaultPublicUrl="https://bot.example.com" onError={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: t.autosetup_button }));
+    expect(screen.getByText(new RegExp(t.autosetup_ready_line))).toBeTruthy();
+    expect(screen.getByText(new RegExp("8321"))).toBeTruthy();
+    expect(screen.getByLabelText(t.autosetup_line_provider).closest("details")?.open).toBe(false);
+    const quiet = screen.getByLabelText(t.autosetup_line_quiet) as HTMLInputElement;
+    expect(quiet.checked).toBe(false);
+    expect(screen.getByText(t.autosetup_line_quiet_off)).toBeTruthy();
+    fireEvent.click(screen.getByLabelText(new RegExp(t.autosetup_line_new)));
+    expect(quiet.checked).toBe(true);
+    fireEvent.click(screen.getByLabelText(new RegExp(t.autosetup_line_existing)));
+    fireEvent.click(quiet);
+    expect(screen.getByText(t.autosetup_line_quiet_live)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: t.autosetup_start }));
+    await waitFor(() => expect(vi.mocked(ipc.autosetupStart).mock.calls[0][0].line).toMatchObject({ quiet: true, mode: { kind: "existing", account: "" } }));
+  });
+
+  it("does what must happen first before starting, and does not start when that fails", async () => {
+    const order: string[] = [];
+    const onError = vi.fn();
+    const before = vi.fn(async () => void order.push("before")).mockRejectedValueOnce("改不了設定");
+    vi.mocked(ipc.autosetupStart).mockImplementation(async () => (order.push("start"), view()));
+    vi.mocked(ipc.autosetupStatus).mockResolvedValue({ view: null, has_progress: true, options: { mode: { kind: "existing", account: "a" }, public_url: "https://x.example.com", channel: "acme", provider: "", quiet: true } });
+    wrap(<AutoSetup platform="line" target="acme" needsForm extra={<p>要選專案</p>} beforeStart={before} onError={onError} />);
+    // 還有東西要選：續做先開表單。
+    fireEvent.click(await screen.findByRole("button", { name: t.autosetup_resume_last }));
+    expect(screen.getByText("要選專案")).toBeTruthy();
+    expect(ipc.autosetupStart).not.toHaveBeenCalled();
+    const go = () => fireEvent.click(screen.getByRole("button", { name: t.autosetup_resume_last }));
+    go();
+    await waitFor(() => expect(onError).toHaveBeenCalledWith("改不了設定"));
+    expect(order).toEqual([]);
+    await waitFor(() => expect(screen.getByRole("button", { name: t.autosetup_resume_last })).toBeEnabled());
+    go();
+    await waitFor(() => expect(order).toEqual(["before", "start"]));
+    expect(before).toHaveBeenCalledWith("acme");
+  });
+
+  it("waiting for a LINE message says LINE, and a finished setup shows the next step", async () => {
+    vi.mocked(ipc.autosetupStatus).mockResolvedValue({ view: view({ status: "paused", pause: { kind: "waiting", message: "請傳一句話", can_hand_over: true } }), has_progress: true });
+    wrap(<AutoSetup platform="line" target="acme" nextNote="把客戶加進白名單" onError={() => {}} />);
+    expect(await screen.findByText(t.autosetup_turn_waiting.replace("{platform}", "LINE"))).toBeTruthy();
+    expect(screen.queryByText("把客戶加進白名單")).toBeNull();
+    const first = { id: "first_message", title: "確認收得到訊息", note: "還沒確認收得到訊息" };
+    act(() => handler.cb!(view({ status: "done", steps: [{ ...first, state: "needs_admin" }] })));
+    expect(await screen.findByText(t.autosetup_unfinished_line)).toBeTruthy();
+    expect(screen.queryByText(new RegExp(t.autosetup_needs_admin))).toBeNull();
+    vi.mocked(ipc.autosetupStatus).mockResolvedValue({ view: null, has_progress: false });
+    act(() => handler.cb!(view({ status: "done", steps: [{ ...first, state: "done", note: "" }] })));
+    expect(await screen.findByText("把客戶加進白名單")).toBeTruthy();
   });
 
   it("a new LINE account sends its name and category", async () => {

@@ -149,7 +149,7 @@ function resolveMode(p: { platform: boolean; ownId: string | null; supported: bo
 /** Bot id 的「沒有專屬 Bot」寫法統一成 null。 */
 const ownOf = (id: string | null): string | null => (id && id !== DEFAULT_BOT ? id : null);
 
-export function TeamsBotCard({ canEdit, onError, projectId, projectName, botId, onBind, platform = false, onChanged }: {
+export function TeamsBotCard({ canEdit, onError, projectId, projectName, botId, onBind, receives, onReceive, platform = false, onChanged }: {
   canEdit: boolean;
   /** 訊息平台裡：直接設定 `botId` 這個 Bot，不綁任何專案（專案相關的說明與選擇都不顯示）。 */
   platform?: boolean;
@@ -162,6 +162,9 @@ export function TeamsBotCard({ canEdit, onError, projectId, projectName, botId, 
   botId: string;
   /** 把專案綁到這個 Bot 並立刻存起來（只動 teams_bot，不能順便存走使用者還沒按儲存的其他設定）。 */
   onBind?: (botId: string) => Promise<void>;
+  /** 這個專案有沒有開 Teams 的接收（或核准）；沒開時自動設定開始會用 `onReceive` 打開，不然永遠等不到訊息。 */
+  receives?: boolean;
+  onReceive?: () => Promise<void>;
 }) {
   const { t } = useLocale();
   const [defaultSt, setDefaultSt] = useState<IntakeTeamsStatus | null>(null);
@@ -444,7 +447,8 @@ export function TeamsBotCard({ canEdit, onError, projectId, projectName, botId, 
       {loaded && mode === "own" && st && !st.configured && <p className="intake__error">{t.intake_set_teams_bot_need_creds}</p>}
       {loaded && supported && (
         <AutoSetup platform="teams" target={mode === "fresh" ? "" : botArg[0] ?? DEFAULT_BOT} defaultPublicUrl={defaultSt?.public_url ?? ""} defaultDisplayName={storedPkgName || defaultPkgName}
-          port={defaultSt?.port} primary={!statusSt?.configured} startNote={switching ? t.autosetup_switching_note : undefined} ensureTarget={ensureBot} disabled={!canEdit} onFinished={() => void reload()} onError={onError} />
+          port={defaultSt?.port} primary={!statusSt?.configured} startNote={switching ? t.autosetup_switching_note : undefined} ensureTarget={ensureBot} nextNote={platform ? t.autosetup_line_next_platform : t.autosetup_teams_next_desk}
+          extra={onReceive && !receives ? <p className="intake__meta intake__hint" role="note">{t.autosetup_teams_receive_note}</p> : undefined} beforeStart={async () => onReceive?.()} disabled={!canEdit} onFinished={() => void reload()} onError={onError} />
       )}
       {loaded && supported && mode === "shared" && !canChoose && (
         <div className="intake__field intake__field--inline">

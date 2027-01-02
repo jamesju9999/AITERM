@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useLocale } from "../../contexts/LocaleContext";
 import { save } from "@tauri-apps/plugin-dialog";
 import { writeBinaryFile } from "../../ipc/fs";
@@ -26,17 +26,9 @@ import {
   type TeamsFeatures,
   type TeamsSetupOptions,
 } from "../../ipc/autosetup";
+import { isHttpsUrl, rememberedUrl, rememberUrl } from "./publicUrl";
 
 const errText = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : JSON.stringify(e));
-const URL_KEY = "aiterm.autosetup.publicUrl";
-
-function rememberedUrl(): string {
-  try {
-    return localStorage.getItem(URL_KEY) ?? "";
-  } catch {
-    return "";
-  }
-}
 
 const MARK: Record<AutoSetupStepState, string> = { pending: "○", running: "◐", done: "✓", failed: "✕", needs_admin: "!" };
 
@@ -44,7 +36,7 @@ const MARK: Record<AutoSetupStepState, string> = { pending: "○", running: "◐
  * 服務台 LINE 頻道／Teams Bot 的「自動設定」：準備對話框 → 進度面板（暫停時告訴使用者要做什麼）。
  * `target`：LINE 是頻道 id，Teams 是 Bot id；還沒有 Bot 時是空字串，按「開始」才用 `ensureTarget` 建立。
  */
-export function AutoSetup({ platform, target, defaultPublicUrl, defaultDisplayName, port, primary, startNote, ensureTarget, disabled, onFinished, onError }: {
+export function AutoSetup({ platform, target, defaultPublicUrl, defaultDisplayName, port, primary, startNote, extra, needsForm, nextNote, ensureTarget, beforeStart, disabled, onFinished, onError }: {
   platform: AutoSetupPlatform;
   target: string;
   defaultPublicUrl?: string;
@@ -56,7 +48,15 @@ export function AutoSetup({ platform, target, defaultPublicUrl, defaultDisplayNa
   primary?: boolean;
   /** 按開始前要先知道的事。 */
   startNote?: string;
+  /** 準備表單裡的其他欄位（例如由哪個專案接收）。 */
+  extra?: ReactNode;
+  /** 續做前還有東西要選：先開表單，不直接開始。 */
+  needsForm?: boolean;
+  /** 全部完成後要做的下一步。 */
+  nextNote?: string;
   ensureTarget?: () => Promise<string>;
+  /** 按下開始、真的開始之前（例如打開專案的接收）。 */
+  beforeStart?: (target: string) => Promise<void>;
   disabled?: boolean;
   onFinished?: () => void;
   onError: (m: string | null) => void;
@@ -77,6 +77,7 @@ export function AutoSetup({ platform, target, defaultPublicUrl, defaultDisplayNa
   const [account, setAccount] = useState("");
   const [category, setCategory] = useState("");
   const [provider, setProvider] = useState("");
+  const [quiet, setQuiet] = useState<boolean | null>(null);
   // Teams
   const [botName, setBotName] = useState<string | null>(null);
   const [suffix] = useState(() => String(1000 + Math.floor(Math.random() * 9000)));
@@ -121,7 +122,7 @@ export function AutoSetup({ platform, target, defaultPublicUrl, defaultDisplayNa
   }, [platform, target]);
 
   const url = publicUrl.trim();
-  const urlOk = url.startsWith("https://") && url.length > "https://".length;
+  const urlOk = isHttpsUrl(url);
   useEffect(() => {
     if (!open) return;
     let live = true;
@@ -157,6 +158,8 @@ export function AutoSetup({ platform, target, defaultPublicUrl, defaultDisplayNa
   };
 
   const hasProgress = !!saved?.has_progress;
+  // 新帳號沒有客人在看，預設關；現有帳號正在用，預設不動。
+  const silence = quiet ?? lineMode === "new";
   const shownName = displayName ?? (defaultDisplayName?.trim() || t.intake_teams_pkg_default_name);
   // Azure Bot 名稱全球不能重複，所以預設值後面加 4 位數字。
   const handle = botName ?? `aiterm-${target && target !== "default" ? target : "bot"}-${suffix}`;
@@ -164,16 +167,11 @@ export function AutoSetup({ platform, target, defaultPublicUrl, defaultDisplayNa
   async function start(resume: boolean) {
     setBusy(true);
     try {
-      if (!resume) {
-        try {
-          localStorage.setItem(URL_KEY, url);
-        } catch {
-          /* 沒有儲存空間也能用 */
-        }
-      }
+      if (!resume) rememberUrl(url);
       const id = target || (await ensureTarget?.()) || "";
+      await beforeStart?.(id);
       const prev = resume ? saved?.options : null;
-      const line = (prev as LineSetupOptions | null) ?? { public_url: url, channel: id, provider: provider.trim(), mode: lineMode === "new" ? { kind: "new" as const, name: account.trim(), category: category.trim() } : { kind: "existing" as const, account: account.trim() } };
+      const line = (prev as LineSetupOptions | null) ?? { public_url: url, channel: id, provider: provider.trim(), quiet: silence, mode: lineMode === "new" ? { kind: "new" as const, name: account.trim(), category: category.trim() } : { kind: "existing" as const, account: account.trim() } };
       const teams = (prev as TeamsSetupOptions | null) ?? {
         public_url: url, bot: id, subscription: subscription.trim(), resource_group: group.trim(), new_group: newGroup,
         bot_name: handle.trim(), display_name: shownName.trim(), features, team: team.trim(),
@@ -189,14 +187,14 @@ export function AutoSetup({ platform, target, defaultPublicUrl, defaultDisplayNa
     }
   }
   /** 記得上次填的內容就直接續做；舊的進度檔沒有，要再填一次。 */
-  const resumeLast = () => (saved?.options ? void start(true) : setOpen(true));
+  const resumeLast = () => (saved?.options && !needsForm ? void start(true) : setOpen(true));
 
   const perms = [
     features.thread_context || features.read_files ? "ChannelMessage.Read.All" : null,
     features.read_files ? "Files.Read.All" : null,
     features.upload_files ? "Files.ReadWrite.All" : null,
   ].filter(Boolean) as string[];
-  const filled = urlOk && (platform === "line" ? account.trim() !== "" : handle.trim() !== "" && shownName.trim() !== "" && group.trim() !== "");
+  const filled = urlOk && (platform === "line" ? lineMode === "existing" || account.trim() !== "" : handle.trim() !== "" && shownName.trim() !== "" && group.trim() !== "");
   const canStart = filled && !busy && ready?.ai.ok !== false && ready?.browser.ok !== false;
   const check = urlCheck?.url === url ? urlCheck : null;
 
@@ -252,6 +250,7 @@ export function AutoSetup({ platform, target, defaultPublicUrl, defaultDisplayNa
           <ul className="intake__autosetup-ready" aria-label={t.autosetup_ready_title}>
             {readyRow(t.autosetup_ready_ai, ready?.ai)}
             {readyRow(t.autosetup_ready_browser, ready?.browser)}
+            {platform === "line" && <li><span aria-hidden="true">•</span> {t.autosetup_ready_line}</li>}
             {platform === "teams" && <li><span aria-hidden="true">•</span> {t.autosetup_ready_azure}</li>}
             {platform === "teams" && <li><span aria-hidden="true">•</span> {t.autosetup_ready_admin}</li>}
             <li><span aria-hidden="true">•</span> {t.autosetup_ready_present}</li>
@@ -273,7 +272,7 @@ export function AutoSetup({ platform, target, defaultPublicUrl, defaultDisplayNa
               </div>
               <label className="intake__field">
                 {lineMode === "new" ? t.autosetup_line_new_name : t.autosetup_line_account}
-                <input aria-label={lineMode === "new" ? t.autosetup_line_new_name : t.autosetup_line_account} value={account} onChange={(e) => setAccount(e.target.value)} />
+                <input aria-label={lineMode === "new" ? t.autosetup_line_new_name : t.autosetup_line_account} placeholder={lineMode === "new" ? undefined : t.autosetup_line_account_ph} value={account} onChange={(e) => setAccount(e.target.value)} />
               </label>
               {lineMode === "new" && (
                 <label className="intake__field">
@@ -282,10 +281,17 @@ export function AutoSetup({ platform, target, defaultPublicUrl, defaultDisplayNa
                 </label>
               )}
               <label className="intake__field">
-                {t.autosetup_line_provider}
-                <input aria-label={t.autosetup_line_provider} placeholder={t.autosetup_line_provider_ph} value={provider} onChange={(e) => setProvider(e.target.value)} />
+                <input type="checkbox" aria-label={t.autosetup_line_quiet} checked={silence} onChange={(e) => setQuiet(e.target.checked)} /> {t.autosetup_line_quiet}
               </label>
-              <p className="intake__meta intake__hint">{t.autosetup_line_provider_hint}</p>
+              <p className={`intake__meta ${silence && lineMode === "existing" ? "intake__warn" : "intake__hint"}`}>{silence ? (lineMode === "existing" ? t.autosetup_line_quiet_live : t.autosetup_line_quiet_on) : t.autosetup_line_quiet_off}</p>
+              <details className="intake__more">
+                <summary>{t.autosetup_advanced}</summary>
+                <label className="intake__field">
+                  {t.autosetup_line_provider}
+                  <input aria-label={t.autosetup_line_provider} placeholder={t.autosetup_line_provider_ph} value={provider} onChange={(e) => setProvider(e.target.value)} />
+                </label>
+                <p className="intake__meta intake__hint">{t.autosetup_line_provider_hint}</p>
+              </details>
               <p className="intake__meta intake__hint">{t.autosetup_line_will}</p>
             </>
           ) : (
@@ -331,6 +337,7 @@ export function AutoSetup({ platform, target, defaultPublicUrl, defaultDisplayNa
               </p>
             </>
           )}
+          {extra}
           <p className="intake__meta intake__hint">{t.autosetup_you_do}</p>
           {startNote && <p className="intake__meta intake__warn" role="note">{startNote}</p>}
           {hasProgress && <p className="intake__meta intake__hint">{t.autosetup_restart_hint}</p>}
@@ -359,7 +366,7 @@ export function AutoSetup({ platform, target, defaultPublicUrl, defaultDisplayNa
           {view.activity && <p className="intake__meta">{view.activity}</p>}
           {view.pause && (
             <div className="intake__autosetup-pause" role="alert">
-              <strong>{view.pause.kind === "waiting" ? t.autosetup_turn_waiting : t.autosetup_turn_yours}</strong>
+              <strong>{view.pause.kind === "waiting" ? t.autosetup_turn_waiting.replace("{platform}", platform === "line" ? "LINE" : "Teams") : t.autosetup_turn_yours}</strong>
               <p className="intake__autosetup-message">{view.pause.message}</p>
               {(view.pause.kind === "login" || view.pause.kind === "human") && <p className="intake__meta">{view.pause.kind === "login" ? t.autosetup_turn_login : t.autosetup_turn_human}</p>}
               <div className="intake__field intake__field--inline">
@@ -384,7 +391,7 @@ export function AutoSetup({ platform, target, defaultPublicUrl, defaultDisplayNa
             {view.steps.map((s) => (
               <li key={s.id} className={`intake__autosetup-step intake__autosetup-step--${s.state}`}>
                 <span aria-hidden="true">{MARK[s.state]}</span> {s.title}
-                {s.state === "needs_admin" && <span className="intake__meta"> — {t.autosetup_needs_admin}</span>}
+                {s.state === "needs_admin" && s.id !== "first_message" && <span className="intake__meta"> — {t.autosetup_needs_admin}</span>}
                 {s.note && s.state !== "done" && <span className="intake__meta"> — {s.note}</span>}
               </li>
             ))}
@@ -406,7 +413,8 @@ export function AutoSetup({ platform, target, defaultPublicUrl, defaultDisplayNa
               {pkgSaved && <p role="status" className="intake__meta">{t.intake_teams_pkg_saved.replace("{path}", pkgSaved)}</p>}
             </div>
           )}
-          {view.status === "done" && hasProgress && <p className="intake__meta">{t.autosetup_unfinished_hint}</p>}
+          {view.status === "done" && hasProgress && <p className="intake__meta">{platform === "line" ? t.autosetup_unfinished_line : t.autosetup_unfinished_hint}</p>}
+          {view.status === "done" && !hasProgress && nextNote && <p className="intake__meta" role="note"><strong>{t.autosetup_next}</strong>{nextNote}</p>}
           {view.notes.length > 0 && (
             <ul className="intake__autosetup-notes">
               {view.notes.map((n, i) => <li key={i}>{n}</li>)}

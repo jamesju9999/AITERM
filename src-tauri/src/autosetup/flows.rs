@@ -63,6 +63,13 @@ pub struct LineOptions {
     /// 啟用 Messaging API 時要綁的服務提供者（綁定後不能改）；空字串＝只有一個才自動選，否則問使用者。
     #[serde(default)]
     pub provider: String,
+    /// 關掉 LINE 自己的自動回應與歡迎訊息。舊進度檔沒有這個欄位，當時一律會關。
+    #[serde(default = "yes")]
+    pub quiet: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// 這個 Bot 用到的 Teams 功能：決定要加哪些 Graph 權限。
@@ -136,6 +143,15 @@ pub enum SinkAction {
     TeamsPackage,
     /// 等使用者在 Teams 對 Bot 說一句話、AITerm 收到。
     WaitTeamsMessage,
+    /// 等使用者用 LINE 傳一句話給官方帳號、AITerm 收到。
+    WaitLineMessage,
+}
+
+impl SinkAction {
+    /// 等別人傳訊息進來：還沒收到不算失敗，可以先結束。
+    pub fn waits(&self) -> bool {
+        matches!(self, SinkAction::WaitTeamsMessage | SinkAction::WaitLineMessage)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,7 +192,7 @@ pub fn is_secret_key(k: &str) -> bool {
 /// 允許 AI 讀取的值（`autosetup_capture_*` 的 key）。
 pub fn capture_keys(p: Platform) -> &'static [&'static str] {
     match p {
-        Platform::Line => &["channel_secret", "access_token", "channel_id", "account_name"],
+        Platform::Line => &["channel_secret", "access_token", "channel_id", "account_name", "basic_id"],
         Platform::Teams => &["client_secret", "app_id", "tenant_id"],
     }
 }
@@ -196,21 +212,32 @@ pub fn line_steps(o: &LineOptions) -> Vec<StepDef> {
         "前往 https://manager.line.biz/ 。如果要求登入，系統會自動暫停讓使用者登入。看到帳號清單（或建立帳號的畫面）就完成。".into(),
         &[],
     )];
+    let read_name = "用 autosetup_capture_value 讀取帳號名稱（key=account_name）；畫面上看得到 @ 開頭的 ID 也讀取（key=basic_id），看不到就略過。";
     match &o.mode {
         LineMode::New { name, category } => s.push(ai(
             "create_account",
             "建立新的官方帳號",
             format!(
-                "建立一個新的 LINE 官方帳號：帳號名稱「{name}」，業種／類別選最接近「{category}」的選項；其他必填欄位用合理的預設值，\
+                "建立一個新的 LINE 官方帳號：帳號名稱「{name}」，{}；其他必填欄位用合理的預設值，\
                  不確定的欄位就呼叫 autosetup_need_human 請使用者填。同意條款與送出申請由使用者按。帳號建立好、進入這個帳號的主頁後完成，\
-                 並用 autosetup_capture_value 讀取帳號名稱（key=account_name）。"
+                 並{read_name}",
+                match category.trim() {
+                    "" => "業種／類別呼叫 autosetup_need_human 請使用者選".to_string(),
+                    c => format!("業種／類別選最接近「{c}」的選項"),
+                }
             ),
             &["account_name"],
         )),
         LineMode::Existing { account } => s.push(ai(
             "select_account",
             "選擇現有的官方帳號",
-            format!("在帳號清單中開啟名稱為「{account}」的官方帳號（找不到就呼叫 autosetup_need_human 請使用者選）。進入它的主頁後，用 autosetup_capture_value 讀取帳號名稱（key=account_name）。"),
+            match account.trim() {
+                "" => format!(
+                    "決定要用哪個官方帳號：帳號清單裡只有一個就開啟它；有好幾個就呼叫 autosetup_need_human，請使用者在瀏覽器點開要用的那個帳號，不要自己選。\
+                     使用者點開後（已經在某個帳號的主頁），{read_name}"
+                ),
+                a => format!("在帳號清單中開啟名稱為「{a}」的官方帳號（找不到就呼叫 autosetup_need_human 請使用者在瀏覽器點開要用的帳號）。進入它的主頁後，{read_name}"),
+            },
             &["account_name"],
         )),
     }
@@ -230,7 +257,22 @@ pub fn line_steps(o: &LineOptions) -> Vec<StepDef> {
     s.push(ai(
         "response_settings",
         "回應設定",
-        "在這個官方帳號的「設定」→「回應設定」：開啟「Webhook」，關閉「自動回應訊息」，關閉「加入好友的歡迎訊息」（聊天功能維持原狀）。每一項先看目前狀態，已經正確就不要按。三項都確認後完成。".into(),
+        if o.quiet {
+            "在這個官方帳號的「設定」→「回應設定」：開啟「Webhook」，關閉「自動回應訊息」，關閉「加入好友的歡迎訊息」（聊天功能維持原狀）。每一項先看目前狀態，已經正確就不要按。三項都確認後完成。"
+        } else {
+            "在這個官方帳號的「設定」→「回應設定」：只開啟「Webhook」，先看目前狀態，已經開著就不要按。自動回應訊息、歡迎訊息、聊天功能都維持原狀，不要更改。確認 Webhook 開著就完成。"
+        }
+        .into(),
+        &[],
+    ));
+    s.push(ai(
+        "group_chats",
+        "允許加入群組",
+        "在這個官方帳號的「設定」→「帳號設定」的功能切換（Toggle features）區塊，找到「加入群組或多人聊天室」（Group and multi-person chats），\
+         選擇允許加入（Allow account to join groups and multi-person chats）。先看目前狀態，已經是允許就不要按；有儲存或確認按鈕就按下去。\
+         改完重新載入頁面，確認仍然是允許才完成。在這裡找不到的話，改到 https://developers.line.biz/console/ 開啟這個帳號的 Messaging API channel（Channel ID 見已知資訊），\
+         在「Messaging API」分頁的「Allow bot to join group chats」確認或開啟。不要更改其他設定。"
+            .into(),
         &[],
     ));
     s.push(ai(
@@ -255,13 +297,16 @@ pub fn line_steps(o: &LineOptions) -> Vec<StepDef> {
         "webhook",
         "設定並驗證 Webhook",
         format!(
-            "在同一個 channel 的「Messaging API」分頁：把 Webhook URL 設為 {}（編輯後按 Update），再按「Verify」，看到 Success 後確認「Use webhook」是開著的：\
+            "在同一個 channel 的「Messaging API」分頁，先看 Webhook URL 目前的值。已經有別的網址時不要直接改：呼叫 autosetup_need_human，說明寫「Webhook 網址目前是（現在的網址），\
+             要換成 {url} 嗎？原本的系統會收不到訊息。同意就按「我完成了」，不同意請按「取消」」；使用者按了「我完成了」就是同意取代，不要再問。\
+             空白或已經是這個網址就不用問。接著把 Webhook URL 設為 {url}（編輯後按 Update），再按「Verify」，看到 Success 後確認「Use webhook」是開著的：\
              下方看得到「Webhook redelivery」這一列就是開著，不要再按；看不到才按一次打開，並確認那一列出現。\
              Verify 失敗時用 autosetup_step_failed 回報畫面上的錯誤訊息。",
-            line_webhook_url(o)
+            url = line_webhook_url(o)
         ),
         &[],
     ));
+    s.push(sink("first_message", "確認收得到訊息", SinkAction::WaitLineMessage));
     s
 }
 
@@ -367,11 +412,18 @@ mod tests {
     use super::*;
 
     fn line(mode: LineMode) -> LineOptions {
-        LineOptions { mode, public_url: "https://bot.example.com/".into(), channel: "acme".into(), provider: String::new() }
+        LineOptions { mode, public_url: "https://bot.example.com/".into(), channel: "acme".into(), provider: String::new(), quiet: true }
     }
 
     fn teams(features: TeamsFeatures, new_group: bool) -> TeamsOptions {
         TeamsOptions { public_url: "https://bot.example.com".into(), bot: "default".into(), subscription: String::new(), resource_group: "rg-aiterm".into(), new_group, bot_name: "aiterm-bot".into(), display_name: String::new(), features, team: "T1 Group".into() }
+    }
+
+    fn goal(s: &[StepDef], id: &str) -> String {
+        match &s.iter().find(|x| x.id == id).unwrap().kind {
+            StepKind::Ai { goal } => goal.clone(),
+            k => panic!("{k:?}"),
+        }
     }
 
     fn ids(s: &[StepDef]) -> Vec<&str> {
@@ -382,15 +434,36 @@ mod tests {
     fn line_new_and_existing_differ_only_in_how_the_account_is_chosen_and_save_comes_before_the_webhook_check() {
         let new = line_steps(&line(LineMode::New { name: "客服".into(), category: "資訊".into() }));
         let old = line_steps(&line(LineMode::Existing { account: "客服".into() }));
-        assert_eq!(ids(&new), ["open_manager", "create_account", "enable_api", "response_settings", "channel_secret", "access_token", "save", "test", "webhook"]);
+        assert_eq!(ids(&new), ["open_manager", "create_account", "enable_api", "response_settings", "group_chats", "channel_secret", "access_token", "save", "test", "webhook", "first_message"]);
         assert_eq!(ids(&old)[1], "select_account");
         assert_eq!(ids(&old)[2..], ids(&new)[2..]);
         // Verify 會打進 AITerm，AITerm 用 secret 驗簽：存進去之後才能 Verify。
         let pos = |id| ids(&new).iter().position(|x| *x == id).unwrap();
         assert!(pos("save") < pos("webhook"));
-        let StepKind::Ai { goal } = &new.last().unwrap().kind else { panic!() };
+        let goal = goal(&new, "webhook");
         assert!(goal.contains("https://bot.example.com/line/webhook/acme"), "{goal}");
+        assert!(goal.contains("已經有別的網址時不要直接改") && goal.contains("autosetup_need_human"), "{goal}");
+        assert!(new.last().unwrap().kind == StepKind::Sink(SinkAction::WaitLineMessage));
+        for s in [&new, &old] {
+            let g = super::tests::goal(s, "group_chats");
+            assert!(["帳號設定", "加入群組", "Allow account to join groups", "已經是允許就不要按"].iter().all(|w| g.contains(w)), "{g}");
+        }
         assert_eq!(new.iter().find(|s| s.id == "channel_secret").unwrap().requires, ["channel_secret"]);
+    }
+
+    #[test]
+    fn live_line_settings_are_only_changed_when_asked_and_a_blank_account_is_chosen_by_the_user() {
+        let steps = |quiet, account: &str| line_steps(&LineOptions { quiet, ..line(LineMode::Existing { account: account.into() }) });
+        assert!(goal(&steps(true, "客服"), "response_settings").contains("關閉「自動回應訊息」"));
+        let keep = goal(&steps(false, "客服"), "response_settings");
+        assert!(!keep.contains("關閉") && keep.contains("維持原狀") && keep.contains("Webhook"), "{keep}");
+        let blank = goal(&steps(false, " "), "select_account");
+        assert!(blank.contains("只有一個就開啟它") && blank.contains("autosetup_need_human") && !blank.contains("「」"), "{blank}");
+        let new = goal(&line_steps(&line(LineMode::New { name: "客服".into(), category: String::new() })), "create_account");
+        assert!(new.contains("類別呼叫 autosetup_need_human") && !new.contains("「」"), "{new}");
+        // 舊進度檔沒有 quiet：當時一律會關。
+        let old: LineOptions = serde_json::from_str(r#"{"mode":{"kind":"existing","account":"a"},"public_url":"https://x","channel":"default"}"#).unwrap();
+        assert!(old.quiet);
     }
 
     #[test]

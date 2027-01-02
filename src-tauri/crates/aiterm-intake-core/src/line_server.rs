@@ -79,6 +79,9 @@ async fn webhook(channel_id: &str, st: Arc<LineState>, headers: HeaderMap, body:
     if parsed.messages.is_empty() && parsed.joined.is_empty() && parsed.postbacks.is_empty() {
         return StatusCode::OK;
     }
+    if let Err(e) = line_channels::note_inbound(&st.pool, channel_id, chrono::Utc::now().timestamp()).await {
+        log::warn!("intake: 記錄 LINE 收訊時間失敗：{e}");
+    }
     // 放到獨立的工作裡：送圖片前要連外檢查，LINE 等不及斷線時這個處理函式會被丟掉，送到一半的回覆不能跟著中斷。
     let (st, channel_id) = (st.clone(), channel_id.to_string());
     tokio::spawn(async move { process(st, &channel_id, parsed).await }).await.unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
@@ -1156,6 +1159,18 @@ mod tests {
     }
     async fn allow(pool: &SqlitePool, project: &str) {
         store::upsert_sender(pool, project, &Sender { address: format!("line:{UID}"), level: Level::External, skip_auth: false }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_a_signed_real_message_counts_as_received_even_from_someone_not_on_the_allowlist() {
+        let (r, pool) = multi_app(vec![runtime("default", SECRET, None, ""), runtime("acme", "acme-secret", None, "")], vec![cand("pa", "acme")]).await;
+        let at = |id: &'static str| { let pool = pool.clone(); async move { store::get_setting(&pool, &format!("line_last_inbound:{id}")).await.unwrap() } };
+        let body = text_event("1", "你好");
+        post_to(&r, "/line/webhook/acme", &body, SECRET).await;
+        assert_eq!(post_to(&r, "/line/webhook/acme", r#"{"events":[]}"#, "acme-secret").await, StatusCode::OK, "Verify");
+        assert_eq!(at("acme").await, None);
+        assert_eq!(post_to(&r, "/line/webhook/acme", &body, "acme-secret").await, StatusCode::OK);
+        assert!(at("acme").await.is_some() && at("default").await.is_none());
     }
 
     #[tokio::test]

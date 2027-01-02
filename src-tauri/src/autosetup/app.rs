@@ -119,6 +119,41 @@ fn need<'a>(ctx: &'a SinkCtx, k: &str) -> Result<&'a str, String> {
     ctx.secrets.get(k).or_else(|| ctx.facts.get(k)).map(String::as_str).ok_or_else(|| format!("還沒讀到 {k}"))
 }
 
+impl AppSink {
+    async fn url_warning(&self, platform: Platform, public_url: &str) -> String {
+        self.url_warning
+            .get_or_init(|| async {
+                let c = check_url(platform, public_url).await;
+                if c.state == UrlState::Ok { String::new() } else { format!("提醒：{}", c.message) }
+            })
+            .await
+            .clone()
+    }
+}
+
+fn not_listening(platform: &str, bind_error: Option<&str>) -> String {
+    match bind_error {
+        Some(e) => format!("憑證沒問題，但 AITerm 沒有在收 {platform} 訊息：{e}"),
+        None => format!("憑證沒問題，但 AITerm 還沒有在收 {platform} 訊息。請確認這個帳號是啟用的，而且有專案勾選「接收 {platform} 問題」並選用它"),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Inbound {
+    Got,
+    NotYet,
+    /// 舊版 server 不記錄收訊時間。
+    Unknown,
+}
+
+fn line_inbound(channels: &[aiterm_intake_core::line_channels::ChannelStatus], channel: &str, since: i64) -> Inbound {
+    match channels.iter().find(|c| c.id == channel).map(|c| c.last_inbound_at) {
+        None | Some(aiterm_intake_core::line_channels::INBOUND_UNKNOWN) => Inbound::Unknown,
+        Some(t) if t >= since => Inbound::Got,
+        Some(_) => Inbound::NotYet,
+    }
+}
+
 #[async_trait]
 impl Sink for AppSink {
     async fn run(&self, a: &SinkAction, ctx: &SinkCtx) -> Result<SinkOutcome, String> {
@@ -134,7 +169,15 @@ impl Sink for AppSink {
             SinkAction::TestLine => {
                 let o = self.line.as_ref().ok_or("缺少 LINE 設定")?;
                 let r = c::intake_line_test_credentials(app.clone(), Some(o.channel.clone()), app.state()).await?;
-                if r.ok { done(Some(r.message)) } else { Err(r.message) }
+                if !r.ok {
+                    return Err(r.message);
+                }
+                let st = c::intake_line_status(app.clone(), app.state()).await?;
+                // 沒有在收訊的話，接下來 LINE 的驗證一定失敗：先停在這裡講清楚。舊版 server 不回個別帳號的狀態，略過。
+                if st.line_channels.iter().any(|x| x.id == o.channel && !x.listening) {
+                    return Err(not_listening("LINE", st.bind_error.as_deref()));
+                }
+                done(Some(r.message))
             }
             SinkAction::SaveTeams => {
                 let o = self.teams.as_ref().ok_or("缺少 Teams 設定")?;
@@ -144,7 +187,14 @@ impl Sink for AppSink {
             SinkAction::TestTeams => {
                 let o = self.teams.as_ref().ok_or("缺少 Teams 設定")?;
                 let r = c::intake_teams_test(app.clone(), Some(o.bot.clone()), app.state()).await?;
-                if r.ok { done(Some(r.message)) } else { Err(r.message) }
+                if !r.ok {
+                    return Err(r.message);
+                }
+                if c::intake_teams_bots(app.clone(), app.state()).await?.iter().any(|b| b.id == o.bot && !b.listening) {
+                    let st = c::intake_line_status(app.clone(), app.state()).await.ok(); // LINE 與 Teams 共用同一個監聽
+                    return Err(not_listening("Teams", st.and_then(|s| s.bind_error).as_deref()));
+                }
+                done(Some(r.message))
             }
             SinkAction::TeamsPackage => {
                 let o = self.teams.as_ref().ok_or("缺少 Teams 設定")?;
@@ -164,11 +214,16 @@ impl Sink for AppSink {
                 if got {
                     done(Some("已收到 Teams 訊息".into()))
                 } else {
-                    let warning = self.url_warning.get_or_init(|| async {
-                        let c = check_url(Platform::Teams, &o.public_url).await;
-                        if c.state == UrlState::Ok { String::new() } else { format!("提醒：{}", c.message) }
-                    });
-                    Err(warning.await.clone())
+                    Err(self.url_warning(Platform::Teams, &o.public_url).await)
+                }
+            }
+            SinkAction::WaitLineMessage => {
+                let o = self.line.as_ref().ok_or("缺少 LINE 設定")?;
+                let st = c::intake_line_status(app.clone(), app.state()).await?;
+                match line_inbound(&st.line_channels, &o.channel, self.started_at) {
+                    Inbound::Got => done(Some("已收到 LINE 訊息".into())),
+                    Inbound::Unknown => done(Some("這台 server 的版本較舊，沒辦法確認有沒有收到 LINE 訊息；請自己用 LINE 傳一句話試試。".into())),
+                    Inbound::NotYet => Err(self.url_warning(Platform::Line, &o.public_url).await),
                 }
             }
         }
@@ -528,6 +583,20 @@ mod tests {
         assert_eq!(c.state, UrlState::Unsure);
         assert!(c.message.contains("404"), "{}", c.message);
         assert_eq!(check_url(Platform::Teams, "http://127.0.0.1:1").await.state, UrlState::Unreachable);
+    }
+
+    #[test]
+    fn a_line_message_counts_from_the_start_and_an_old_server_is_not_waited_for() {
+        let ch = |at| aiterm_intake_core::line_channels::ChannelStatus {
+            id: "acme".into(), name: "a".into(), enabled: true, has_secret: true, has_token: true, path: "/".into(), listening: true,
+            usage: Default::default(), outbox: vec![], top_chats: vec![], projects: vec![], projects_off: vec![], last_inbound_at: at,
+        };
+        assert_eq!(line_inbound(&[ch(0)], "acme", 100), Inbound::NotYet);
+        assert_eq!(line_inbound(&[ch(99)], "acme", 100), Inbound::NotYet);
+        assert_eq!(line_inbound(&[ch(100)], "acme", 100), Inbound::Got);
+        assert_eq!(line_inbound(&[ch(-1)], "acme", 100), Inbound::Unknown);
+        assert_eq!(line_inbound(&[], "acme", 100), Inbound::Unknown);
+        assert!(not_listening("LINE", Some("埠被占用")).contains("埠被占用") && not_listening("LINE", None).contains("接收 LINE 問題"));
     }
 
     #[test]
