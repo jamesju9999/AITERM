@@ -590,6 +590,7 @@ export function TeamsBotCard({ canEdit, onError, projectId, projectName, botId, 
                   {copied === "admin" ? t.intake_teams_copied : t.intake_teams_copy_admin}
                 </button>
               </details>
+              <p className="intake__meta intake__hint">{t.intake_teams_app_delay}</p>
               <p className="intake__meta intake__hint">{t.intake_teams_after_install}</p>
               <p className="intake__meta intake__hint">{t.intake_teams_files_hint}</p>
             </details>

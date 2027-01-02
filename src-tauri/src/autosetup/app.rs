@@ -206,7 +206,7 @@ impl Sink for AppSink {
                 let o = self.teams.as_ref().ok_or("缺少 Teams 設定")?;
                 let rs = app.state::<Arc<RemoteState>>();
                 let name = o.shown_name();
-                let zip = crate::intake::teams::manifest(&app, &rs, Some(&o.bot), name, name, "AITerm 服務台", None).await?;
+                let zip = crate::intake::teams::manifest(&app, &rs, Some(&o.bot), name, name, aiterm_intake_core::teams_manifest::DEFAULT_DESCRIPTION, None).await?;
                 let dir = upload_dir();
                 std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
                 let path = dir.join("AITerm-Teams.zip");

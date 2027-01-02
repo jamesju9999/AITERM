@@ -465,7 +465,7 @@ impl Session {
                         let id = self.view.lock().facts.get("basic_id").filter(|s| s.starts_with('@')).map(|s| format!("（搜尋 ID：{s}）")).unwrap_or_default();
                         &format!("請用手機的 LINE 把這個官方帳號加為好友{id}，然後傳一句話（例如「你好」）。AITerm 收到後會自動完成。")
                     } else if installing {
-                        "等管理員把 App 安裝好之後，在 Teams 對這個 Bot 說一句話（例如「你好」），AITerm 收到後會自動完成。不用一直開著等，可以先結束，之後再確認。"
+                        "App 安裝好之後，在 Teams 對這個 Bot 說一句話（例如「你好」），AITerm 收到後會自動完成。不用一直開著等，可以先結束，之後再確認。"
                     } else {
                         "請在 Teams 對這個 Bot 說一句話（例如「你好」）。AITerm 收到後會自動完成。"
                     };
@@ -1357,7 +1357,7 @@ mod tests {
         let run = tokio::spawn(s.clone().run());
         wait_status(&s, Status::Paused).await;
         let p = s.view().pause.unwrap();
-        assert!(p.can_hand_over && p.message.contains("管理員") && p.message.contains("還沒收到"), "{}", p.message);
+        assert!(p.can_hand_over && p.message.contains("安裝好之後") && p.message.contains("還沒收到"), "{}", p.message);
         s.control.hand_over();
         run.await.unwrap();
         assert!(s.view().status == Status::Done && s.view().steps.iter().all(|x| x.state == StepState::NeedsAdmin));

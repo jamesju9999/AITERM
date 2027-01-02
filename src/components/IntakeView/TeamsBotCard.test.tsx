@@ -90,6 +90,7 @@ describe("TeamsBotCard", () => {
     expect(openUrl).toHaveBeenLastCalledWith(expect.stringMatching(/^https:\/\/learn\.microsoft\.com\//));
     // 安裝說明要講到可能需要租戶管理員。
     expect(screen.getByText(t.intake_teams_install_admin)).toBeInTheDocument();
+    expect(screen.getByText(t.intake_teams_app_delay)).toBeInTheDocument();
   });
 
   it("never fills the saved secret back in; shows it is set and offers to clear", async () => {

@@ -180,6 +180,7 @@ describe("AutoSetup", () => {
     expect(screen.getByText(/ChannelMessage\.Read\.All、Files\.Read\.All、Files\.ReadWrite\.All/)).toBeTruthy();
     // 專業的欄位收在「進階」裡。
     expect(screen.getByLabelText(t.autosetup_teams_group).closest("details")?.open).toBe(false);
+    expect(screen.getByLabelText(t.autosetup_teams_group).getAttribute("autocapitalize")).toBe("off");
     expect(screen.getByLabelText(t.autosetup_teams_display_name).closest("details")).toBeNull();
     fireEvent.change(screen.getByLabelText(t.autosetup_teams_team), { target: { value: "T1 Group" } });
     fireEvent.click(screen.getByRole("button", { name: t.autosetup_start }));
@@ -240,6 +241,7 @@ describe("AutoSetup", () => {
     );
     expect(finished).toHaveBeenCalled();
     expect(screen.getByText(new RegExp(t.autosetup_needs_admin))).toBeTruthy();
+    expect(screen.getByText(t.autosetup_admin_self)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: t.autosetup_clear_browser }));
     await waitFor(() => expect(ipc.autosetupClearBrowser).toHaveBeenCalledWith("teams"));
   });
@@ -294,6 +296,7 @@ describe("AutoSetup", () => {
     const box = await screen.findByRole("group", { name: t.autosetup_admin_title });
     expect(box.textContent).toContain("app-123");
     expect(screen.queryByRole("button", { name: t.autosetup_admin_download }), "還沒輪到上傳").toBeNull();
+    expect(screen.queryByText(t.intake_teams_app_delay), "還沒上傳就不用提醒").toBeNull();
     fireEvent.click(screen.getByRole("button", { name: t.autosetup_admin_copy }));
     expect(writeText).toHaveBeenCalledWith(expect.stringMatching(/客服[\s\S]*app-123[\s\S]*Files\.Read\.All/));
     fireEvent.click(screen.getByRole("button", { name: t.autosetup_hand_over }));
@@ -312,6 +315,7 @@ describe("AutoSetup", () => {
       has_progress: true,
     });
     wrap(<AutoSetup platform="teams" target="sales" onError={() => {}} />);
+    expect(await screen.findByText(t.intake_teams_app_delay)).toBeTruthy();
     fireEvent.click(await screen.findByRole("button", { name: t.autosetup_admin_download }));
     await waitFor(() => expect(writeBinaryFile).toHaveBeenCalledWith("/tmp/a.zip", new Uint8Array([1])));
     expect(manifest).toHaveBeenCalledWith("客服", "客服", t.intake_teams_pkg_default_desc, null, "sales");

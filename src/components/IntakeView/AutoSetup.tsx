@@ -30,6 +30,8 @@ import { isHttpsUrl, rememberedUrl, rememberUrl } from "./publicUrl";
 
 const errText = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : JSON.stringify(e));
 
+/** 名稱與網址照使用者打的存：macOS 會自動把第一個字母改成大寫。 */
+const VERBATIM = { autoCapitalize: "off", autoCorrect: "off", spellCheck: false } as const;
 const MARK: Record<AutoSetupStepState, string> = { pending: "○", running: "◐", done: "✓", failed: "✕", needs_admin: "!" };
 
 /**
@@ -262,7 +264,7 @@ export function AutoSetup({ platform, target, defaultPublicUrl, defaultDisplayNa
           {readyErr && <p className="intake__error">{readyErr}</p>}
           <label className="intake__field">
             {t.autosetup_public_url}
-            <input aria-label={t.autosetup_public_url} placeholder="https://bot.example.com" value={publicUrl} onChange={(e) => setPublicUrl(e.target.value)} />
+            <input {...VERBATIM} aria-label={t.autosetup_public_url} placeholder="https://bot.example.com" value={publicUrl} onChange={(e) => setPublicUrl(e.target.value)} />
           </label>
           {!urlOk && <p className="intake__meta intake__warn" role="note">{t.autosetup_public_url_need}</p>}
           <p className="intake__meta intake__hint">{t.autosetup_public_url_what}{port ? t.autosetup_public_url_port.replace("{port}", String(port)) : ""}</p>
@@ -292,7 +294,7 @@ export function AutoSetup({ platform, target, defaultPublicUrl, defaultDisplayNa
                 <summary>{t.autosetup_advanced}</summary>
                 <label className="intake__field">
                   {t.autosetup_line_provider}
-                  <input aria-label={t.autosetup_line_provider} placeholder={t.autosetup_line_provider_ph} value={provider} onChange={(e) => setProvider(e.target.value)} />
+                  <input {...VERBATIM} aria-label={t.autosetup_line_provider} placeholder={t.autosetup_line_provider_ph} value={provider} onChange={(e) => setProvider(e.target.value)} />
                 </label>
                 <p className="intake__meta intake__hint">{t.autosetup_line_provider_hint}</p>
               </details>
@@ -317,22 +319,22 @@ export function AutoSetup({ platform, target, defaultPublicUrl, defaultDisplayNa
                 <summary>{t.autosetup_advanced}</summary>
                 <label className="intake__field">
                   {t.autosetup_teams_bot_name}
-                  <input aria-label={t.autosetup_teams_bot_name} value={handle} onChange={(e) => setBotName(e.target.value)} />
+                  <input {...VERBATIM} aria-label={t.autosetup_teams_bot_name} value={handle} onChange={(e) => setBotName(e.target.value)} />
                 </label>
                 <label className="intake__field">
                   {t.autosetup_teams_group}
-                  <input aria-label={t.autosetup_teams_group} value={group} onChange={(e) => setGroup(e.target.value)} />
+                  <input {...VERBATIM} aria-label={t.autosetup_teams_group} value={group} onChange={(e) => setGroup(e.target.value)} />
                 </label>
                 <label className="intake__field">
                   <input type="checkbox" aria-label={t.autosetup_teams_new_group} checked={newGroup} onChange={(e) => setNewGroup(e.target.checked)} /> {t.autosetup_teams_new_group}
                 </label>
                 <label className="intake__field">
                   {t.autosetup_teams_subscription}
-                  <input aria-label={t.autosetup_teams_subscription} placeholder={t.autosetup_teams_subscription_ph} value={subscription} onChange={(e) => setSubscription(e.target.value)} />
+                  <input {...VERBATIM} aria-label={t.autosetup_teams_subscription} placeholder={t.autosetup_teams_subscription_ph} value={subscription} onChange={(e) => setSubscription(e.target.value)} />
                 </label>
                 <label className="intake__field">
                   {t.autosetup_teams_team}
-                  <input aria-label={t.autosetup_teams_team} placeholder={t.autosetup_teams_team_ph} value={team} onChange={(e) => setTeam(e.target.value)} />
+                  <input {...VERBATIM} aria-label={t.autosetup_teams_team} placeholder={t.autosetup_teams_team_ph} value={team} onChange={(e) => setTeam(e.target.value)} />
                 </label>
               </details>
               <p className="intake__meta intake__hint" role="note">
@@ -402,10 +404,14 @@ export function AutoSetup({ platform, target, defaultPublicUrl, defaultDisplayNa
               </li>
             ))}
           </ol>
+          {platform === "teams" && view.steps.some((s) => s.id === "first_message" && (s.state === "running" || s.state === "needs_admin")) && (
+            <p className="intake__meta" role="note">{t.intake_teams_app_delay}</p>
+          )}
           {(needConsent || needUpload) && (
             <div className="intake__autosetup-admin" role="group" aria-label={t.autosetup_admin_title}>
               <strong>{t.autosetup_admin_title}</strong>
               <p className="intake__meta intake__autosetup-message">{adminNote}</p>
+              {needUpload && <p className="intake__meta">{t.autosetup_admin_self}</p>}
               <div className="intake__field intake__field--inline">
                 <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => void navigator.clipboard.writeText(adminNote).then(() => setCopied(true)).catch((e) => onError(errText(e)))}>
                   {copied ? t.intake_teams_copied : t.autosetup_admin_copy}

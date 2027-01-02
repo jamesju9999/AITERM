@@ -395,8 +395,10 @@ pub fn teams_steps(o: &TeamsOptions) -> Vec<StepDef> {
         "upload_app",
         "上傳到 Teams",
         format!(
-            "前往 https://teams.microsoft.com/ ，在「應用程式」→「管理您的應用程式」→「上傳應用程式」→「上傳自訂應用程式」，用 sys_file_upload 上傳已知資訊中的安裝包檔案，{team}。\
-             如果畫面說公司政策不允許上傳自訂應用程式，就呼叫 autosetup_report_blocked 說明原因（這一步會改成請管理員上傳）。"
+            "前往 https://teams.microsoft.com/ ，在「應用程式」→「管理您的應用程式」→「上傳應用程式」。有「上傳自訂應用程式」就選它；\
+             沒有、但有「將應用程式上傳到貴組織的應用程式目錄」時，代表使用者自己就是管理員：先用 autosetup_confirm 問使用者，說明 App 會進到公司的應用程式目錄、其他同事可能看得到，同意後才選它。\
+             不要選「將應用程式提交給您的組織」。選好後用 sys_file_upload 上傳已知資訊中的安裝包檔案，{team}。\
+             上面兩個選項都沒有、或畫面說公司政策不允許時，呼叫 autosetup_report_blocked 說明原因。上傳後出現錯誤就再試一次，還是失敗也呼叫 autosetup_report_blocked，照抄畫面上的錯誤文字。"
         ),
         &[],
     );
@@ -492,6 +494,8 @@ mod tests {
         let StepKind::Ai { goal } = &all.iter().find(|s| s.id == "bot_config").unwrap().kind else { panic!() };
         assert!(goal.contains("https://bot.example.com/teams/messages"), "{goal}");
         assert!(all.iter().filter(|s| s.uploads).map(|s| s.id).eq(["upload_app"]), "只有上傳那一步能傳檔");
+        let up = self::goal(&all, "upload_app");
+        assert!(["貴組織的應用程式目錄", "autosetup_confirm", "不要選「將應用程式提交給您的組織」"].iter().all(|w| up.contains(w)), "{up}");
         assert!(all.iter().filter(|s| s.hand_over).map(|s| s.id).eq(["admin_consent", "upload_app"]), "只有這兩步可以交給管理員");
         assert!(!ids(&none).contains(&"admin_consent"));
     }
