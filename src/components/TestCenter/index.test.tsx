@@ -48,10 +48,11 @@ const openProject = async (p?: TestProject, v = overview()) => {
   await screen.findByRole("heading", { name: "範例系統" });
 };
 const click = (name: string | RegExp) => fireEvent.click(screen.getByRole("button", { name }));
-const manage = (name: string) => {
-  click("管理");
+const choose = (menu: string, name: string) => {
+  click(menu);
   fireEvent.click(screen.getByRole("menuitem", { name: new RegExp(`^${name}`) }));
 };
+const manage = (name: string) => choose("管理", name);
 
 beforeEach(() => {
   localStorage.setItem("aiterm_locale", "zh-TW");
@@ -268,7 +269,7 @@ describe("測試中心", () => {
     expect(screen.getByTestId("next").textContent).toContain("目前不用動手：1 個問題已回報");
     expect(screen.getByTestId("defect-1").textContent).toContain("等測試負責人建立重測");
     expect(screen.queryByRole("button", { name: "前往 D-001" })).toBeNull();
-    click(/回/);
+    click("← 測試中心");
     expect(screen.getByTestId("next").textContent).toBe("下一步：派給 AI 修正，或自己修好後按「回報結果」。");
     cleanup();
     await openProject();
@@ -349,9 +350,9 @@ describe("測試中心", () => {
     expect(screen.getByRole("menuitem", { name: /測試網頁設定.*啟用測試人員用的網頁/ })).toBeTruthy();
     fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.queryByRole("menu")).toBeNull();
-    click("這一頁怎麼看？");
+    click("這一頁的說明");
     expect(screen.getByText(/輪到你動手/)).toBeTruthy();
-    click("這一頁怎麼看？");
+    click("這一頁的說明");
     expect(screen.queryByText(/輪到你動手/)).toBeNull();
   });
 
@@ -374,14 +375,36 @@ describe("測試中心", () => {
   it("按鈕說明平常收著，打開以後每一處都打開", async () => {
     localStorage.removeItem("aiterm_tc_help");
     await openProject();
-    const all = () => [...document.querySelectorAll<HTMLDetailsElement>(".tc-help")];
-    expect(all().length).toBeGreaterThan(1);
-    expect(all().some((d) => d.open)).toBe(false);
+    expect(screen.queryByText(/告訴大家你正在修這個問題/)).toBeNull();
+    click("這一頁的說明");
     expect(screen.getByText(/告訴大家你正在修這個問題/)).toBeTruthy();
-    fireEvent.click(all()[0].querySelector("summary")!);
-    expect(all().every((d) => d.open)).toBe(true);
     expect(localStorage.getItem("aiterm_tc_help")).toBe("on");
+    click("← 測試中心");
+    expect(screen.getByText(/輪到你動手/)).toBeTruthy();
+    click("管理");
+    fireEvent.click(screen.getByRole("menuitem", { name: /^測試組與帳號/ }));
+    expect(document.querySelector<HTMLDetailsElement>("details.tc-help")!.open).toBe(true);
     localStorage.removeItem("aiterm_tc_help");
+  });
+
+  it("專案頁最上面就是最近一輪的結果；歷次測試一輪一行，原因點開才看到；沒有問題時縮成一行", async () => {
+    const counts = { total: 2, pass: 2, fail: 0, blocked: 0, pending: 0, known: 0 };
+    await openProject(project({
+      defects: [defect({ status: "closed" })], next: { code: "finished", mine: false, n: 0, more: 0, round: null },
+      rounds: [round({ id: "r3", no: 3, version: "r43", status: "cancelled", reason: "版本送錯" }), round({ id: "r2", no: 2, version: "r42", status: "passed", counts }), round()],
+    }));
+    expect(screen.queryByRole("heading", { name: "測試中心" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "管理" })).toBeNull();
+    // 取消的那一輪沒有結論，不能當成最近的結果。
+    expect(screen.getByTestId("state").textContent).toContain("第 2 輪・r42 通過2/2 通過");
+    expect(screen.getByTestId("round-2").textContent).toContain("✓");
+    expect(screen.getByTestId("round-1").textContent).toContain("不通過 2/3 通過、不通過 1");
+    expect(within(screen.getByTestId("round-3")).queryByRole("button", { name: /下載報告/ })).toBeNull();
+    expect(screen.queryByText(/版本送錯/)).toBeNull();
+    expect(screen.getByTestId("round-3").textContent).not.toMatch(/\d 通過/);
+    click("第 3 輪・r43");
+    expect(screen.getByText(/版本送錯/)).toBeTruthy();
+    expect(screen.getByText("沒有待處理的問題。").parentElement!.textContent).toContain("已結案（1）");
   });
 
   it("匯入問題清單先預覽，同意了才寫入和結案；匯入的問題顯示對方的編號", async () => {
@@ -391,7 +414,7 @@ describe("測試中心", () => {
     await openProject(project({ rounds: [], defects: [defect({ ext_id: "BUG-0002", auto_check: true })], triage: {}, imported: {} }));
     expect(screen.getByText(/^BUG-0002 /)).toBeTruthy();
     expect(screen.getByText("不列入人工測試，修好後由新的清單確認")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "匯入問題清單" }));
+    choose("問題清單", "匯入問題清單");
     vi.mocked(pick).mockResolvedValueOnce("/tmp/l.json").mockResolvedValueOnce("/tmp/shots");
     fireEvent.click(screen.getByRole("button", { name: "選擇檔案…" }));
     fireEvent.click(await screen.findByRole("button", { name: "選擇截圖資料夾…" }));
@@ -407,7 +430,7 @@ describe("測試中心", () => {
     const triage = { d1: { severity: "", kind: "", advice: { at: "", how: "", note: "" } } };
     await openProject(project({ rounds: [round({ status: "failed" })], triage }));
     vi.mocked(save).mockResolvedValue("/tmp/a.zip");
-    fireEvent.click(screen.getByRole("button", { name: "下載 ZIP 問題清單" }));
+    choose("問題清單", "下載 ZIP 問題清單");
     await waitFor(() => expect(downloadTestFile).toHaveBeenCalledWith("projects/p1/problems?format=zip", "/tmp/a.zip"));
     fireEvent.click(screen.getByRole("button", { name: "分類與改法" }));
     fireEvent.change(screen.getByLabelText("嚴重度"), { target: { value: "high" } });
@@ -432,9 +455,11 @@ describe("測試中心", () => {
       checks: [{ id: "a", title: "開首頁", steps: "s", expected: "e", status: "pass", actual: "ok", reason: "", evidence: "", shots: ["a.png"] }, { id: "b", title: "負數", steps: "s2", expected: "e2", status: "fail", actual: "x", reason: "", evidence: "HTTP 500", shots: [] }] } });
     vi.mocked(getTestShot).mockResolvedValue("data:image/png;base64,AA==");
     await openProject(project({ rounds: [round({ source: "external", counts: { total: 4, pass: 2, fail: 1, blocked: 0, pending: 0, known: 0, ai: 1 } }), round({ id: "r0", no: 0 })], ai_missed: { items: [{ no: 1, version: "r41", title: "負數" }], total: 3 } }));
-    expect(screen.getByText(/採用 AI 結果 1/)).toBeTruthy();
+    expect(screen.getByTestId("round-1").textContent).toContain("採用 AI 結果 1");
     expect(screen.getByText(/人工測試卻不通過：1 項/)).toBeTruthy();
-    click("AI 測試內容");
+    expect(getTestAi).not.toHaveBeenCalled();
+    expect(within(screen.getByTestId("round-0")).queryByRole("button", { name: /第 0 輪・/ })).toBeNull();
+    click("第 1 輪・r41");
     expect(await screen.findByText("HTTP 500")).toBeTruthy();
     expect(screen.getByText("沒有經過需求方確認")).toBeTruthy();
     expect(screen.getByText(/boom/)).toBeTruthy();
@@ -456,12 +481,12 @@ describe("測試中心", () => {
   it("下載報告存到選的位置；取消就不下載；失敗說明原因", async () => {
     await openProject();
     vi.mocked(save).mockResolvedValueOnce(null).mockResolvedValue("/tmp/a.pdf");
-    click("下載 PDF 報告");
+    choose("下載報告：第 1 輪", "PDF");
     await waitFor(() => expect(save).toHaveBeenCalled());
     await act(async () => {});
     expect(downloadTestFile).not.toHaveBeenCalled();
     vi.mocked(downloadTestFile).mockRejectedValue("server 沒有安裝 Chrome 或 Edge");
-    click("下載 PDF 報告");
+    choose("下載報告：第 1 輪", "PDF");
     expect(await screen.findByText(/沒有安裝 Chrome/)).toBeTruthy();
     expect(downloadTestFile).toHaveBeenCalledWith("rounds/r1/report?format=pdf&lang=zh", "/tmp/a.pdf");
   });
@@ -524,7 +549,7 @@ describe("測試中心", () => {
 
   it("專案通知：選群組、工程師、關掉某一種；已刪除的群組不會存回去", async () => {
     await openProject(project({ notify: { groups: ["gone"], engineers: [], off: [] } }), overview({ notify: notify() }));
-    click("專案通知");
+    choose("專案設定", "專案通知");
     const dialog = screen.getByRole("dialog");
     expect(dialog.textContent).toContain("這個管道沒有開放");
     fireEvent.click(within(dialog).getByRole("checkbox", { name: /測試頻道/ }));
@@ -542,7 +567,9 @@ describe("測試中心", () => {
     await waitFor(() => expect(setTesterPerson).toHaveBeenCalledWith("t2", "h2"));
     cleanup();
     await openProject();
-    expect(screen.queryByRole("button", { name: "專案通知" })).toBeNull();
+    click("專案設定");
+    expect(screen.queryByRole("menuitem", { name: /^專案通知/ })).toBeNull();
+    click("← 測試中心");
     click("管理");
     expect(screen.queryByRole("menuitem", { name: /^通知設定/ })).toBeNull();
   });

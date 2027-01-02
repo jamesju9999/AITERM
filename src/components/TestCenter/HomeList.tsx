@@ -2,6 +2,7 @@ import { useState, type ReactNode } from "react";
 
 import { useLocale } from "../../contexts/LocaleContext";
 import type { TestOverview } from "../../ipc/testing";
+import { countsText } from "./roundText";
 import { matches } from "./search";
 
 type Project = TestOverview["projects"][number];
@@ -29,11 +30,7 @@ export function HomeList({ projects, onOpen }: { projects: Project[]; onOpen: (i
 
   // 名稱按鈕的範圍撐滿整張卡片，點哪裡都能打開，鍵盤也只停一次。
   const title = (p: Project) => <button type="button" className="rv-title tc-card-open" onClick={() => onOpen(p.id)}>{p.name}</button>;
-  const counts = (p: Project) => {
-    const c = p.latest!.counts;
-    const head = p.latest!.status === "testing" ? t.tc_tested(c.total - c.pending, c.total) : t.tc_passed(c.pass, c.total);
-    return head + t.tc_count_rest({ ...c, pending: p.latest!.status === "testing" ? 0 : c.pending });
-  };
+  const counts = (p: Project) => countsText(t, p.latest!);
   const due = (p: Project) => p.due > 0 && <span className="tc-badge tc-badge--warn">{t.tc_due_count(p.due)}</span>;
 
   const card = (p: Project) => {
