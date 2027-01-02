@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { nanoid } from "nanoid";
+import { FolderPicker } from "../FolderPicker";
 import { useLocale } from "../../contexts/LocaleContext";
 import { archExportText, archLoad, archQaLoad, archQaSave, archReadFiles, archSave, archScan, type ScanResult } from "../../ipc/architecture";
 import { abortAi, formatAiError, invokeAiComplete, type AiError } from "../../ipc/ai";
@@ -173,13 +174,15 @@ export function ArchitectureView({ isActive }: { isActive: boolean }) {
     }
   }, [t]);
 
-  const pick = useCallback(async () => {
-    const dir = await open({ directory: true, multiple: false });
-    if (typeof dir !== "string") return;
+  const use = useCallback(async (dir: string) => {
     if (await load(dir)) {
       try { localStorage.setItem(ROOT_KEY, dir); } catch { /* 記不住不影響使用 */ }
     }
   }, [load]);
+  const pick = useCallback(async () => {
+    const dir = await open({ directory: true, multiple: false });
+    if (typeof dir === "string") await use(dir);
+  }, [use]);
 
   // 掛載時自動載入上次的資料夾（只做一次，StrictMode 的重複掛載也不重掃）。
   const restoredRef = useRef(false);
@@ -648,7 +651,7 @@ export function ArchitectureView({ isActive }: { isActive: boolean }) {
     <div className="arch-view" style={{ display: isActive ? undefined : "none" }}>
       {root && (
         <header className="arch-toolbar">
-          <button type="button" className="arch-btn" onClick={pick} disabled={analyzing}>{t.arch_pick_folder}</button>
+          <FolderPicker className="arch-btn" browse={pick} onPick={use} disabled={analyzing}>{t.arch_pick_folder}</FolderPicker>
           <span className="arch-root" title={root}>{root}</span>
           <button type="button" className="arch-btn" onClick={() => load(root)} disabled={analyzing}>{t.arch_rescan}</button>
           {scan && providers.length > 0 && (
@@ -705,7 +708,7 @@ export function ArchitectureView({ isActive }: { isActive: boolean }) {
                 <div className="arch-empty-icon">{pickIcon}</div>
                 <h2>{t.arch_tab}</h2>
                 <p>{t.new_arch_desc}</p>
-                <button type="button" className="arch-btn arch-btn-primary arch-btn-big" onClick={pick}>{t.arch_pick_folder}</button>
+                <FolderPicker className="arch-btn arch-btn-primary arch-btn-big" browse={pick} onPick={use}>{t.arch_pick_folder}</FolderPicker>
               </div>
             </div>
           )}

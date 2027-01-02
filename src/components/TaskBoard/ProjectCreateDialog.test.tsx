@@ -17,10 +17,10 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({ open: (...a: unknown[]) => openDia
 import { LocaleProvider } from "../../contexts/LocaleContext";
 import { ProjectCreateDialog } from "./ProjectCreateDialog";
 
-const mount = (onCreated = vi.fn(), onClose = vi.fn(), where?: "local" | "server") =>
+const mount = (onCreated = vi.fn(), onClose = vi.fn(), where?: "local" | "server", needCode = false) =>
   render(
     <LocaleProvider>
-      <ProjectCreateDialog where={where} onClose={onClose} onCreated={onCreated} />
+      <ProjectCreateDialog where={where} needCode={needCode} onClose={onClose} onCreated={onCreated} />
     </LocaleProvider>,
   );
 
@@ -45,52 +45,45 @@ describe("ProjectCreateDialog", () => {
     expect(screen.getByTestId("project-create-submit")).toBeDisabled();
   });
 
-  it("沒有選建立位置時無法送出", async () => {
-    mount();
+  it("程式碼資料夾可以之後再選；馬上要用的地方一定要先選", async () => {
+    const { unmount } = mount();
+    await userEvent.type(screen.getByTestId("project-create-name"), "makemoney");
+    await userEvent.click(screen.getByTestId("project-create-submit"));
+    await waitFor(() => expect(createProject).toHaveBeenCalledWith({ codeDir: "", name: "makemoney", description: "" }));
+    unmount();
+    mount(vi.fn(), vi.fn(), "local", true);
     await userEvent.type(screen.getByTestId("project-create-name"), "makemoney");
     expect(screen.getByTestId("project-create-submit")).toBeDisabled();
   });
 
-  it("名稱與位置都齊了才送出，並回報新 id", async () => {
-    openDialog.mockResolvedValue("/Users/me/Projects");
+  it("選了資料夾就帶入名稱，已經填的名稱不蓋掉", async () => {
+    openDialog.mockResolvedValueOnce("/Users/me/Projects/order-system").mockResolvedValueOnce("C:\\work\\other\\");
     const onCreated = vi.fn();
     mount(onCreated);
-
-    await userEvent.type(screen.getByTestId("project-create-name"), "makemoney");
     await userEvent.click(screen.getByTestId("project-create-browse"));
-    await waitFor(() =>
-      expect(screen.getByTestId("project-create-submit")).not.toBeDisabled(),
-    );
+    await waitFor(() => expect(screen.getByTestId("project-create-name")).toHaveValue("order-system"));
+    await userEvent.click(screen.getByTestId("project-create-browse"));
+    await waitFor(() => expect(screen.getByTestId("project-create-code")).toHaveValue("C:\\work\\other\\"));
+    expect(screen.getByTestId("project-create-name")).toHaveValue("order-system");
     await userEvent.click(screen.getByTestId("project-create-submit"));
-
-    await waitFor(() =>
-      expect(createProject).toHaveBeenCalledWith({
-        parentDir: "/Users/me/Projects",
-        name: "makemoney",
-        description: "",
-      }),
-    );
-    expect(onCreated).toHaveBeenCalledWith("new-id");
+    await waitFor(() => expect(onCreated).toHaveBeenCalledWith("new-id"));
+    expect(createProject).toHaveBeenCalledWith({ codeDir: "C:\\work\\other\\", name: "order-system", description: "" });
   });
 
-  it("建立位置可以直接輸入（不必開選資料夾對話框），前後空白會去掉", async () => {
+  it("程式碼資料夾可以直接輸入，前後空白會去掉", async () => {
     mount();
     await userEvent.type(screen.getByTestId("project-create-name"), "typed");
-    await userEvent.clear(screen.getByTestId("project-create-parent"));
-    await userEvent.type(screen.getByTestId("project-create-parent"), "  /tmp/work  ");
+    await userEvent.type(screen.getByTestId("project-create-code"), "  /tmp/work  ");
     await userEvent.click(screen.getByTestId("project-create-submit"));
-    await waitFor(() =>
-      expect(createProject).toHaveBeenCalledWith({ parentDir: "/tmp/work", name: "typed", description: "" }),
-    );
+    await waitFor(() => expect(createProject).toHaveBeenCalledWith({ codeDir: "/tmp/work", name: "typed", description: "" }));
     expect(openDialog).not.toHaveBeenCalled();
-    expect(localStorage.getItem("aiterm_last_project_parent")).toBe("/tmp/work");
   });
 
   it("連著 server 的管理員預設建在共用 server，不用選本機資料夾", async () => {
     env.remote = { connected: true, role: "admin" };
     const onCreated = vi.fn();
     mount(onCreated);
-    expect(screen.queryByTestId("project-create-parent")).toBeNull();
+    expect(screen.queryByTestId("project-create-code")).toBeNull();
     await userEvent.type(screen.getByTestId("project-create-name"), " 訂單系統 ");
     await userEvent.type(screen.getByTestId("project-create-workdir"), "/srv/order");
     await userEvent.click(screen.getByTestId("project-create-submit"));
@@ -104,7 +97,7 @@ describe("ProjectCreateDialog", () => {
     mount();
     await userEvent.click(screen.getByRole("radio", { name: /只有這台電腦/ }));
     await userEvent.type(screen.getByTestId("project-create-name"), "x");
-    await userEvent.type(screen.getByTestId("project-create-parent"), "/w");
+    await userEvent.type(screen.getByTestId("project-create-code"), "/w");
     await userEvent.click(screen.getByTestId("project-create-submit"));
     await waitFor(() => expect(createProject).toHaveBeenCalled());
     expect(createOnServer).not.toHaveBeenCalled();
@@ -134,14 +127,5 @@ describe("ProjectCreateDialog", () => {
     await userEvent.click(screen.getByTestId("project-create-submit"));
     expect((await screen.findByRole("alert")).textContent).toBe("已有同名專案");
     expect(onCreated).not.toHaveBeenCalled();
-  });
-
-  it("記住上次的建立位置", async () => {
-    localStorage.setItem("aiterm_last_project_parent", "/remembered");
-    mount();
-    await userEvent.type(screen.getByTestId("project-create-name"), "x");
-    await waitFor(() =>
-      expect(screen.getByTestId("project-create-submit")).not.toBeDisabled(),
-    );
   });
 });

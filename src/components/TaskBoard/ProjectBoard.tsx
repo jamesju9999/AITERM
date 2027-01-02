@@ -13,7 +13,7 @@ import {
   type TaskStatus,
   type TaskWithAttachments,
 } from "../../ipc/tasks";
-import { listAgents } from "../../ipc/agents";
+import { listAgents, projectRepo } from "../../ipc/agents";
 import { intakeBoardMapGet, intakeBoardMapSet } from "../../ipc/intake";
 import { listProjects, openProject, type ProjectInfo } from "../../ipc/projects";
 import { setRunningTaskTabs } from "../../lib/runningTaskTabRegistry";
@@ -100,6 +100,8 @@ export function RemoteMapBar({ serverProjectId, expanded }: { serverProjectId: s
     }
   }
   const chosen = projects.find((p) => p.id === boardId);
+  // 新的專案在程式碼資料夾做事，舊的在它自己的資料夾。
+  const dirOf = (p: ProjectInfo) => (p.separate ? (p.code_dir ?? t.prj_code_none) : p.path);
   const summary = saved === true && chosen ? t.board_remote_map_summary.replace("{name}", chosen.name) : t.board_remote_map_summary_none;
   return (
     <>
@@ -134,7 +136,7 @@ export function RemoteMapBar({ serverProjectId, expanded }: { serverProjectId: s
         <button className="tb-btn tb-btn--ghost" onClick={() => void openExisting()}>
           {t.board_remote_map_open}
         </button>
-        {chosen && <span className="task-board-remote-path" title={chosen.path}>{t.board_remote_map_path}：{chosen.path}</span>}
+        {chosen && <span className="task-board-remote-path" title={dirOf(chosen)}>{t.board_remote_map_path}：{dirOf(chosen)}</span>}
         {saved === true && <span role="status">{t.board_remote_map_saved}</span>}
         {error && <span role="alert" className="tb-warn">{error}</span>}
         <span className="task-board-remote-hint">{t.board_remote_map_hint}</span>
@@ -143,6 +145,7 @@ export function RemoteMapBar({ serverProjectId, expanded }: { serverProjectId: s
     {creating && (
         <ProjectCreateDialog
           where="local"
+          needCode
           onClose={() => setCreating(false)}
           onCreated={(id) => {
             setCreating(false);
@@ -164,6 +167,16 @@ export function ProjectBoard({
 }) {
   const { t } = useLocale();
   const [tasks, setTasks] = useState<TaskWithAttachments[]>([]);
+  /** 這個專案的程式碼資料夾：新卡片預設就在這裡做，不用每張再選。 */
+  const [codeDir, setCodeDir] = useState<string | null>(null);
+  useEffect(() => {
+    if (projectId.startsWith("remote:")) return;
+    let live = true;
+    projectRepo(projectId).then((r) => live && setCodeDir(r?.path ?? null)).catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [projectId]);
   const [editing, setEditing] = useState<TaskWithAttachments | "new" | null>(null);
   const [transcriptFor, setTranscriptFor] = useState<string | null>(null);
   /** id of the card whose Label quick-edit dialog is open — the
@@ -614,6 +627,7 @@ export function ProjectBoard({
         <TaskEditorDialog
           projectId={projectId}
           card={editing === "new" ? null : editing}
+          defaultDir={codeDir ?? undefined}
           onClose={() => setEditing(null)}
           onSaved={() => {
             setEditing(null);

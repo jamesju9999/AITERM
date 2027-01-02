@@ -7,9 +7,6 @@ import { intakeServerProjectCreate } from "../../ipc/intake";
 import { createProject } from "../../ipc/projects";
 import "./index.css";
 
-/** 沿用 TaskEditorDialog 記住上次目錄的做法，但用自己的 key。 */
-const LAST_PARENT_KEY = "aiterm_last_project_parent";
-
 /**
  * 全 AITerm 共用的「新增專案」。`where` 沒給就讓人選放在共用 server 還是這台電腦；
  * 只看得到其中一種的地方（服務台、測試中心、本機對應）指定那一種，免得建了卻看不到。
@@ -17,10 +14,13 @@ const LAST_PARENT_KEY = "aiterm_last_project_parent";
  */
 export function ProjectCreateDialog({
   where,
+  needCode = false,
   onClose,
   onCreated,
 }: {
   where?: "local" | "server";
+  /** 一定要先選程式碼資料夾（建好馬上就要在裡面做事）。 */
+  needCode?: boolean;
   onClose: () => void;
   onCreated: (projectId: string) => void;
 }) {
@@ -33,13 +33,16 @@ export function ProjectCreateDialog({
   const [workDir, setWorkDir] = useState("");
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
-  const [parent, setParent] = useState(localStorage.getItem(LAST_PARENT_KEY) ?? "");
+  const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const pickParent = async () => {
-    const picked = await open({ directory: true, defaultPath: parent || undefined });
-    if (typeof picked === "string") setParent(picked);
+  const pickCode = async () => {
+    const dir = await open({ directory: true, defaultPath: code || undefined });
+    if (typeof dir !== "string") return;
+    setCode(dir);
+    // 名稱通常就是資料夾名稱，還沒填就先帶入。
+    setName((cur) => cur || (dir.split(/[\\/]+/).filter(Boolean).pop() ?? ""));
   };
 
   const submit = async () => {
@@ -51,9 +54,7 @@ export function ProjectCreateDialog({
         onCreated(`remote:${row.id}`);
         return;
       }
-      const dir = parent.trim();
-      localStorage.setItem(LAST_PARENT_KEY, dir);
-      const id = await createProject({ parentDir: dir, name: name.trim(), description });
+      const id = await createProject({ codeDir: code.trim(), name: name.trim(), description });
       onCreated(id);
     } catch (e) {
       setError(String(e));
@@ -62,7 +63,7 @@ export function ProjectCreateDialog({
     }
   };
 
-  const ready = name.trim().length > 0 && (shared || parent.trim().length > 0) && !busy;
+  const ready = name.trim().length > 0 && (shared || !needCode || code.trim().length > 0) && !busy;
 
   // 建立中不關：關掉對話框也停不下已經送出的建立。
   useEffect(() => {
@@ -120,6 +121,28 @@ export function ProjectCreateDialog({
 
         {!shared && (<>
         <label className="task-field">
+          <span className="task-field-label">{needCode ? t.prj_code : t.proj_create_code}</span>
+          <div className="task-field-row">
+            <input
+              className="task-field-input"
+              value={code}
+              onChange={(e) => setCode(e.target.value)}
+              spellCheck={false}
+              data-testid="project-create-code"
+            />
+            <button
+              type="button"
+              className="tb-btn tb-btn--ghost"
+              data-testid="project-create-browse"
+              onClick={() => void pickCode()}
+            >
+              {t.proj_create_browse}
+            </button>
+          </div>
+          <span className="task-field-hint">{t.proj_create_code_hint}</span>
+        </label>
+
+        <label className="task-field">
           <span className="task-field-label">{t.proj_create_desc}</span>
           <input
             className="task-field-input"
@@ -128,33 +151,6 @@ export function ProjectCreateDialog({
             onChange={(e) => setDescription(e.target.value)}
           />
         </label>
-
-        <label className="task-field">
-          <span className="task-field-label">{t.proj_create_parent}</span>
-          <div className="task-field-row">
-            <input
-              className="task-field-input"
-              value={parent}
-              onChange={(e) => setParent(e.target.value)}
-              spellCheck={false}
-              data-testid="project-create-parent"
-            />
-            <button
-              type="button"
-              className="tb-btn tb-btn--ghost"
-              data-testid="project-create-browse"
-              onClick={() => void pickParent()}
-            >
-              {t.proj_create_browse}
-            </button>
-          </div>
-        </label>
-
-        {parent.trim() && name.trim() && (
-          <div className="task-field-hint">
-            {t.proj_create_preview}：{parent.trim()}/{name.trim()}
-          </div>
-        )}
         </>)}
         {error && <div className="task-field-hint task-field-hint--bad" role="alert">{error}</div>}
 

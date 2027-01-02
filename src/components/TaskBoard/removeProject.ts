@@ -15,7 +15,7 @@ export async function removeLocalProject(p: ProjectInfo, t: Translations): Promi
   // 必須用 @tauri-apps/plugin-dialog 的非同步 confirm，不可用
   // window.confirm——Tauri 的 webview 沒有真正實作它（見 TaskCard.tsx:33 的註解）。
   if (!(await confirm(t.proj_remove_confirm, { title: p.name }))) return false;
-  const deleteFolder = await confirm(t.proj_remove_folder_confirm, { title: p.name });
+  const deleteFolder = await confirm(p.separate ? t.proj_remove_data_confirm : t.proj_remove_folder_confirm, { title: p.name });
   try {
     await removeProject(p.id, deleteFolder);
   } catch (e) {

@@ -18,7 +18,7 @@ const MAP_KEY: &str = "board_map:";
 pub const SHADOW_LABEL: &str = "🌐 server";
 
 /// 這位成員自己電腦上，某個 server 專案對應的本機專案。
-/// 執行資料夾就是那個本機專案的資料夾，領卡時才從專案取，不另存一份（兩份會對不起來）。
+/// 執行資料夾由那個本機專案決定（`projects::folders::work_dir`），領卡時才從專案取，不另存一份（兩份會對不起來）。
 /// 舊版存過 `work_dir`，讀的時候直接忽略。
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 pub struct BoardMap {
@@ -34,9 +34,7 @@ pub async fn load_map(pool: &sqlx::SqlitePool, server_project_id: &str) -> Optio
 /// 存對應。本機專案要是這台電腦上開著的，它的資料夾要存在。
 pub async fn save_map(pool: &sqlx::SqlitePool, reg: &ProjectRegistry, server_project_id: &str, board_project_id: &str) -> Result<(), String> {
     let handle = reg.get(board_project_id).ok_or("找不到這個本機看板專案（可能已關閉）")?;
-    if !handle.path.is_dir() {
-        return Err(format!("這台電腦上找不到這個專案的資料夾：{}", handle.path.display()));
-    }
+    crate::projects::folders::work_dir(&handle).await?;
     let clean = BoardMap { board_project_id: board_project_id.to_string() };
     aiterm_intake_core::store::set_setting(pool, &format!("{MAP_KEY}{server_project_id}"), &serde_json::to_string(&clean).map_err(|e| e.to_string())?).await.map_err(|e| e.to_string())
 }
@@ -54,10 +52,7 @@ pub async fn claim<R: Runtime>(app: &AppHandle<R>, card_id: &str) -> Result<(), 
     let card = board_remote::get_card(&api, &rs, card_id).await.map_err(|e| remote::fail(&rs, e))?;
     let map = load_map(&db.pool, &card.project_id).await.ok_or("請先設定「在我的電腦處理」：選一個本機專案")?;
     let handle = reg.get(&map.board_project_id).ok_or("這個 server 專案對應的本機看板專案已不存在，請重新設定")?;
-    let work_dir = handle.path.to_string_lossy().into_owned();
-    if !handle.path.is_dir() {
-        return Err(format!("執行資料夾不存在：{work_dir}"));
-    }
+    let work_dir = crate::projects::folders::work_dir(&handle).await?.to_string_lossy().into_owned();
     let claimed = board_remote::claim(&api, &rs, card_id).await.map_err(|e| remote::fail(&rs, e))?;
     match make_shadow(&handle.pool, &claimed, &work_dir).await {
         Ok(local_id) => {
@@ -248,6 +243,21 @@ mod tests {
         // 舊版存的是 {board_project_id, work_dir}，升級後仍要讀得到，資料夾以專案為準。
         aiterm_intake_core::store::set_setting(&r.local(), &format!("{MAP_KEY}舊專案"), r#"{"board_project_id":"p9","work_dir":"/舊的/路徑"}"#).await.unwrap();
         assert_eq!(load_map(&r.local(), "舊專案").await.unwrap().board_project_id, "p9");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_style_project_runs_claimed_cards_in_its_code_folder() {
+        let r = rig(false).await;
+        let (root, code) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let reg = r.app.handle().state::<ProjectRegistry>();
+        let p = reg.create_managed(root.path(), "新的", "", "").await.unwrap();
+        let e = save_map(&r.local(), &reg, &r.pid, &p.id).await.unwrap_err();
+        assert!(e.contains("還沒選程式碼資料夾"), "{e}");
+        crate::tasks::repo_check::save_project_repo(&p.pool, &code.path().to_string_lossy()).await.unwrap();
+        save_map(&r.local(), &reg, &r.pid, &p.id).await.unwrap();
+        let c = r.queued_card("修").await;
+        claim(r.app.handle(), &c.id).await.unwrap();
+        assert_eq!(store::list_tasks(&p.pool).await.unwrap()[0].project_dir, code.path().to_string_lossy());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -32,7 +32,7 @@ pub enum RepoCheck {
 }
 
 /// 資料夾最上層有 `.aitprj` 檔＝看板專案資料夾。
-fn is_board_folder(path: &Path) -> bool {
+pub fn is_board_folder(path: &Path) -> bool {
     std::fs::read_dir(path).is_ok_and(|rd| {
         rd.flatten().any(|e| e.path().extension().is_some_and(|x| x == "aitprj") && e.path().is_file())
     })

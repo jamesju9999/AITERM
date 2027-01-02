@@ -89,9 +89,9 @@ describe("RemoteMapBar（在我的電腦處理）", () => {
     // 對應只能選本機專案，所以這裡不問要放哪裡。
     expect(screen.queryByRole("radio")).toBeNull();
     fireEvent.change(screen.getByTestId("project-create-name"), { target: { value: "新的" } });
-    fireEvent.change(screen.getByTestId("project-create-parent"), { target: { value: "/work" } });
+    fireEvent.change(screen.getByTestId("project-create-code"), { target: { value: "/work" } });
     fireEvent.click(screen.getByTestId("project-create-submit"));
-    await waitFor(() => expect(createProject).toHaveBeenCalledWith({ parentDir: "/work", name: "新的", description: "" }));
+    await waitFor(() => expect(createProject).toHaveBeenCalledWith({ codeDir: "/work", name: "新的", description: "" }));
     await waitFor(() => expect(intakeBoardMapSet).toHaveBeenCalledWith("srv-1", "local-new"));
     expect(await screen.findByText(/資料夾：\/p\/新的/)).toBeTruthy();
     expect(screen.queryByTestId("project-create-submit")).toBeNull();

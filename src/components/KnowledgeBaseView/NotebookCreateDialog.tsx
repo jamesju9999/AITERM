@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { pickFolder } from "../../ipc/vcs";
 import { listProviders, type ProviderInfo } from "../../ipc/provider";
 import { kbListEmbeddingModels } from "../../ipc/knowledgeBase";
+import { FolderPicker } from "../FolderPicker";
 import { useLocale } from "../../contexts/LocaleContext";
 import { OpenSettingsButton } from "../OpenSettingsButton";
 
@@ -123,9 +124,9 @@ export function NotebookCreateDialog({ onCreate, onClose }: Props) {
 
         <label className="kb-dialog__field">
           <span>{t.kb_create_folder_label}</span>
-          <button className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={handlePickFolder}>
+          <FolderPicker className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" browse={handlePickFolder} onPick={setFolderPath}>
             {folderPath || t.ca_pick_folder}
-          </button>
+          </FolderPicker>
         </label>
 
         {providers.length === 0 ? (

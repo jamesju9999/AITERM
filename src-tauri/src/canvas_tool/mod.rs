@@ -177,7 +177,7 @@ async fn run<R: tauri::Runtime>(app: &AppHandle<R>, tool: &str, args: &Value, mo
     let reg = app.state::<ProjectRegistry>();
     let projects = reg.all();
     if tool == "canvas_list_projects" {
-        return Ok(ops::list_projects_text(&projects));
+        return Ok(ops::list_projects_text(&projects).await);
     }
     let project = ops::find_project(&projects, arg(args, "project"))?;
     let pool = &project.pool;

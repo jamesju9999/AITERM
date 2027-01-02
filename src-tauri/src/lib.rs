@@ -134,7 +134,7 @@ use commands::{
     },
     shell::open_url,
     projects::{
-        projects_create, projects_list, projects_open, projects_remove, projects_rename,
+        projects_create, projects_export, projects_list, projects_open, projects_remove, projects_rename,
     },
     permanent_share::{
         permanent_share_bind, permanent_share_key, permanent_share_list, permanent_share_remove,
@@ -1240,6 +1240,7 @@ pub fn run() {
             // 專案
             projects_list,
             projects_create,
+            projects_export,
             projects_open,
             projects_remove,
             projects_rename,

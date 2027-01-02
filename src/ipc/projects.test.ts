@@ -3,7 +3,7 @@ import { describe, expect, it, vi, beforeEach } from "vitest";
 const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...a: unknown[]) => invoke(...a) }));
 
-import { createProject, listProjects, removeProject, usedDirs } from "./projects";
+import { createProject, exportProject, listProjects, removeProject, usedDirs } from "./projects";
 
 describe("projects ipc", () => {
   beforeEach(() => {
@@ -18,11 +18,17 @@ describe("projects ipc", () => {
 
   it("createProject 以 snake_case 傳遞 args", async () => {
     invoke.mockResolvedValue("new-id");
-    const id = await createProject({ parentDir: "/p", name: "n", description: "d" });
+    const id = await createProject({ codeDir: "/p", name: "n", description: "d" });
     expect(id).toBe("new-id");
     expect(invoke).toHaveBeenCalledWith("projects_create", {
-      args: { parent_dir: "/p", name: "n", description: "d" },
+      args: { code_dir: "/p", name: "n", description: "d" },
     });
+  });
+
+  it("exportProject 傳遞專案與位置", async () => {
+    invoke.mockResolvedValue("/out/n");
+    await expect(exportProject("pid", "/out")).resolves.toBe("/out/n");
+    expect(invoke).toHaveBeenCalledWith("projects_export", { id: "pid", parent: "/out" });
   });
 
   it("removeProject 傳遞 delete_folder", async () => {

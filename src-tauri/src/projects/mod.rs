@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+pub mod folders;
 pub mod migrate;
 pub mod naming;
 
@@ -28,6 +29,9 @@ pub struct ProjectMeta {
     #[serde(default)]
     pub description: String,
     pub created_at: String,
+    /// 看板資料跟程式碼分開放（見 `folders`）。舊專案沒有這一欄。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub separate_code: bool,
 }
 
 impl ProjectMeta {
@@ -38,6 +42,7 @@ impl ProjectMeta {
             name: name.to_string(),
             description: description.to_string(),
             created_at: chrono::Utc::now().to_rfc3339(),
+            separate_code: false,
         }
     }
 }

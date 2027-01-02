@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 
 use crate::config::ConfigStore;
-use crate::projects::{find_aitprj, read_meta, ProjectHandle, ProjectRegistry};
+use crate::projects::{find_aitprj, folders, read_meta, ProjectHandle, ProjectRegistry};
 use crate::tasks::store;
 
 #[derive(Serialize)]
@@ -29,6 +29,12 @@ pub struct ProjectInfo {
     pub status: String,
     pub counts: ProjectCounts,
     pub error: Option<String>,
+    /// 程式碼資料夾；還沒選是 null。共用專案的在 server 上，這裡也是 null。
+    pub code_dir: Option<String>,
+    /// 選過但這台電腦上找不到（例如從別台電腦帶來的專案）。
+    pub code_missing: bool,
+    /// 看板資料由 AITerm 保管，跟程式碼分開。
+    pub separate: bool,
 }
 
 fn zero_counts() -> ProjectCounts {
@@ -84,6 +90,7 @@ pub async fn projects_list(
                     None => (handle.name.clone(), String::new()),
                 };
                 let counts = counts_of(&handle).await;
+                let code_dir = folders::code_dir(&handle.pool).await.ok().flatten();
                 out.push(ProjectInfo {
                     id: handle.id,
                     name,
@@ -92,6 +99,9 @@ pub async fn projects_list(
                     status: "ok".to_string(),
                     counts,
                     error: None,
+                    code_missing: code_dir.as_deref().is_some_and(|d| !std::path::Path::new(d).is_dir()),
+                    code_dir,
+                    separate: folders::is_separate(&folder),
                 });
             }
             Err(e) => {
@@ -116,6 +126,9 @@ pub async fn projects_list(
                     status: e.status_str().to_string(),
                     counts: zero_counts(),
                     error: Some(e.to_string()),
+                    code_dir: None,
+                    code_missing: false,
+                    separate: false,
                 });
             }
         }
@@ -131,6 +144,9 @@ pub async fn projects_list(
                 status: "ok".to_string(),
                 counts: ProjectCounts { planning: c[0], queued: c[1], running: c[2], done: c[3] },
                 error: None,
+                code_dir: None,
+                code_missing: false,
+                separate: false,
             });
         }
     }
@@ -139,7 +155,8 @@ pub async fn projects_list(
 
 #[derive(Deserialize)]
 pub struct CreateProjectArgs {
-    pub parent_dir: String,
+    /// 程式碼資料夾；空字串＝之後再選。
+    pub code_dir: String,
     pub name: String,
     pub description: String,
 }
@@ -152,7 +169,7 @@ pub async fn projects_create(
     app: AppHandle,
 ) -> Result<String, String> {
     let handle = reg
-        .create(std::path::Path::new(&args.parent_dir), &args.name, &args.description)
+        .create_managed(&folders::managed_root(), args.name.trim(), &args.description, args.code_dir.trim())
         .await
         .map_err(|e| e.to_string())?;
     let mut next = paths(&config);
@@ -163,6 +180,16 @@ pub async fn projects_create(
     set_paths(&config, next)?;
     emit_updated(&app);
     Ok(handle.id)
+}
+
+/// 匯出成一個可以帶到別台電腦的資料夾，回傳位置。在那邊用「開啟現有專案」打開。
+#[tauri::command]
+pub async fn projects_export(id: String, parent: String, reg: State<'_, ProjectRegistry>) -> Result<String, String> {
+    let h = reg.get(&id).ok_or_else(|| format!("專案不存在：{id}"))?;
+    if store::count_by_status(&h.pool, store::STATUS_RUNNING).await.map_err(|e| e.to_string())? > 0 {
+        return Err("這個專案還有工作在執行中，請等它們做完再匯出".into());
+    }
+    folders::export(&h, std::path::Path::new(&parent)).await.map(|p| p.to_string_lossy().into_owned()).map_err(|e| e.to_string())
 }
 
 /// 開啟既有專案 —— 這同時就是「匯入」：別台機器複製過來的資料夾，

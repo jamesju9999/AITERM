@@ -6,6 +6,7 @@ import { writeTextFile } from "../../ipc/fs";
 import { listProviders, type ProviderInfo } from "../../ipc/provider";
 import { getConfig, type SubmitShortcut } from "../../ipc/config";
 import { useCodeAssistant } from "../../hooks/useCodeAssistant";
+import { FolderPicker } from "../FolderPicker";
 import { useLocale } from "../../contexts/LocaleContext";
 import { ToolCallCard } from "./ToolCallCard";
 import { MarkdownText } from "../../lib/markdown";
@@ -184,9 +185,7 @@ function CodeAssistantViewInner({
     userMsgCountRef.current = userCount;
   }, [messages]);
 
-  const handlePickFolder = useCallback(async () => {
-    const folder = await pickFolder();
-    if (!folder) return;
+  const handleFolder = useCallback((folder: string) => {
     if (messages.length > 0) {
       setPendingRoot(folder);
     } else {
@@ -194,6 +193,10 @@ function CodeAssistantViewInner({
       saveRoot(folder);
     }
   }, [messages.length]);
+  const handlePickFolder = useCallback(async () => {
+    const folder = await pickFolder();
+    if (folder) handleFolder(folder);
+  }, [handleFolder]);
 
   const handleConfirmDir = useCallback((newChat: boolean) => {
     if (!pendingRoot) return;
@@ -270,9 +273,9 @@ function CodeAssistantViewInner({
           <div className="ca-empty__icon">📂</div>
           <div className="ca-empty__title">{t.ca_empty_title}</div>
           <div className="ca-empty__desc">{t.ca_empty_desc}</div>
-          <button className="aiterm-btn aiterm-btn--primary" onClick={handlePickFolder}>
+          <FolderPicker className="aiterm-btn aiterm-btn--primary" browse={handlePickFolder} onPick={handleFolder}>
             {t.ca_pick_folder}
-          </button>
+          </FolderPicker>
         </div>
       </div>
     );
@@ -408,13 +411,14 @@ function CodeAssistantViewInner({
       {/* Toolbar: path + model selector + actions */}
       <div className="ca-toolbar">
         <span className="ca-toolbar__label">{t.ca_label_dir}</span>
-        <button
+        <FolderPicker
           className="ca-toolbar__path"
           title={projectRoot}
-          onClick={handlePickFolder}
+          browse={handlePickFolder}
+          onPick={handleFolder}
         >
           {projectRoot}
-        </button>
+        </FolderPicker>
         <div style={{ width: 1, background: "#2a2a2a", alignSelf: "stretch", margin: "0 4px" }} />
         <ModelPickerButton
           providers={providers}

@@ -89,11 +89,16 @@ pub async fn agent_busy(pool: &SqlitePool, agent_id: &str) -> Result<bool, Strin
     Ok(n > 0)
 }
 
-pub fn list_projects_text(list: &[ProjectHandle]) -> String {
+pub async fn list_projects_text(list: &[ProjectHandle]) -> String {
     if list.is_empty() {
         return "目前沒有開啟的專案。".into();
     }
-    list.iter().map(|p| format!("- {}（id：{}，資料夾：{}）", p.name, p.id, p.path.display())).collect::<Vec<_>>().join("\n")
+    let mut out = Vec::new();
+    for p in list {
+        let dir = crate::projects::folders::work_dir(p).await.map(|d| d.display().to_string()).unwrap_or_else(|_| "還沒選".into());
+        out.push(format!("- {}（id：{}，資料夾：{dir}）", p.name, p.id));
+    }
+    out.join("\n")
 }
 
 /// 角色清單：名稱、類型、技能、忙不忙。

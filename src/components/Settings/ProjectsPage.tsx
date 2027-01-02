@@ -4,10 +4,10 @@ import { useNavigate } from "react-router-dom";
 
 import { useLocale } from "../../contexts/LocaleContext";
 import { useIntakeRemote } from "../../hooks/useIntakeRemote";
-import { listAgents, projectRepo } from "../../ipc/agents";
+import { listAgents, setProjectRepo } from "../../ipc/agents";
 import { intakeProjects, intakeServerProjectDelete, intakeServerProjectRename, intakeServerProjectWorkDir, type IntakeProject } from "../../ipc/intake";
 import { getOrderReview } from "../../ipc/orders";
-import { listProjects, openProject, renameProject, type ProjectInfo } from "../../ipc/projects";
+import { exportProject, listProjects, openProject, renameProject, type ProjectInfo } from "../../ipc/projects";
 import { onTasksUpdated } from "../../ipc/tasks";
 import { getTestOverview, type TestOverview } from "../../ipc/testing";
 import { unlistenOnCleanup } from "../../lib/eventSubscription";
@@ -52,7 +52,7 @@ async function loadRows(connected: boolean): Promise<Row[]> {
       const serverId = info.id.startsWith(PREFIX) ? info.id.slice(PREFIX.length) : null;
       const ok = info.status === "ok";
       const [code, agents] = await Promise.all([
-        !ok ? undefined : maybe(serverId ? intakeServerProjectWorkDir(serverId) : projectRepo(info.id).then((r) => r?.path ?? "")),
+        !ok ? undefined : serverId ? maybe(intakeServerProjectWorkDir(serverId)) : (info.code_dir ?? ""),
         ok ? maybe(listAgents(info.id)) : undefined,
       ]);
       return {
@@ -78,6 +78,7 @@ export function ProjectsPage() {
   const admin = remote.connected && remote.role === "admin";
   const [rows, setRows] = useState<Row[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [done, setDone] = useState<string | null>(null);
   const [find, setFind] = useState("");
   const [creating, setCreating] = useState(false);
   const [dialog, setDialog] = useState<{ kind: "rename" | "code" | "delete"; row: Row } | null>(null);
@@ -122,6 +123,28 @@ export function ProjectsPage() {
       setError(String(e));
     }
   };
+  /** 本機專案：選（或重選）程式碼資料夾。 */
+  const pickCode = async (r: Row) => {
+    try {
+      const dir = await open({ directory: true, defaultPath: r.info.code_missing ? undefined : r.code || undefined });
+      if (typeof dir !== "string") return;
+      await setProjectRepo(r.info.id, dir);
+      await reload();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+  const exportTo = async (r: Row) => {
+    setDone(null);
+    try {
+      const dir = await open({ directory: true, title: t.prj_export_where });
+      if (typeof dir !== "string") return;
+      setDone(t.prj_exported(await exportProject(r.info.id, dir)));
+      setError(null);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
   const go = (view: ProjectView, r: Row) => {
     navigate("/");
     openProjectView(view, view === "board" || view === "agent-canvas" ? r.info.id : (r.serverId ?? r.info.id), r.name);
@@ -148,11 +171,14 @@ export function ProjectsPage() {
           <span className="prj-name">{r.name}</span>
           {canEdit && ok && <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={() => setDialog({ kind: "rename", row: r })}>{t.intake_srv_rename}</button>}
           {admin && r.serverId && <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={() => setDialog({ kind: "code", row: r })}>{t.tc_wd}</button>}
+          {/* 團隊建好後，程式碼資料夾跟著團隊的分支走，不能從這裡換。 */}
+          {ok && !r.serverId && r.agents === 0 && <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" onClick={() => void pickCode(r)}>{t.prj_code}</button>}
+          {ok && !r.serverId && <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm" title={t.prj_export_hint} onClick={() => void exportTo(r)}>{t.prj_export}</button>}
           {r.serverId
             ? admin && <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm prj-danger" onClick={() => setDialog({ kind: "delete", row: r })}>{t.intake_srv_project_delete}</button>
             : <button type="button" className="aiterm-btn aiterm-btn--ghost aiterm-btn--sm prj-danger" onClick={() => void removeLocalProject(r.info, t).then((did) => (did ? reload() : undefined))}>{t.proj_remove}</button>}
         </div>
-        {!r.serverId && <div className="prj-path">{r.info.path}</div>}
+        {!r.serverId && <div className="prj-path">{t.prj_data}：{r.info.path}</div>}
         {!ok && <p className="ac-bad-text">{r.info.error ?? { missing: t.proj_status_missing, invalid: t.proj_status_invalid, incompatible: t.proj_status_incompatible, ok: "" }[r.info.status]}</p>}
         {!!r.code && <div className="prj-path">{r.serverId ? t.tc_wd : t.prj_code}：{r.code}</div>}
         {features.length > 0 && (
@@ -169,10 +195,16 @@ export function ProjectsPage() {
           <p className="prj-todo">
             {r.serverId ? t.prj_need_work_dir : t.prj_need_code}
             {(!r.serverId || admin) && (
-              <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => (r.serverId ? setDialog({ kind: "code", row: r }) : go("agent-canvas", r))}>
-                {r.serverId ? t.prj_set : t.rv_open_canvas}
+              <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => (r.serverId ? setDialog({ kind: "code", row: r }) : void pickCode(r))}>
+                {t.prj_set}
               </button>
             )}
+          </p>
+        )}
+        {r.info.code_missing && (
+          <p className="prj-todo">
+            {r.agents ? t.prj_code_missing_team : t.prj_code_missing}
+            {r.agents === 0 && <button type="button" className="aiterm-btn aiterm-btn--secondary aiterm-btn--sm" onClick={() => void pickCode(r)}>{t.prj_pick_again}</button>}
           </p>
         )}
         {noTeam && (
@@ -208,6 +240,7 @@ export function ProjectsPage() {
         {(rows?.length ?? 0) > SEARCH_FROM && <input type="search" className="task-field-input" aria-label={t.prj_search} placeholder={t.prj_search} value={find} onChange={(e) => setFind(e.target.value)} />}
       </div>
       {error && <p className="ac-bad-text" role="alert">{error}</p>}
+      {done && <p className="shared-server-intro" role="status">{done}</p>}
       {rows === null ? (
         !error && <p className="shared-server-intro">{t.ord_loading}</p>
       ) : (

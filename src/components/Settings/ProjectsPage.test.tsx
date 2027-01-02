@@ -4,25 +4,25 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const env = vi.hoisted(() => ({ remote: { connected: true, role: "admin" as string | null, addr: "s" } }));
 vi.mock("../../hooks/useIntakeRemote", () => ({ useIntakeRemote: () => env.remote }));
-vi.mock("../../ipc/projects", () => ({ listProjects: vi.fn(), openProject: vi.fn(), renameProject: vi.fn(), removeProject: vi.fn(), createProject: vi.fn() }));
+vi.mock("../../ipc/projects", () => ({ listProjects: vi.fn(), openProject: vi.fn(), renameProject: vi.fn(), removeProject: vi.fn(), createProject: vi.fn(), exportProject: vi.fn() }));
 vi.mock("../../ipc/intake", () => ({ intakeProjects: vi.fn(), intakeServerProjectCreate: vi.fn(), intakeServerProjectDelete: vi.fn(), intakeServerProjectRename: vi.fn(), intakeServerProjectWorkDir: vi.fn(), intakeServerProjectSetWorkDir: vi.fn() }));
-vi.mock("../../ipc/agents", () => ({ listAgents: vi.fn(), projectRepo: vi.fn() }));
+vi.mock("../../ipc/agents", () => ({ listAgents: vi.fn(), setProjectRepo: vi.fn() }));
 vi.mock("../../ipc/orders", () => ({ getOrderReview: vi.fn() }));
 vi.mock("../../ipc/testing", () => ({ getTestOverview: vi.fn() }));
 vi.mock("../../ipc/tasks", () => ({ onTasksUpdated: () => Promise.resolve(() => {}) }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(), confirm: vi.fn(), message: vi.fn() }));
 
-import { confirm } from "@tauri-apps/plugin-dialog";
+import { confirm, open } from "@tauri-apps/plugin-dialog";
 import { LocaleProvider } from "../../contexts/LocaleContext";
-import { listAgents, projectRepo } from "../../ipc/agents";
+import { listAgents, setProjectRepo } from "../../ipc/agents";
 import { intakeProjects, intakeServerProjectDelete, intakeServerProjectRename, intakeServerProjectSetWorkDir, intakeServerProjectWorkDir } from "../../ipc/intake";
 import { getOrderReview } from "../../ipc/orders";
-import { listProjects, removeProject, renameProject, type ProjectInfo } from "../../ipc/projects";
+import { exportProject, listProjects, removeProject, renameProject, type ProjectInfo } from "../../ipc/projects";
 import { getTestOverview } from "../../ipc/testing";
 import { OPEN_PROJECT_EVENT } from "../../lib/openProject";
 import { ProjectsPage } from "./ProjectsPage";
 
-const info = (o: Partial<ProjectInfo>): ProjectInfo => ({ id: "l1", name: "番茄鐘", description: "練習", path: "/w/clock", status: "ok", counts: { planning: 0, queued: 0, running: 0, done: 3 }, error: null, ...o });
+const info = (o: Partial<ProjectInfo>): ProjectInfo => ({ id: "l1", name: "番茄鐘", description: "練習", path: "/w/clock", status: "ok", counts: { planning: 0, queued: 0, running: 0, done: 3 }, error: null, code_dir: "/code/clock", ...o });
 const SHARED = info({ id: "remote:s1", name: "🌐 訂單系統", description: "", path: "", counts: { planning: 1, queued: 1, running: 0, done: 0 } });
 
 beforeEach(() => {
@@ -32,7 +32,6 @@ beforeEach(() => {
   vi.mocked(intakeProjects).mockResolvedValue({ projects: [{ id: "s1", name: "訂單系統", repo_dir: null, open_count: 2, total: 5, enabled: true }], unassigned: 0, legacy_settings: false });
   vi.mocked(intakeServerProjectWorkDir).mockResolvedValue("");
   vi.mocked(intakeServerProjectSetWorkDir).mockResolvedValue(null);
-  vi.mocked(projectRepo).mockResolvedValue({ path: "/code/clock", source: "saved" });
   vi.mocked(listAgents).mockImplementation(async (id) => (id === "remote:s1" ? [{}, {}] : []) as never);
   vi.mocked(getOrderReview).mockResolvedValue({ projects: [{ id: "remote:s1", name: "訂單系統" }], orders: [], questions: [], drops: [] });
   vi.mocked(getTestOverview).mockResolvedValue({ projects: [{ id: "s1", name: "訂單系統", team: null, latest: null, to_fix: 3, due: 0 }], is_admin: true, web: { url: "", running: true, error: null } });
@@ -132,6 +131,53 @@ describe("設定：專案", () => {
     const local = await mount();
     fireEvent.click(local.getByRole("button", { name: "移除" }));
     await waitFor(() => expect(removeProject).toHaveBeenCalledWith("l1", false));
+  });
+
+  it("移除由 AITerm 保管的專案：說明刪的是看板資料，不是程式碼", async () => {
+    vi.mocked(listProjects).mockResolvedValue([info({ separate: true })]);
+    vi.mocked(confirm).mockResolvedValue(true);
+    const local = await mount();
+    fireEvent.click(local.getByRole("button", { name: "移除" }));
+    await waitFor(() => expect(removeProject).toHaveBeenCalledWith("l1", true));
+    expect(vi.mocked(confirm).mock.calls[1][0]).toMatch(/程式碼資料夾不會被動到/);
+  });
+
+  it("還沒選程式碼資料夾：直接在這裡選；後端拒絕就說明原因", async () => {
+    vi.mocked(listProjects).mockResolvedValue([info({ code_dir: null })]);
+    vi.mocked(open).mockResolvedValue("/code/x");
+    vi.mocked(setProjectRepo).mockRejectedValueOnce("這是看板專案資料夾");
+    const local = await mount();
+    expect(local.getByText(/還沒選程式碼資料夾/)).toBeTruthy();
+    fireEvent.click(local.getByRole("button", { name: "設定" }));
+    expect(await screen.findByText(/這是看板專案資料夾/)).toBeTruthy();
+    vi.mocked(listProjects).mockResolvedValue([info({ code_dir: "/code/x" })]);
+    fireEvent.click(local.getByRole("button", { name: "設定" }));
+    await waitFor(() => expect(local.queryByText(/還沒選程式碼資料夾/)).toBeNull());
+    expect(setProjectRepo).toHaveBeenLastCalledWith("l1", "/code/x");
+  });
+
+  it("程式碼資料夾不見了：沒有團隊可以重選，有團隊就說明怎麼處理", async () => {
+    vi.mocked(listProjects).mockResolvedValue([info({ code_missing: true }), info({ id: "l2", code_missing: true })]);
+    vi.mocked(listAgents).mockImplementation(async (id) => (id === "l2" ? [{}] : []) as never);
+    const local = await mount();
+    expect(local.getByRole("button", { name: "重新選擇" })).toBeTruthy();
+    const team = within(screen.getByTestId("prj-l2"));
+    expect(team.getByText(/重新建立團隊/)).toBeTruthy();
+    expect(team.queryByRole("button", { name: /重新選擇|程式碼資料夾/ })).toBeNull();
+  });
+
+  it("匯出：選位置後寫出匯到哪裡；取消就什麼都不做", async () => {
+    vi.mocked(open).mockResolvedValueOnce(null).mockResolvedValueOnce("/out");
+    vi.mocked(exportProject).mockResolvedValue("/out/番茄鐘");
+    const local = await mount();
+    const press = () => fireEvent.click(local.getByRole("button", { name: "匯出" }));
+    press();
+    await waitFor(() => expect(open).toHaveBeenCalledTimes(1));
+    expect(exportProject).not.toHaveBeenCalled();
+    press();
+    expect((await screen.findByRole("status")).textContent).toContain("/out/番茄鐘");
+    expect(exportProject).toHaveBeenCalledWith("l1", "/out");
+    expect(shared().queryByRole("button", { name: "匯出" })).toBeNull();
   });
 
   it("不是管理員：共用專案只能看，不能改", async () => {

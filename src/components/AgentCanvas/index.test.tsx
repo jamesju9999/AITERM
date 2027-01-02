@@ -3180,7 +3180,6 @@ describe("專案簡介的 AI 潤飾", () => {
       vi.mocked(listProjects).mockResolvedValueOnce([proj("p1", "HTBKTW")]);
       vi.mocked(listAgents).mockResolvedValue([]);
       vi.mocked(listTasks).mockResolvedValue([]);
-      localStorage.setItem("aiterm_last_project_parent", "/parent");
       view();
       await screen.findByTestId("ac-proj-new");
 
@@ -3190,7 +3189,7 @@ describe("專案簡介的 AI 潤飾", () => {
       fireEvent.change(await screen.findByTestId("project-create-name"), { target: { value: "新專案" } });
       fireEvent.click(screen.getByTestId("project-create-submit"));
 
-      await waitFor(() => expect(createProject).toHaveBeenCalledWith(expect.objectContaining({ name: "新專案", parentDir: "/parent" })));
+      await waitFor(() => expect(createProject).toHaveBeenCalledWith(expect.objectContaining({ name: "新專案", codeDir: "" })));
       await waitFor(() => expect((screen.getByLabelText(/專案|Project/) as HTMLSelectElement).value).toBe("p-new"));
       expect(screen.queryByTestId("project-create-name")).toBeNull();
     });
@@ -3215,7 +3214,6 @@ describe("專案簡介的 AI 潤飾", () => {
       vi.mocked(listProjects).mockResolvedValueOnce([]);
       vi.mocked(listAgents).mockResolvedValue([]);
       vi.mocked(listTasks).mockResolvedValue([]);
-      localStorage.setItem("aiterm_last_project_parent", "/parent");
       view();
       await screen.findByTestId("ac-proj-open");
 
