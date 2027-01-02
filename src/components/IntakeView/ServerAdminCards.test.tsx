@@ -55,7 +55,10 @@ describe("ServerProjectsCard", () => {
     fireEvent.click(screen.getByRole("button", { name: t.save }));
     await waitFor(() => expect(ipc.intakeServerProjectRename).toHaveBeenCalledWith("p1", "改名後"));
 
-    fireEvent.click(screen.getByRole("button", { name: t.intake_srv_project_delete }));
+    // 改名送出後畫面還要一下才離開編輯狀態。
+    const del = await screen.findByRole("button", { name: t.intake_srv_project_delete });
+    await waitFor(() => expect(del).toBeEnabled());
+    fireEvent.click(del);
     expect(ipc.intakeServerProjectDelete, "第一下只是要求確認").not.toHaveBeenCalled();
     expect(screen.getByRole("alert")).toHaveTextContent("無法復原");
     fireEvent.click(screen.getByRole("button", { name: t.intake_srv_project_delete_confirm }));
