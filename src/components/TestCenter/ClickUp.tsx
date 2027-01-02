@@ -76,6 +76,9 @@ export function ProjectClickUpDialog({ id, value, onClose, onSaved }: { id: stri
     await saveProjectClickUp(id, { ...c, enabled: on });
     await onSaved(on && !value.config?.enabled);
   };
+  // 還沒重新讀取：用存過的，照流程排；改成「不處理」也留在畫面上。
+  const saved = value.config?.receive ?? {};
+  const savedNames = [...new Set([...CLICKUP_STAGES.map((k) => value.config?.statuses[k]?.toLowerCase() ?? ""), ...Object.keys(saved).sort()])].filter((n) => n in saved);
   const receives = (status: string, means: string) => {
     const { [status]: _, ...rest } = c.receive;
     setC({ ...c, receive: means ? { ...rest, [status]: means } : rest });
@@ -118,7 +121,7 @@ export function ProjectClickUpDialog({ id, value, onClose, onSaved }: { id: stri
             <div className="task-field">
               <span className="task-field-label">{t.tc_cu_receive}</span>
               <span className="ac-order-hint">{list ? t.tc_cu_receive_hint : t.tc_cu_map_reread}</span>
-              {(list ? list.statuses.map((s) => s.name) : Object.keys(c.receive)).map((n) => (
+              {(list ? list.statuses.map((s) => s.name) : savedNames).map((n) => (
                 <label key={n} className="tc-cu-map">
                   <span>{n}</span>
                   <select className="task-field-input" aria-label={t.tc_cu_receive_of(n)} value={c.receive[n.toLowerCase()] ?? ""} onChange={(e) => receives(n.toLowerCase(), e.target.value)}>

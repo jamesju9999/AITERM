@@ -79,6 +79,12 @@ describe("ClickUp", () => {
     cleanup();
     show(<ProjectClickUpDialog id="p1" value={project({ on: true, config })} onClose={close} onSaved={changed} />);
     expect((screen.getByLabelText(/讀回工程師/) as HTMLInputElement).checked).toBe(false);
+    cleanup();
+    show(<ProjectClickUpDialog id="p1" value={project({ on: true, config: { ...config, pull: true, receive: { done: "fixed", zzz: "remind", doing: "fixing", "to do": "open" } } })} onClose={close} onSaved={changed} />);
+    const rows = () => screen.getAllByLabelText(/^工程師改成「/).map((e) => e.getAttribute("aria-label")!.split(/[「」]/)[1]);
+    expect(rows()).toEqual(["to do", "doing", "done", "zzz"]);
+    fireEvent.change(screen.getByLabelText("工程師改成「doing」代表什麼"), { target: { value: "" } });
+    expect(rows()).toContain("doing");
   });
 
   it("看過內容才送出", async () => {
