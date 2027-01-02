@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
+import { ProjectsPage } from "./ProjectsPage";
 import { ProvidersPage } from "./ProvidersPage";
 import { GeneralPage } from "./GeneralPage";
 import { DatabaseConnectionsPage } from "./DatabaseConnectionsPage";
@@ -19,6 +20,7 @@ import { UsagePage } from "./UsagePage";
 import { useLocale } from "../../contexts/LocaleContext";
 import {
   SettingsIcon,
+  FolderIcon,
   RobotIcon,
   DatabaseIcon,
   BranchIcon,
@@ -35,7 +37,7 @@ import {
 import type { Translations } from "../../lib/i18n";
 import "./SettingsView.css";
 
-type SettingsTab = "general" | "providers" | "databases" | "vcs" | "enterprise" | "about" | "mcp" | "mail" | "bridge" | "usage" | "mcpToolServer" | "openaiServer" | "computerUse" | "taskBoard" | "sharedServer" | "messaging";
+type SettingsTab = "general" | "providers" | "databases" | "vcs" | "enterprise" | "about" | "mcp" | "mail" | "bridge" | "usage" | "mcpToolServer" | "openaiServer" | "computerUse" | "taskBoard" | "sharedServer" | "messaging" | "projects";
 
 type SidebarEntry =
   | { heading: string }
@@ -45,6 +47,7 @@ function SIDEBAR_ITEMS(t: Translations): SidebarEntry[] {
   const item = (tab: SettingsTab, icon: ReactNode, label: string): SidebarEntry => ({ tab, icon, label });
   return [
     item("general", <SettingsIcon size={16} />, t.general),
+    item("projects", <FolderIcon size={16} />, t.proj_title),
     { heading: t.settings_group_ai },
     item("providers", <RobotIcon size={16} />, t.ai_providers),
     item("bridge", <LinkIcon size={16} />, t.bridge_title),
@@ -134,6 +137,7 @@ export function SettingsView() {
       <div className="settings-content-drag" data-tauri-drag-region />
       <main className="settings-content">
         {tab === "general" && <GeneralPage />}
+        {tab === "projects" && <ProjectsPage />}
         {tab === "providers" && <ProvidersPage />}
         {tab === "sharedServer" && <SharedServerPage />}
         {tab === "databases" && <DatabaseConnectionsPage />}

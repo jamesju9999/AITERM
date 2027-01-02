@@ -5,6 +5,7 @@ import { useIntakeRemote } from "../../hooks/useIntakeRemote";
 import { onTasksUpdated } from "../../ipc/tasks";
 import { getTestOverview, type TestOverview } from "../../ipc/testing";
 import { unlistenOnCleanup } from "../../lib/eventSubscription";
+import { useWantedProject } from "../../lib/openProject";
 import { OpenSettingsButton } from "../OpenSettingsButton";
 import { ProjectCreateDialog } from "../TaskBoard/ProjectCreateDialog";
 import { HelpButton, HelpPanel } from "./Help";
@@ -31,6 +32,8 @@ export function TestCenterView({ onOpenCanvas }: { onOpenCanvas?: (projectId: st
   const [stamp, setStamp] = useState(0);
   const [project, setProject] = useState<string | null>(null);
   const [open, setOpen] = useState<"people" | "team" | "project" | "web" | "notify" | null>(null);
+
+  useWantedProject("test-center", (id) => setProject(id || null));
 
   const reload = useCallback(async () => {
     if (!server) return;

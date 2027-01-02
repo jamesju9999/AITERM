@@ -1,0 +1,20 @@
+@import "./SharedServerPage.css";
+.projects-page { max-width: 860px; }
+.projects-page section { display: grid; gap: 8px; margin-top: 8px; }
+.projects-page h3 { margin: 0; font-size: 14px; font-weight: 600; color: #ccc; }
+.prj-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.prj-tools input { flex: 1; min-width: 160px; max-width: 280px; margin-left: auto; }
+.prj-list { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.prj-row { display: grid; gap: 8px; min-width: 0; padding: 12px 14px; border: 1px solid var(--border-color); border-radius: 8px; background: var(--bg-secondary); }
+.prj-row p { margin: 0; }
+.prj-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.prj-name { flex: 1; min-width: 0; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+.prj-head .aiterm-btn { flex: none; }
+.prj-danger:hover:not(:disabled) { color: #f87171; }
+.prj-path { font-size: 12px; color: var(--text-muted); overflow-wrap: anywhere; }
+.prj-features { display: flex; flex-wrap: wrap; gap: 6px; }
+.prj-feature { display: flex; gap: 6px; padding: 4px 10px; border: 1px solid var(--border-color); border-radius: 6px; background: none; color: var(--text-secondary); font: inherit; font-size: 12px; cursor: pointer; }
+.prj-feature:hover { border-color: var(--accent); }
+.prj-state { color: var(--text-muted); }
+.prj-feature--on .prj-state { color: #4ade80; }
+.prj-todo { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12.5px; color: #fbbf24; }

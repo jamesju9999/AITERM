@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(() => new Promise(() => {})) }));
@@ -68,7 +68,11 @@ vi.mock("../hooks/useAgentMission", () => ({
   }),
 }));
 
+vi.mock("./TestCenter", () => ({ TestCenterView: () => <div data-testid="tc" /> }));
+vi.mock("./TaskBoard", () => ({ TaskBoardView: () => <div data-testid="board" /> }));
+
 import { TerminalApp } from "./TerminalApp";
+import { openProjectView } from "../lib/openProject";
 import { LocaleProvider } from "../contexts/LocaleContext";
 import { SESSION_TABS_KEY } from "../lib/sessionTabs";
 
@@ -85,5 +89,20 @@ describe("從審核台跳到專案", () => {
     expect((await screen.findByTestId("canvas")).textContent).toBe("remote:a");
     fireEvent.click(jump);
     expect(screen.getAllByTestId("canvas")).toHaveLength(1);
+  });
+});
+
+describe("從設定打開某個專案的功能", () => {
+  it("已經開著的分頁就切過去，不重複開；看板與協作各走各的", async () => {
+    render(<MemoryRouter><LocaleProvider><TerminalApp /></LocaleProvider></MemoryRouter>);
+    await screen.findByText("跳到專案");
+    act(() => openProjectView("test-center", "p1", "訂單"));
+    expect(await screen.findByTestId("tc")).toBeTruthy();
+    act(() => openProjectView("test-center", "p2", "報價"));
+    expect(screen.getAllByTestId("tc")).toHaveLength(1);
+    act(() => openProjectView("agent-canvas", "remote:p1", "訂單"));
+    expect((await screen.findByTestId("canvas")).textContent).toBe("remote:p1");
+    act(() => openProjectView("board", "remote:p1", "訂單"));
+    expect(await screen.findByTestId("board")).toBeTruthy();
   });
 });

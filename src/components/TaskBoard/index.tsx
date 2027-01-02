@@ -5,6 +5,7 @@ import { listProjects, openProject, type ProjectInfo } from "../../ipc/projects"
 import { onTasksUpdated } from "../../ipc/tasks";
 import { unlistenOnCleanup } from "../../lib/eventSubscription";
 import { ProjectBoard } from "./ProjectBoard";
+import { useWantedProject } from "../../lib/openProject";
 import { ProjectCreateDialog } from "./ProjectCreateDialog";
 import { ProjectList } from "./ProjectList";
 import { ProjectTabBar } from "./ProjectTabBar";
@@ -81,6 +82,8 @@ export function TaskBoardView() {
     setActiveId(id);
     setShowList(false);
   }, []);
+
+  useWantedProject("board", activate);
 
   /** 只把分頁從列上拿掉。不移除專案、不刪檔案、不影響派工。
    * 不在這裡挑「下一個活躍分頁」——底下的 `active` 是從 openIds 推導

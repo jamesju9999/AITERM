@@ -81,6 +81,7 @@ import { TeamsMemberPicker } from "./TeamsMemberPicker";
 import { ServerDbConns } from "./ServerDbConns";
 import { McpServersCard } from "./McpServersCard";
 import { useIntakeChanged } from "../../hooks/useIntakeChanged";
+import { useWantedProject } from "../../lib/openProject";
 import { ProjectCreateDialog } from "../TaskBoard/ProjectCreateDialog";
 import { useIntakeRemote } from "../../hooks/useIntakeRemote";
 import { useLocale } from "../../contexts/LocaleContext";
@@ -184,6 +185,12 @@ export function IntakeView() {
       })
       .catch(loadFailed);
   }, [loadFailed, loadOk]);
+
+  useWantedProject("intake", (id) => {
+    setChoice(id);
+    setSelectedId(null);
+    setShowSettings(false);
+  });
 
   // 選到的專案不存在（被移除、第一次使用）就用第一個專案；「未歸屬」只有在使用者自己選、且還有舊資料時才看。
   const known = choice !== null && (projects.some((p) => p.id === choice) || (choice === "" && unassigned > 0));

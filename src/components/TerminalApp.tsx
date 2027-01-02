@@ -48,6 +48,7 @@ import type { RouteResult } from "./HomeView/routeIntent";
 import { useLocale } from "../contexts/LocaleContext";
 import { setTabAgentProgress } from "../lib/tabAgentProgress";
 import { restoreSessionTabs, saveSessionTabs } from "../lib/sessionTabs";
+import { OPEN_PROJECT_EVENT, type ProjectView } from "../lib/openProject";
 import { recordProject } from "../lib/recentProjects";
 import { useMailSync } from "../hooks/useMailSync";
 import { usePermanentShareTabs } from "../hooks/usePermanentShareTabs";
@@ -486,6 +487,20 @@ export function TerminalApp({ hasUpdate = false, onClaudeDetected }: TerminalApp
     window.addEventListener("aiterm:open-terminal", onOpenTerminal);
     return () => window.removeEventListener("aiterm:open-terminal", onOpenTerminal);
   }, [handlePickerSelect]);
+
+  // 設定 → 專案：打開某個專案的某個功能。已經開著的分頁就切過去，要看哪個專案由該畫面自己取。
+  useEffect(() => {
+    const onOpenProject = (e: Event) => {
+      const { view, id, name } = (e as CustomEvent<{ view: ProjectView; id: string; name: string }>).detail;
+      if (view === "board") return showBoard();
+      if (view === "agent-canvas") return openAgentCanvas(id, name);
+      const open = tabsRef.current.find((x) => x.type === view);
+      if (open) selectTab(open.id);
+      else handlePickerSelect(view);
+    };
+    window.addEventListener(OPEN_PROJECT_EVENT, onOpenProject);
+    return () => window.removeEventListener(OPEN_PROJECT_EVENT, onOpenProject);
+  }, [handlePickerSelect, openAgentCanvas, selectTab, showBoard]);
 
   const { pathname } = useLocation();
   const pathnameRef = useRef(pathname);
